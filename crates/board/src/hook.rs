@@ -361,6 +361,16 @@ fn guard(elapsed: Duration, share: Option<Duration>) -> Duration {
     }
 }
 
+/// The timeout for a local git step ([`HEAD_BUDGET`], [`SHELL_SCAN_BUDGET`]): the real
+/// budget normally, or [`SHARED_LOCAL_LIMIT`] when a debug-build test sets [`SHARE_ENV`]
+/// so machine load does not cut a local step short.
+fn local_budget(budget: Duration, share: Option<Duration>) -> Duration {
+    match share {
+        Some(_) => SHARED_LOCAL_LIMIT,
+        None => budget,
+    }
+}
+
 fn render_reply(event: HookEvent, runtime: Runtime, reply: Reply) -> Option<String> {
     if runtime == Runtime::Antigravity {
         return Some(match reply {
@@ -1221,11 +1231,15 @@ async fn handle(
         if let Some(tool_use) = shell_call
             && Config::load(&home)?.require_login().is_ok()
         {
-            let (git_dir, head) =
-                match tokio::time::timeout(HEAD_BUDGET, git_head(&input_cwd(input))).await {
-                    Ok(Ok(found)) => (Some(found.git_dir), found.head),
-                    _ => (None, None),
-                };
+            let (git_dir, head) = match tokio::time::timeout(
+                local_budget(HEAD_BUDGET, share_override()),
+                git_head(&input_cwd(input)),
+            )
+            .await
+            {
+                Ok(Ok(found)) => (Some(found.git_dir), found.head),
+                _ => (None, None),
+            };
             // After HEAD is read, so a HEAD that moves in between is seen after the call.
             let at = Utc::now();
             let start = ToolStart { at, git_dir, head };
@@ -5368,17 +5382,20 @@ async fn local_touches(
         };
         // Bounded on its own, so a slow work tree never eats the server's budget.
         let scan = shell_changes(root, start, listing);
-        let found = match tokio::time::timeout(SHELL_SCAN_BUDGET, scan).await {
-            Ok(Ok(changed)) => changed,
-            Ok(Err(err)) => {
-                tracing::debug!("files changed by the shell call: {err:#}");
-                Vec::new()
-            }
-            Err(_) => {
-                tracing::debug!("files changed by the shell call: over budget");
-                Vec::new()
-            }
-        };
+        let found =
+            match tokio::time::timeout(local_budget(SHELL_SCAN_BUDGET, share_override()), scan)
+                .await
+            {
+                Ok(Ok(changed)) => changed,
+                Ok(Err(err)) => {
+                    tracing::debug!("files changed by the shell call: {err:#}");
+                    Vec::new()
+                }
+                Err(_) => {
+                    tracing::debug!("files changed by the shell call: over budget");
+                    Vec::new()
+                }
+            };
         let rel: Vec<(String, Option<Timestamp>)> = found
             .iter()
             .filter_map(|(p, at)| Some((repo.relative(p)?, Some(*at))))
@@ -6230,6 +6247,16 @@ mod tests {
         assert_eq!(guard(ms(300), None), ms(1100));
         assert_eq!(guard(ms(1500), None), Duration::ZERO);
         assert_eq!(guard(ms(300), Some(ms(1000))), ms(21_000));
+        assert_eq!(local_budget(HEAD_BUDGET, None), HEAD_BUDGET);
+        assert_eq!(local_budget(SHELL_SCAN_BUDGET, None), SHELL_SCAN_BUDGET);
+        assert_eq!(
+            local_budget(HEAD_BUDGET, Some(ms(1500))),
+            SHARED_LOCAL_LIMIT
+        );
+        assert_eq!(
+            local_budget(SHELL_SCAN_BUDGET, Some(ms(1500))),
+            SHARED_LOCAL_LIMIT
+        );
     }
 
     #[test]
