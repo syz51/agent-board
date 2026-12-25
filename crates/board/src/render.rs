@@ -91,11 +91,10 @@ pub fn enum_str<T: serde::Serialize>(value: &T) -> String {
         .unwrap_or_default()
 }
 
-/// Whether `task` is an active (non-closed) unaccepted proposal, derived from its own fields
-/// so servers that predate `proposal` still show the label.
+/// Whether `task` is an active (non-closed) unaccepted proposal, derived from its typed
+/// proposal status (with legacy `Proposal:` body-prefix fallback for older servers).
 fn is_unaccepted_proposal(task: &Task) -> bool {
-    !task.status.is_closed()
-        && board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some())
+    !task.status.is_closed() && task.is_unaccepted_proposal()
 }
 
 pub fn task_line(task: &Task) -> String {

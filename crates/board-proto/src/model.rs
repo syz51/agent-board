@@ -1332,28 +1332,41 @@ impl TaskStatus {
     }
 }
 
-/// The body prefix of a proposal: found work filed for another agent to review before it
-/// becomes work.
+/// The prefix of a proposal when inferred from `title` or `body`: found work filed for
+/// another agent to review before it becomes work.
 pub const PROPOSAL_PREFIX: &str = "Proposal:";
 
-/// Actionable `next` hint when a task body starts like a proposal without [`PROPOSAL_PREFIX`].
+/// Actionable `next` hint when a task title or body starts like a proposal on create without
+/// [`PROPOSAL_PREFIX`] or explicit `proposal=true`.
 pub const PROPOSAL_PREFIX_HINT: &str =
-    "start the body with `Proposal:`; put where you found it after the colon";
+    "pass proposal=true (CLI: --proposal), or start the title or body with `Proposal:`";
 
-/// Whether a task body is a proposal's: it starts with [`PROPOSAL_PREFIX`] after leading
-/// whitespace.
-pub fn is_proposal_body(body: &str) -> bool {
-    body.trim_start().starts_with(PROPOSAL_PREFIX)
+/// Actionable `next` hint when a non-proposal `PATCH` sets a title or body that starts like a
+/// proposal without passing `proposal=true`.
+pub const PROPOSAL_UPDATE_HINT: &str = "pass proposal=true (CLI: --proposal true) to mark this task as a proposal, or rewrite the title/body so it does not start with `Proposal`";
+
+/// Whether `text` starts with `Proposal:` (ASCII case-insensitive) after leading whitespace.
+pub fn is_proposal_prefix(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed
+        .as_bytes()
+        .get(..PROPOSAL_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PROPOSAL_PREFIX.as_bytes()))
 }
 
-/// Whether `body` starts with the word `proposal` (`^proposal\b`, case-insensitive, after
-/// leading whitespace) without [`PROPOSAL_PREFIX`] — e.g. `"Proposal (found in x):"` or
-/// `"proposal:"`. Such bodies would miss [`is_proposal_body`] and land as plain tasks instead
-/// of pending proposals. Words that merely share the prefix (such as `"Proposals for ..."`)
+/// Whether a task body starts with [`PROPOSAL_PREFIX`] (ASCII case-insensitive) after leading
+/// whitespace.
+pub fn is_proposal_body(body: &str) -> bool {
+    is_proposal_prefix(body)
+}
+
+/// Whether `text` starts with the word `proposal` (`^proposal\b`, case-insensitive, after
+/// leading whitespace) without a valid [`is_proposal_prefix`] — e.g. `"Proposal (found in x):"`
+/// or `"Proposal - cache"`. Words that merely share the prefix (such as `"Proposals for ..."`)
 /// return `false`.
-pub fn is_malformed_proposal_body(body: &str) -> bool {
-    let trimmed = body.trim_start();
-    if trimmed.starts_with(PROPOSAL_PREFIX) {
+pub fn is_malformed_proposal_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if is_proposal_prefix(trimmed) {
         return false;
     }
     let Some(prefix) = trimmed.as_bytes().get(..8) else {
@@ -1368,32 +1381,78 @@ pub fn is_malformed_proposal_body(body: &str) -> bool {
         .is_none_or(|c| !c.is_alphanumeric() && c != '_')
 }
 
+/// Alias for [`is_malformed_proposal_text`] on a task body.
+pub fn is_malformed_proposal_body(body: &str) -> bool {
+    is_malformed_proposal_text(body)
+}
+
+/// Resolves whether a newly created task is a proposal from the optional explicit `proposal`
+/// flag and its `title`/`body`.
+///
+/// - `Some(true)` -> `Ok(true)` (no prose prefix required).
+/// - `Some(false)` -> `Ok(false)` (explicit non-proposal, even if `title`/`body` starts with
+///   `Proposal:`).
+/// - `None` -> `Ok(true)` if `title` or `body` starts with `Proposal:` (case-insensitive),
+///   `Err(PROPOSAL_PREFIX_HINT)` if either has a malformed near-miss (`Proposal (x):`,
+///   `Proposal - ...`), else `Ok(false)`.
+pub fn resolve_create_proposal(
+    explicit: Option<bool>,
+    title: &str,
+    body: &str,
+) -> Result<bool, &'static str> {
+    if let Some(flag) = explicit {
+        return Ok(flag);
+    }
+    if is_proposal_prefix(title) || is_proposal_prefix(body) {
+        return Ok(true);
+    }
+    if is_malformed_proposal_text(title) || is_malformed_proposal_text(body) {
+        return Err(PROPOSAL_PREFIX_HINT);
+    }
+    Ok(false)
+}
+
 /// Validates `body` against the [`PROPOSAL_PREFIX`] convention, returning
 /// [`PROPOSAL_PREFIX_HINT`] when it starts like a proposal without [`PROPOSAL_PREFIX`].
 ///
 /// Feedback items (`feedback = true`, whose bodies are reporters' text) and accepted
 /// `auto = true` tasks (`accepted_auto = true`, where reviewers rewrite openings such as
-/// `"Proposal (accepted ...):"`) are exempt. Task creation always passes `false, false`.
+/// `"Proposal (accepted ...):"`) are exempt.
 pub fn check_proposal_body(
     body: &str,
     feedback: bool,
     accepted_auto: bool,
 ) -> Result<(), &'static str> {
-    if !feedback && !accepted_auto && is_malformed_proposal_body(body) {
+    if !feedback && !accepted_auto && is_malformed_proposal_text(body) {
         return Err(PROPOSAL_PREFIX_HINT);
     }
     Ok(())
 }
 
-/// A proposal not yet accepted: not `auto`, with a proposal body, and not a feedback item
-/// (whose body is a reporter's text, triaged instead). It cannot move to `doing`; another
-/// agent records a `verdict:` note, and an accept sets `auto`, which makes it work.
+/// Validates `title` and `body` on non-proposal updates when `proposal` is not explicitly set.
+pub fn check_proposal_text(
+    title: &str,
+    body: &str,
+    feedback: bool,
+    accepted_auto: bool,
+) -> Result<(), &'static str> {
+    if !feedback
+        && !accepted_auto
+        && (is_malformed_proposal_text(title) || is_malformed_proposal_text(body))
+    {
+        return Err(PROPOSAL_UPDATE_HINT);
+    }
+    Ok(())
+}
+
+/// Legacy body-only helper: a proposal not yet accepted (`!auto`, not feedback, body starts
+/// with `Proposal:`). Prefer [`Task::is_unaccepted_proposal`] or the typed `is_proposal` field.
 pub fn is_unaccepted_proposal(auto: bool, body: &str, feedback: bool) -> bool {
     !auto && !feedback && is_proposal_body(body)
 }
 
-/// A pending proposal: an [unaccepted proposal](is_unaccepted_proposal) that is open. It
-/// is not ready and cannot be claimed.
+/// Legacy body-only helper: an open [`is_unaccepted_proposal`]. Prefer
+/// [`Task::is_pending_proposal`] or the typed `is_proposal` field.
 pub fn is_pending_proposal(status: TaskStatus, auto: bool, body: &str, feedback: bool) -> bool {
     status == TaskStatus::Open && is_unaccepted_proposal(auto, body, feedback)
 }
@@ -1440,10 +1499,16 @@ pub struct Task {
     /// read; absent from older servers, read as false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blockers_closed: bool,
-    /// A pending proposal ([`is_pending_proposal`]): agents review it before it is work.
-    /// Derived when read; absent from older servers, read as false.
+    /// A pending proposal (`status == Open && !auto && is_proposal && feedback.is_none()`):
+    /// agents review it before it is work. Derived when read; absent from older servers, read
+    /// as false.
     #[serde(default)]
     pub proposal: bool,
+    /// First-class proposal provenance/gate flag (`tasks.is_proposal`). `Some(true)` for
+    /// proposals (while pending, blocked, or accepted into `auto = true`), `Some(false)` for
+    /// non-proposals on current servers, and `None` (absent) from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_proposal: Option<bool>,
     /// The task is not ready, and cannot be claimed, before this time. Once it passes, the
     /// server announces it with a `task_updated` event (actor `server`, no field changes),
     /// which has the daemon dispatch it; the field itself stays.
@@ -1559,10 +1624,22 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Task {
-    /// [`is_pending_proposal`] from the task's own fields. Clients use it rather than
-    /// `proposal`, which servers that predate it never send.
+    /// Whether this task is an unaccepted proposal (`!auto`, not a feedback item, and marked
+    /// `is_proposal = Some(true)` by the server — or, when `is_proposal` is `None` from an
+    /// older server, `proposal == true` or a legacy `Proposal:` body prefix).
+    pub fn is_unaccepted_proposal(&self) -> bool {
+        if self.auto || self.feedback.is_some() {
+            return false;
+        }
+        match self.is_proposal {
+            Some(flag) => flag,
+            None => self.proposal || is_proposal_body(&self.body),
+        }
+    }
+
+    /// Whether this task is a pending proposal: open and [`Self::is_unaccepted_proposal`].
     pub fn is_pending_proposal(&self) -> bool {
-        is_pending_proposal(self.status, self.auto, &self.body, self.feedback.is_some())
+        self.status == TaskStatus::Open && self.is_unaccepted_proposal()
     }
 
     /// Whether the task's own fields allow it to be a live feedback item, one that takes
@@ -2036,12 +2113,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pending_proposal_is_open_not_auto_with_a_proposal_body() {
+    fn a_pending_proposal_is_open_not_auto_with_a_proposal_prefix() {
         use TaskStatus::{Blocked, Open};
         assert!(is_proposal_body("Proposal: cache builds"));
         assert!(is_proposal_body("\n  Proposal: cache builds"));
+        assert!(is_proposal_body("proposal: lower case"));
+        assert!(is_proposal_body("PROPOSAL: upper case"));
         assert!(!is_proposal_body("Fix it. Proposal: later"));
-        assert!(!is_proposal_body("proposal: lower case"));
         assert!(is_pending_proposal(Open, false, " Proposal: x", false));
         assert!(!is_pending_proposal(Open, true, "Proposal: x", false));
         assert!(!is_pending_proposal(Blocked, false, "Proposal: x", false));
@@ -2051,6 +2129,41 @@ mod tests {
         // A blocked proposal is not pending, but still not accepted.
         assert!(is_unaccepted_proposal(false, "Proposal: x", false));
         assert!(!is_unaccepted_proposal(true, "Proposal: x", false));
+
+        // resolve_create_proposal handles explicit flag, title/body inference, and near-misses.
+        assert_eq!(
+            resolve_create_proposal(Some(true), "Plain", "Plain"),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_create_proposal(Some(true), "Proposal (x): ok", "Problem: detail"),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_create_proposal(Some(false), "Proposal: user only", "Proposal: text"),
+            Ok(false)
+        );
+        assert_eq!(
+            resolve_create_proposal(None, "Proposal: in title", "Problem: detail"),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_create_proposal(None, "proposal: lowercase title", "Problem: detail"),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_create_proposal(None, "Plain title", "Proposal: in body"),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_create_proposal(None, "Proposal (x): bad title", "Problem: detail"),
+            Err(PROPOSAL_PREFIX_HINT)
+        );
+        assert_eq!(
+            resolve_create_proposal(None, "Plain title", "Proposal (x): bad body"),
+            Err(PROPOSAL_PREFIX_HINT)
+        );
+        assert_eq!(resolve_create_proposal(None, "Plain", "Plain"), Ok(false));
     }
 
     #[test]
@@ -2058,8 +2171,6 @@ mod tests {
         for bad in [
             "Proposal (found in x): cache builds",
             "  \nProposal (found in agent-board-201): detail",
-            "proposal: lower case",
-            "PROPOSAL: upper case",
             "PrOpOsAl (x): mixed case",
             "Proposal - dash",
             "Proposal\nnext line",
@@ -2093,6 +2204,8 @@ mod tests {
         for ok in [
             "Proposal: cache builds",
             "  \nProposal: cache builds",
+            "proposal: lower case",
+            "PROPOSAL: upper case",
             "Proposal:",
             "Proposals for the Q2 roadmap",
             "proposals: list of ideas",

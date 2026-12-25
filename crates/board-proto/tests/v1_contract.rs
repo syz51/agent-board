@@ -907,3 +907,111 @@ fn approved_task_expedite_wire_contract() {
         .is_err()
     );
 }
+
+#[test]
+fn typed_proposal_fields_are_strictly_additive() {
+    let ts = "2026-11-06T12:00:00Z";
+    let legacy_task: Task = serde_json::from_value(json!({
+        "id": "app-1",
+        "board": "app",
+        "parent": null,
+        "title": "Legacy",
+        "body": "",
+        "acceptance": "",
+        "status": "open",
+        "priority": "p2",
+        "blocked_reason": null,
+        "owner": null,
+        "owner_stale": false,
+        "blockers": [],
+        "ready": true,
+        "auto": true,
+        "created_by": "t3:a",
+        "version": 1,
+        "created_at": ts,
+        "updated_at": ts,
+    }))
+    .expect("legacy Task without is_proposal must deserialize");
+    assert_eq!(legacy_task.is_proposal, None);
+    assert!(
+        serde_json::to_value(&legacy_task)
+            .unwrap()
+            .get("is_proposal")
+            .is_none(),
+        "None is_proposal must be omitted"
+    );
+
+    let mut prop_task = legacy_task.clone();
+    prop_task.is_proposal = Some(true);
+    prop_task.proposal = true;
+    prop_task.auto = false;
+    prop_task.ready = false;
+    let encoded = serde_json::to_value(&prop_task).unwrap();
+    assert_eq!(encoded["is_proposal"], true);
+    assert_eq!(serde_json::from_value::<Task>(encoded).unwrap(), prop_task);
+    assert!(prop_task.is_pending_proposal());
+
+    // Explicit `is_proposal: Some(false)` from a current server overrides a `Proposal:` body
+    // so human-only or user-cleared tasks are never misclassified by clients.
+    let mut explicit_non_proposal = legacy_task;
+    explicit_non_proposal.is_proposal = Some(false);
+    explicit_non_proposal.proposal = false;
+    explicit_non_proposal.auto = false;
+    explicit_non_proposal.body = "Proposal: body text on a user-cleared non-proposal".to_owned();
+    assert!(!explicit_non_proposal.is_unaccepted_proposal());
+    assert!(!explicit_non_proposal.is_pending_proposal());
+    let encoded_false = serde_json::to_value(&explicit_non_proposal).unwrap();
+    assert_eq!(encoded_false["is_proposal"], false);
+    assert_eq!(
+        serde_json::from_value::<Task>(encoded_false).unwrap(),
+        explicit_non_proposal
+    );
+
+    let legacy_create: CreateTask = serde_json::from_value(json!({
+        "board": "app",
+        "agent": "t3:a",
+        "title": "Plain"
+    }))
+    .expect("legacy CreateTask without proposal");
+    assert_eq!(legacy_create.proposal, None);
+    assert!(
+        serde_json::to_value(&legacy_create)
+            .unwrap()
+            .get("proposal")
+            .is_none(),
+        "None CreateTask.proposal must be omitted"
+    );
+    let explicit_create: CreateTask = serde_json::from_value(json!({
+        "board": "app",
+        "agent": "t3:a",
+        "title": "Plain",
+        "proposal": true
+    }))
+    .expect("CreateTask with proposal=true");
+    assert_eq!(explicit_create.proposal, Some(true));
+    assert_eq!(
+        serde_json::to_value(&explicit_create).unwrap()["proposal"],
+        true
+    );
+
+    let legacy_update: UpdateTask =
+        serde_json::from_value(json!({ "version": 1 })).expect("legacy UpdateTask");
+    assert_eq!(legacy_update.proposal, None);
+    assert!(
+        serde_json::to_value(&legacy_update)
+            .unwrap()
+            .get("proposal")
+            .is_none(),
+        "None UpdateTask.proposal must be omitted"
+    );
+    let toggle_update: UpdateTask = serde_json::from_value(json!({
+        "version": 1,
+        "proposal": false
+    }))
+    .expect("UpdateTask with proposal=false");
+    assert_eq!(toggle_update.proposal, Some(false));
+    assert_eq!(
+        serde_json::to_value(&toggle_update).unwrap()["proposal"],
+        false
+    );
+}

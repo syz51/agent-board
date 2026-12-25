@@ -2045,6 +2045,7 @@ mod tests {
             ready: status == TaskStatus::Open,
             blockers_closed: false,
             proposal: false,
+            is_proposal: None,
             not_before: None,
             auto: true,
             created_by: "t3:creator".parse::<AgentId>().unwrap(),

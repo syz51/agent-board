@@ -647,7 +647,7 @@ fn unpark_tasks_waiting_for_device(
         owner: Option<AgentId>,
         blocked_reason: Option<String>,
         auto: bool,
-        body: String,
+        is_proposal: bool,
         not_before: Option<i64>,
         cooled_at: Option<i64>,
         wait_resume_status: Option<String>,
@@ -657,7 +657,7 @@ fn unpark_tasks_waiting_for_device(
     let rows: Vec<WaitingRow> = cx
         .db
         .prepare_cached(
-            "SELECT t.id, t.board, t.status, t.owner, t.blocked_reason, t.auto, t.body, \
+            "SELECT t.id, t.board, t.status, t.owner, t.blocked_reason, t.auto, t.is_proposal, \
                     t.not_before, t.cooled_at, t.wait_resume_status, \
                     EXISTS (SELECT 1 FROM feedback f WHERE f.task = t.id) \
              FROM tasks t \
@@ -675,7 +675,7 @@ fn unpark_tasks_waiting_for_device(
                     .transpose()?,
                 blocked_reason: r.get(4)?,
                 auto: r.get(5)?,
-                body: r.get(6)?,
+                is_proposal: r.get(6)?,
                 not_before: r.get(7)?,
                 cooled_at: r.get(8)?,
                 wait_resume_status: r.get(9)?,
@@ -728,8 +728,7 @@ fn unpark_tasks_waiting_for_device(
             TaskStatus::Review => row.owner.clone(),
             _ => unreachable!(),
         };
-        let is_proposal =
-            board_proto::is_unaccepted_proposal(row.auto, &row.body, row.has_feedback);
+        let is_proposal = row.is_proposal && !row.auto && !row.has_feedback;
         let ready_at_ms =
             if target_status == TaskStatus::Open && row.cooled_at.is_none() && !is_proposal {
                 Some(row.not_before.filter(|&nb| nb > now).unwrap_or(now))

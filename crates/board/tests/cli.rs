@@ -2371,6 +2371,44 @@ fn ls_proposals_filters_and_marks_by_the_shared_rule() {
         "{text}"
     );
     assert!(text.contains("pending proposal: not ready work."), "{text}");
+
+    // `--proposal` sends `proposal: true` even without a `Proposal:` prefix in body/title,
+    // and `--proposal=false` sends `proposal: false`.
+    let mut typed_prop = task_fixture("factory-14", "Fix watch drain race");
+    typed_prop.body = "Problem: no Proposal: prefix in body.".into();
+    typed_prop.auto = false;
+    typed_prop.is_proposal = Some(true);
+    typed_prop.proposal = true;
+    typed_prop.ready = false;
+    e.stub.on("POST /v1/tasks", typed_prop);
+    // `--proposal` before the positional title must not consume the title as its flag value.
+    let out = e.run(&[
+        "add",
+        "--proposal",
+        "Fix watch drain race",
+        "--board",
+        "factory",
+        "--body",
+        "Problem: no Proposal: prefix in body.",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let add_req = e.stub.requests_to("POST /v1/tasks").pop().unwrap().body;
+    assert_eq!(add_req["title"], json!("Fix watch drain race"), "{add_req}");
+    assert_eq!(add_req["proposal"], json!(true), "{add_req}");
+    assert!(stdout(&out).contains("pending proposal: not ready work."));
+
+    let human_task = task_fixture("factory-15", "Proposal: Register domain");
+    e.stub.on("POST /v1/tasks", human_task);
+    let out = e.run(&[
+        "add",
+        "Proposal: Register domain",
+        "--board",
+        "factory",
+        "--proposal=false",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let add_req = e.stub.requests_to("POST /v1/tasks").pop().unwrap().body;
+    assert_eq!(add_req["proposal"], json!(false), "{add_req}");
 }
 
 #[test]

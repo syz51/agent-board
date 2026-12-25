@@ -1368,8 +1368,8 @@ fn file_proposal_task(
     let creator = server_reporter();
     cx.db.execute(
         "INSERT INTO tasks (id, board, number, title, body, acceptance, status, priority, auto, \
-         created_by, version, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', 'p2', 0, ?7, 1, ?8, ?8)",
+         is_proposal, created_by, version, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', 'p2', 0, 1, ?7, 1, ?8, ?8)",
         params![
             id.as_str(),
             board.slug.as_str(),
@@ -1389,6 +1389,7 @@ fn file_proposal_task(
         serde_json::json!({
             "title": title,
             "priority": "p2",
+            "proposal": true,
             "autotune": true,
             "candidate": winner.name,
             "proposed_version": proposed_version,

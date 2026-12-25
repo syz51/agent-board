@@ -669,6 +669,12 @@ pub struct CreateTask {
     /// that device comes online or the wait is cleared).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_for_device: Option<DeviceName>,
+    /// Whether this task is a proposal (reviewed before becoming autopilot work). `Some(true)`
+    /// creates a proposal with `auto = false`; `Some(false)` creates a normal task even if
+    /// `title` or `body` starts with `Proposal:`; `None` infers `true` when `title` or `body`
+    /// starts with `Proposal:` (case-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<bool>,
 }
 
 fn default_priority() -> Priority {
@@ -821,6 +827,12 @@ pub struct UpdateTask {
         deserialize_with = "present"
     )]
     pub wait_for_device: Option<Option<DeviceName>>,
+    /// Toggle proposal status (`tasks.is_proposal`). Clearing (`false`) on an unaccepted
+    /// proposal without accepting (`auto = true`) is user-only (`403 forbidden` for non-users).
+    /// Setting (`true`) marks an open/blocked non-feedback task as an unaccepted proposal
+    /// (`auto = false`). Absent leaves it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<bool>,
 }
 
 /// Deserializes a field that is present (`null` included) as `Some`; with `default`, an

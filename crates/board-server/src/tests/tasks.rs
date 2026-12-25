@@ -3997,60 +3997,56 @@ async fn task_update_stripping_proposal_prefix_on_unaccepted_proposal_requires_u
             A,
             json!({
                 "board": "factory",
-                "title": "Proposal: guard prefix stripping",
+                "title": "Proposal: guard proposal gate",
                 "body": "Proposal: keep the proposal gate intact"
             }),
         )
         .await;
 
-    // Non-user callers (both proposer A and another agent B) cannot remove the `Proposal:`
-    // prefix from an unaccepted proposal without accepting it.
-    for (caller, bad_body) in [
+    // With typed `is_proposal`, editing `body` or `title` without `Proposal:` never strips
+    // the proposal gate: non-user callers can refine prose, and the task stays an unaccepted
+    // proposal (`is_proposal=true, proposal=true, auto=false`, still unclaimable).
+    for (caller, edited_body) in [
         (A, "Keep the proposal gate intact"),
-        (A, ""),
-        (A, "   "),
-        (A, "proposal: lowercase bypass"),
-        (A, "Proposal (accepted): fake accept"),
-        (B, "Keep the proposal gate intact"),
+        (A, "Problem: refined scope without prefix"),
+        (B, "Reviewer-clarified wording"),
     ] {
         let (s, v) = t
-            .patch(caller, &open_prop, json!({ "body": bad_body }))
+            .patch(caller, &open_prop, json!({ "body": edited_body }))
+            .await;
+        assert!(
+            s.is_success(),
+            "caller={caller} body={edited_body:?} -> {v}"
+        );
+        assert_eq!(v["body"], json!(edited_body));
+        assert_eq!(v["is_proposal"], json!(true));
+        assert_eq!(v["proposal"], json!(true));
+        assert_eq!(v["auto"], json!(false));
+        assert_eq!(v["ready"], json!(false));
+    }
+
+    // Non-user callers (both proposer A and another agent B) cannot clear `proposal: false`
+    // on an unaccepted proposal without accepting it (`403 forbidden`).
+    for caller in [A, B] {
+        let (s, v) = t
+            .patch(caller, &open_prop, json!({ "proposal": false }))
             .await;
         assert_eq!(
             (s.as_u16(), v["code"].as_str()),
             (403, Some("forbidden")),
-            "caller={caller} body={bad_body:?} -> {v}"
+            "caller={caller} -> {v}"
         );
         let next = v["next"].as_str().unwrap();
-        assert!(next.contains("Proposal:"), "{v}");
         assert!(next.contains("verdict: accept"), "{v}");
         assert!(next.contains("board approved accept"), "{v}");
         let unchanged = t.get_task(&open_prop).await;
-        assert_eq!(
-            unchanged["body"],
-            json!("Proposal: keep the proposal gate intact")
-        );
+        assert_eq!(unchanged["is_proposal"], json!(true));
         assert_eq!(unchanged["proposal"], json!(true));
     }
 
-    // Editing `body` while keeping the `Proposal:` prefix (including leading whitespace)
-    // remains allowed for non-user callers, and the task stays an unaccepted proposal.
-    for (caller, kept_body) in [
-        (A, "Proposal: refined scope and evidence"),
-        (B, "  Proposal: reviewer-clarified wording"),
-    ] {
-        let (s, v) = t
-            .patch(caller, &open_prop, json!({ "body": kept_body }))
-            .await;
-        assert!(s.is_success(), "caller={caller} body={kept_body:?} -> {v}");
-        assert_eq!(v["body"], json!(kept_body));
-        assert_eq!(v["proposal"], json!(true));
-        assert_eq!(v["auto"], json!(false));
-    }
-
-    // Stripping `Proposal:` alongside `auto: true` is still guarded by check_proposal_auto_accept:
-    // refused without a non-proposer verdict note, refused for the proposer, and allowed once
-    // a non-proposer records `verdict: accept`.
+    // Flipping `auto: true` (with or without `body` / `proposal`) is still guarded by
+    // check_proposal_auto_accept: refused without a non-proposer verdict note, refused for the
+    // proposer, and allowed once a non-proposer records `verdict: accept`.
     let (s, v) = t
         .patch(
             B,
@@ -4092,10 +4088,11 @@ async fn task_update_stripping_proposal_prefix_on_unaccepted_proposal_requires_u
     assert!(s.is_success(), "{v}");
     assert_eq!(v["auto"], json!(true));
     assert_eq!(v["proposal"], json!(false));
+    assert_eq!(v["is_proposal"], json!(true));
     assert_eq!(v["body"], json!("Accepted scope without prefix"));
 
-    // Already-accepted proposals (`auto=true`, body still starting with `Proposal:`) may
-    // have their `Proposal:` prefix removed by a non-user caller.
+    // Already-accepted proposals (`auto=true`, `is_proposal=true`) may be edited freely by
+    // non-user callers.
     let accepted_prop = t
         .task_with(
             A,
@@ -4121,14 +4118,14 @@ async fn task_update_stripping_proposal_prefix_on_unaccepted_proposal_requires_u
     assert!(s.is_success(), "{v}");
     assert_eq!(v["body"], json!("Ready after accept"));
 
-    // Blocked unaccepted proposals are also protected against non-user prefix stripping,
-    // including combined `status: doing` + stripped `body`.
+    // Blocked unaccepted proposals are also protected against non-user `proposal: false` and
+    // against moving into `doing` even when `body` is edited.
     let blocked_prop = t
         .task_with(
             A,
             json!({
                 "board": "factory",
-                "title": "Proposal: blocked prefix guard",
+                "title": "Proposal: blocked gate",
                 "body": "Proposal: waiting while blocked"
             }),
         )
@@ -4141,34 +4138,44 @@ async fn task_update_stripping_proposal_prefix_on_unaccepted_proposal_requires_u
         )
         .await;
     assert!(s.is_success(), "{v}");
-    for payload in [
-        json!({ "body": "Stripped while blocked" }),
-        json!({ "status": "doing", "body": "Stripped and started" }),
-    ] {
-        let (s, v) = t.patch(A, &blocked_prop, payload.clone()).await;
-        assert_eq!(
-            (s.as_u16(), v["code"].as_str()),
-            (403, Some("forbidden")),
-            "blocked proposal {payload} must be refused: {v}"
-        );
-    }
+    let (s, v) = t
+        .patch(A, &blocked_prop, json!({ "proposal": false }))
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "blocked proposal clear must be refused: {v}"
+    );
     let (s, v) = t
         .patch(
             A,
             &blocked_prop,
-            json!({ "body": "Proposal: updated while blocked" }),
+            json!({ "status": "doing", "body": "Stripped and started" }),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "blocked unaccepted proposal cannot move to doing even when body edited: {v}"
+    );
+    let (s, v) = t
+        .patch(
+            A,
+            &blocked_prop,
+            json!({ "body": "Updated while blocked without prefix" }),
         )
         .await;
     assert!(s.is_success(), "{v}");
+    assert_eq!(v["is_proposal"], json!(true));
 
-    // User (`by_user`) may strip `Proposal:` from both open and blocked unaccepted proposals.
+    // User (`by_user`) may clear `proposal: false` on both open and blocked unaccepted proposals.
     for make_blocked in [false, true] {
         let user_prop = t
             .task_with(
                 A,
                 json!({
                     "board": "factory",
-                    "title": "Proposal: user strips prefix",
+                    "title": "Proposal: user clears flag",
                     "body": "Proposal: user turns this into a plain task"
                 }),
             )
@@ -4188,12 +4195,17 @@ async fn task_update_stripping_proposal_prefix_on_unaccepted_proposal_requires_u
             .as_user(
                 "PATCH",
                 &format!("/v1/tasks/{user_prop}"),
-                Some(json!({ "version": version, "body": "Plain task edited by user" })),
+                Some(json!({
+                    "version": version,
+                    "proposal": false,
+                    "body": "Plain task edited by user"
+                })),
             )
             .await;
         assert!(s.is_success(), "by_user (blocked={make_blocked}): {v}");
         assert_eq!(v["body"], json!("Plain task edited by user"));
         assert_eq!(v["proposal"], json!(false));
+        assert_eq!(v["is_proposal"], json!(false));
         assert_eq!(v["ready"], json!(!make_blocked));
     }
 
@@ -8470,7 +8482,8 @@ async fn approved_accept_handles_already_accepted_and_title_proposals_and_reject
         )
         .await;
     assert_eq!(t.get_task(&title_prop).await["auto"], false);
-    assert_eq!(t.get_task(&title_prop).await["proposal"], false);
+    assert_eq!(t.get_task(&title_prop).await["proposal"], true);
+    assert_eq!(t.get_task(&title_prop).await["is_proposal"], true);
     let (s, promoted_title) = t
         .send(
             "POST",
@@ -11250,12 +11263,12 @@ async fn task_body_starting_like_proposal_without_prefix_is_refused() {
     t.register(B, None, None).await;
     t.board("factory", &[]).await;
 
-    // Create refuses bodies starting with ^proposal\b (case-insensitive) without `Proposal:`,
-    // regardless of `auto` (even when auto=true or omitted on an autopilot board).
+    // Create refuses bodies starting with ^proposal\b (case-insensitive) without `Proposal:`
+    // (when `proposal` is omitted), regardless of `auto`.
     for (body, auto) in [
         ("Proposal (found in x): cache builds", Some(false)),
         ("  \nProposal (found in x): cache builds", Some(true)),
-        ("proposal: lower case", None),
+        ("Proposal - dash", None),
         ("PROPOSAL - shouty", Some(false)),
     ] {
         let mut payload = json!({
@@ -11327,7 +11340,7 @@ async fn task_body_starting_like_proposal_without_prefix_is_refused() {
     );
     assert_eq!(
         v["next"].as_str(),
-        Some(board_proto::PROPOSAL_PREFIX_HINT),
+        Some(board_proto::PROPOSAL_UPDATE_HINT),
         "{v}"
     );
 
@@ -12577,5 +12590,279 @@ async fn owner_left_and_creator_stand_in_track_idle_and_ended_antigravity_sessio
     assert!(
         !check_owner_left(agy),
         "future paused_until must suppress owner_left on idle Antigravity session"
+    );
+}
+
+#[tokio::test]
+async fn typed_proposal_creation_inference_and_toggling() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.board("factory", &[]).await;
+
+    // 1. Explicit `proposal: true` creates a pending proposal with no prose prefix required,
+    //    forces `auto = false`, clears `ready`, and refuses `claim: true`.
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "title": "Add typed proposal field",
+                "body": "Problem:\nNo Proposal: prefix in title or body.",
+                "proposal": true,
+                "auto": true,
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+
+    let explicit_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Add typed proposal field",
+                "body": "Problem:\nNo Proposal: prefix anywhere.",
+                "proposal": true,
+                "auto": true,
+            }),
+        )
+        .await;
+    let explicit = t.get_task(&explicit_id).await;
+    assert_eq!(explicit["is_proposal"], json!(true));
+    assert_eq!(explicit["proposal"], json!(true));
+    assert_eq!(explicit["auto"], json!(false));
+    assert_eq!(explicit["ready"], json!(false));
+    assert!(explicit["ready_at"].is_null());
+
+    // 2. Title-only `Proposal:` (case-insensitive) with `body` starting `Problem:` is inferred
+    //    as a pending proposal when `proposal` is omitted.
+    let title_only_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: fix watch self-restart drain race",
+                "body": "Problem:\nSelf-restart races external deploy drain.",
+                "auto": false,
+            }),
+        )
+        .await;
+    let title_only = t.get_task(&title_only_id).await;
+    assert_eq!(title_only["is_proposal"], json!(true));
+    assert_eq!(title_only["proposal"], json!(true));
+    assert_eq!(title_only["auto"], json!(false));
+    assert_eq!(title_only["ready"], json!(false));
+
+    let lower_title_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "  proposal: lowercase prefix in title",
+                "body": "Problem: still detected.",
+            }),
+        )
+        .await;
+    let lower_title = t.get_task(&lower_title_id).await;
+    assert_eq!(lower_title["is_proposal"], json!(true));
+    assert_eq!(lower_title["proposal"], json!(true));
+
+    // 3. Malformed title near-miss is rejected when `proposal` is omitted, but allowed with
+    //    explicit `proposal: true` or `proposal: false`.
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "title": "Proposal (found in x): near miss",
+                "body": "Problem: detail",
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    assert_eq!(v["next"].as_str(), Some(board_proto::PROPOSAL_PREFIX_HINT));
+
+    // 4. Explicit `proposal: false` overrides a `Proposal:` title so human-only tasks stay
+    //    separate from pending proposals.
+    let human_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: Register custom domain (user)",
+                "body": "User action required.",
+                "auto": false,
+                "proposal": false,
+            }),
+        )
+        .await;
+    let human = t.get_task(&human_id).await;
+    assert_eq!(human["is_proposal"], json!(false));
+    assert_eq!(human["proposal"], json!(false));
+    assert_eq!(human["auto"], json!(false));
+    assert_eq!(human["ready"], json!(true));
+
+    // 5. `GET /v1/tasks?proposal=true` lists all 3 pending proposals and excludes `human_id`.
+    let listed = t
+        .ok("GET", "/v1/tasks?board=factory&proposal=true", None, None)
+        .await;
+    let ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            explicit_id.as_str(),
+            title_only_id.as_str(),
+            lower_title_id.as_str()
+        ]
+    );
+
+    // 6. `POST /v1/tasks/{id}/claim` with `accept: true` works on a title-only proposal, and
+    //    a follow-up `accept: true` reports "already accepted" because `is_proposal` persists.
+    let (s, claimed) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{title_only_id}/claim"),
+            Some(B),
+            Some(json!({ "agent": B, "accept": true, "verdict": "reproduced cleanly" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{claimed}");
+    assert_eq!(claimed["auto"], json!(true));
+    assert_eq!(claimed["is_proposal"], json!(true));
+    assert_eq!(claimed["proposal"], json!(false));
+    assert_eq!(claimed["status"], json!("doing"));
+
+    // 7. Converting an existing open auto=true task into a proposal via PATCH `proposal: true`
+    //    forces `auto = false`, clears `ready_at`, and refuses invalid combinations.
+    let plain_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Convert me to proposal",
+                "body": "Plain details.",
+                "auto": true,
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .patch(A, &plain_id, json!({ "proposal": true, "auto": true }))
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+
+    let (s, promoted) = t.patch(A, &plain_id, json!({ "proposal": true })).await;
+    assert_eq!(s.as_u16(), 200, "{promoted}");
+    assert_eq!(promoted["is_proposal"], json!(true));
+    assert_eq!(promoted["proposal"], json!(true));
+    assert_eq!(promoted["auto"], json!(false));
+    assert_eq!(promoted["ready"], json!(false));
+    assert!(promoted["ready_at"].is_null());
+
+    // Setting `proposal: true` on a `doing` task is refused with 400 invalid_transition.
+    let (s, v) = t
+        .patch(B, &title_only_id, json!({ "proposal": true }))
+        .await;
+    assert_eq!(
+        s.as_u16(),
+        200,
+        "already is_proposal=true is idempotent: {v}"
+    );
+    let doing_plain = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Active plain task",
+                "auto": true,
+            }),
+        )
+        .await;
+    // Release B's doing task first so A can claim `doing_plain` into `doing`.
+    assert_eq!(
+        t.patch(B, &title_only_id, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(t.claim(A, &doing_plain).await.0, 200);
+    let (s, v) = t.patch(A, &doing_plain, json!({ "proposal": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    // 8. Owned blocked task converted to `proposal: true`:
+    //    - emits `payload["proposal"] = true` on `task_updated` (Trail Rule),
+    //    - refuses `POST /v1/tasks/{id}/done` even while owned by the caller, and
+    //    - clears `ready_at` to NULL on `POST /v1/tasks/{id}/release`.
+    assert_eq!(
+        t.patch(
+            A,
+            &doing_plain,
+            json!({ "status": "blocked", "blocked_reason": "needs verdict" }),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, blocked_prop) = t.patch(A, &doing_plain, json!({ "proposal": true })).await;
+    assert_eq!(s.as_u16(), 200, "{blocked_prop}");
+    assert_eq!(blocked_prop["is_proposal"], json!(true));
+    assert_eq!(blocked_prop["auto"], json!(false));
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{doing_plain}"), None, None)
+        .await;
+    let last_event = detail["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_event["type"], json!("task_updated"));
+    assert_eq!(last_event["payload"]["proposal"], json!(true));
+
+    let (s, v) = t.done(A, &doing_plain, check(0)).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "owned blocked unaccepted proposal must refuse done(): {v}"
+    );
+
+    let (s, released) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{doing_plain}/release"),
+            Some(A),
+            Some(json!({ "agent": A })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{released}");
+    assert_eq!(released["status"], json!("open"));
+    assert_eq!(released["proposal"], json!(true));
+    assert_eq!(released["ready"], json!(false));
+    assert!(
+        released["ready_at"].is_null(),
+        "released pending proposal must have null ready_at: {released}"
     );
 }

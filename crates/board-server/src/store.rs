@@ -75,10 +75,10 @@ const TASK_COLUMNS: &str = "t.id, t.board, t.parent, t.title, t.body, t.acceptan
      (SELECT a.handle FROM agents a WHERE a.id = t.owner), t.rank, \
      t.repo, t.weight, t.resource_units, t.requires_json, t.tolerations_json, \
      t.conflict_keys_json, t.affinity_json, t.preferred_runner, \
-     t.origin, t.size, t.cooled_at, t.ready_at, t.expedited, t.wait_for_device";
+     t.origin, t.size, t.cooled_at, t.ready_at, t.expedited, t.wait_for_device, t.is_proposal";
 
 /// Number of columns in [`TASK_COLUMNS`]; search queries append two snippet columns after it.
-const TASK_COLUMN_COUNT: usize = 33;
+const TASK_COLUMN_COUNT: usize = 34;
 
 /// List order over alias `t`: priority, then ranked tasks by rank, then the rest by number.
 pub(crate) const LIST_ORDER: &str = "t.priority, t.rank IS NULL, t.rank, t.number, t.board";
@@ -104,6 +104,7 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
             .transpose()?,
         owner_stale: false,
         proposal: false,
+        is_proposal: Some(r.get(33)?),
         blockers: Vec::new(),
         ready: false,
         blockers_closed: false,
@@ -479,12 +480,10 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
             .is_some_and(|o| live_owners.contains(o.as_str()));
         task.owner_stale = task.owner.is_some() && !owner_live;
         let waiting = task.not_before.is_some_and(|at| at > cx.now);
-        task.proposal = board_proto::is_pending_proposal(
-            task.status,
-            task.auto,
-            &task.body,
-            with_feedback.contains(task.id.as_str()),
-        );
+        task.proposal = task.status == TaskStatus::Open
+            && !task.auto
+            && task.is_proposal.unwrap_or(false)
+            && !with_feedback.contains(task.id.as_str());
         task.ready = task.status == TaskStatus::Open
             && task.cooled_at.is_none()
             && task.wait_for_device.is_none()

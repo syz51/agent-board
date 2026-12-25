@@ -1174,11 +1174,21 @@ pub struct AddArgs {
     #[arg(long, value_parser = priority_arg())]
     priority: Option<Priority>,
     /// May the coordinator start it without the user? Default: the board's autopilot. Set
-    /// false only when the user must act or decide; waiting on a task is a blocker. A
-    /// proposal (a body starting "Proposal:") is always stored not auto until another agent
-    /// accepts it.
+    /// false only when the user must act or decide; waiting on a task is a blocker. Proposals
+    /// are always stored not auto until another agent accepts them.
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
     auto: Option<bool>,
+    /// Mark as a proposal (`true` or `false`; bare `--proposal` means `true`). Proposals are
+    /// stored with `auto=false` until accepted; omitted infers `true` when title or body starts
+    /// with `Proposal:`.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    proposal: Option<bool>,
     /// Not ready before this date (YYYY-MM-DD, UTC) or RFC 3339 time.
     #[arg(long)]
     not_before: Option<String>,
@@ -1300,6 +1310,9 @@ pub struct UpdateArgs {
     /// Fast-lane this task through soft daily usage pace holds (`true` or `false`; user-only).
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
     expedite: Option<bool>,
+    /// Set or clear proposal status (`true` or `false`; clearing an unaccepted proposal is user-only).
+    #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
+    proposal: Option<bool>,
 }
 
 impl AddArgs {
@@ -2320,6 +2333,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 size: a.size,
                 expedited: a.expedite,
                 wait_for_device: a.wait_for_device,
+                proposal: a.proposal,
             };
             ops::task_add(&ctx()?, new).await?
         }
@@ -2375,6 +2389,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 after: a.after,
                 expedited: a.expedite,
                 wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?,
+                proposal: a.proposal,
             };
             ops::task_update(&ctx()?, &a.id, changes).await?
         }

@@ -108,14 +108,27 @@ fn check_body(s: &Settings, body: &str, acceptance: &str) -> Result<()> {
     check_text("acceptance", acceptance, s.body_chars)
 }
 
-fn check_proposal_body(body: &str, feedback: bool, accepted_auto: bool) -> Result<()> {
-    if let Err(next) = board_proto::check_proposal_body(body, feedback, accepted_auto) {
+fn resolve_create_proposal(explicit: Option<bool>, title: &str, body: &str) -> Result<bool> {
+    board_proto::resolve_create_proposal(explicit, title, body).map_err(|next| {
+        invalid(
+            "task title or body starts like a proposal without `Proposal:` or proposal=true",
+            next,
+        )
+    })
+}
+
+fn check_proposal_text(title: &str, body: &str, feedback: bool, accepted_auto: bool) -> Result<()> {
+    if let Err(next) = board_proto::check_proposal_text(title, body, feedback, accepted_auto) {
         return Err(invalid(
-            "task body starts like a proposal without the `Proposal:` prefix",
+            "task title or body starts like a proposal without `Proposal:` or proposal=true",
             next,
         ));
     }
     Ok(())
+}
+
+fn is_unaccepted_proposal(task: &Task) -> bool {
+    task.is_proposal.unwrap_or(false) && !task.auto && task.feedback.is_none()
 }
 
 const TASK_UNITS_MAX: u32 = 64;
@@ -264,7 +277,7 @@ fn json_vec_opt<T: serde::Serialize>(items: &[T]) -> Option<String> {
 pub(crate) fn validate_create(mut req: CreateTask, s: &Settings) -> Result<CreateTask> {
     check_line("title", &req.title, s.title_chars)?;
     check_body(s, &req.body, &req.acceptance)?;
-    check_proposal_body(&req.body, false, false)?;
+    resolve_create_proposal(req.proposal, &req.title, &req.body)?;
     if req.blockers.len() > 20 {
         return Err(invalid(
             "a task has at most 20 blockers",
@@ -809,7 +822,7 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
     }
     // A proposal waits for another agent's verdict, on every board: it is stored not auto
     // whatever was asked, and only an accept sets auto.
-    let proposal = board_proto::is_proposal_body(&req.body);
+    let proposal = resolve_create_proposal(req.proposal, &req.title, &req.body)?;
     if proposal && req.claim {
         return Err(invalid(
             "a proposal cannot be claimed by the agent that files it",
@@ -877,9 +890,9 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
          auto, created_by, version, created_at, updated_at, not_before, owner, doing_since, \
          repo, weight, resource_units, requires_json, tolerations_json, conflict_keys_json, \
          affinity_json, preferred_runner, rank, origin, size, ready_at, expedited, \
-         wait_for_device, wait_resume_status) \
+         wait_for_device, wait_resume_status, is_proposal) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?13, ?8, ?9, ?10, 1, ?11, ?11, ?12, ?14, ?15, \
-         ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
+         ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)",
         params![
             id.as_str(),
             req.board.as_str(),
@@ -911,6 +924,7 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
             expedited,
             wait_for_device,
             wait_resume_status,
+            proposal,
         ],
     )?;
     set_blockers(cx, &id, &blockers)?;
@@ -920,6 +934,9 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
         "priority": req.priority,
         "origin": origin,
     });
+    if proposal {
+        payload["proposal"] = true.into();
+    }
     if let Some(parent) = &req.parent {
         payload["parent"] = parent.as_str().into();
     }
@@ -2165,7 +2182,7 @@ pub(crate) fn claim(
                     format!("reopen it first (task_update {id} status=open) if it needs more work"),
                 ));
             }
-            if board_proto::is_proposal_body(&task.body) && task.feedback.is_none() && task.auto {
+            if task.is_proposal.unwrap_or(false) && task.feedback.is_none() && task.auto {
                 return Err(bad_transition(
                     format!("{id} is already accepted (auto=true), not a pending proposal"),
                     format!("claim it without accept (task_claim {id}; CLI: board claim {id})"),
@@ -2383,7 +2400,7 @@ pub(crate) fn claim(
             format!("take it with {}", take_hint(id)),
         ));
     }
-    if task.proposal {
+    if is_unaccepted_proposal(&task) {
         return Err(unaccepted_proposal(id));
     }
     check_blockers_done(cx, &task, agent)?;
@@ -2554,6 +2571,7 @@ fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId, override_limit: bool) 
             after: None,
             expedited: None,
             wait_for_device: None,
+            proposal: None,
         },
         false,
         override_limit,
@@ -2766,7 +2784,7 @@ pub(crate) fn approved_take(
             format!("reopen it first (task_update {id} status=open) if it needs more work"),
         ));
     }
-    if task.proposal {
+    if is_unaccepted_proposal(&task) {
         return Err(unaccepted_proposal(id));
     }
     if let Some(ask) = open_ask(cx, id)? {
@@ -2959,8 +2977,7 @@ pub(crate) fn approved_accept(
             next,
         ));
     }
-    let title_proposal = board_proto::is_proposal_body(&task.title);
-    if !task.proposal && !task.auto && !title_proposal {
+    if !task.proposal && !task.auto {
         return Err(bad_transition(
             format!("{id} is not a pending proposal"),
             format!("use task_update {id} or task_claim {id} directly for ordinary tasks"),
@@ -3741,9 +3758,7 @@ fn check_proposal_auto_accept(
     actor_agent: Option<&AgentId>,
     by_user: bool,
 ) -> Result<()> {
-    if by_user
-        || !board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some())
-    {
+    if by_user || !is_unaccepted_proposal(task) {
         return Ok(());
     }
     let id = &task.id;
@@ -3780,31 +3795,62 @@ fn check_proposal_auto_accept(
     Ok(())
 }
 
-/// Guards non-user `task_update` edits that strip the `Proposal:` prefix from an unaccepted
-/// proposal (`is_unaccepted_proposal`) without accepting it (`effective_auto = true`, which
-/// already passed [`check_proposal_auto_accept`]).
-fn check_proposal_prefix_strip(
+/// Guards `task_update` toggling the typed `proposal` flag (`tasks.is_proposal`).
+///
+/// - Clearing (`false`) on an unaccepted proposal without accepting (`effective_auto = true`)
+///   is user-only (`403 forbidden` for non-users).
+/// - Setting (`true`) is refused on feedback items, with `auto=true`, or outside `open`/`blocked`.
+fn check_proposal_flag_update(
     task: &Task,
-    body: &str,
+    req_proposal: Option<bool>,
+    req_auto: Option<bool>,
+    to: TaskStatus,
     effective_auto: bool,
     by_user: bool,
 ) -> Result<()> {
-    if by_user
-        || effective_auto
-        || !board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some())
-        || board_proto::is_proposal_body(body)
-    {
-        return Ok(());
-    }
     let id = &task.id;
-    Err(forbidden(
-        format!("only the user may remove the `Proposal:` prefix from unaccepted proposal {id}"),
-        format!(
-            "keep the `Proposal:` prefix at the start of body when editing {id}, or accept it \
-             with a non-proposer `verdict: accept` decision note and auto=true; if the user \
-             explicitly approved it in chat, run `board approved accept {id} --said \"<their words>\"`"
-        ),
-    ))
+    match req_proposal {
+        Some(false) => {
+            if !by_user && !effective_auto && is_unaccepted_proposal(task) {
+                return Err(forbidden(
+                    format!("only the user may clear proposal status on unaccepted proposal {id}"),
+                    format!(
+                        "keep {id} as a proposal when editing it, or accept it with a \
+                         non-proposer `verdict: accept` decision note and auto=true; if the user \
+                         explicitly approved it in chat, run `board approved accept {id} --said \
+                         \"<their words>\"`"
+                    ),
+                ));
+            }
+        }
+        Some(true) => {
+            if task.feedback.is_some() {
+                return Err(invalid(
+                    format!("{id} is a feedback item, not a proposal"),
+                    format!("triage feedback item {id} directly instead of setting proposal=true"),
+                ));
+            }
+            if !task.is_proposal.unwrap_or(false) {
+                if req_auto == Some(true) {
+                    return Err(invalid(
+                        format!("cannot mark {id} as a proposal with auto=true"),
+                        "omit auto or set auto=false when marking a task as a proposal",
+                    ));
+                }
+                if !matches!(to, TaskStatus::Open | TaskStatus::Blocked) {
+                    return Err(bad_transition(
+                        format!(
+                            "only open or blocked tasks can be marked as proposals ({id} is {})",
+                            status_str(to)
+                        ),
+                        format!("move {id} to open or blocked first before setting proposal=true"),
+                    ));
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 /// How to take a stale owner's task, through MCP or the CLI.
@@ -3874,7 +3920,7 @@ pub(crate) fn release(
         ));
     }
     let now = cx.now_ms();
-    let ready_after_release = !task.proposal
+    let ready_after_release = !is_unaccepted_proposal(&task)
         && task.not_before.is_none_or(|at| at <= cx.now)
         && undone_blockers(cx, &task.blockers)?.is_empty();
     let ready_at = ready_after_release.then_some(now);
@@ -4007,14 +4053,28 @@ fn update_inner(
     if req.auto == Some(true) {
         check_proposal_auto_accept(cx, &task, actor_agent, by_user)?;
     }
-    if let Some(body) = &req.body {
-        let effective_auto = req.auto.unwrap_or(task.auto);
-        check_proposal_prefix_strip(&task, body, effective_auto, by_user)?;
-        check_proposal_body(body, task.feedback.is_some(), effective_auto)?;
-    }
     let actor = actor_agent.map_or("user", AgentId::as_str);
     let from = task.status;
     let to = req.status.unwrap_or(from);
+    let was_proposal = task.is_proposal.unwrap_or(false);
+    let effective_is_proposal = req.proposal.unwrap_or(was_proposal);
+    let effective_auto = if req.proposal == Some(true) && !was_proposal {
+        false
+    } else {
+        req.auto.unwrap_or(task.auto)
+    };
+    check_proposal_flag_update(&task, req.proposal, req.auto, to, effective_auto, by_user)?;
+    if req.proposal.is_none()
+        && !effective_is_proposal
+        && (req.title.is_some() || req.body.is_some())
+    {
+        check_proposal_text(
+            req.title.as_deref().unwrap_or(""),
+            req.body.as_deref().unwrap_or(""),
+            task.feedback.is_some(),
+            effective_auto,
+        )?;
+    }
     let mut owner = task.owner.clone();
     let mut fields: Vec<&str> = Vec::new();
     // The owner that left the task this drop is for, when the caller does not own it.
@@ -4089,11 +4149,9 @@ fn update_inner(
         // The proposal gate holds on every way into doing, not only claim: a proposal
         // moved to blocked and on to doing is still unaccepted.
         if to == TaskStatus::Doing
-            && board_proto::is_unaccepted_proposal(
-                req.auto.unwrap_or(task.auto),
-                req.body.as_deref().unwrap_or(&task.body),
-                task.feedback.is_some(),
-            )
+            && effective_is_proposal
+            && !effective_auto
+            && task.feedback.is_none()
         {
             return Err(unaccepted_proposal(id));
         }
@@ -4350,7 +4408,11 @@ fn update_inner(
     if rank != task.rank {
         fields.push("rank");
     }
-    let auto = req.auto.unwrap_or(task.auto);
+    let is_proposal = effective_is_proposal;
+    if is_proposal != was_proposal {
+        fields.push("proposal");
+    }
+    let auto = effective_auto;
     if auto != task.auto {
         fields.push("auto");
     }
@@ -4501,8 +4563,7 @@ fn update_inner(
     let write_tolerations = fields.contains(&"tolerations");
     let weight_str = weight.map(|w| enum_str(&w));
     let size_str = size.map(|sz| enum_str(&sz));
-    let is_proposal_after =
-        board_proto::is_unaccepted_proposal(auto, &body, task.feedback.is_some());
+    let is_proposal_after = is_proposal && !auto && task.feedback.is_none();
     let unblocked_open = to == TaskStatus::Open
         && cooled_at.is_none()
         && wait_for_device.is_none()
@@ -4518,6 +4579,7 @@ fn update_inner(
         }
     } else if cooled_at.is_some()
         || wait_for_device.is_some()
+        || is_proposal_after
         || to.is_closed()
         || to == TaskStatus::Blocked
     {
@@ -4546,7 +4608,7 @@ fn update_inner(
          tolerations_json = CASE WHEN ?23 THEN ?18 ELSE tolerations_json END, \
          conflict_keys_json = ?19, affinity_json = ?20, \
          preferred_runner = ?21, size = ?24, cooled_at = ?25, ready_at = ?26, expedited = ?27, \
-         wait_for_device = ?28, wait_resume_status = ?29 \
+         wait_for_device = ?28, wait_resume_status = ?29, is_proposal = ?30 \
          WHERE id = ?1",
         params![
             id.as_str(),
@@ -4578,6 +4640,7 @@ fn update_inner(
             expedited,
             wait_for_device.as_ref().map(DeviceName::as_str),
             wait_resume_status,
+            is_proposal,
         ],
     )?;
     if fields.contains(&"blockers") {
@@ -4624,6 +4687,9 @@ fn update_inner(
     }
     if fields.contains(&"auto") {
         payload["auto"] = serde_json::json!(auto);
+    }
+    if fields.contains(&"proposal") {
+        payload["proposal"] = serde_json::json!(is_proposal);
     }
     if fields.contains(&"not_before") {
         payload["not_before"] = serde_json::json!(not_before);
@@ -5030,7 +5096,7 @@ fn check_claimable_for_done(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Resul
             ));
         }
     }
-    if board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some()) {
+    if is_unaccepted_proposal(task) {
         return Err(unaccepted_proposal(id));
     }
     if task.status != TaskStatus::Blocked {
@@ -5057,6 +5123,9 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
                 "it is closed already; reopen it (task_update {id} status=open) if it needs more work"
             ),
         ));
+    }
+    if is_unaccepted_proposal(&task) {
+        return Err(unaccepted_proposal(id));
     }
     let taken_from = if req.take {
         done_take(cx, &task, &req.agent)?
@@ -5208,7 +5277,7 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
                SELECT 1 FROM task_blockers b JOIN tasks bt ON bt.id = b.blocker \
                WHERE b.task = tasks.id AND bt.status != 'done' \
            ) \
-           AND NOT (auto = 0 AND body LIKE 'Proposal:%' \
+           AND NOT (auto = 0 AND is_proposal = 1 \
                     AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.task = tasks.id))",
         params![id.as_str(), now],
     )?;

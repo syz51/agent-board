@@ -5175,22 +5175,35 @@ async fn lazy_proposal_admission_quarantines_p2_p3_and_fast_lanes_p1_user_and_hi
         "routine P2/P3 agent proposals must wait for Curate, not wake Verdict: {r}"
     );
 
-    // 2. Fast-lane P1 proposal dispatches Verdict immediately!
+    // 2. Fast-lane P1 proposal dispatches Verdict immediately (even with title-only Proposal:
+    //    or explicit proposal=true and body starting with Problem:)!
     let p1_prop = t
         .task_with(
             WORKER,
             json!({
                 "board": "lazy",
-                "title": "Urgent P1 proposal",
-                "body": "Proposal: fix outage",
+                "title": "Proposal: Urgent P1 outage fix",
+                "body": "Problem: fix outage without body prefix",
                 "priority": "p1"
+            }),
+        )
+        .await;
+    let p1_explicit = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "lazy",
+                "title": "Explicit P1 typed proposal",
+                "body": "Problem: no prefix anywhere",
+                "priority": "p1",
+                "proposal": true
             }),
         )
         .await;
     let (s, r) = claim_as(&t, &tok, claim_verdict()).await;
     assert_eq!(s, 200, "{r}");
     assert_eq!(r["claimed"].as_array().unwrap().len(), 1, "{r}");
-    assert_eq!(r["claimed"][0]["tasks"], json!([p1_prop]));
+    assert_eq!(r["claimed"][0]["tasks"], json!([p1_prop, p1_explicit]));
     // Finish the P1 verdict run so the verdict lock clears.
     let v_id = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
     for state in ["running", "succeeded"] {
@@ -5208,17 +5221,21 @@ async fn lazy_proposal_admission_quarantines_p2_p3_and_fast_lanes_p1_user_and_hi
             200
         );
     }
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{p1_prop}/notes"),
-        Some(REVIEWER),
-        Some(json!({ "agent": REVIEWER, "kind": "decision", "text": "verdict: accept" })),
-    )
-    .await;
-    assert_eq!(
-        t.patch(REVIEWER, &p1_prop, json!({ "auto": true })).await.0,
-        200
-    );
+    for accepted_id in [&p1_prop, &p1_explicit] {
+        t.ok(
+            "POST",
+            &format!("/v1/tasks/{accepted_id}/notes"),
+            Some(REVIEWER),
+            Some(json!({ "agent": REVIEWER, "kind": "decision", "text": "verdict: accept" })),
+        )
+        .await;
+        assert_eq!(
+            t.patch(REVIEWER, accepted_id, json!({ "auto": true }))
+                .await
+                .0,
+            200
+        );
+    }
 
     // 3. Fast-lane `origin = user` proposal dispatches Verdict (past debounce window)!
     let user_prop = t
