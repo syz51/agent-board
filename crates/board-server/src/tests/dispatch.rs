@@ -14268,7 +14268,7 @@ async fn verdict_hold_skips_unchanged_pending_proposal_until_change_or_blocker_d
     let run1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
     assert_eq!(c1["claimed"][0]["tasks"], json!([prop1, prop2]));
 
-    // Judge runs, writes a pending note on `prop1` (like guwen-192) and NO note on `prop2`,
+    // Judge runs, writes a pending note on `prop1` (e.g. acme-101) and NO note on `prop2`,
     // then finishes `succeeded` leaving both pending.
     assert_eq!(
         send_as(
@@ -19986,8 +19986,8 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     autopilot_board(&t, "dots", &[DOTS_REPO], 4).await;
 
     let sai_tok = create_device(&t, "sai").await;
-    let pro_tok = create_device(&t, "yizhemacbook-pro").await;
-    let air_tok = create_device(&t, "sunmacbook-air").await;
+    let pro_tok = create_device(&t, "laptop-pro").await;
+    let air_tok = create_device(&t, "laptop-air").await;
 
     let hb_body = |sleepable: bool| {
         json!({
@@ -20015,7 +20015,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     };
 
     // Pro heartbeats once, then goes stale/asleep (past 90s stale threshold).
-    send_hb(&pro_tok, "yizhemacbook-pro", true).await;
+    send_hb(&pro_tok, "laptop-pro", true).await;
     t.advance(TimeDelta::seconds(120));
     // Air never heartbeats yet -> Offline.
     // Sai heartbeats now -> Online!
@@ -20066,7 +20066,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     .await;
     let t_both = mk_after_merge_task(
         "Reload LaunchAgent on Pro and Air",
-        "review: pass. LGTM.\ncheck: true => 0\nafter merge: verify LaunchAgent on yizhemacbook-pro and Air\npr: https://github.com/example/dotfiles/pull/102",
+        "review: pass. LGTM.\ncheck: true => 0\nafter merge: verify LaunchAgent on laptop-pro and Air\npr: https://github.com/example/dotfiles/pull/102",
         102,
     )
     .await;
@@ -20103,7 +20103,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
             h["reason"] == "requires"
                 && h["detail"]
                     .as_str()
-                    .is_some_and(|d| d.contains("yizhemacbook-pro"))
+                    .is_some_and(|d| d.contains("laptop-pro"))
         }),
         "expected requires hold naming offline/asleep Pro: {r1}"
     );
@@ -20145,7 +20145,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
 
     // 3. Pro wakes up (heartbeat -> Online): t_pro claims immediately, while t_both STILL waits
     //    because Air is still offline!
-    send_hb(&pro_tok, "yizhemacbook-pro", true).await;
+    send_hb(&pro_tok, "laptop-pro", true).await;
     let (s3, r3) = claim_as(&t, &sai_tok, claim_review("sai")).await;
     assert_eq!(s3, 200, "{r3}");
     let claimed3 = r3["claimed"].as_array().unwrap();
@@ -20184,11 +20184,11 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     assert_eq!(s3b, 200, "{r3b}");
     assert!(
         r3b["claimed"].as_array().unwrap().is_empty(),
-        "t_both must still defer while sunmacbook-air is offline: {r3b}"
+        "t_both must still defer while laptop-air is offline: {r3b}"
     );
 
     // 4. Air wakes up (heartbeat -> Online): now both Pro and Air are online, so t_both claims!
-    send_hb(&air_tok, "sunmacbook-air", true).await;
+    send_hb(&air_tok, "laptop-air", true).await;
     let (s4, r4) = claim_as(&t, &sai_tok, claim_review("sai")).await;
     assert_eq!(s4, 200, "{r4}");
     let claimed4 = r4["claimed"].as_array().unwrap();

@@ -308,7 +308,7 @@ async fn concurrent_claim_during_managed_worker_leased_and_starting_is_refused_a
     let state = AppState::new(db, &ServerConfig::new(db_path), Arc::new(clock.clone()));
     let user_dev: DeviceName = "admin-user".parse().unwrap();
     let user_token = state.create_device(&user_dev, true).unwrap();
-    let daemon_dev: DeviceName = "sunmacbook-air".parse().unwrap();
+    let daemon_dev: DeviceName = "laptop-a".parse().unwrap();
     let daemon_token = state.create_device(&daemon_dev, false).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -328,8 +328,8 @@ async fn concurrent_claim_during_managed_worker_leased_and_starting_is_refused_a
     )
     .unwrap();
     let admin = register_agent(&user, "t3:admin", "admin-user", AgentRole::Coordinator).await;
-    let interactive = register_agent(&user, "t3:3e17", "sunmacbook-air", AgentRole::Worker).await;
-    let worker = register_agent(&user, "t3:worker1", "sunmacbook-air", AgentRole::Worker).await;
+    let interactive = register_agent(&user, "t3:3e17", "laptop-a", AgentRole::Worker).await;
+    let worker = register_agent(&user, "t3:worker1", "laptop-a", AgentRole::Worker).await;
     let interactive_client =
         Client::new(&url, daemon_token.clone(), Some(interactive.clone()), None).unwrap();
     let worker_client =
@@ -424,7 +424,7 @@ async fn daemon_aborts_and_cleans_up_worktree_without_spawning_when_server_rejec
     );
     let user_dev: DeviceName = "admin-user".parse().unwrap();
     let user_token = state.create_device(&user_dev, true).unwrap();
-    let daemon_dev: DeviceName = "sunmacbook-air".parse().unwrap();
+    let daemon_dev: DeviceName = "laptop-a".parse().unwrap();
     let daemon_token = state.create_device(&daemon_dev, false).unwrap();
 
     // Intercept the daemon's `GET /v1/tasks/{id}` after it passes `worker_eligible`, flipping
@@ -481,7 +481,7 @@ async fn daemon_aborts_and_cleans_up_worktree_without_spawning_when_server_rejec
 
     let user = Client::new(&url, user_token, Some("t3:admin".parse().unwrap()), None).unwrap();
     let admin = register_agent(&user, "t3:admin", "admin-user", AgentRole::Coordinator).await;
-    let _peer = register_agent(&user, "t3:peer", "sunmacbook-air", AgentRole::Worker).await;
+    let _peer = register_agent(&user, "t3:peer", "laptop-a", AgentRole::Worker).await;
     let (board, task_id) =
         create_autopilot_board_and_task(&user, &admin, "factory", "Race during worktree setup")
             .await;
@@ -630,7 +630,7 @@ async fn daemon_cancels_spawned_runner_and_cleans_worktree_when_server_rejects_r
     );
     let user_dev: DeviceName = "admin-user".parse().unwrap();
     let user_token = state.create_device(&user_dev, true).unwrap();
-    let daemon_dev: DeviceName = "sunmacbook-air".parse().unwrap();
+    let daemon_dev: DeviceName = "laptop-a".parse().unwrap();
     let daemon_token = state.create_device(&daemon_dev, false).unwrap();
 
     // Let `leased -> starting` succeed, then flip the task to `doing` owned by `t3:peer` right
@@ -687,7 +687,7 @@ async fn daemon_cancels_spawned_runner_and_cleans_worktree_when_server_rejects_r
 
     let user = Client::new(&url, user_token, Some("t3:admin".parse().unwrap()), None).unwrap();
     let admin = register_agent(&user, "t3:admin", "admin-user", AgentRole::Coordinator).await;
-    let _peer = register_agent(&user, "t3:peer", "sunmacbook-air", AgentRole::Worker).await;
+    let _peer = register_agent(&user, "t3:peer", "laptop-a", AgentRole::Worker).await;
     let (board, task_id) =
         create_autopilot_board_and_task(&user, &admin, "factory", "Race during runner spawn").await;
 
@@ -828,7 +828,7 @@ async fn server_auto_cancelled_worker_does_not_stop_pull_tick_or_backoff_sibling
     );
     let user_dev: DeviceName = "admin-user".parse().unwrap();
     let user_token = state.create_device(&user_dev, true).unwrap();
-    let daemon_dev: DeviceName = "sunmacbook-air".parse().unwrap();
+    let daemon_dev: DeviceName = "laptop-a".parse().unwrap();
     let daemon_token = state.create_device(&daemon_dev, false).unwrap();
 
     // Inject the ownership race on whichever task the daemon fetches first; the sibling task
@@ -891,7 +891,7 @@ async fn server_auto_cancelled_worker_does_not_stop_pull_tick_or_backoff_sibling
 
     let user = Client::new(&url, user_token, Some("t3:admin".parse().unwrap()), None).unwrap();
     let admin = register_agent(&user, "t3:admin", "admin-user", AgentRole::Coordinator).await;
-    let _peer = register_agent(&user, "t3:peer", "sunmacbook-air", AgentRole::Worker).await;
+    let _peer = register_agent(&user, "t3:peer", "laptop-a", AgentRole::Worker).await;
     let (board, task1) =
         create_autopilot_board_and_task(&user, &admin, "factory", "Raced worker task").await;
     let task2 = create_task_on_board(&user, &admin, &board, "Sibling eligible worker task").await;

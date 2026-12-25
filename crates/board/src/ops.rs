@@ -4928,30 +4928,30 @@ mod tests {
 
         assert_eq!(
             device_line(&make(
-                "yizhemacbook-pro",
+                "laptop-b",
                 DeviceStatus::Offline,
                 DeviceStatusSource::Heartbeat,
                 true,
             )),
-            "yizhemacbook-pro · runner · asleep"
+            "laptop-b · runner · asleep"
         );
         assert_eq!(
             device_line(&make(
-                "yizhemacbook-pro",
+                "laptop-b",
                 DeviceStatus::Stale,
                 DeviceStatusSource::Heartbeat,
                 true,
             )),
-            "yizhemacbook-pro · runner · asleep"
+            "laptop-b · runner · asleep"
         );
         assert_eq!(
             device_line(&make(
-                "yizhemacbook-pro",
+                "laptop-b",
                 DeviceStatus::Online,
                 DeviceStatusSource::Heartbeat,
                 true,
             )),
-            "yizhemacbook-pro · runner · online"
+            "laptop-b · runner · online"
         );
         assert_eq!(
             device_line(&make(

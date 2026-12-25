@@ -683,14 +683,14 @@ async fn local_repo_keys_record_list_match_and_refuse_absolute_paths() {
 
     // Server refuses absolute device paths and multi-segment paths in local keys everywhere.
     for bad in [
-        "/Users/roy/masters",
-        "local:///Users/roy/masters",
-        "local://Users/roy/masters",
-        "local://C:\\Users\\roy\\masters",
-        "local://C:/Users/roy/masters",
+        "/Users/alice/project",
+        "local:///Users/alice/project",
+        "local://Users/alice/project",
+        "local://C:\\Users\\alice\\project",
+        "local://C:/Users/alice/project",
         "local://../masters",
         "local://",
-        "file:///Users/roy/masters",
+        "file:///Users/alice/project",
     ] {
         let (code, err, v) = t
             .fail(

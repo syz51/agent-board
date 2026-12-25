@@ -1502,6 +1502,48 @@ pub(super) const WORKER_NOTE_BRANCH: &str =
 /// Prefix when the dispatcher's worker-start note has no worktree branch (in-place worker).
 pub(super) const WORKER_NOTE_IN_PLACE: &str =
     "note: the dispatcher started a worker for this task: ";
+/// Prefix of the Trail Rule note written on a task when a forced daemon shutdown interrupts
+/// an in-flight managed ACP run.
+pub(super) const FORCED_SHUTDOWN_TRAIL_PREFIX: &str = "trail: forced shutdown interrupted";
+
+/// Prepared worktree spec plus any deterministically detected prior pushed branch/PR work
+/// for a resumed worker run.
+struct PreparedWorkerWorktree {
+    worktree: crate::t3::NewWorktree,
+    prior_work: Option<prepack::PriorWorkerWork>,
+}
+
+fn run_kind_label(kind: RunKind) -> &'static str {
+    match kind {
+        RunKind::Worker => "worker",
+        RunKind::Review => "review",
+        RunKind::Verdict => "verdict",
+        RunKind::Goal => "goal",
+        RunKind::Curate => "curate",
+        RunKind::Triage => "triage",
+        RunKind::Merge => "merge",
+        RunKind::Housekeeping => "housekeeping",
+        RunKind::Command => "command",
+        RunKind::Interactive => "interactive",
+        RunKind::Unknown => "unknown",
+    }
+}
+
+fn run_state_label(state: RunState) -> &'static str {
+    match state {
+        RunState::Queued => "queued",
+        RunState::Leased => "leased",
+        RunState::Starting => "starting",
+        RunState::Running => "running",
+        RunState::WaitingExternal => "waiting_external",
+        RunState::Succeeded => "succeeded",
+        RunState::Failed => "failed",
+        RunState::Preempted => "preempted",
+        RunState::Orphaned => "orphaned",
+        RunState::Cancelled => "cancelled",
+        RunState::Unknown => "unknown",
+    }
+}
 
 /// The last line of a wake-up message, before its marker. The lines above it name what
 /// changed, and the agent's prompt hook adds the board delta (alerts and changed counts) to
@@ -3543,9 +3585,7 @@ impl<T: T3 + 'static> Daemon<T> {
         self.refresh_usage(now).await;
 
         if self.is_pull_mode()
-            && self
-                .reconcile_pull(&boards, now, reconcile_deadline)
-                .await?
+            && Box::pin(self.reconcile_pull(&boards, now, reconcile_deadline)).await?
         {
             return Ok(());
         }
@@ -3621,7 +3661,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 continue;
             }
-            if let Err(err) = self.dispatch(board, now).await {
+            if let Err(err) = Box::pin(self.dispatch(board, now)).await {
                 tracing::warn!("dispatcher of {}: {err:#}", board.slug);
             }
         }
@@ -5392,17 +5432,22 @@ impl<T: T3 + 'static> Daemon<T> {
                     .ctx
                     .config
                     .base_branch(&board.slug, repo_key.as_deref());
-                let wt = self
+                let prepared = self
                     .prepare_worker_worktree(
                         board,
                         task_detail,
                         task_id,
+                        Some(run_id),
                         &project,
                         base_branch,
                         now,
                     )
                     .await
                     .context("preparing worker worktree")?;
+                let (wt, prior_work) = match prepared {
+                    Some(p) => (Some(p.worktree), p.prior_work),
+                    None => (None, None),
+                };
                 let title = claimed.run.title.clone().unwrap_or_else(|| {
                     task_detail
                         .as_ref()
@@ -5422,10 +5467,19 @@ impl<T: T3 + 'static> Daemon<T> {
                             &mut base,
                             board.deploy_mode,
                         );
-                        let prepacked = prepack::format_worker_context(
+                        if let Some(ref pw) = prior_work {
+                            crate::brief::append_worker_resume_assignment(
+                                &mut base,
+                                Some(&pw.branch),
+                                pw.pr_url.as_deref(),
+                                pw.worktree_based_on_prior,
+                            );
+                        }
+                        let prepacked = prepack::format_worker_context_with_prior(
                             detail,
                             wt.as_ref().map(|w| w.branch.as_str()),
                             repo_key.as_deref(),
+                            prior_work.as_ref(),
                         );
                         crate::brief::append_prepacked_context(base, &prepacked)
                     }
@@ -5445,6 +5499,14 @@ impl<T: T3 + 'static> Daemon<T> {
                             &mut base,
                             board.deploy_mode,
                         );
+                        if let Some(ref pw) = prior_work {
+                            crate::brief::append_worker_resume_assignment(
+                                &mut base,
+                                Some(&pw.branch),
+                                pw.pr_url.as_deref(),
+                                pw.worktree_based_on_prior,
+                            );
+                        }
                         base
                     }
                 };
@@ -5889,6 +5951,27 @@ impl<T: T3 + 'static> Daemon<T> {
                             return Ok((ClaimedExecution::default(), true));
                         }
                     };
+                    // Deterministic $0 patch-id review carryover: when the task already has a
+                    // prior authorized `review: pass` on head H1 for this PR, and the PR head
+                    // advanced cleanly to H2 solely via base-branch merges with identical
+                    // non-empty `git patch-id --stable` and passing CI on H2, carry forward
+                    // `review: pass` (preserving any `after merge:` lines) without spawning
+                    // another Review LLM.
+                    if tasks.len() == 1
+                        && claimed.task_id.as_ref() == Some(&detail.task.id)
+                        && Box::pin(self.try_patch_id_review_carryover(
+                            claimed,
+                            detail,
+                            &review_runs,
+                            &board.repos,
+                            pr_view.as_deref(),
+                            &project,
+                            now,
+                        ))
+                        .await?
+                    {
+                        return Ok((ClaimedExecution::default(), false));
+                    }
                     if runner_kind == "t3"
                         && wt.is_some()
                         && let Some(cache_note) = self
@@ -6563,16 +6646,18 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_worker_worktree(
         &self,
         board: &Board,
         detail: Option<&board_proto::TaskDetail>,
         task_id: &TaskId,
+        current_run_id: Option<&RunId>,
         project: &Path,
         base_branch: Option<&str>,
         now: Timestamp,
-    ) -> Result<Option<crate::t3::NewWorktree>> {
-        use crate::worktree::WorkerTarget;
+    ) -> Result<Option<PreparedWorkerWorktree>> {
+        use crate::worktree::{WorkerBase, WorkerTarget};
         if !crate::worktree::is_repo_top(project).await? {
             return Ok(None);
         }
@@ -6581,9 +6666,36 @@ impl<T: T3 + 'static> Daemon<T> {
             TaskBranches(Vec<String>),
             None,
         }
+        let no_code = detail.is_some_and(|d| judges::noted_pr_none(d, &board.repos));
+
+        // Only query prior managed worker runs when the task already has prior run/claim
+        // history or dispatcher notes, keeping clean first-run tasks at zero extra API calls.
+        let has_prior_activity = detail.is_some_and(|d| {
+            d.history.iter().any(|e| {
+                matches!(
+                    e.event_type,
+                    EventType::RunCreated
+                        | EventType::RunUpdated
+                        | EventType::RunOrphaned
+                        | EventType::RunCancelled
+                        | EventType::TaskClaimed
+                )
+            }) || d.notes.iter().any(|n| {
+                n.agent.source() == AgentSource::Dispatch
+                    && (n.text.starts_with(WORKER_NOTE_PREFIX)
+                        || n.text.starts_with(FORCED_SHUTDOWN_TRAIL_PREFIX))
+            })
+        });
+        let (prior_run_branches, prior_run_summary) = if !no_code && has_prior_activity {
+            self.prior_interrupted_worker_runs(task_id, current_run_id)
+                .await
+        } else {
+            (Vec::new(), None)
+        };
+
+        let mut resolved_open_pr: Option<crate::gh::PullRequest> = None;
         let owned_target = match detail {
             Some(detail) => {
-                let no_code = judges::noted_pr_none(detail, &board.repos);
                 let pr_candidates = if no_code {
                     Vec::new()
                 } else {
@@ -6603,7 +6715,9 @@ impl<T: T3 + 'static> Daemon<T> {
                             && !view.cross_repository
                             && crate::worktree::valid_branch_name(&view.head_ref)
                         {
-                            OwnedTarget::PullRequest(view.head_ref)
+                            let head_ref = view.head_ref.clone();
+                            resolved_open_pr = Some(view);
+                            OwnedTarget::PullRequest(head_ref)
                         } else {
                             tracing::debug!(
                                 "{task_id}: ignoring PR {pr_url} for worker base \
@@ -6624,17 +6738,41 @@ impl<T: T3 + 'static> Daemon<T> {
                     }
                     judges::ResolvedTaskPr::None if !no_code => {
                         let mut candidates = Vec::new();
-                        match judges::noted_worker_branch(detail) {
-                            Some(Some(branch)) => {
+                        let push_unique = |candidates: &mut Vec<String>, branch: String| {
+                            if crate::worktree::valid_branch_name(&branch)
+                                && !candidates.contains(&branch)
+                            {
                                 candidates.push(branch);
-                                let canonical = crate::worktree::worker_branch(task_id);
-                                if candidates[0] != canonical {
-                                    candidates.push(canonical);
+                            }
+                        };
+                        for b in &prior_run_branches {
+                            push_unique(&mut candidates, b.clone());
+                        }
+                        match judges::noted_worker_branches(detail) {
+                            Some(branches) if !branches.is_empty() => {
+                                for b in branches {
+                                    push_unique(&mut candidates, b);
+                                }
+                                push_unique(
+                                    &mut candidates,
+                                    crate::worktree::worker_branch(task_id),
+                                );
+                            }
+                            Some(_) => {
+                                // Newest dispatcher start note ran in-place; only probe
+                                // canonical task branch if a prior interrupted run had one.
+                                if !candidates.is_empty() {
+                                    push_unique(
+                                        &mut candidates,
+                                        crate::worktree::worker_branch(task_id),
+                                    );
                                 }
                             }
-                            Some(None) => {}
                             None => {
-                                candidates.push(crate::worktree::worker_branch(task_id));
+                                push_unique(
+                                    &mut candidates,
+                                    crate::worktree::worker_branch(task_id),
+                                );
                             }
                         }
                         if candidates.is_empty() {
@@ -6653,17 +6791,159 @@ impl<T: T3 + 'static> Daemon<T> {
             OwnedTarget::TaskBranches(branches) => WorkerTarget::TaskBranches(branches),
             OwnedTarget::None => WorkerTarget::None,
         };
-        Ok(
-            crate::worktree::worker_worktree_with_target(
-                project,
-                task_id,
-                target,
-                base_branch,
-                now,
-            )
-            .await?
-            .map(|prepared| prepared.worktree),
+        let Some(prepared) = crate::worktree::worker_worktree_with_target(
+            project,
+            task_id,
+            target,
+            base_branch,
+            now,
         )
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        let prior_work = match prepared.source {
+            WorkerBase::PullRequest => {
+                let prior_branch = prepared
+                    .worktree
+                    .base
+                    .strip_prefix("origin/")
+                    .unwrap_or(&prepared.worktree.base);
+                prepack::collect_prior_worker_work(
+                    project,
+                    prior_branch,
+                    base_branch,
+                    true,
+                    resolved_open_pr.as_ref(),
+                    prior_run_summary,
+                )
+                .await
+            }
+            WorkerBase::TaskBranch => {
+                let prior_branch = prepared
+                    .worktree
+                    .base
+                    .strip_prefix("origin/")
+                    .unwrap_or(&prepared.worktree.base);
+                let discovered_pr = if resolved_open_pr.is_none() {
+                    match self.gh.find_open_pr_for_branch(project, prior_branch).await {
+                        Ok(Some(pr)) if pr.state == PrState::Open && !pr.cross_repository => {
+                            Some(pr)
+                        }
+                        Ok(_) => None,
+                        Err(err) => {
+                            tracing::debug!(
+                                "{task_id}: looking up open PR for branch {prior_branch}: {err:#}"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                prepack::collect_prior_worker_work(
+                    project,
+                    prior_branch,
+                    base_branch,
+                    true,
+                    resolved_open_pr.as_ref().or(discovered_pr.as_ref()),
+                    prior_run_summary,
+                )
+                .await
+            }
+            WorkerBase::DefaultBase => {
+                if let Some(ref pr) = resolved_open_pr {
+                    prepack::collect_prior_worker_work(
+                        project,
+                        &pr.head_ref,
+                        base_branch,
+                        false,
+                        Some(pr),
+                        prior_run_summary,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            }
+        };
+
+        Ok(Some(PreparedWorkerWorktree {
+            worktree: prepared.worktree,
+            prior_work,
+        }))
+    }
+
+    /// Queries prior interrupted/failed managed worker runs (`orphaned`, `preempted`,
+    /// `failed`, `cancelled`) for `task_id` so a resumed worker can inspect their branch
+    /// and failure/interruption context. Best-effort: returns empty on transient API errors.
+    async fn prior_interrupted_worker_runs(
+        &self,
+        task_id: &TaskId,
+        current_run_id: Option<&RunId>,
+    ) -> (Vec<String>, Option<String>) {
+        let runs = match self
+            .client()
+            .list_runs(&board_proto::RunFilter {
+                task: Some(task_id.clone()),
+                kind: Some(RunKind::Worker),
+                origin: Some(board_proto::RunOrigin::Managed),
+                limit: Some(10),
+                ..board_proto::RunFilter::default()
+            })
+            .await
+        {
+            Ok(runs) => runs,
+            Err(err) => {
+                tracing::debug!("{task_id}: listing prior worker runs failed: {err:#}");
+                return (Vec::new(), None);
+            }
+        };
+        let mut interrupted: Vec<board_proto::Run> = runs
+            .into_iter()
+            .filter(|r| {
+                current_run_id.is_none_or(|cur| &r.id != cur)
+                    && matches!(
+                        r.state,
+                        RunState::Orphaned
+                            | RunState::Preempted
+                            | RunState::Failed
+                            | RunState::Cancelled
+                    )
+            })
+            .collect();
+        interrupted.sort_by(|a, b| {
+            b.ended_at
+                .unwrap_or(b.updated_at)
+                .cmp(&a.ended_at.unwrap_or(a.updated_at))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        let mut branches = Vec::new();
+        for run in &interrupted {
+            if let Some(b) = run
+                .worktree_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| crate::worktree::valid_branch_name(b))
+                && !branches.iter().any(|seen| seen == b)
+            {
+                branches.push(b.to_owned());
+            }
+        }
+        let summary = interrupted.first().map(|run| {
+            let state = run_state_label(run.state);
+            match run
+                .worktree_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+            {
+                Some(b) => format!("{} ({state}) on {}, branch `{b}`", run.id, run.device),
+                None => format!("{} ({state}) on {}", run.id, run.device),
+            }
+        });
+        (branches, summary)
     }
 
     /// Cancels a leased pre-review run on the server without starting an LLM session,
@@ -6739,6 +7019,119 @@ impl<T: T3 + 'static> Daemon<T> {
         let _ = self.db.remove_resource(&format!("run:{run_id}"));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn try_patch_id_review_carryover(
+        &mut self,
+        claimed: &ClaimedRun,
+        detail: &board_proto::TaskDetail,
+        review_runs: &[board_proto::Run],
+        board_repos: &[String],
+        pr: Option<&crate::gh::PullRequest>,
+        project: &Path,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let run_id = &claimed.run.id;
+        let dispatch_agent = self.dispatch_agent();
+        let evidence = match judges::evaluate_patch_id_review_carryover(
+            detail,
+            review_runs,
+            board_repos,
+            pr,
+            project,
+            &dispatch_agent,
+        )
+        .await
+        {
+            judges::PatchIdCarryoverDecision::CarryForward(ev) => ev,
+            judges::PatchIdCarryoverDecision::Skip(why) => {
+                tracing::debug!(
+                    "{}: patch-id review carryover skipped ({why})",
+                    detail.task.id
+                );
+                return Ok(false);
+            }
+        };
+        let dispatch_agent = self.ensure_dispatch_registered().await?;
+        self.client()
+            .update_run(
+                run_id,
+                &UpdateRun {
+                    state: Some(RunState::Running),
+                    agent_id: Some(Some(dispatch_agent.clone())),
+                    lease_ttl_secs: Some(RUN_LEASE_TTL_SECS_DEFAULT),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "marking review run {run_id} running with {dispatch_agent} for patch-id review carryover"
+                )
+            })?;
+        let agent_client = self.client().with_agent(Some(dispatch_agent.clone()));
+        let recorded = match judges::record_patch_id_review_carryover(
+            &dispatch_agent,
+            &agent_client,
+            detail,
+            &evidence,
+            Some(run_id),
+        )
+        .await
+        {
+            Ok(recorded) => recorded,
+            Err(err) => {
+                let reason = clip_run_reason(&format!(
+                    "patch-id review carryover failed writing decision note: {err:#}"
+                ));
+                self.cancel_pre_review_run(
+                    claimed,
+                    &reason,
+                    Some(serde_json::json!({
+                        "status": "patch_id_carryover_note_write_failed",
+                        "skipped_llm": true,
+                    })),
+                    now,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        let short_old: String = evidence.old_head.chars().take(12).collect();
+        let short_new: String = evidence.new_head.chars().take(12).collect();
+        let outcome = serde_json::json!({
+            "status": if recorded {
+                "patch_id_review_carryover"
+            } else {
+                "noop"
+            },
+            "pr_url": evidence.pr_url,
+            "prior_pass_note_id": evidence.prior_pass_note_id,
+            "old_head": evidence.old_head,
+            "head_oid": evidence.new_head,
+            "patch_id": evidence.patch_id,
+            "merge_commits": evidence.merge_commits,
+            "preserved_after_merge": evidence.after_merge,
+            "passed_checks": evidence.passed_checks,
+            "skipped_llm": true,
+        });
+        if recorded {
+            let reason = clip_run_reason(&format!(
+                "carried forward review: pass #{} at $0 via identical patch-id {} ({short_old} -> {short_new}, {} clean base merge(s))",
+                evidence.prior_pass_note_id, evidence.patch_id, evidence.merge_commits,
+            ));
+            self.finish_pre_review_run(claimed, RunState::Succeeded, &reason, Some(outcome), now)
+                .await;
+        } else {
+            let reason = clip_run_reason(&format!(
+                "patch-id review carryover skipped: {} was no longer in review",
+                detail.task.id
+            ));
+            self.cancel_pre_review_run(claimed, &reason, Some(outcome), now)
+                .await;
+        }
+        Ok(true)
+    }
+
     async fn prepare_claimed_review_worktree(
         &self,
         board: &Board,
@@ -6780,12 +7173,29 @@ impl<T: T3 + 'static> Daemon<T> {
                     });
                 }
                 if let crate::gh::Checks::Failed(ref failed_checks) = pr.checks {
-                    let failed_checks = failed_checks.clone();
-                    return Ok(ReviewPrep::FailedChecks {
-                        url,
-                        pr: Box::new(pr),
-                        failed_checks,
-                    });
+                    if pr.only_billing_refused_failures() {
+                        let cap = self.ctx.config.review_ci_wait();
+                        let anchor = judges::review_ci_wait_anchor(detail, cap);
+                        if judges::within_ci_wait(anchor, now, cap) {
+                            return Ok(ReviewPrep::WaitForCi {
+                                url,
+                                pr: Box::new(pr),
+                                wait_until: anchor + cap,
+                            });
+                        }
+                        tracing::info!(
+                            "{task}: billing-refused CI wait cap ({}s from {}) expired for {url}; proceeding without spurious CI bounce",
+                            cap.num_seconds(),
+                            anchor.to_rfc3339()
+                        );
+                    } else {
+                        let failed_checks = failed_checks.clone();
+                        return Ok(ReviewPrep::FailedChecks {
+                            url,
+                            pr: Box::new(pr),
+                            failed_checks,
+                        });
+                    }
                 }
                 if pr.merge_state == crate::gh::MergeState::Behind {
                     match self.gh.update_branch(project, &url).await {
@@ -7320,6 +7730,15 @@ impl<T: T3 + 'static> Daemon<T> {
         remaining_acp_runs: &[RunId],
         now: Timestamp,
     ) -> bool {
+        let remaining_worker_runs: Vec<&RunId> = remaining_acp_runs
+            .iter()
+            .filter(|rid| {
+                self.state
+                    .managed_runs
+                    .get(*rid)
+                    .is_some_and(|r| r.kind == RunKind::Worker)
+            })
+            .collect();
         let mut entry = serde_json::json!({
             "at": now.to_rfc3339(),
             "device": self.ctx.device,
@@ -7330,6 +7749,7 @@ impl<T: T3 + 'static> Daemon<T> {
             "waited_secs": waited_secs,
             "timeout_secs": timeout_secs,
             "remaining_acp_runs": remaining_acp_runs,
+            "remaining_worker_runs": remaining_worker_runs,
         });
         if let Some(reason) = reason {
             entry["reason"] = serde_json::Value::String(reason.to_owned());
@@ -14158,11 +14578,12 @@ impl<T: T3 + 'static> Daemon<T> {
             .config
             .base_branch(&board.slug, repo_key.as_deref())
             .map(ToOwned::to_owned);
-        let worktree = match self
+        let prepared = match self
             .prepare_worker_worktree(
                 board,
                 Some(detail),
                 &task.id,
+                None,
                 &project,
                 base_branch.as_deref(),
                 now,
@@ -14170,11 +14591,11 @@ impl<T: T3 + 'static> Daemon<T> {
             .await
             .context("preparing the worker's worktree")
         {
-            Ok(worktree) => {
-                if worktree.is_some() {
+            Ok(prepared) => {
+                if prepared.is_some() {
                     self.clear_tcc_repo_backoff(&repo_keys, &project);
                 }
-                worktree
+                prepared
             }
             Err(err) => {
                 if let Some(refusal) = crate::worktree::privacy_refusal(&err) {
@@ -14195,6 +14616,10 @@ impl<T: T3 + 'static> Daemon<T> {
                 return Err(err);
             }
         };
+        let (worktree, prior_work) = match prepared {
+            Some(p) => (Some(p.worktree), p.prior_work),
+            None => (None, None),
+        };
         let title = format!("{} {}", task.id, task.title);
         let mut brief = crate::brief::worker_brief_for_task_with_base(
             &board.slug,
@@ -14204,6 +14629,21 @@ impl<T: T3 + 'static> Daemon<T> {
             base_branch.as_deref(),
         );
         crate::brief::append_worker_deploy_mode_assignment(&mut brief, board.deploy_mode);
+        if let Some(ref pw) = prior_work {
+            crate::brief::append_worker_resume_assignment(
+                &mut brief,
+                Some(&pw.branch),
+                pw.pr_url.as_deref(),
+                pw.worktree_based_on_prior,
+            );
+            let prepacked = prepack::format_worker_context_with_prior(
+                detail,
+                worktree.as_ref().map(|w| w.branch.as_str()),
+                repo_key.as_deref(),
+                Some(pw),
+            );
+            brief = crate::brief::append_prepacked_context(brief, &prepacked);
+        }
         let run_id = format!("worker-{}-{}", task.id, now.format("%Y%m%d-%H%M%S"));
         let cost_units = device::cost_units_for_task(task);
         let intended_branch = worktree.as_ref().map(|w| w.branch.clone());
@@ -18056,13 +18496,56 @@ impl<T: T3 + 'static> Daemon<T> {
                         &PendingTerminalSync {
                             server_state: target_server_state,
                             local_state: LocalRunState::Orphaned,
-                            reason: Some(reason),
+                            reason: Some(reason.clone()),
                             outcome: outcome_val,
                         },
                         true,
                         Some(local_run_from_managed(&run, now)),
                         now,
                     );
+                }
+            }
+            if let Some(ref task_id) = run.task_id {
+                let note_budget = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_secs(1));
+                if !note_budget.is_zero() {
+                    let kind_label = run_kind_label(run.kind);
+                    let branch_part = run
+                        .branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty())
+                        .map(|b| format!(" on branch `{b}`"))
+                        .unwrap_or_default();
+                    let note_text = format!(
+                        "{FORCED_SHUTDOWN_TRAIL_PREFIX} in-flight managed {kind_label} run {run_id}{branch_part} -> {} on {} at {} (trail: state/daemon-drops.jsonl): {reason}",
+                        run_state_label(target_server_state),
+                        self.ctx.device,
+                        now.to_rfc3339(),
+                    );
+                    let dispatch_agent = self.dispatch_agent();
+                    let agent_client = self.client().with_agent(Some(dispatch_agent.clone()));
+                    match tokio::time::timeout(
+                        note_budget,
+                        add_note(
+                            &agent_client,
+                            task_id,
+                            &dispatch_agent,
+                            NoteKind::Note,
+                            note_text,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => tracing::warn!(
+                            "recording forced-shutdown Trail Rule note on {task_id} for {run_id}: {err:#}"
+                        ),
+                        Err(_) => tracing::warn!(
+                            "timed out recording forced-shutdown Trail Rule note on {task_id} for {run_id}"
+                        ),
+                    }
                 }
             }
             let _ = self.db.remove_resource(&format!("run:{run_id}"));
@@ -21787,6 +22270,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         review_decision: crate::gh::ReviewDecision::Approved,
                         checks: crate::gh::Checks::Passed,
                         passed_checks: vec!["rust".to_owned()],
+                        billing_refused_checks: Vec::new(),
                     })
                 })
             }
@@ -23660,6 +24144,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         review_decision: crate::gh::ReviewDecision::None,
                         checks: crate::gh::Checks::Passed,
                         passed_checks: vec!["rust".to_owned()],
+                        billing_refused_checks: Vec::new(),
                     },
                 );
                 let _ = task_id;
@@ -24186,6 +24671,735 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             .as_deref(),
             Some("medium"),
             "after-merge verification review must downgrade to medium"
+        );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    /// End-to-end pull-dispatch test for deterministic `git patch-id` review carryover:
+    /// 1. A non-Tier-0 (`Size::M`) code PR previously passed at `H1` (with an `after merge:`
+    ///    line), then voided and re-parked after a clean `origin/main` merge to `H2` with
+    ///    identical `git patch-id --stable` and passing CI -> carries forward `review: pass`
+    ///    at $0 LLM spawns, preserves `after merge:`, is accepted as `standing_review_pass` by
+    ///    `board-server`, and advances straight to `RunKind::Merge`.
+    /// 2. A second previously-passed PR whose `H2` includes a new non-merge code edit ->
+    ///    does NOT carry forward and spawns a normal LLM Review judge.
+    #[tokio::test]
+    async fn pull_dispatch_patch_id_review_carryover_advances_clean_rebase_and_falls_back_on_edits()
+    {
+        use board_proto::{
+            AgentRole, CreateBoard, CreateRun, CreateTask, Priority, RegisterAgent, RunOrigin,
+            Runtime, TaskSize, UpdateTask,
+        };
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use tokio::net::TcpListener;
+
+        struct MapGh(Arc<std::sync::Mutex<BTreeMap<String, crate::gh::PullRequest>>>);
+        impl crate::gh::Gh for MapGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                pr: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::PullRequest>> {
+                let found = self.0.lock().unwrap().get(pr).cloned();
+                let pr = pr.to_owned();
+                Box::pin(async move { found.ok_or_else(|| anyhow::anyhow!("unknown PR {pr}")) })
+            }
+            fn ready<'a>(&'a self, _project: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                if let Some(entry) = self.0.lock().unwrap().get_mut(pr) {
+                    entry.draft = false;
+                }
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                if let Some(entry) = self.0.lock().unwrap().get_mut(pr) {
+                    entry.state = PrState::Merged;
+                    entry.merge_commit =
+                        Some("8888888888888888888888888888888888888888".to_owned());
+                }
+                Box::pin(async { Ok(()) })
+            }
+            fn commit_check_status<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr_url: Option<&'a str>,
+                _sha: &'a str,
+                _check_name: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Checks>> {
+                Box::pin(async { Ok(crate::gh::Checks::Passed) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("server.db");
+        let db = Db::open(&db_path).unwrap();
+        let t0: Timestamp = "2026-12-25T14:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(t0));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+        let dev: DeviceName = "mac-carryover".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let client_as =
+            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
+        let worker_id: AgentId = "claude:worker-co".parse().unwrap();
+        let review_id: AgentId = "antigravity:judge-co".parse().unwrap();
+        let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
+        let admin_client = client_as(Some(dispatch_id.clone()));
+        let worker_client = client_as(Some(worker_id.clone()));
+        let review_client = client_as(Some(review_id.clone()));
+        let user_client = client_as(None);
+
+        for (c, id, role) in [
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&review_client, &review_id, AgentRole::Worker),
+            (&admin_client, &dispatch_id, AgentRole::Coordinator),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                device: dev.clone(),
+                runtime: Runtime::Antigravity,
+                role,
+                repo: Some("github.com/o/r".into()),
+                branch: None,
+                cwd: None,
+                title: None,
+                forked_from: None,
+                native_ids: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        }
+        admin_client
+            .create_board(&CreateBoard {
+                slug: "factory".parse().unwrap(),
+                title: "Factory".into(),
+                goal: String::new(),
+                repos: vec!["github.com/o/r".into()],
+                autopilot: true,
+                home_devices: vec![dev.clone()],
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        // Set up real local git repo + bare origin.
+        let origin = dir.path().join("origin.git");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&origin, &["init", "--bare", "-b", "main"]);
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git(
+            &repo_dir,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        let orig_engine = (1..=25)
+            .map(|i| format!("pub fn step_{i}() -> usize {{ {i} }}\n"))
+            .collect::<String>();
+        std::fs::write(repo_dir.join("src/engine.rs"), &orig_engine).unwrap();
+        std::fs::write(
+            repo_dir.join("src/util.rs"),
+            "pub fn util() -> usize { 1 }\n",
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+        // Configure daemon with adaptive_review_effort = false to prove patch-id carryover
+        // works unconditionally on all task sizes regardless of Tier 0 settings.
+        let mut daemon_cfg = Config {
+            server: Some(base_url.clone()),
+            device: Some(dev.clone()),
+            dispatch_mode: DispatchMode::Pull,
+            adaptive_review_effort: Some(false),
+            ..Config::default()
+        };
+        daemon_cfg
+            .projects
+            .insert("github.com/o/r".into(), repo_dir.clone());
+        let pr_map: Arc<std::sync::Mutex<BTreeMap<String, crate::gh::PullRequest>>> =
+            Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let fake_runner = crate::runner::FakeRunner::new("acp");
+        let ctx = Ctx {
+            home: Home::at(dir.path().join("home")),
+            config: daemon_cfg,
+            client: client_as(None),
+            device: dev.clone(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+        };
+        let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+            .with_runner(fake_runner.clone())
+            .with_gh(MapGh(Arc::clone(&pr_map)));
+        daemon.send_heartbeat(t0).await.unwrap();
+
+        let park_worker_idle = || {
+            let worker_client = worker_client.clone();
+            let worker_id = worker_id.clone();
+            async move {
+                worker_client
+                    .set_state(
+                        &worker_id,
+                        &board_proto::AgentStateUpdate {
+                            state: AgentState::Idle,
+                            paused_until: None,
+                            said: None,
+                            token_usage: None,
+                            stop: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // Helper: create a Size::M task, pass it at H1 via registered Review run, void/reopen,
+        // update PR to H2, and park in review.
+        let setup_prior_pass_then_reopen =
+            |title: &str, pr_num: u32, h1: &str, after_merge: Option<&str>| {
+                let worker_client = worker_client.clone();
+                let admin_client = admin_client.clone();
+                let review_client = review_client.clone();
+                let worker_id = worker_id.clone();
+                let review_id = review_id.clone();
+                let dispatch_id = dispatch_id.clone();
+                let dev = dev.clone();
+                let title = title.to_owned();
+                let h1 = h1.to_owned();
+                let after_merge = after_merge.map(str::to_owned);
+                async move {
+                    let pr_url = format!("https://github.com/o/r/pull/{pr_num}");
+                    let created = worker_client
+                        .create_task(&CreateTask {
+                            agent: worker_id.clone(),
+                            board: "factory".parse().unwrap(),
+                            title,
+                            body: String::new(),
+                            acceptance: String::new(),
+                            priority: Priority::P2,
+                            parent: None,
+                            blockers: vec![],
+                            auto: Some(true),
+                            claim: true,
+                            not_before: None,
+                            rank: None,
+                            rank_top: false,
+                            repo: Some("github.com/o/r".into()),
+                            weight: None,
+                            resource_units: None,
+                            requires: vec![],
+                            tolerations: vec![],
+                            conflict_keys: vec![],
+                            affinity: None,
+                            preferred_runner: None,
+                            origin: None,
+                            size: Some(TaskSize::M),
+                            before: None,
+                            after: None,
+                            expedited: None,
+                            wait_for_device: None,
+                            proposal: None,
+                        })
+                        .await
+                        .unwrap();
+                    worker_client
+                        .update_task(
+                            &created.id,
+                            &UpdateTask {
+                                agent: Some(worker_id.clone().into()),
+                                version: created.version,
+                                status: Some(TaskStatus::Review),
+                                reason: None,
+                                title: None,
+                                body: None,
+                                acceptance: None,
+                                priority: None,
+                                blockers: None,
+                                blocked_reason: None,
+                                auto: None,
+                                not_before: None,
+                                rank: None,
+                                owner: None,
+                                repo: None,
+                                weight: None,
+                                resource_units: None,
+                                requires: None,
+                                tolerations: None,
+                                conflict_keys: None,
+                                affinity: None,
+                                preferred_runner: None,
+                                size: None,
+                                cooled: None,
+                                before: None,
+                                after: None,
+                                expedited: None,
+                                wait_for_device: None,
+                                proposal: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let prev_run = admin_client
+                        .create_run(&CreateRun {
+                            task_id: Some(created.id.clone()),
+                            board: Some("factory".parse().unwrap()),
+                            kind: RunKind::Review,
+                            origin: RunOrigin::Managed,
+                            device: dev,
+                            runner: "acp".into(),
+                            agent_id: Some(review_id.clone()),
+                            state: Some(RunState::Running),
+                            lease_ttl_secs: Some(300),
+                            lease_expires_at: None,
+                            worktree_branch: None,
+                            cwd: None,
+                            title: Some("review".into()),
+                            attach_hint: None,
+                            cost_units: 2,
+                            policy_version: None,
+                            conflict_keys: vec![],
+                        })
+                        .await
+                        .unwrap();
+                    let mut pass_text = format!(
+                        "decision: review: pass. Thorough review on H1.\npr: {pr_url}\nheadRefOid: {h1}\ncheck: cargo test --workspace => 0"
+                    );
+                    if let Some(am) = after_merge {
+                        pass_text.push_str(&format!("\nafter merge: {am}"));
+                    }
+                    review_client
+                        .add_note(
+                            &created.id,
+                            &AddNote {
+                                agent: review_id,
+                                kind: NoteKind::Decision,
+                                text: pass_text,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    admin_client
+                        .update_run(
+                            &prev_run.id,
+                            &UpdateRun {
+                                state: Some(RunState::Succeeded),
+                                ..UpdateRun::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    // Simulate dispatcher voiding pass and worker re-parking after branch update.
+                    admin_client
+                        .add_note(
+                            &created.id,
+                            &AddNote {
+                                agent: dispatch_id,
+                                kind: NoteKind::Decision,
+                                text: "decision: review: void. Reopened for branch update.".into(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    admin_client
+                        .task_action(&created.id, "release")
+                        .await
+                        .unwrap();
+                    worker_client
+                        .task_action(&created.id, "claim")
+                        .await
+                        .unwrap();
+                    worker_client
+                        .add_note(
+                            &created.id,
+                            &AddNote {
+                                agent: worker_id.clone(),
+                                kind: NoteKind::Note,
+                                text: format!("pr: {pr_url}"),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let d_cur = worker_client.task(&created.id).await.unwrap();
+                    worker_client
+                        .update_task(
+                            &created.id,
+                            &UpdateTask {
+                                agent: Some(worker_id.into()),
+                                version: d_cur.task.version,
+                                status: Some(TaskStatus::Review),
+                                reason: None,
+                                title: None,
+                                body: None,
+                                acceptance: None,
+                                priority: None,
+                                blockers: None,
+                                blocked_reason: None,
+                                auto: None,
+                                not_before: None,
+                                rank: None,
+                                owner: None,
+                                repo: None,
+                                weight: None,
+                                resource_units: None,
+                                requires: None,
+                                tolerations: None,
+                                conflict_keys: None,
+                                affinity: None,
+                                preferred_runner: None,
+                                size: None,
+                                cooled: None,
+                                before: None,
+                                after: None,
+                                expedited: None,
+                                wait_for_device: None,
+                                proposal: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    (created.id, pr_url)
+                }
+            };
+
+        // --- Case 1a: Clean origin/main merge (no after-merge checks) -> $0 carryover + Merge + Done!
+        run_git(&repo_dir, &["checkout", "-b", "task/carry-done", "main"]);
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            orig_engine.replace(
+                "pub fn step_22() -> usize { 22 }",
+                "pub fn step_22() -> usize { 220 }",
+            ),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "src/engine.rs"]);
+        run_git(&repo_dir, &["commit", "-m", "feat: update step_22"]);
+        let h1_done = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "task/carry-done"]);
+
+        // --- Case 1b: Clean origin/main merge WITH `after merge:` line -> $0 pre-merge carryover,
+        //     preserves `after merge:`, merges PR, and hands off only to after-merge verification.
+        run_git(&repo_dir, &["checkout", "-b", "task/carry-clean", "main"]);
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            orig_engine.replace(
+                "pub fn step_20() -> usize { 20 }",
+                "pub fn step_20() -> usize { 200 }",
+            ),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "src/engine.rs"]);
+        run_git(&repo_dir, &["commit", "-m", "feat: update step_20"]);
+        let h1_clean = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "task/carry-clean"]);
+
+        // Advance origin/main cleanly (line shift + unrelated file).
+        run_git(&repo_dir, &["checkout", "main"]);
+        std::fs::write(
+            repo_dir.join("src/util.rs"),
+            "pub fn util() -> usize { 99 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            format!("// header 1\n// header 2\n{orig_engine}"),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(
+            &repo_dir,
+            &["commit", "-m", "main: shift lines and update util"],
+        );
+        run_git(&repo_dir, &["push", "origin", "main"]);
+
+        // Clean merge of origin/main into both PR branches -> H2.
+        run_git(&repo_dir, &["checkout", "task/carry-done"]);
+        run_git(&repo_dir, &["merge", "--no-edit", "origin/main"]);
+        let h2_done = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "origin", "task/carry-done"]);
+
+        run_git(&repo_dir, &["checkout", "task/carry-clean"]);
+        run_git(&repo_dir, &["merge", "--no-edit", "origin/main"]);
+        let h2_clean = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "origin", "task/carry-clean"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+
+        let (t_done, pr_done) =
+            setup_prior_pass_then_reopen("Refactor engine step 22", 200, &h1_done, None).await;
+        pr_map.lock().unwrap().insert(
+            pr_done.clone(),
+            crate::gh::PullRequest {
+                url: pr_done.clone(),
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".to_owned(),
+                head_ref: "task/carry-done".to_owned(),
+                head_oid: h2_done.clone(),
+                cross_repository: false,
+                merge_commit: None,
+                merge_state: crate::gh::MergeState::Clean,
+                draft_mergeable: false,
+                review_decision: crate::gh::ReviewDecision::None,
+                checks: crate::gh::Checks::Passed,
+                passed_checks: vec!["rust".to_owned()],
+                billing_refused_checks: Vec::new(),
+            },
+        );
+        park_worker_idle().await;
+
+        let spawns_before_done = fake_runner.spawns().len();
+        daemon.reconcile(t0 + TimeDelta::seconds(5)).await.unwrap();
+        assert_eq!(
+            fake_runner.spawns().len(),
+            spawns_before_done,
+            "clean rebase without after-merge checks must carry forward, merge, and finish Done at 0 LLM spawns"
+        );
+        let d_done = user_client.task(&t_done).await.unwrap();
+        assert_eq!(
+            d_done.task.status,
+            TaskStatus::Done,
+            "clean rebase carryover must advance straight through Merge to Done"
+        );
+        let done_pass = d_done
+            .notes
+            .iter()
+            .find(|n| {
+                n.kind == NoteKind::Decision && n.text.contains(judges::PATCH_ID_CARRYOVER_MARKER)
+            })
+            .expect("Trail Rule patch-id carryover note must be recorded");
+        assert!(done_pass.text.contains(&h1_done), "{}", done_pass.text);
+        assert!(done_pass.text.contains(&h2_done), "{}", done_pass.text);
+        assert!(done_pass.text.contains("patch_id: "), "{}", done_pass.text);
+
+        let (t_clean, pr_clean) = setup_prior_pass_then_reopen(
+            "Refactor engine step 20",
+            201,
+            &h1_clean,
+            Some("verify metrics on prod"),
+        )
+        .await;
+        pr_map.lock().unwrap().insert(
+            pr_clean.clone(),
+            crate::gh::PullRequest {
+                url: pr_clean.clone(),
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".to_owned(),
+                head_ref: "task/carry-clean".to_owned(),
+                head_oid: h2_clean.clone(),
+                cross_repository: false,
+                merge_commit: None,
+                merge_state: crate::gh::MergeState::Clean,
+                draft_mergeable: false,
+                review_decision: crate::gh::ReviewDecision::None,
+                checks: crate::gh::Checks::Passed,
+                passed_checks: vec!["rust".to_owned()],
+                billing_refused_checks: Vec::new(),
+            },
+        );
+        park_worker_idle().await;
+
+        let spawns_before = fake_runner.spawns().len();
+        daemon.reconcile(t0 + TimeDelta::seconds(10)).await.unwrap();
+        let after_spawns = fake_runner.spawns();
+        assert_eq!(
+            after_spawns.len(),
+            spawns_before + 1,
+            "clean rebase with after-merge check must skip pre-merge LLM and spawn only after-merge judge"
+        );
+        assert!(
+            after_spawns[spawns_before]
+                .spec
+                .title
+                .starts_with("after-merge "),
+            "the single spawned judge must be the after-merge judge, got {:?}",
+            after_spawns[spawns_before].spec.title
+        );
+        let standing = state
+            .standing_review_pass(&t_clean)
+            .await
+            .unwrap()
+            .expect("board-server must accept carried-forward review: pass");
+        assert!(
+            standing.text.contains(judges::PATCH_ID_CARRYOVER_MARKER),
+            "{}",
+            standing.text
+        );
+        assert!(standing.text.contains(&h1_clean), "{}", standing.text);
+        assert!(standing.text.contains(&h2_clean), "{}", standing.text);
+        assert!(standing.text.contains("patch_id: "), "{}", standing.text);
+        assert_eq!(
+            judges::after_merge_checks(&standing.text),
+            vec!["verify metrics on prod".to_owned()],
+            "carried-forward review: pass must preserve after merge: lines"
+        );
+        // Because PR was clean & non-draft, the same reconcile tick merged it and recorded
+        // AFTER_MERGE_READY_NOTE!
+        assert_eq!(
+            pr_map.lock().unwrap().get(&pr_clean).unwrap().state,
+            PrState::Merged,
+            "carried-forward pass must advance directly to Merge"
+        );
+        let d_clean = user_client.task(&t_clean).await.unwrap();
+        assert!(
+            judges::has_after_merge_ready_note_after(&d_clean, standing.id),
+            "preserved after merge: lines must trigger AFTER_MERGE_READY_NOTE after merge"
+        );
+        // Cancel the spawned after-merge run and drop t_clean before Case 2.
+        let am_run_id: RunId = after_spawns[spawns_before].spec.run_id.parse().unwrap();
+        user_client
+            .update_run(
+                &am_run_id,
+                &UpdateRun {
+                    state: Some(RunState::Cancelled),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .unwrap();
+        let _ = daemon.db().update_local_run_state(
+            am_run_id.as_str(),
+            LocalRunState::Cancelled,
+            None,
+            t0 + TimeDelta::seconds(11),
+        );
+        let _ = daemon.db().remove_resource(&format!("run:{am_run_id}"));
+        user_client
+            .update_task(
+                &t_clean,
+                &UpdateTask {
+                    agent: None,
+                    version: d_clean.task.version,
+                    status: Some(TaskStatus::Dropped),
+                    reason: Some("done testing case 1".into()),
+                    title: None,
+                    body: None,
+                    acceptance: None,
+                    priority: None,
+                    blockers: None,
+                    blocked_reason: None,
+                    auto: None,
+                    not_before: None,
+                    rank: None,
+                    owner: None,
+                    repo: None,
+                    weight: None,
+                    resource_units: None,
+                    requires: None,
+                    tolerations: None,
+                    conflict_keys: None,
+                    affinity: None,
+                    preferred_runner: None,
+                    size: None,
+                    cooled: None,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                    wait_for_device: None,
+                    proposal: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // --- Case 2: New non-merge commit on top of H1 -> MUST spawn LLM Review!
+        run_git(&repo_dir, &["checkout", "-b", "task/carry-edited", "main"]);
+        let cur_engine = std::fs::read_to_string(repo_dir.join("src/engine.rs")).unwrap();
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            cur_engine.replace(
+                "pub fn step_15() -> usize { 15 }",
+                "pub fn step_15() -> usize { 150 }",
+            ),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "src/engine.rs"]);
+        run_git(&repo_dir, &["commit", "-m", "feat: update step_15"]);
+        let h1_edit = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+
+        // Add a real new non-merge commit -> H2.
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            cur_engine.replace(
+                "pub fn step_15() -> usize { 15 }",
+                "pub fn step_15() -> usize { 151 }",
+            ),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "src/engine.rs"]);
+        run_git(&repo_dir, &["commit", "-m", "fix: tweak step_15"]);
+        let h2_edit = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "task/carry-edited"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+
+        let (_t_edit, pr_edit) =
+            setup_prior_pass_then_reopen("Refactor engine step 15", 202, &h1_edit, None).await;
+        pr_map.lock().unwrap().insert(
+            pr_edit.clone(),
+            crate::gh::PullRequest {
+                url: pr_edit.clone(),
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".to_owned(),
+                head_ref: "task/carry-edited".to_owned(),
+                head_oid: h2_edit,
+                cross_repository: false,
+                merge_commit: None,
+                merge_state: crate::gh::MergeState::Clean,
+                draft_mergeable: false,
+                review_decision: crate::gh::ReviewDecision::None,
+                checks: crate::gh::Checks::Passed,
+                passed_checks: vec!["rust".to_owned()],
+                billing_refused_checks: Vec::new(),
+            },
+        );
+        park_worker_idle().await;
+
+        let spawns_before_edit = fake_runner.spawns().len();
+        daemon.reconcile(t0 + TimeDelta::seconds(20)).await.unwrap();
+        assert_eq!(
+            fake_runner.spawns().len(),
+            spawns_before_edit + 1,
+            "new non-merge commit must NOT carry forward and must spawn an LLM Review judge"
         );
 
         state.shutdown();
@@ -29857,6 +31071,7 @@ done
                 review_decision: crate::gh::ReviewDecision::None,
                 checks: crate::gh::Checks::Passed,
                 passed_checks: Vec::new(),
+                billing_refused_checks: Vec::new(),
             },
         );
         pr_map.lock().unwrap().insert(
@@ -29875,6 +31090,7 @@ done
                 review_decision: crate::gh::ReviewDecision::None,
                 checks: crate::gh::Checks::Passed,
                 passed_checks: Vec::new(),
+                billing_refused_checks: Vec::new(),
             },
         );
 
@@ -30033,6 +31249,7 @@ done
                 &board,
                 Some(&detail_no_pr),
                 &t_no_pr,
+                None,
                 &repo_dir,
                 None,
                 t_after_wait,
@@ -30041,8 +31258,13 @@ done
             .unwrap()
             .expect("worker worktree");
         assert_eq!(
-            worker_wt.base, "origin/main",
+            worker_wt.worktree.base, "origin/main",
             "worker worktree must not base on another task's PR branch"
+        );
+        assert!(
+            worker_wt.prior_work.is_none(),
+            "unrelated provenance PR must not inject prior work: {:?}",
+            worker_wt.prior_work
         );
 
         // Path 2: `judge_and_close` -> `start_judge` (legacy push-dispatch review path).
@@ -30579,5 +31801,518 @@ done
         let (follow500_res, ()) = tokio::join!(follow500_fut, driver500_fut);
         follow500_res.unwrap();
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_redispatch_resumes_orphaned_branch_and_unnoted_draft_pr_while_clean_task_unchanged()
+     {
+        use crate::gh::{Checks, Gh, MergeState, PrState, PullRequest, ReviewDecision, Updated};
+
+        struct BranchLookupGh {
+            by_branch: BTreeMap<String, PullRequest>,
+        }
+        impl Gh for BranchLookupGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<PullRequest>> {
+                Box::pin(async { anyhow::bail!("unexpected view") })
+            }
+            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<Updated>> {
+                Box::pin(async { Ok(Updated::Done) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn find_open_pr_for_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                head_branch: &'a str,
+            ) -> BoxFuture<'a, Result<Option<PullRequest>>> {
+                let pr = self.by_branch.get(head_branch).cloned();
+                Box::pin(async move { Ok(pr) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let bare = dir.path().join("origin.git");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&bare, &["init", "--bare", "--initial-branch=main"]);
+        run_git(&repo, &["init", "--initial-branch=main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+        run_git(&repo, &["remote", "set-head", "origin", "main"]);
+
+        // Simulate an orphaned worker that pushed a commit on task/agent-board-777 and opened
+        // a draft PR without writing a PR note on the board before dying.
+        run_git(&repo, &["checkout", "-b", "task/agent-board-777"]);
+        std::fs::create_dir_all(repo.join("crates/board/src")).unwrap();
+        std::fs::write(
+            repo.join("crates/board/src/resume_demo.rs"),
+            "pub fn resumed() -> bool { true }\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "crates/board/src/resume_demo.rs"]);
+        run_git(
+            &repo,
+            &["commit", "-m", "feat: partial orphaned worker progress"],
+        );
+        let prior_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+        run_git(&repo, &["push", "origin", "task/agent-board-777"]);
+        run_git(&repo, &["checkout", "main"]);
+        run_git(&repo, &["branch", "-D", "task/agent-board-777"]);
+        run_git(
+            &repo,
+            &[
+                "update-ref",
+                "-d",
+                "refs/remotes/origin/task/agent-board-777",
+            ],
+        );
+
+        let srv = UsageStubServer::start().await;
+        let now: Timestamp = "2026-12-26T04:20:00Z".parse().unwrap();
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+        let orphaned_tid: TaskId = "agent-board-777".parse().unwrap();
+        let clean_tid: TaskId = "agent-board-778".parse().unwrap();
+
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!([{
+                    "id": "run-orphaned-777",
+                    "task_id": orphaned_tid,
+                    "board": board_slug,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "yizhemacbook-pro",
+                    "runner": "acp",
+                    "state": "orphaned",
+                    "worktree_branch": "task/agent-board-777",
+                    "cost_units": 2,
+                    "created_at": (now - TimeDelta::minutes(20)).to_rfc3339(),
+                    "updated_at": (now - TimeDelta::minutes(5)).to_rfc3339(),
+                    "ended_at": (now - TimeDelta::minutes(5)).to_rfc3339(),
+                }]),
+            ),
+        );
+
+        let draft_pr = PullRequest {
+            url: "https://github.com/syz51/agent-board/pull/777".to_owned(),
+            state: PrState::Open,
+            draft: true,
+            base_ref: "main".to_owned(),
+            head_ref: "task/agent-board-777".to_owned(),
+            head_oid: prior_sha.clone(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Waits,
+            draft_mergeable: true,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Pending,
+            passed_checks: Vec::new(),
+        };
+        let gh = BranchLookupGh {
+            by_branch: BTreeMap::from([("task/agent-board-777".to_owned(), draft_pr)]),
+        };
+        let daemon = srv
+            .make_daemon(&home, Config::default(), UsageSource::Server)
+            .with_gh(gh);
+
+        let board = Board {
+            slug: board_slug.clone(),
+            title: "Agent Board".to_owned(),
+            goal: String::new(),
+            status: BoardStatus::Active,
+            autopilot: true,
+            temporary: false,
+            repos: vec!["github.com/syz51/agent-board".to_owned()],
+            home_devices: vec!["test-mac".parse().unwrap()],
+            coordinator: None,
+            parallel_tasks: 1,
+            parallel_tasks_until: None,
+            parallel_tasks_prev: None,
+            usage_stop_at: 90,
+            usage_stop_at_until: None,
+            usage_stop_at_prev: None,
+            reserve_exempt: false,
+            verdict_judges: true,
+            goal_review_every_secs: None,
+            kind: board_proto::BoardKind::Project,
+            curate_every_secs: None,
+            deploy_mode: board_proto::DeployMode::Auto,
+            dispatch: board_proto::Dispatch::Daemon,
+            counts: board_proto::StatusCounts::default(),
+            open_asks: 0,
+            paused_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let make_detail = |id: &TaskId, title: &str, with_orphan_event: bool| {
+            let task: Task = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "board": board_slug,
+                "title": title,
+                "body": "Body text",
+                "acceptance": "Tests pass",
+                "status": "open",
+                "priority": "p2",
+                "size": "s",
+                "auto": true,
+                "proposal": false,
+                "created_by": "t3:user",
+                "owner_stale": false,
+                "blockers": [],
+                "blockers_closed": true,
+                "ready": true,
+                "version": 1,
+                "created_at": now.to_rfc3339(),
+                "updated_at": now.to_rfc3339(),
+            }))
+            .unwrap();
+            let history = if with_orphan_event {
+                vec![Event {
+                    seq: 10,
+                    at: now - TimeDelta::minutes(5),
+                    board: Some(board_slug.clone()),
+                    task: Some(id.clone()),
+                    actor: "yizhemacbook-pro".to_owned(),
+                    event_type: EventType::RunOrphaned,
+                    payload: serde_json::json!({"run_id": "run-orphaned-777"}),
+                }]
+            } else {
+                Vec::new()
+            };
+            board_proto::TaskDetail {
+                task,
+                children: Vec::new(),
+                child_tasks: Vec::new(),
+                blocks: Vec::new(),
+                notes: Vec::new(),
+                asks: Vec::new(),
+                evidence: Vec::new(),
+                history,
+                handles: BTreeMap::new(),
+            }
+        };
+
+        // 1. Re-dispatched task after orphaned worker: worktree bases on origin/task/agent-board-777
+        //    and pre-packed context receives branch, HEAD SHA, diff-stat, draft PR URL, and prior run.
+        let orphaned_detail = make_detail(&orphaned_tid, "Resumed task", true);
+        let current_run_id: RunId = "run-fresh-777".parse().unwrap();
+        let prepared = daemon
+            .prepare_worker_worktree(
+                &board,
+                Some(&orphaned_detail),
+                &orphaned_tid,
+                Some(&current_run_id),
+                &repo,
+                None,
+                now,
+            )
+            .await
+            .unwrap()
+            .expect("resumed worktree");
+        assert_eq!(prepared.worktree.base, "origin/task/agent-board-777");
+        let pw = prepared
+            .prior_work
+            .as_ref()
+            .expect("expected PriorWorkerWork for orphaned branch + draft PR");
+        assert_eq!(pw.branch, "task/agent-board-777");
+        assert!(pw.worktree_based_on_prior);
+        assert_eq!(pw.head_sha.as_deref(), Some(prior_sha.as_str()));
+        assert_eq!(pw.ahead_commits, Some(1));
+        assert!(
+            pw.diff_stat
+                .as_deref()
+                .is_some_and(|s| s.contains("resume_demo.rs")),
+            "{pw:?}"
+        );
+        assert_eq!(
+            pw.pr_url.as_deref(),
+            Some("https://github.com/syz51/agent-board/pull/777")
+        );
+        assert!(pw.pr_draft);
+        assert!(
+            pw.prior_run_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("run-orphaned-777") && s.contains("orphaned")),
+            "{pw:?}"
+        );
+
+        let mut resumed_brief = crate::brief::worker_brief_for_task_with_base(
+            &board.slug,
+            &orphaned_detail.task,
+            crate::brief::WORKER_CLOSER,
+            false,
+            None,
+        );
+        let clean_prefix = resumed_brief.clone();
+        crate::brief::append_worker_resume_assignment(
+            &mut resumed_brief,
+            Some(&pw.branch),
+            pw.pr_url.as_deref(),
+            pw.worktree_based_on_prior,
+        );
+        let resumed_prepack = prepack::format_worker_context_with_prior(
+            &orphaned_detail,
+            Some(&prepared.worktree.branch),
+            Some("github.com/syz51/agent-board"),
+            Some(pw),
+        );
+        let resumed_full = crate::brief::append_prepacked_context(resumed_brief, &resumed_prepack);
+        assert!(resumed_full.starts_with(&clean_prefix));
+        for needle in [
+            "Resume prior work:",
+            "#### Prior work to resume",
+            "task/agent-board-777",
+            prior_sha.as_str(),
+            "resume_demo.rs",
+            "https://github.com/syz51/agent-board/pull/777",
+        ] {
+            assert!(
+                resumed_full.contains(needle),
+                "missing {needle:?} in resumed worker brief"
+            );
+        }
+
+        // 2. Clean task with no prior branch/PR: defaults to origin/main, prior_work is None,
+        //    and brief/prepack stay identical to the clean baseline.
+        let clean_detail = make_detail(&clean_tid, "Clean task", false);
+        let clean_prepared = daemon
+            .prepare_worker_worktree(
+                &board,
+                Some(&clean_detail),
+                &clean_tid,
+                None,
+                &repo,
+                None,
+                now,
+            )
+            .await
+            .unwrap()
+            .expect("clean worktree");
+        assert_eq!(clean_prepared.worktree.base, "origin/main");
+        assert!(clean_prepared.prior_work.is_none());
+        let clean_prepack = prepack::format_worker_context_with_prior(
+            &clean_detail,
+            Some(&clean_prepared.worktree.branch),
+            Some("github.com/syz51/agent-board"),
+            clean_prepared.prior_work.as_ref(),
+        );
+        assert_eq!(
+            clean_prepack,
+            prepack::format_worker_context(
+                &clean_detail,
+                Some(&clean_prepared.worktree.branch),
+                Some("github.com/syz51/agent-board"),
+            )
+        );
+        assert!(!clean_prepack.contains("Prior work to resume"));
+    }
+
+    #[tokio::test]
+    async fn graceful_drain_covers_active_managed_worker_and_forced_stop_records_trail_note() {
+        use crate::relay::{DrainControl, DrainRequest};
+        use crate::runner::{FakeRunner, RunnerStatus};
+
+        struct StubRestarter;
+        impl SelfRestarter for StubRestarter {
+            fn running_commit(&self) -> &str {
+                "111111111111"
+            }
+            fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+                Box::pin(async { Some("222222222222".to_owned()) })
+            }
+            fn trigger_restart(&self, _running: &str, _installed: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let t0: Timestamp = "2026-12-26T04:20:00Z".parse().unwrap();
+
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let tid: TaskId = "agent-board-888".parse().unwrap();
+        let worker_run_id: RunId = "run-worker-drain-1".parse().unwrap();
+        {
+            let mut responses = srv.responses.lock().unwrap();
+            responses.insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{worker_run_id}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": worker_run_id,
+                        "task_id": tid,
+                        "board": board,
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "test-mac",
+                        "runner": "acp",
+                        "state": "preempted",
+                        "cost_units": 2,
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+            responses.insert(
+                ("POST".to_owned(), format!("/v1/tasks/{tid}/notes")),
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({
+                        "id": 99,
+                        "task": tid,
+                        "agent": "dispatch:test-mac",
+                        "kind": "note",
+                        "text": "ok",
+                        "at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+        }
+
+        let fake_acp = Arc::new(FakeRunner::new("acp"));
+        fake_acp.set_status(
+            "sess-worker-1",
+            RunnerStatus {
+                state: RunnerState::Running,
+                runnable: true,
+                busy: true,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(1),
+            },
+        );
+        let drain = Arc::new(DrainControl::new());
+        let mut daemon = srv
+            .make_daemon(&home, Config::default(), UsageSource::Server)
+            .with_self_restarter(StubRestarter)
+            .with_drain_control(Arc::clone(&drain))
+            .with_clock(Arc::new(move || t0 + TimeDelta::seconds(300)));
+        daemon.runners.register(fake_acp);
+
+        let managed_worker = ManagedRun {
+            run_id: worker_run_id.clone(),
+            board: board.clone(),
+            kind: RunKind::Worker,
+            task_id: Some(tid.clone()),
+            tasks: vec![tid.clone()],
+            runner: "acp".to_owned(),
+            native_id: Some("sess-worker-1".to_owned()),
+            agent_id: Some("antigravity:run-worker-drain-1".parse().unwrap()),
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: Some("task/agent-board-888".to_owned()),
+            cost_units: 2,
+            title: "agent-board-888 worker".to_owned(),
+            started_at: t0 - TimeDelta::minutes(5),
+            last_renewed_at: Some(t0 - TimeDelta::seconds(10)),
+            lease_expires_at: Some(t0 + TimeDelta::minutes(2)),
+            noted: true,
+            waiting_external: false,
+            last_event_seq: 0,
+        };
+        daemon
+            .db
+            .upsert_local_run(&local_run_from_managed(&managed_worker, t0))
+            .unwrap();
+        daemon
+            .state
+            .managed_runs
+            .insert(worker_run_id.clone(), managed_worker);
+
+        // 1. External drain holds restart while the managed worker is active and records
+        //    `remaining_worker_runs` in the Trail Rule drain log.
+        drain.request(
+            DrainRequest {
+                timeout_secs: Some(300),
+                target_commit: Some("222222222222".to_owned()),
+                reason: Some("upgrade".to_owned()),
+            },
+            t0,
+            SELF_RESTART_DRAIN_SECS,
+        );
+        daemon.check_external_drain(t0).await;
+        let st = drain.status(t0);
+        assert!(st.draining && !st.ready_to_restart);
+        assert_eq!(st.active_acp_runs, vec![worker_run_id.as_str().to_owned()]);
+        let drain_trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+        assert!(
+            drain_trail.contains("\"remaining_worker_runs\":[\"run-worker-drain-1\"]"),
+            "expected remaining_worker_runs in drain trail: {drain_trail}"
+        );
+
+        // 2. Drain times out -> forced shutdown (`daemon.stop()`) preempts the active worker
+        //    and records BOTH a local Trail Rule drop entry AND a board Trail Rule note on the task.
+        let t_timeout = t0 + TimeDelta::seconds(300);
+        daemon.check_external_drain(t_timeout).await;
+        assert!(drain.status(t_timeout).timed_out && drain.status(t_timeout).ready_to_restart);
+
+        daemon.stop().await.unwrap();
+        assert!(!daemon.state.managed_runs.contains_key(&worker_run_id));
+
+        let bodies = srv.bodies.lock().unwrap().clone();
+        let note_post = bodies
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == &format!("/v1/tasks/{tid}/notes"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected Trail Rule board note on task during forced shutdown");
+        let note_text = note_post["text"].as_str().unwrap_or_default();
+        assert!(
+            note_text.starts_with(FORCED_SHUTDOWN_TRAIL_PREFIX)
+                && note_text.contains(worker_run_id.as_str())
+                && note_text.contains("task/agent-board-888")
+                && note_text.contains("preempted"),
+            "unexpected forced-shutdown Trail Rule note: {note_text}"
+        );
+
+        let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+        assert!(
+            drops.contains("daemon_stop_acp_preempted") && drops.contains(worker_run_id.as_str()),
+            "{drops}"
+        );
     }
 }

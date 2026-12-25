@@ -444,7 +444,7 @@ mod tests {
     fn script_agent_ids_are_non_llm_and_skip_interactive_runs() {
         for raw in [
             "script:config-sync",
-            "script:factory-friction-yizhemacbook-pro",
+            "script:factory-friction-laptop-a",
             "script:factory-weekly-review",
             "script:job_1.v2:host",
         ] {

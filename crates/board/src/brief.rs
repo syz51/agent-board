@@ -211,6 +211,50 @@ pub fn append_worker_deploy_mode_assignment(brief: &mut String, deploy_mode: Dep
     }
 }
 
+/// Appends resume guidance to a worker brief's `## Assignment` section ONLY when the daemon
+/// detected prior pushed commits or an open/draft PR for this task. No-op for clean tasks
+/// (`prior_branch.is_none() && pr_url.is_none()`), keeping their static prefix and
+/// assignment lines byte-for-byte unchanged.
+pub fn append_worker_resume_assignment(
+    brief: &mut String,
+    prior_branch: Option<&str>,
+    pr_url: Option<&str>,
+    worktree_based_on_prior: bool,
+) {
+    let branch = prior_branch.map(str::trim).filter(|s| !s.is_empty());
+    let pr = pr_url.map(str::trim).filter(|s| !s.is_empty());
+    if branch.is_none() && pr.is_none() {
+        return;
+    }
+    let pr_clause = match pr {
+        Some(url) => format!(" and update the existing PR ({url}) instead of opening a duplicate"),
+        None => String::new(),
+    };
+    match (branch, worktree_based_on_prior) {
+        (Some(b), true) => {
+            brief.push_str(&format!(
+                "- Resume prior work: your worktree is already based on `origin/{b}` (see \
+                 `Prior work to resume` below); inspect existing commits (`git log --oneline`), \
+                 continue from them instead of starting over{pr_clause}.\n"
+            ));
+        }
+        (Some(b), false) => {
+            brief.push_str(&format!(
+                "- Resume prior work: prior branch `origin/{b}` exists (see `Prior work to \
+                 resume` below), but your worktree started on the default base; fetch and \
+                 continue from `origin/{b}` instead of redoing completed work{pr_clause}.\n"
+            ));
+        }
+        (None, _) => {
+            brief.push_str(&format!(
+                "- Resume prior work: an existing open PR was found (see `Prior work to \
+                 resume` below); inspect it and continue from its commits instead of starting \
+                 over{pr_clause}.\n"
+            ));
+        }
+    }
+}
+
 /// Appends manual-deploy guidance to a pre-merge review judge brief's `## Assignment`
 /// section when the board's `deploy_mode` is `manual` (no-op for `auto`/`unknown`).
 pub fn append_review_deploy_mode_assignment(brief: &mut String, deploy_mode: DeployMode) {
@@ -1317,5 +1361,45 @@ mod tests {
                 "expected Linux reflink-always: {note}"
             );
         }
+    }
+
+    #[test]
+    fn append_worker_resume_assignment_preserves_clean_prefix_and_appends_for_prior_work() {
+        let clean = worker_brief(&board(), &task(1040), WORKER_CLOSER);
+        let mut noop = clean.clone();
+        append_worker_resume_assignment(&mut noop, None, None, false);
+        append_worker_resume_assignment(&mut noop, Some("  "), Some(""), true);
+        assert_eq!(
+            noop, clean,
+            "clean tasks must keep the exact same static brief prefix and assignment"
+        );
+
+        let mut resumed = clean.clone();
+        append_worker_resume_assignment(
+            &mut resumed,
+            Some("task/factory-1040"),
+            Some("https://github.com/o/r/pull/555"),
+            true,
+        );
+        assert!(
+            resumed.starts_with(&clean),
+            "resume guidance must append at tail to preserve static KV cache prefix"
+        );
+        assert!(
+            resumed.contains("Resume prior work:")
+                && resumed.contains("origin/task/factory-1040")
+                && resumed.contains("https://github.com/o/r/pull/555")
+                && resumed.contains("already based on"),
+            "{resumed}"
+        );
+
+        let mut fallback = clean.clone();
+        append_worker_resume_assignment(&mut fallback, Some("task/factory-1040"), None, false);
+        assert!(
+            fallback.starts_with(&clean)
+                && fallback.contains("started on the default base")
+                && fallback.contains("fetch and continue from `origin/task/factory-1040`"),
+            "{fallback}"
+        );
     }
 }

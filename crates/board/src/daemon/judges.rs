@@ -65,6 +65,19 @@ pub const PR_READ_EVERY: TimeDelta = TimeDelta::minutes(2);
 pub(crate) const MERGE_REASON_COMPUTING_MERGEABILITY: &str =
     "waiting for GitHub to compute PR mergeability";
 
+/// Trail Rule `note` prefix posted once per `(pr_url, head_oid)` when `advance_pr` defers
+/// a passed PR on a recognized GitHub Actions billing/budget refusal without charging the
+/// 30-minute `review: void` hold cap.
+pub(crate) const BILLING_REFUSAL_HOLD_NOTE_PREFIX: &str =
+    "note: merge deferred (GitHub Actions billing refusal; review: pass preserved):";
+
+/// Marker included in Trail Rule `decision: review: pass` notes recorded when clean base
+/// merges carry forward a prior standing `review: pass` at $0 via identical `git patch-id`.
+pub(crate) const PATCH_ID_CARRYOVER_MARKER: &str = "patch-id carryover:";
+
+/// Timeout for read-only git commands used by deterministic `patch-id` carryover checks.
+const PATCH_ID_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How long a merge hold (failed checks, a pull request that stays a draft, or GitHub
 /// holding the merge in [`MergeState::Waits`] after checks pass) may last on one head
 /// commit before the dispatcher voids the pass and reopens the task (or wakes the user
@@ -313,6 +326,7 @@ pub(crate) fn invalidates_review_pass(event: &board_proto::Event) -> bool {
 }
 
 /// Outcome of advancing one passed pull request toward its merge.
+#[derive(Debug)]
 pub(crate) enum AdvanceOutcome {
     /// The pull request is merged.
     Merged(PullRequest),
@@ -915,6 +929,7 @@ pub(crate) async fn check_shared_pr_merge_gate(
     pass: &Note,
     url: &str,
     pr: &PullRequest,
+    git_dir: Option<&Path>,
     extra_running_reviews: &BTreeSet<TaskId>,
 ) -> Result<Option<String>> {
     let slug = &board.slug;
@@ -1160,7 +1175,15 @@ pub(crate) async fn check_shared_pr_merge_gate(
                     }
                     let other_head = passed_head(other_pass);
                     match (&self_head, &other_head) {
-                        (Some(sh), Some(oh)) if !same_head_sha(sh, oh) => {
+                        (Some(sh), Some(oh))
+                            if !Box::pin(shared_heads_match_or_clean_rebase(
+                                git_dir,
+                                &pr.base_ref,
+                                sh,
+                                oh,
+                            ))
+                            .await =>
+                        {
                             holds.push((
                                 other.task.id,
                                 format!(
@@ -1170,7 +1193,14 @@ pub(crate) async fn check_shared_pr_merge_gate(
                             ));
                         }
                         (Some(sh), None)
-                            if !pr.head_oid.is_empty() && !same_head_sha(sh, &pr.head_oid) =>
+                            if !pr.head_oid.is_empty()
+                                && !Box::pin(shared_heads_match_or_clean_rebase(
+                                    git_dir,
+                                    &pr.base_ref,
+                                    sh,
+                                    &pr.head_oid,
+                                ))
+                                .await =>
                         {
                             holds.push((
                                 other.task.id,
@@ -1181,7 +1211,14 @@ pub(crate) async fn check_shared_pr_merge_gate(
                             ));
                         }
                         (None, Some(oh))
-                            if !pr.head_oid.is_empty() && !same_head_sha(oh, &pr.head_oid) =>
+                            if !pr.head_oid.is_empty()
+                                && !Box::pin(shared_heads_match_or_clean_rebase(
+                                    git_dir,
+                                    &pr.base_ref,
+                                    oh,
+                                    &pr.head_oid,
+                                ))
+                                .await =>
                         {
                             holds.push((
                                 other.task.id,
@@ -1771,6 +1808,7 @@ pub(crate) fn noted_pr_none(detail: &TaskDetail, repos: &[String]) -> bool {
 /// The branch the dispatcher last gave a worker for `detail`'s task, from its worker-start
 /// note. Returns `Some(None)` when the newest dispatcher start note ran in-place without a
 /// branch, and `None` when no dispatcher start note exists.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn noted_worker_branch(detail: &TaskDetail) -> Option<Option<String>> {
     for note in detail.notes.iter().rev() {
         if note.agent.source() != AgentSource::Dispatch {
@@ -1788,6 +1826,60 @@ pub(crate) fn noted_worker_branch(detail: &TaskDetail) -> Option<Option<String>>
         }
     }
     None
+}
+
+/// All distinct valid branches the dispatcher previously gave workers for `detail`'s task,
+/// newest first. Returns `Some(vec![])` when the newest dispatcher start note ran in-place
+/// (no branch), and `None` when no dispatcher start note exists.
+///
+/// Collecting every noted branch (not only the single newest note) ensures that if an earlier
+/// orphaned worker pushed commits on a timestamped branch `task/<id>-<ts1>` and a later retry
+/// died before pushing `task/<id>-<ts2>`, resuming still discovers `task/<id>-<ts1>`.
+pub(crate) fn noted_worker_branches(detail: &TaskDetail) -> Option<Vec<String>> {
+    let mut found_any_start_note = false;
+    let mut branches = Vec::new();
+    let mut seen = BTreeSet::new();
+    for note in detail.notes.iter().rev() {
+        if note.agent.source() != AgentSource::Dispatch {
+            continue;
+        }
+        if let Some(rest) = note.text.strip_prefix(WORKER_NOTE_BRANCH) {
+            found_any_start_note = true;
+            if let Some((b, _)) = rest.split_once(": ") {
+                let branch = b.trim();
+                if crate::worktree::valid_branch_name(branch) && seen.insert(branch.to_owned()) {
+                    branches.push(branch.to_owned());
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = note.text.strip_prefix(super::FORCED_SHUTDOWN_TRAIL_PREFIX) {
+            if let Some(after_worker) = rest.strip_prefix(" in-flight managed worker run ") {
+                let header = after_worker
+                    .split_once(" -> ")
+                    .map_or(after_worker, |(head, _)| head);
+                if let Some((_, after)) = header.split_once(" on branch `")
+                    && let Some((b, _)) = after.split_once('`')
+                {
+                    let branch = b.trim();
+                    if crate::worktree::valid_branch_name(branch) {
+                        found_any_start_note = true;
+                        if seen.insert(branch.to_owned()) {
+                            branches.push(branch.to_owned());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if note.text.starts_with(WORKER_NOTE_IN_PLACE) {
+            if !found_any_start_note {
+                return Some(Vec::new());
+            }
+            found_any_start_note = true;
+        }
+    }
+    found_any_start_note.then_some(branches)
 }
 
 /// When `detail`'s task last moved into `review`: its newest `task_updated` event moving to
@@ -3082,24 +3174,47 @@ impl<T: T3 + 'static> Daemon<T> {
                                 return Ok(StartOutcome::Bounced);
                             }
                             if let Checks::Failed(ref names) = pr.checks {
-                                let detail = client.task(task).await.with_context(|| {
-                                    format!("reading {task} before bouncing failed-CI PR {pr_url}")
-                                })?;
-                                let dispatch_agent = self.dispatch_agent();
-                                if reopen_failed_checks_review_task(
-                                    &dispatch_agent,
-                                    client,
-                                    &detail,
-                                    &pr_url,
-                                    &pr,
-                                    names,
-                                    None,
-                                )
-                                .await?
-                                {
-                                    self.state.merges.remove(task);
+                                if pr.only_billing_refused_failures() {
+                                    let ci_wait_cap = self.ctx.config.review_ci_wait();
+                                    if within_ci_wait(*parked_at, now, ci_wait_cap) {
+                                        let until = *parked_at + ci_wait_cap;
+                                        let cause = format!(
+                                            "{task} PR {pr_url} checks ({}) were refused by GitHub Actions billing/budget limits; waiting for fallback CI until {until}",
+                                            pr.billing_refused_checks.join(", ")
+                                        );
+                                        self.record_hold(
+                                            "review_wait",
+                                            &board.slug,
+                                            &want.title,
+                                            0,
+                                            &cause,
+                                            now,
+                                        );
+                                        tracing::info!("review of {task}: {cause}");
+                                        return Ok(StartOutcome::Waited);
+                                    }
+                                } else {
+                                    let detail = client.task(task).await.with_context(|| {
+                                        format!(
+                                            "reading {task} before bouncing failed-CI PR {pr_url}"
+                                        )
+                                    })?;
+                                    let dispatch_agent = self.dispatch_agent();
+                                    if reopen_failed_checks_review_task(
+                                        &dispatch_agent,
+                                        client,
+                                        &detail,
+                                        &pr_url,
+                                        &pr,
+                                        names,
+                                        None,
+                                    )
+                                    .await?
+                                    {
+                                        self.state.merges.remove(task);
+                                    }
+                                    return Ok(StartOutcome::Bounced);
                                 }
-                                return Ok(StartOutcome::Bounced);
                             }
                             if pr.merge_state == MergeState::Behind {
                                 match self.gh.update_branch(project, &pr_url).await {
@@ -3697,6 +3812,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     pass,
                     &url,
                     &pr,
+                    Some(project),
                     running_reviews,
                 )
                 .await?
@@ -4003,6 +4119,30 @@ pub(crate) async fn advance_pr(
             })
         }
         (_, false, Checks::Failed(names)) => {
+            if pr.only_billing_refused_failures() {
+                let refused = pr.billing_refused_checks.join(", ");
+                let msg = format!(
+                    "GitHub Actions refused check(s) {refused} on {url} at commit {short_head} for billing/budget limits; deferring merge without voiding the standing review: pass while waiting for fallback CI or retry."
+                );
+                Box::pin(record_billing_refusal_hold_note(
+                    agent,
+                    client,
+                    detail,
+                    url,
+                    &short_head,
+                    "checks_refused",
+                    &msg,
+                ))
+                .await?;
+                merge.clear_hold();
+                merges.insert(task.id.clone(), merge.clone());
+                return Ok(AdvanceOutcome::Deferred {
+                    reason: format!(
+                        "deferred on recognized GitHub Actions billing refusal ({refused}) at {short_head}; review: pass preserved while waiting for fallback CI or retry"
+                    ),
+                    head_sha,
+                });
+            }
             let parked_at = parked_in_review_at(detail);
             let already_noted_on_board = detail.notes.iter().any(|n| {
                 n.kind == NoteKind::Finding
@@ -4089,6 +4229,30 @@ pub(crate) async fn advance_pr(
                 })
             }
             ReviewDecision::None | ReviewDecision::Approved => {
+                if !pr.billing_refused_checks.is_empty() {
+                    let refused = pr.billing_refused_checks.join(", ");
+                    let msg = format!(
+                        "GitHub held the merge of {url} at commit {short_head} while Actions check(s) {refused} remain refused for billing/budget limits (fallback CI passed); deferring merge without voiding the standing review: pass."
+                    );
+                    Box::pin(record_billing_refusal_hold_note(
+                        agent,
+                        client,
+                        detail,
+                        url,
+                        &short_head,
+                        "merge_held",
+                        &msg,
+                    ))
+                    .await?;
+                    merge.clear_hold();
+                    merges.insert(task.id.clone(), merge.clone());
+                    return Ok(AdvanceOutcome::Deferred {
+                        reason: format!(
+                            "merge held by GitHub on billing-refused Actions check(s) ({refused}) at {short_head}; review: pass preserved"
+                        ),
+                        head_sha,
+                    });
+                }
                 let expired = merge.track_hold(MergeHoldKind::MergeWaits, &pr.head_oid, now);
                 merges.insert(task.id.clone(), merge.clone());
                 if expired {
@@ -4634,6 +4798,601 @@ pub(crate) async fn record_tier0_review_pass(
         ev.additions,
         ev.deletions,
         ev.passed_checks.join(", ")
+    );
+    Ok(true)
+}
+
+/// Records a deduplicated Trail Rule `note` when `advance_pr` defers a passed PR due to a
+/// recognized GitHub Actions billing/budget refusal without charging the 30-minute
+/// `review: void` hold cap.
+async fn record_billing_refusal_hold_note(
+    agent: &AgentId,
+    client: &Client,
+    detail: &TaskDetail,
+    url: &str,
+    short_head: &str,
+    kind_tag: &str,
+    message: &str,
+) -> Result<()> {
+    let parked_at = parked_in_review_at(detail);
+    let tag_marker = format!("[{kind_tag}]");
+    let already_noted = detail.notes.iter().any(|n| {
+        n.kind == NoteKind::Note
+            && n.at >= parked_at
+            && n.text.starts_with(BILLING_REFUSAL_HOLD_NOTE_PREFIX)
+            && n.text.contains(url)
+            && n.text.contains(short_head)
+            && n.text.contains(&tag_marker)
+    });
+    if !already_noted {
+        let text = clip_note(format!(
+            "{BILLING_REFUSAL_HOLD_NOTE_PREFIX} {tag_marker} {message}"
+        ));
+        add_note(client, &detail.task.id, agent, NoteKind::Note, text).await?;
+    }
+    tracing::info!("{}: {message}", detail.task.id);
+    Ok(())
+}
+
+/// Verified git proof that `new_head` advanced from `old_head` solely via clean merge
+/// commits from `origin/<base_ref>` with identical canonical `git patch-id --stable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PatchIdMatch {
+    pub old_head: String,
+    pub new_head: String,
+    pub patch_id: String,
+    pub merge_commits: usize,
+}
+
+/// Result of verifying clean base-merge `patch-id` equivalence between two PR head commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PatchIdCarryoverCheck {
+    Equivalent(PatchIdMatch),
+    Skip(&'static str),
+}
+
+/// Verified evidence for carrying forward a prior `review: pass` at $0 after a clean base
+/// merge with identical `git patch-id --stable`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PatchIdCarryoverEvidence {
+    pub pr_url: String,
+    pub prior_pass_note_id: i64,
+    pub prior_pass_agent: AgentId,
+    pub old_head: String,
+    pub new_head: String,
+    pub patch_id: String,
+    pub merge_commits: usize,
+    pub passed_checks: Vec<String>,
+    pub prior_checks: Vec<NewEvidence>,
+    pub after_merge: Vec<String>,
+}
+
+/// Decision of [`evaluate_patch_id_review_carryover`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PatchIdCarryoverDecision {
+    CarryForward(PatchIdCarryoverEvidence),
+    Skip(&'static str),
+}
+
+fn is_safe_git_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && !name.contains('\0')
+        && !name.chars().any(char::is_whitespace)
+}
+
+async fn run_readonly_git(git_dir: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let fut = tokio::process::Command::new("git")
+        .current_dir(git_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    tokio::time::timeout(PATCH_ID_GIT_TIMEOUT, fut)
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn git_rev_parse_commit(git_dir: &Path, rev: &str) -> Option<String> {
+    let arg = format!("{rev}^{{commit}}");
+    let out = run_readonly_git(git_dir, &["rev-parse", "--verify", "--quiet", &arg]).await?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(sha.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+async fn git_is_ancestor(git_dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    run_readonly_git(
+        git_dir,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
+    .await
+    .is_some_and(|out| out.status.success())
+}
+
+async fn git_unique_merge_base(git_dir: &Path, a: &str, b: &str) -> Option<String> {
+    let out = run_readonly_git(git_dir, &["merge-base", "--all", a, b]).await?;
+    if !out.status.success() {
+        return None;
+    }
+    let lines: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return None;
+    }
+    let sha = lines[0];
+    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(sha.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+async fn compute_git_patch_id(git_dir: &Path, base: &str, head: &str) -> Option<String> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let diff_out = run_readonly_git(
+        git_dir,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--binary",
+            base,
+            head,
+        ],
+    )
+    .await?;
+    if !diff_out.status.success() || diff_out.stdout.is_empty() {
+        return None;
+    }
+    let mut child = tokio::process::Command::new("git")
+        .current_dir(git_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["patch-id", "--stable"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let diff_bytes = diff_out.stdout;
+    let io_fut = async move {
+        let write_fut = async move {
+            let res = stdin.write_all(&diff_bytes).await;
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+            res
+        };
+        let (write_res, out_res) = tokio::join!(write_fut, child.wait_with_output());
+        (write_res, out_res)
+    };
+    let (write_res, out_res) = tokio::time::timeout(PATCH_ID_GIT_TIMEOUT, io_fut)
+        .await
+        .ok()?;
+    write_res.ok()?;
+    let out = out_res.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&out.stdout).ok()?;
+    let token = stdout.split_whitespace().next()?;
+    if token.len() == 40 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Deterministically verifies in git (read-only) that `new_head` advanced from `old_head`
+/// solely through clean merge commits from `origin/<base_ref>` with identical non-empty
+/// canonical `git patch-id --stable`:
+/// (a) `old_head` is a strict ancestor of `new_head`,
+/// (b) every commit on `--ancestry-path old_head..new_head` is a 2-parent merge commit whose
+///     first parent stays on the PR chain and whose second parent is an ancestor of
+///     `origin/<base_ref>` (zero new non-merge commits or foreign-branch merges), and
+/// (c) `git diff <base1> <old_head> | git patch-id --stable` equals
+///     `git diff <base2> <new_head> | git patch-id --stable` (both non-empty and identical).
+pub(crate) async fn verify_clean_rebase_patch_id(
+    git_dir: &Path,
+    base_ref: &str,
+    old_head: &str,
+    new_head: &str,
+) -> PatchIdCarryoverCheck {
+    if !is_safe_git_ref_name(base_ref) {
+        return PatchIdCarryoverCheck::Skip("invalid_base_ref");
+    }
+    let Some(old_sha_in) = normalize_hex_sha(old_head) else {
+        return PatchIdCarryoverCheck::Skip("invalid_old_head");
+    };
+    let Some(new_sha_in) = normalize_hex_sha(new_head) else {
+        return PatchIdCarryoverCheck::Skip("invalid_new_head");
+    };
+    let Some(h1) = git_rev_parse_commit(git_dir, old_sha_in).await else {
+        return PatchIdCarryoverCheck::Skip("old_head_not_found");
+    };
+    let Some(h2) = git_rev_parse_commit(git_dir, new_sha_in).await else {
+        return PatchIdCarryoverCheck::Skip("new_head_not_found");
+    };
+    if h1 == h2 {
+        return PatchIdCarryoverCheck::Skip("same_head");
+    }
+    let base_remote = format!("refs/remotes/origin/{base_ref}");
+    let Some(base_tip) = git_rev_parse_commit(git_dir, &base_remote).await else {
+        return PatchIdCarryoverCheck::Skip("base_ref_not_found");
+    };
+    // (a) H1 must be a strict ancestor of H2.
+    if !git_is_ancestor(git_dir, &h1, &h2).await {
+        return PatchIdCarryoverCheck::Skip("old_head_not_ancestor");
+    }
+    // (b) Every commit on the ancestry path from H1 to H2 must be a clean 2-parent merge
+    //     commit from origin/<base_ref> (zero new non-merge commits on the PR branch).
+    let range = format!("{h1}..{h2}");
+    let Some(rev_out) = run_readonly_git(
+        git_dir,
+        &["rev-list", "--parents", "--ancestry-path", &range],
+    )
+    .await
+    else {
+        return PatchIdCarryoverCheck::Skip("rev_list_failed");
+    };
+    if !rev_out.status.success() {
+        return PatchIdCarryoverCheck::Skip("rev_list_failed");
+    }
+    let Ok(rev_text) = std::str::from_utf8(&rev_out.stdout) else {
+        return PatchIdCarryoverCheck::Skip("rev_list_utf8");
+    };
+    let mut commits: Vec<(String, Vec<String>)> = Vec::new();
+    for line in rev_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else {
+            continue;
+        };
+        let parents: Vec<String> = parts.map(|p| p.to_ascii_lowercase()).collect();
+        commits.push((sha.to_ascii_lowercase(), parents));
+    }
+    if commits.is_empty() {
+        return PatchIdCarryoverCheck::Skip("empty_ancestry_path");
+    }
+    let mut chain_set: HashSet<&str> = HashSet::with_capacity(commits.len() + 1);
+    chain_set.insert(h1.as_str());
+    for (sha, _) in &commits {
+        chain_set.insert(sha.as_str());
+    }
+    for (_, parents) in &commits {
+        if parents.len() != 2 {
+            return PatchIdCarryoverCheck::Skip("non_merge_commit_in_range");
+        }
+        let p1 = &parents[0];
+        let p2 = &parents[1];
+        if !chain_set.contains(p1.as_str()) || chain_set.contains(p2.as_str()) {
+            return PatchIdCarryoverCheck::Skip("unexpected_merge_parents");
+        }
+        if !git_is_ancestor(git_dir, p2, &base_tip).await {
+            return PatchIdCarryoverCheck::Skip("merge_parent_not_from_base");
+        }
+    }
+    // (c) Canonical patch equivalence via `git patch-id --stable`.
+    let Some(base1) = git_unique_merge_base(git_dir, &base_tip, &h1).await else {
+        return PatchIdCarryoverCheck::Skip("ambiguous_or_missing_base1");
+    };
+    let Some(base2) = git_unique_merge_base(git_dir, &base_tip, &h2).await else {
+        return PatchIdCarryoverCheck::Skip("ambiguous_or_missing_base2");
+    };
+    if base1 == h1 || base2 == h2 {
+        return PatchIdCarryoverCheck::Skip("empty_diff_against_base");
+    }
+    let Some(patch_id_1) = Box::pin(compute_git_patch_id(git_dir, &base1, &h1)).await else {
+        return PatchIdCarryoverCheck::Skip("empty_or_invalid_patch_id_old");
+    };
+    let Some(patch_id_2) = Box::pin(compute_git_patch_id(git_dir, &base2, &h2)).await else {
+        return PatchIdCarryoverCheck::Skip("empty_or_invalid_patch_id_new");
+    };
+    if patch_id_1 != patch_id_2 {
+        return PatchIdCarryoverCheck::Skip("patch_id_mismatch");
+    }
+    PatchIdCarryoverCheck::Equivalent(PatchIdMatch {
+        old_head: h1,
+        new_head: h2,
+        patch_id: patch_id_2,
+        merge_commits: commits.len(),
+    })
+}
+
+/// Whether two head SHAs on a shared PR match directly or are proven equivalent across clean
+/// base merges via `verify_clean_rebase_patch_id`.
+async fn shared_heads_match_or_clean_rebase(
+    git_dir: Option<&Path>,
+    base_ref: &str,
+    head_a: &str,
+    head_b: &str,
+) -> bool {
+    if same_head_sha(head_a, head_b) {
+        return true;
+    }
+    let Some(dir) = git_dir else {
+        return false;
+    };
+    if base_ref.is_empty() {
+        return false;
+    }
+    if let PatchIdCarryoverCheck::Equivalent(matched) =
+        verify_clean_rebase_patch_id(dir, base_ref, head_a, head_b).await
+    {
+        tracing::info!(
+            "shared PR merge gate: head {} -> {} verified equivalent via clean base merge (patch-id {})",
+            matched.old_head,
+            matched.new_head,
+            matched.patch_id
+        );
+        return true;
+    }
+    if let PatchIdCarryoverCheck::Equivalent(matched) =
+        verify_clean_rebase_patch_id(dir, base_ref, head_b, head_a).await
+    {
+        tracing::info!(
+            "shared PR merge gate: head {} -> {} verified equivalent via clean base merge (patch-id {})",
+            matched.old_head,
+            matched.new_head,
+            matched.patch_id
+        );
+        return true;
+    }
+    false
+}
+
+/// Finds the latest prior authorized `review: pass` decision note for `pr_url` that has not
+/// been superseded by a `review: fail`, human-ask reopen, or non-dispatcher finding.
+fn find_prior_authorized_review_pass<'a>(
+    detail: &'a TaskDetail,
+    review_runs: &[board_proto::Run],
+    board_repos: &[String],
+    pr_url: &str,
+) -> std::result::Result<(&'a Note, String), &'static str> {
+    let norm_pr_url = pull_request_url(pr_url).unwrap_or_else(|| pr_url.to_owned());
+    for note in detail.notes.iter().rev() {
+        let Some(verdict) = decision_review_verdict(note) else {
+            continue;
+        };
+        match verdict {
+            ReviewVerdict::Fail => return Err("prior_review_fail_after_pass"),
+            ReviewVerdict::Void => {
+                if note.text.contains("The user answered ask #") {
+                    return Err("reopened_by_human_ask");
+                }
+                continue;
+            }
+            ReviewVerdict::Pass => {
+                if detail.task.owner.as_ref() == Some(&note.agent) {
+                    return Err("self_review_prior_pass");
+                }
+                let by_managed_run = review_runs.iter().any(|r| {
+                    r.origin == RunOrigin::Managed
+                        && r.kind == RunKind::Review
+                        && r.task_id.as_ref() == Some(&detail.task.id)
+                        && r.agent_id.as_ref() == Some(&note.agent)
+                        && r.state != RunState::Queued
+                        && (r.state != RunState::Cancelled || r.started_at.is_some())
+                });
+                let suffix = format!("(agent {})", note.agent);
+                let by_legacy_judge = detail.notes.iter().any(|n| {
+                    n.agent.source() == AgentSource::Dispatch
+                        && n.text.starts_with(JUDGE_NOTE)
+                        && n.text.ends_with(&suffix)
+                });
+                if !by_managed_run && !by_legacy_judge {
+                    return Err("unauthorized_prior_pass");
+                }
+                if detail.notes.iter().any(|later| {
+                    later.id > note.id
+                        && later.kind == NoteKind::Finding
+                        && later.agent.source() != AgentSource::Dispatch
+                }) {
+                    return Err("finding_after_prior_pass");
+                }
+                if has_after_merge_ready_note_after(detail, note.id) {
+                    return Err("already_merged_prior_pass");
+                }
+                let Some(old_head) = passed_head(note) else {
+                    return Err("prior_pass_missing_head");
+                };
+                match passed_pr(detail, note, board_repos) {
+                    PassedPr::Url(u) if u.eq_ignore_ascii_case(&norm_pr_url) => {
+                        return Ok((note, old_head));
+                    }
+                    _ => return Err("prior_pass_pr_mismatch"),
+                }
+            }
+        }
+    }
+    Err("no_prior_pass")
+}
+
+/// Evaluates whether a pre-merge review for a task with a prior authorized `review: pass` on
+/// head `H1` can carry forward `review: pass` at $0 onto head `H2` after a clean merge from
+/// `origin/<base_ref>` with identical `git patch-id --stable` and passing CI on `H2`.
+pub(crate) async fn evaluate_patch_id_review_carryover(
+    detail: &TaskDetail,
+    review_runs: &[board_proto::Run],
+    board_repos: &[String],
+    pr: Option<&PullRequest>,
+    git_dir: &Path,
+    dispatch_agent: &AgentId,
+) -> PatchIdCarryoverDecision {
+    if detail.task.status != TaskStatus::Review {
+        return PatchIdCarryoverDecision::Skip("not_in_review");
+    }
+    if detail.task.owner.as_ref() == Some(dispatch_agent) {
+        return PatchIdCarryoverDecision::Skip("self_review_owner");
+    }
+    if noted_pr_none(detail, board_repos) {
+        return PatchIdCarryoverDecision::Skip("pr_none");
+    }
+    let Some(pr) = pr else {
+        return PatchIdCarryoverDecision::Skip("missing_pr");
+    };
+    if pr.state != PrState::Open {
+        return PatchIdCarryoverDecision::Skip("pr_not_open");
+    }
+    if pr.cross_repository {
+        return PatchIdCarryoverDecision::Skip("cross_repository");
+    }
+    if pr.url.is_empty() || pr.head_oid.is_empty() || pr.base_ref.is_empty() {
+        return PatchIdCarryoverDecision::Skip("missing_pr_refs");
+    }
+    if !board_repos.is_empty()
+        && !repo_of(&pr.url).is_some_and(|r| board_repos.iter().any(|k| k.eq_ignore_ascii_case(&r)))
+    {
+        return PatchIdCarryoverDecision::Skip("pr_repo_unknown");
+    }
+    if matches!(
+        pr.review_decision,
+        ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested
+    ) {
+        return PatchIdCarryoverDecision::Skip("review_decision_blocked");
+    }
+    let merge_clean = pr.merge_state == MergeState::Clean
+        || (pr.draft && pr.merge_state == MergeState::Waits && pr.draft_mergeable);
+    if !merge_clean {
+        return PatchIdCarryoverDecision::Skip("merge_state_not_clean");
+    }
+    if pr.checks != Checks::Passed {
+        return PatchIdCarryoverDecision::Skip("checks_not_passed");
+    }
+    if detail.asks.iter().any(|a| a.status == AskStatus::Open) {
+        return PatchIdCarryoverDecision::Skip("open_ask");
+    }
+    let (prior_pass, old_head) =
+        match find_prior_authorized_review_pass(detail, review_runs, board_repos, &pr.url) {
+            Ok(found) => found,
+            Err(why) => return PatchIdCarryoverDecision::Skip(why),
+        };
+    let matched =
+        match verify_clean_rebase_patch_id(git_dir, &pr.base_ref, &old_head, &pr.head_oid).await {
+            PatchIdCarryoverCheck::Equivalent(m) => m,
+            PatchIdCarryoverCheck::Skip(why) => return PatchIdCarryoverDecision::Skip(why),
+        };
+    PatchIdCarryoverDecision::CarryForward(PatchIdCarryoverEvidence {
+        pr_url: pr.url.clone(),
+        prior_pass_note_id: prior_pass.id,
+        prior_pass_agent: prior_pass.agent.clone(),
+        old_head: matched.old_head,
+        new_head: matched.new_head,
+        patch_id: matched.patch_id,
+        merge_commits: matched.merge_commits,
+        passed_checks: pr.passed_checks.clone(),
+        prior_checks: passed_checks(&prior_pass.text),
+        after_merge: after_merge_checks(&prior_pass.text),
+    })
+}
+
+/// Formats the Trail Rule `decision: review: pass` note recorded when a clean base merge
+/// carries forward a prior `review: pass` at $0 via identical `git patch-id --stable`,
+/// preserving any `after merge:` lines from the original pass.
+pub(crate) fn patch_id_review_carryover_note(
+    ev: &PatchIdCarryoverEvidence,
+    run_id: Option<&RunId>,
+) -> String {
+    let short_old: String = ev.old_head.chars().take(12).collect();
+    let short_new: String = ev.new_head.chars().take(12).collect();
+    let merge_word = if ev.merge_commits == 1 {
+        "merge commit"
+    } else {
+        "merge commits"
+    };
+    let ci_desc = if ev.passed_checks.is_empty() {
+        "CI passed".to_owned()
+    } else {
+        format!(
+            "green CI: {}",
+            clip_inline(&ev.passed_checks.join(", "), 240)
+        )
+    };
+    let run_part = run_id.map(|id| format!(" (run {id})")).unwrap_or_default();
+    let mut text = format!(
+        "decision: review: pass ({PATCH_ID_CARRYOVER_MARKER} {} clean base {merge_word} from {short_old} to {short_new}, identical git patch-id {}; carried forward from pass #{} by {}; {ci_desc}){run_part}.\n\
+         pr: {}\n\
+         prior_head: {}\n\
+         headRefOid: {}\n\
+         patch_id: {}",
+        ev.merge_commits,
+        ev.patch_id,
+        ev.prior_pass_note_id,
+        ev.prior_pass_agent,
+        ev.pr_url,
+        ev.old_head,
+        ev.new_head,
+        ev.patch_id,
+    );
+    if !ev.passed_checks.is_empty() {
+        let checks_list = clip_inline(&ev.passed_checks.join(", "), 240);
+        text.push_str(&format!("\ncheck: CI ({checks_list}) => 0"));
+    }
+    for check in &ev.prior_checks {
+        if check.value.starts_with("CI (") {
+            continue;
+        }
+        let exit_code = check.exit_code.unwrap_or(0);
+        text.push_str(&format!("\ncheck: {} => {exit_code}", check.value));
+    }
+    for am in &ev.after_merge {
+        text.push_str(&format!("\nafter merge: {am}"));
+    }
+    clip_note(text)
+}
+
+/// Records a deduplicated Trail Rule `decision: review: pass (patch-id carryover: ...)` note
+/// for a task in `review`. Returns `Ok(false)` without acting when the task is no longer in
+/// `review`.
+pub(crate) async fn record_patch_id_review_carryover(
+    agent: &AgentId,
+    client: &Client,
+    detail: &TaskDetail,
+    ev: &PatchIdCarryoverEvidence,
+    run_id: Option<&RunId>,
+) -> Result<bool> {
+    if detail.task.status != TaskStatus::Review {
+        return Ok(false);
+    }
+    let parked_at = parked_in_review_at(detail);
+    let already_noted = detail.notes.iter().any(|n| {
+        n.kind == NoteKind::Decision
+            && n.agent == *agent
+            && n.at >= parked_at
+            && review_verdict(&n.text) == Some(ReviewVerdict::Pass)
+            && n.text.contains(PATCH_ID_CARRYOVER_MARKER)
+            && n.text.contains(&ev.pr_url)
+            && n.text.contains(&ev.new_head)
+            && n.text.contains(&ev.patch_id)
+    });
+    if !already_noted {
+        let text = patch_id_review_carryover_note(ev, run_id);
+        add_note(client, &detail.task.id, agent, NoteKind::Decision, text).await?;
+    }
+    let short_old: String = ev.old_head.chars().take(12).collect();
+    let short_new: String = ev.new_head.chars().take(12).collect();
+    tracing::info!(
+        "{}: carried forward review: pass #{} at $0 via patch-id {} ({short_old} -> {short_new}, {} clean base merge(s), {} after-merge check(s))",
+        detail.task.id,
+        ev.prior_pass_note_id,
+        ev.patch_id,
+        ev.merge_commits,
+        ev.after_merge.len(),
     );
     Ok(true)
 }
@@ -5197,21 +5956,132 @@ mod tests {
             noted_worker_branch(&d),
             Some(Some("task/factory-7-20261113-083000".to_owned()))
         );
+        assert_eq!(
+            noted_worker_branches(&d),
+            Some(vec![
+                "task/factory-7-20261113-083000".to_owned(),
+                "task/factory-7".to_owned(),
+            ])
+        );
 
-        // An in-place dispatcher start stops scanning so an older branch is not reused.
-        let in_place = note(
+        // Forced-shutdown Trail Rule notes naming a branch are also recovered newest-first.
+        let trail = note(
             4,
             "dispatch:mac",
             NoteKind::Note,
-            "note: the dispatcher started a worker for this task: https://t3.example.test/threads/4",
+            "trail: forced shutdown interrupted in-flight managed worker run run-1 on branch `task/factory-7-20261113-090000` -> preempted on mac",
             "2026-11-13T09:00:00Z",
         );
-        let d = detail(vec![first, second, in_place], serde_json::json!([]));
-        assert_eq!(noted_worker_branch(&d), Some(None));
+        let d_trail = detail(
+            vec![first.clone(), second.clone(), trail],
+            serde_json::json!([]),
+        );
+        assert_eq!(
+            noted_worker_branches(&d_trail),
+            Some(vec![
+                "task/factory-7-20261113-090000".to_owned(),
+                "task/factory-7-20261113-083000".to_owned(),
+                "task/factory-7".to_owned(),
+            ])
+        );
+
+        // Non-worker forced-shutdown notes (e.g. review runs on review/* branches) are ignored
+        // so they neither pollute worker resume candidates nor suppress origin/task/<id> fallback.
+        let review_trail = note(
+            5,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed review run run-2 on branch `review/factory-7` -> preempted on mac",
+            "2026-11-13T09:05:00Z",
+        );
+        let d_review_trail = detail(
+            vec![first.clone(), second.clone(), review_trail.clone()],
+            serde_json::json!([]),
+        );
+        assert_eq!(
+            noted_worker_branches(&d_review_trail),
+            Some(vec![
+                "task/factory-7-20261113-083000".to_owned(),
+                "task/factory-7".to_owned(),
+            ])
+        );
+        assert_eq!(
+            noted_worker_branches(&detail(vec![review_trail], serde_json::json!([]))),
+            None
+        );
+
+        // Non-worker forced-shutdown notes without a branch (verdict/merge/in-place review)
+        // must return None rather than Some(vec![]) so canonical origin/task/<id> fallback runs.
+        let verdict_trail = note(
+            6,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed verdict run run-3 -> preempted on mac",
+            "2026-11-13T09:10:00Z",
+        );
+        let merge_trail = note(
+            7,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed merge run run-4 -> preempted on mac",
+            "2026-11-13T09:11:00Z",
+        );
+        let in_place_review_trail = note(
+            8,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed review run run-5 -> preempted on mac",
+            "2026-11-13T09:12:00Z",
+        );
+        assert_eq!(
+            noted_worker_branches(&detail(
+                vec![verdict_trail, merge_trail, in_place_review_trail],
+                serde_json::json!([]),
+            )),
+            None
+        );
+
+        // An in-place dispatcher start stops scanning so an older branch is not reused,
+        // even when followed by a branchless forced-shutdown worker trail note (and ignoring
+        // any `on branch ...` text in the trailing reason after ` -> `).
+        let in_place = note(
+            9,
+            "dispatch:mac",
+            NoteKind::Note,
+            "note: the dispatcher started a worker for this task: https://t3.example.test/threads/4",
+            "2026-11-13T09:15:00Z",
+        );
+        let branchless_worker_trail = note(
+            10,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed worker run run-6 -> preempted on mac: saw on branch `task/bogus`",
+            "2026-11-13T09:20:00Z",
+        );
+        let d_in_place = detail(
+            vec![first.clone(), second.clone(), in_place.clone()],
+            serde_json::json!([]),
+        );
+        assert_eq!(noted_worker_branch(&d_in_place), Some(None));
+        assert_eq!(noted_worker_branches(&d_in_place), Some(vec![]));
+
+        let d_in_place_interrupted = detail(
+            vec![first, second, in_place, branchless_worker_trail.clone()],
+            serde_json::json!([]),
+        );
+        assert_eq!(noted_worker_branches(&d_in_place_interrupted), Some(vec![]));
+        assert_eq!(
+            noted_worker_branches(&detail(
+                vec![branchless_worker_trail],
+                serde_json::json!([])
+            )),
+            None
+        );
 
         // Without any dispatcher start note: None.
         let d = detail(vec![], serde_json::json!([]));
         assert_eq!(noted_worker_branch(&d), None);
+        assert_eq!(noted_worker_branches(&d), None);
     }
 
     #[test]
@@ -5400,6 +6270,7 @@ mod tests {
             draft_mergeable: false,
             checks: Checks::Passed,
             passed_checks: Vec::new(),
+            billing_refused_checks: Vec::new(),
             review_decision: ReviewDecision::None,
         };
         let ready = note(
@@ -5809,6 +6680,7 @@ mod tests {
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: Vec::new(),
+            billing_refused_checks: Vec::new(),
         };
         let run_id: RunId = "run-73f3188c6bc3".parse().unwrap();
         let with_run = conflicting_review_note(url, &pr, Some(&run_id));
@@ -6034,6 +6906,7 @@ mod tests {
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: Vec::new(),
+            billing_refused_checks: Vec::new(),
         };
 
         let pr_other = "https://github.com/example/infra/pull/138";
@@ -6256,7 +7129,7 @@ mod tests {
             state: PrState::Open,
             draft: false,
             base_ref: "main".to_owned(),
-            head_ref: "task/vps-484".to_owned(),
+            head_ref: "task/acme-101".to_owned(),
             head_oid: head.to_owned(),
             cross_repository: false,
             merge_commit: None,
@@ -6265,6 +7138,7 @@ mod tests {
             review_decision: ReviewDecision::None,
             checks,
             passed_checks: Vec::new(),
+            billing_refused_checks: Vec::new(),
         };
 
         // 1. Transient Unknown + Checks::Passed defers cleanly under UnknownMergeable
@@ -6341,8 +7215,7 @@ mod tests {
             t0 + PR_HOLD_WAIT,
         )
         .await
-        .err()
-        .expect("persistent Unknown at PR_HOLD_WAIT must attempt reopen_passed_task");
+        .expect_err("persistent Unknown at PR_HOLD_WAIT must attempt reopen_passed_task");
         assert!(
             !err.to_string().is_empty(),
             "expected reopen client error at PR_HOLD_WAIT"
@@ -6423,6 +7296,7 @@ mod tests {
             review_decision: ReviewDecision::None,
             checks: Checks::Failed(vec!["rust".into(), "CodeQL".into()]),
             passed_checks: Vec::new(),
+            billing_refused_checks: Vec::new(),
         };
         let note_text = failed_checks_review_note(
             &pr.url,
@@ -6469,6 +7343,7 @@ mod tests {
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: vec!["rust".to_owned(), "CodeQL".to_owned()],
+            billing_refused_checks: Vec::new(),
         };
         fn make_diff<'a>(files: &'a [String], add: usize, del: usize) -> Tier0DiffSummary<'a> {
             Tier0DiffSummary {
@@ -6788,5 +7663,1109 @@ mod tests {
         let checks = passed_checks(&text);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].exit_code, Some(0));
+    }
+
+    fn init_patch_id_test_repo(dir: &Path) -> (PathBuf, impl Fn(&Path, &[&str]) -> String) {
+        let origin = dir.join("origin.git");
+        let work = dir.join("repo");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                cwd.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&origin, &["init", "--bare", "-b", "main"]);
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(
+            &work,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        let base_lib = (1..=30)
+            .map(|i| format!("pub fn line_{i}() -> i32 {{ {i} }}\n"))
+            .collect::<String>();
+        std::fs::write(work.join("src/lib.rs"), base_lib).unwrap();
+        std::fs::write(work.join("src/other.rs"), "pub fn other() -> i32 { 0 }\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "initial base"]);
+        run_git(&work, &["push", "-u", "origin", "main"]);
+        (work, run_git)
+    }
+
+    #[tokio::test]
+    async fn verify_clean_rebase_patch_id_covers_clean_merge_shifts_conflicts_and_non_merge_commits()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, run_git) = init_patch_id_test_repo(dir.path());
+
+        // Create PR branch editing line 25 of src/lib.rs -> H1.
+        run_git(&work, &["checkout", "-b", "task/factory-1", "main"]);
+        let orig = std::fs::read_to_string(work.join("src/lib.rs")).unwrap();
+        let pr_lib = orig.replace(
+            "pub fn line_25() -> i32 { 25 }",
+            "pub fn line_25() -> i32 { 250 }",
+        );
+        std::fs::write(work.join("src/lib.rs"), &pr_lib).unwrap();
+        run_git(&work, &["add", "src/lib.rs"]);
+        run_git(&work, &["commit", "-m", "feat: update line_25"]);
+        let h1 = run_git(&work, &["rev-parse", "HEAD"]);
+        run_git(&work, &["push", "-u", "origin", "task/factory-1"]);
+
+        // Advance origin/main with both an unrelated file edit AND a top-of-file insertion
+        // that shifts line numbers in src/lib.rs without conflicting.
+        run_git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("src/other.rs"), "pub fn other() -> i32 { 42 }\n").unwrap();
+        let shifted_main =
+            format!("// banner 1\n// banner 2\n// banner 3\n// banner 4\n// banner 5\n{orig}");
+        std::fs::write(work.join("src/lib.rs"), &shifted_main).unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(
+            &work,
+            &["commit", "-m", "main: add banner and update other"],
+        );
+        run_git(&work, &["push", "origin", "main"]);
+
+        // 1. Clean merge of origin/main into PR branch -> H2: identical patch-id!
+        run_git(&work, &["checkout", "task/factory-1"]);
+        run_git(&work, &["merge", "--no-edit", "origin/main"]);
+        let h2 = run_git(&work, &["rev-parse", "HEAD"]);
+        run_git(&work, &["push", "origin", "task/factory-1"]);
+
+        let m1 = match verify_clean_rebase_patch_id(&work, "main", &h1, &h2).await {
+            PatchIdCarryoverCheck::Equivalent(m) => m,
+            other => panic!("expected Equivalent for clean origin/main merge, got {other:?}"),
+        };
+        assert_eq!(m1.old_head, h1);
+        assert_eq!(m1.new_head, h2);
+        assert_eq!(m1.merge_commits, 1);
+        assert_eq!(m1.patch_id.len(), 40);
+
+        // Same head must skip (requires strict advancement H1 -> H2).
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h1).await,
+            PatchIdCarryoverCheck::Skip("same_head")
+        );
+
+        // 2. Second sequential clean merge of origin/main -> H3: still identical patch-id!
+        run_git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("src/extra.rs"), "pub const EXTRA: usize = 1;\n").unwrap();
+        run_git(&work, &["add", "src/extra.rs"]);
+        run_git(&work, &["commit", "-m", "main: add extra.rs"]);
+        run_git(&work, &["push", "origin", "main"]);
+
+        run_git(&work, &["checkout", "task/factory-1"]);
+        run_git(&work, &["merge", "--no-edit", "origin/main"]);
+        let h3 = run_git(&work, &["rev-parse", "HEAD"]);
+        let m2 = match verify_clean_rebase_patch_id(&work, "main", &h1, &h3).await {
+            PatchIdCarryoverCheck::Equivalent(m) => m,
+            other => panic!("expected Equivalent for 2nd clean merge, got {other:?}"),
+        };
+        assert_eq!(m2.merge_commits, 2);
+        assert_eq!(m2.patch_id, m1.patch_id);
+
+        // 3. New non-merge commit on top of H3 -> MUST skip ("non_merge_commit_in_range").
+        run_git(&work, &["checkout", "-b", "branch-non-merge", &h3]);
+        std::fs::write(work.join("src/new_file.rs"), "pub fn extra() {}\n").unwrap();
+        run_git(&work, &["add", "src/new_file.rs"]);
+        run_git(&work, &["commit", "-m", "feat: extra commit"]);
+        let h_non_merge = run_git(&work, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_non_merge).await,
+            PatchIdCarryoverCheck::Skip("non_merge_commit_in_range")
+        );
+
+        // 4. Conflict resolution / evil merge editing a hunk inside the merge commit ->
+        //    MUST skip ("patch_id_mismatch").
+        run_git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("src/extra.rs"), "pub const EXTRA: usize = 2;\n").unwrap();
+        run_git(&work, &["add", "src/extra.rs"]);
+        run_git(&work, &["commit", "-m", "main: bump extra"]);
+        run_git(&work, &["push", "origin", "main"]);
+
+        run_git(&work, &["checkout", "-b", "branch-evil-merge", &h3]);
+        run_git(&work, &["merge", "--no-commit", "--no-ff", "origin/main"]);
+        let edited = std::fs::read_to_string(work.join("src/lib.rs"))
+            .unwrap()
+            .replace(
+                "pub fn line_25() -> i32 { 250 }",
+                "pub fn line_25() -> i32 { 999 }",
+            );
+        std::fs::write(work.join("src/lib.rs"), edited).unwrap();
+        run_git(&work, &["add", "src/lib.rs"]);
+        run_git(&work, &["commit", "-m", "merge origin/main with hunk edit"]);
+        let h_evil = run_git(&work, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_evil).await,
+            PatchIdCarryoverCheck::Skip("patch_id_mismatch")
+        );
+
+        // 5. Merging a non-base foreign branch -> MUST skip ("merge_parent_not_from_base").
+        run_git(&work, &["checkout", "-b", "foreign-feat", "main"]);
+        std::fs::write(work.join("src/foreign.rs"), "pub fn sneaky() {}\n").unwrap();
+        run_git(&work, &["add", "src/foreign.rs"]);
+        run_git(&work, &["commit", "-m", "foreign commit"]);
+        let foreign_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+        run_git(&work, &["checkout", "-b", "branch-foreign-merge", &h3]);
+        run_git(&work, &["merge", "--no-edit", &foreign_sha]);
+        let h_foreign = run_git(&work, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_foreign).await,
+            PatchIdCarryoverCheck::Skip("merge_parent_not_from_base")
+        );
+
+        // 6. Force-pushed / non-ancestor rewrite -> MUST skip ("old_head_not_ancestor").
+        run_git(&work, &["checkout", "-b", "branch-rebased", "main"]);
+        let cur_main = std::fs::read_to_string(work.join("src/lib.rs")).unwrap();
+        std::fs::write(
+            work.join("src/lib.rs"),
+            cur_main.replace(
+                "pub fn line_25() -> i32 { 25 }",
+                "pub fn line_25() -> i32 { 250 }",
+            ),
+        )
+        .unwrap();
+        run_git(&work, &["add", "src/lib.rs"]);
+        run_git(&work, &["commit", "-m", "rebased commit"]);
+        let h_rebased = run_git(&work, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_rebased).await,
+            PatchIdCarryoverCheck::Skip("old_head_not_ancestor")
+        );
+
+        // 7. Empty diff (PR's change already landed on main) -> MUST skip.
+        run_git(&work, &["checkout", "main"]);
+        let main_with_pr = std::fs::read_to_string(work.join("src/lib.rs"))
+            .unwrap()
+            .replace(
+                "pub fn line_25() -> i32 { 25 }",
+                "pub fn line_25() -> i32 { 250 }",
+            );
+        std::fs::write(work.join("src/lib.rs"), main_with_pr).unwrap();
+        run_git(&work, &["add", "src/lib.rs"]);
+        run_git(&work, &["commit", "-m", "main: land same change"]);
+        run_git(&work, &["push", "origin", "main"]);
+
+        run_git(&work, &["checkout", "-b", "branch-empty", &h3]);
+        run_git(&work, &["merge", "--no-edit", "origin/main"]);
+        let h_empty = run_git(&work, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_empty).await,
+            PatchIdCarryoverCheck::Skip("empty_or_invalid_patch_id_new")
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_patch_id_review_carryover_preserves_after_merge_and_rejects_invalid_history()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, run_git) = init_patch_id_test_repo(dir.path());
+
+        run_git(&work, &["checkout", "-b", "task/factory-7", "main"]);
+        let orig = std::fs::read_to_string(work.join("src/lib.rs")).unwrap();
+        std::fs::write(
+            work.join("src/lib.rs"),
+            orig.replace(
+                "pub fn line_20() -> i32 { 20 }",
+                "pub fn line_20() -> i32 { 200 }",
+            ),
+        )
+        .unwrap();
+        run_git(&work, &["add", "src/lib.rs"]);
+        run_git(&work, &["commit", "-m", "feat: update line_20"]);
+        let h1 = run_git(&work, &["rev-parse", "HEAD"]);
+
+        run_git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("src/other.rs"), "pub fn other() -> i32 { 9 }\n").unwrap();
+        run_git(&work, &["add", "src/other.rs"]);
+        run_git(&work, &["commit", "-m", "main: bump other"]);
+        run_git(&work, &["push", "origin", "main"]);
+
+        run_git(&work, &["checkout", "task/factory-7"]);
+        run_git(&work, &["merge", "--no-edit", "origin/main"]);
+        let h2 = run_git(&work, &["rev-parse", "HEAD"]);
+
+        let dispatch: AgentId = "dispatch:mac-pro".parse().unwrap();
+        let repos = vec!["github.com/o/r".to_owned()];
+        let pr_url = "https://github.com/o/r/pull/42";
+        let pr = PullRequest {
+            url: pr_url.to_owned(),
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: "task/factory-7".to_owned(),
+            head_oid: h2.clone(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Clean,
+            draft_mergeable: false,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Passed,
+            passed_checks: vec!["rust".to_owned(), "web".to_owned()],
+            billing_refused_checks: Vec::new(),
+        };
+
+        let judge_agent: AgentId = "antigravity:judge-1".parse().unwrap();
+        let review_run = board_proto::Run {
+            id: "run-prevrev1".parse().unwrap(),
+            task_id: Some("factory-7".parse().unwrap()),
+            board: Some("factory".parse().unwrap()),
+            kind: RunKind::Review,
+            origin: RunOrigin::Managed,
+            device: "mac-pro".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: Some(judge_agent.clone()),
+            state: RunState::Succeeded,
+            created_at: "2026-12-25T10:00:00Z".parse().unwrap(),
+            started_at: Some("2026-12-25T10:00:01Z".parse().unwrap()),
+            ended_at: Some("2026-12-25T10:02:00Z".parse().unwrap()),
+            updated_at: "2026-12-25T10:02:00Z".parse().unwrap(),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("review".to_owned()),
+            attach_hint: None,
+            transcript_uri: None,
+            transcript_sha256: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_locks: Vec::new(),
+            outcome: None,
+        };
+
+        let pass_note = note(
+            2,
+            judge_agent.as_str(),
+            NoteKind::Decision,
+            &format!(
+                "decision: review: pass. Verified logic.\n\
+                 pr: {pr_url}\n\
+                 headRefOid: {h1}\n\
+                 check: cargo test --workspace => 0\n\
+                 after merge: deploy/upgrade.sh --yes"
+            ),
+            "2026-12-25T10:02:00Z",
+        );
+        let disp_finding = note(
+            3,
+            "dispatch:mac-pro",
+            NoteKind::Finding,
+            &format!(
+                "finding: the checks rust of {pr_url} failed at commit {}.",
+                &h1[..12]
+            ),
+            "2026-12-25T10:05:00Z",
+        );
+        let disp_void = note(
+            4,
+            "dispatch:mac-pro",
+            NoteKind::Decision,
+            "decision: review: void. The dispatcher set this task open for a new worker: checks failed.",
+            "2026-12-25T10:35:00Z",
+        );
+
+        let mut d = detail(
+            vec![pass_note.clone(), disp_finding.clone(), disp_void.clone()],
+            serde_json::json!([]),
+        );
+        d.task.status = TaskStatus::Review;
+        d.task.owner = Some("claude:worker".parse().unwrap());
+
+        // 1. Valid clean base merge after dispatcher void -> CarryForward preserving after merge!
+        let ev = match evaluate_patch_id_review_carryover(
+            &d,
+            std::slice::from_ref(&review_run),
+            &repos,
+            Some(&pr),
+            &work,
+            &dispatch,
+        )
+        .await
+        {
+            PatchIdCarryoverDecision::CarryForward(ev) => ev,
+            other => panic!("expected CarryForward, got {other:?}"),
+        };
+        assert_eq!(ev.old_head, h1);
+        assert_eq!(ev.new_head, h2);
+        assert_eq!(ev.prior_pass_note_id, 2);
+        assert_eq!(ev.after_merge, vec!["deploy/upgrade.sh --yes".to_owned()]);
+
+        let run_id: RunId = "run-carry01".parse().unwrap();
+        let note_text = patch_id_review_carryover_note(&ev, Some(&run_id));
+        assert_eq!(review_verdict(&note_text), Some(ReviewVerdict::Pass));
+        assert!(note_text.contains(PATCH_ID_CARRYOVER_MARKER), "{note_text}");
+        assert!(note_text.contains(&h1), "{note_text}");
+        assert!(note_text.contains(&h2), "{note_text}");
+        assert!(note_text.contains(&ev.patch_id), "{note_text}");
+        assert_eq!(
+            after_merge_checks(&note_text),
+            vec!["deploy/upgrade.sh --yes".to_owned()]
+        );
+        let carried_note = note(
+            5,
+            dispatch.as_str(),
+            NoteKind::Decision,
+            &note_text,
+            "2026-12-25T10:40:00Z",
+        );
+        assert_eq!(passed_head(&carried_note).as_deref(), Some(h2.as_str()));
+        assert_eq!(
+            passed_pr(&d, &carried_note, &repos),
+            PassedPr::Url(pr_url.to_owned())
+        );
+
+        // 2. Pending CI on H2 must NOT carry forward.
+        let mut pr_pending = pr.clone();
+        pr_pending.checks = Checks::Pending;
+        assert_eq!(
+            evaluate_patch_id_review_carryover(
+                &d,
+                std::slice::from_ref(&review_run),
+                &repos,
+                Some(&pr_pending),
+                &work,
+                &dispatch,
+            )
+            .await,
+            PatchIdCarryoverDecision::Skip("checks_not_passed")
+        );
+
+        // 3. Unauthorized prior pass (no managed run / legacy judge note) must skip.
+        assert_eq!(
+            evaluate_patch_id_review_carryover(&d, &[], &repos, Some(&pr), &work, &dispatch).await,
+            PatchIdCarryoverDecision::Skip("unauthorized_prior_pass")
+        );
+
+        // 4. Subsequent review: fail must skip.
+        let mut d_fail = d.clone();
+        d_fail.notes.push(note(
+            6,
+            judge_agent.as_str(),
+            NoteKind::Decision,
+            "decision: review: fail. Regression found.",
+            "2026-12-25T10:36:00Z",
+        ));
+        assert_eq!(
+            evaluate_patch_id_review_carryover(
+                &d_fail,
+                std::slice::from_ref(&review_run),
+                &repos,
+                Some(&pr),
+                &work,
+                &dispatch,
+            )
+            .await,
+            PatchIdCarryoverDecision::Skip("prior_review_fail_after_pass")
+        );
+
+        // 5. Human-ask reopen must skip.
+        let mut d_ask = detail(
+            vec![
+                pass_note.clone(),
+                note(
+                    7,
+                    "dispatch:mac-pro",
+                    NoteKind::Decision,
+                    "decision: review: void. The user answered ask #9 from dispatch:mac-pro: Please rework. Setting task open for a new worker.",
+                    "2026-12-25T10:36:00Z",
+                ),
+            ],
+            serde_json::json!([]),
+        );
+        d_ask.task.status = TaskStatus::Review;
+        d_ask.task.owner = Some("claude:worker".parse().unwrap());
+        assert_eq!(
+            evaluate_patch_id_review_carryover(
+                &d_ask,
+                std::slice::from_ref(&review_run),
+                &repos,
+                Some(&pr),
+                &work,
+                &dispatch,
+            )
+            .await,
+            PatchIdCarryoverDecision::Skip("reopened_by_human_ask")
+        );
+
+        // 6. Non-dispatcher finding after prior pass must skip.
+        let mut d_finding = d.clone();
+        d_finding.notes.push(note(
+            8,
+            "t3:human-rev",
+            NoteKind::Finding,
+            "finding: subtle race condition",
+            "2026-12-25T10:36:00Z",
+        ));
+        assert_eq!(
+            evaluate_patch_id_review_carryover(
+                &d_finding,
+                std::slice::from_ref(&review_run),
+                &repos,
+                Some(&pr),
+                &work,
+                &dispatch,
+            )
+            .await,
+            PatchIdCarryoverDecision::Skip("finding_after_prior_pass")
+        );
+    }
+
+    #[tokio::test]
+    async fn advance_pr_defers_billing_refusal_past_hold_cap_without_voiding_pass() {
+        use board_proto::{AgentRole, CreateBoard, CreateTask, Priority, RegisterAgent, Runtime};
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use tokio::net::TcpListener;
+
+        struct PanicGh;
+        impl Gh for PanicGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<PullRequest>> {
+                panic!("view should not be called")
+            }
+            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                panic!("ready should not be called")
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<Updated>> {
+                panic!("update_branch should not be called")
+            }
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                panic!("merge should not be called")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("server.db");
+        let db = Db::open(&db_path).unwrap();
+        let t0: Timestamp = "2026-12-25T12:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(t0));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+        let dev: DeviceName = "mac-billing".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
+        let worker_id: AgentId = "claude:worker-b".parse().unwrap();
+        let dispatch_client =
+            Client::new(&base_url, token.clone(), Some(dispatch_id.clone()), None).unwrap();
+        let worker_client =
+            Client::new(&base_url, token.clone(), Some(worker_id.clone()), None).unwrap();
+        for (c, id, role) in [
+            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
+            (&worker_client, &worker_id, AgentRole::Worker),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                device: dev.clone(),
+                runtime: Runtime::Antigravity,
+                role,
+                repo: Some("github.com/o/r".into()),
+                branch: None,
+                cwd: None,
+                title: None,
+                forked_from: None,
+                native_ids: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        }
+        dispatch_client
+            .create_board(&CreateBoard {
+                slug: "vps".parse().unwrap(),
+                title: "VPS".into(),
+                goal: String::new(),
+                repos: vec!["github.com/o/r".into()],
+                autopilot: true,
+                home_devices: vec![dev.clone()],
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        let created = worker_client
+            .create_task(&CreateTask {
+                agent: worker_id.clone(),
+                board: "vps".parse().unwrap(),
+                title: "Passed PR hit by billing refusal".into(),
+                body: String::new(),
+                acceptance: String::new(),
+                priority: Priority::P2,
+                parent: None,
+                blockers: vec![],
+                auto: Some(true),
+                claim: true,
+                not_before: None,
+                rank: None,
+                rank_top: false,
+                repo: Some("github.com/o/r".into()),
+                weight: None,
+                resource_units: None,
+                requires: vec![],
+                tolerations: vec![],
+                conflict_keys: vec![],
+                affinity: None,
+                preferred_runner: None,
+                origin: None,
+                size: None,
+                before: None,
+                after: None,
+                expedited: None,
+                wait_for_device: None,
+                proposal: None,
+            })
+            .await
+            .unwrap();
+        worker_client
+            .update_task(
+                &created.id,
+                &UpdateTask {
+                    agent: Some(worker_id.clone().into()),
+                    version: created.version,
+                    status: Some(TaskStatus::Review),
+                    reason: None,
+                    title: None,
+                    body: None,
+                    acceptance: None,
+                    priority: None,
+                    blockers: None,
+                    blocked_reason: None,
+                    auto: None,
+                    not_before: None,
+                    rank: None,
+                    owner: None,
+                    repo: None,
+                    weight: None,
+                    resource_units: None,
+                    requires: None,
+                    tolerations: None,
+                    conflict_keys: None,
+                    affinity: None,
+                    preferred_runner: None,
+                    size: None,
+                    cooled: None,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                    wait_for_device: None,
+                    proposal: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let url = "https://github.com/o/r/pull/484";
+        let head = "111122223333444455556666777788889999aaaa";
+        let mut merges = BTreeMap::new();
+        let mut merge = Merge::new(t0);
+
+        let billing_failed_pr = || PullRequest {
+            url: url.to_owned(),
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: "task/vps-1".to_owned(),
+            head_oid: head.to_owned(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Waits,
+            draft_mergeable: false,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Failed(vec!["validate".into()]),
+            passed_checks: Vec::new(),
+            billing_refused_checks: vec!["validate".into()],
+        };
+
+        // 1. Pure billing-refused Checks::Failed across 0m, 30m, 60m -> NEVER voids!
+        for dt in [TimeDelta::zero(), PR_HOLD_WAIT, PR_HOLD_WAIT * 2] {
+            let d = dispatch_client.task(&created.id).await.unwrap();
+            let outcome = advance_pr(
+                &dispatch_id,
+                &dispatch_client,
+                &PanicGh,
+                Path::new("."),
+                &d,
+                url,
+                billing_failed_pr(),
+                &mut merges,
+                &mut merge,
+                t0 + dt,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    AdvanceOutcome::Deferred { ref reason, .. }
+                        if reason.contains("billing refusal") && reason.contains("validate")
+                ),
+                "expected billing-refusal Deferred at +{dt:?}, got {outcome:?}"
+            );
+            assert!(merge.hold.is_none(), "billing refusal must not charge hold");
+        }
+        let d_after_failed = dispatch_client.task(&created.id).await.unwrap();
+        assert_eq!(d_after_failed.task.status, TaskStatus::Review);
+        assert!(
+            !d_after_failed
+                .notes
+                .iter()
+                .any(|n| decision_review_verdict(n) == Some(ReviewVerdict::Void)),
+            "billing refusal must never void review: pass"
+        );
+        let billing_notes: Vec<_> = d_after_failed
+            .notes
+            .iter()
+            .filter(|n| n.text.starts_with(BILLING_REFUSAL_HOLD_NOTE_PREFIX))
+            .collect();
+        assert_eq!(
+            billing_notes.len(),
+            1,
+            "Trail Rule billing-refusal hold note must be deduplicated: {billing_notes:?}"
+        );
+        assert!(billing_notes[0].text.contains("[checks_refused]"));
+        assert!(billing_notes[0].text.contains("validate"));
+
+        // 2. Fallback CI passed, but GitHub still holds MergeState::Waits due to required
+        //    billing-refused Actions check -> also defers cleanly past PR_HOLD_WAIT!
+        let billing_waits_pr = || PullRequest {
+            checks: Checks::Passed,
+            passed_checks: vec!["ci/circleci: validate".into()],
+            ..billing_failed_pr()
+        };
+        for dt in [PR_HOLD_WAIT * 3, PR_HOLD_WAIT * 4] {
+            let d = dispatch_client.task(&created.id).await.unwrap();
+            let outcome = advance_pr(
+                &dispatch_id,
+                &dispatch_client,
+                &PanicGh,
+                Path::new("."),
+                &d,
+                url,
+                billing_waits_pr(),
+                &mut merges,
+                &mut merge,
+                t0 + dt,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    AdvanceOutcome::Deferred { ref reason, .. }
+                        if reason.contains("billing-refused") && reason.contains("validate")
+                ),
+                "expected billing MergeWaits Deferred, got {outcome:?}"
+            );
+            assert!(merge.hold.is_none());
+        }
+        let d_after_waits = dispatch_client.task(&created.id).await.unwrap();
+        assert_eq!(d_after_waits.task.status, TaskStatus::Review);
+        assert_eq!(
+            d_after_waits
+                .notes
+                .iter()
+                .filter(|n| {
+                    n.text.starts_with(BILLING_REFUSAL_HOLD_NOTE_PREFIX)
+                        && n.text.contains("[merge_held]")
+                })
+                .count(),
+            1
+        );
+
+        // 3. Real non-billing failure (`billing_refused_checks` empty) STILL voids after
+        //    PR_HOLD_WAIT.
+        let real_failed_pr = || PullRequest {
+            checks: Checks::Failed(vec!["rust-test".into()]),
+            billing_refused_checks: Vec::new(),
+            ..billing_failed_pr()
+        };
+        let t_real = t0 + PR_HOLD_WAIT * 5;
+        let d = dispatch_client.task(&created.id).await.unwrap();
+        let o1 = advance_pr(
+            &dispatch_id,
+            &dispatch_client,
+            &PanicGh,
+            Path::new("."),
+            &d,
+            url,
+            real_failed_pr(),
+            &mut merges,
+            &mut merge,
+            t_real,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(o1, AdvanceOutcome::Deferred { .. }));
+        let d = dispatch_client.task(&created.id).await.unwrap();
+        let o2 = advance_pr(
+            &dispatch_id,
+            &dispatch_client,
+            &PanicGh,
+            Path::new("."),
+            &d,
+            url,
+            real_failed_pr(),
+            &mut merges,
+            &mut merge,
+            t_real + PR_HOLD_WAIT,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(o2, AdvanceOutcome::Reopened(_)));
+        let d_reopened = dispatch_client.task(&created.id).await.unwrap();
+        assert_eq!(d_reopened.task.status, TaskStatus::Open);
+        assert!(
+            d_reopened
+                .notes
+                .iter()
+                .any(|n| decision_review_verdict(n) == Some(ReviewVerdict::Void))
+        );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn check_shared_pr_merge_gate_accepts_clean_base_merge_patch_id_and_holds_on_code_change()
+    {
+        use board_proto::{
+            AgentRole, CreateBoard, CreateRun, CreateTask, Priority, RegisterAgent, Runtime,
+        };
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (work, run_git) = init_patch_id_test_repo(dir.path());
+
+        // PR branch with H1 -> clean origin/main merge H2 -> code-edit commit H3.
+        run_git(&work, &["checkout", "-b", "task/shared", "main"]);
+        let orig = std::fs::read_to_string(work.join("src/lib.rs")).unwrap();
+        std::fs::write(
+            work.join("src/lib.rs"),
+            orig.replace(
+                "pub fn line_10() -> i32 { 10 }",
+                "pub fn line_10() -> i32 { 100 }",
+            ),
+        )
+        .unwrap();
+        run_git(&work, &["add", "src/lib.rs"]);
+        run_git(&work, &["commit", "-m", "feat: shared PR"]);
+        let h1 = run_git(&work, &["rev-parse", "HEAD"]);
+
+        run_git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("src/other.rs"), "pub fn other() -> i32 { 7 }\n").unwrap();
+        run_git(&work, &["add", "src/other.rs"]);
+        run_git(&work, &["commit", "-m", "main: unrelated"]);
+        run_git(&work, &["push", "origin", "main"]);
+
+        run_git(&work, &["checkout", "task/shared"]);
+        run_git(&work, &["merge", "--no-edit", "origin/main"]);
+        let h2 = run_git(&work, &["rev-parse", "HEAD"]);
+
+        std::fs::write(work.join("src/extra.rs"), "pub fn changed() {}\n").unwrap();
+        run_git(&work, &["add", "src/extra.rs"]);
+        run_git(&work, &["commit", "-m", "feat: extra code"]);
+        let h3 = run_git(&work, &["rev-parse", "HEAD"]);
+
+        let db_path = dir.path().join("server.db");
+        let db = Db::open(&db_path).unwrap();
+        let t0: Timestamp = "2026-12-25T13:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(t0));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+        let dev: DeviceName = "mac-shared".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
+        let worker_id: AgentId = "claude:worker-s".parse().unwrap();
+        let judge_id: AgentId = "antigravity:judge-s".parse().unwrap();
+        let dispatch_client =
+            Client::new(&base_url, token.clone(), Some(dispatch_id.clone()), None).unwrap();
+        let worker_client =
+            Client::new(&base_url, token.clone(), Some(worker_id.clone()), None).unwrap();
+        let judge_client =
+            Client::new(&base_url, token.clone(), Some(judge_id.clone()), None).unwrap();
+
+        for (c, id, role) in [
+            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&judge_client, &judge_id, AgentRole::Worker),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                device: dev.clone(),
+                runtime: Runtime::Antigravity,
+                role,
+                repo: Some("github.com/o/r".into()),
+                branch: None,
+                cwd: None,
+                title: None,
+                forked_from: None,
+                native_ids: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        }
+        worker_client
+            .set_state(
+                &worker_id,
+                &board_proto::AgentStateUpdate {
+                    state: AgentState::Idle,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let board = dispatch_client
+            .create_board(&CreateBoard {
+                slug: "factory".parse().unwrap(),
+                title: "Factory".into(),
+                goal: String::new(),
+                repos: vec!["github.com/o/r".into()],
+                autopilot: true,
+                home_devices: vec![dev.clone()],
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        let pr_url = "https://github.com/o/r/pull/90";
+        let make_passed_task = |title: &str, head: &str| {
+            let worker_client = worker_client.clone();
+            let dispatch_client = dispatch_client.clone();
+            let judge_client = judge_client.clone();
+            let worker_id = worker_id.clone();
+            let judge_id = judge_id.clone();
+            let dev = dev.clone();
+            let title = title.to_owned();
+            let head = head.to_owned();
+            async move {
+                let created = worker_client
+                    .create_task(&CreateTask {
+                        agent: worker_id.clone(),
+                        board: "factory".parse().unwrap(),
+                        title,
+                        body: String::new(),
+                        acceptance: String::new(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers: vec![],
+                        auto: Some(true),
+                        claim: true,
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        repo: Some("github.com/o/r".into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                        wait_for_device: None,
+                        proposal: None,
+                    })
+                    .await
+                    .unwrap();
+                worker_client
+                    .update_task(
+                        &created.id,
+                        &UpdateTask {
+                            agent: Some(worker_id.clone().into()),
+                            version: created.version,
+                            status: Some(TaskStatus::Review),
+                            reason: None,
+                            title: None,
+                            body: None,
+                            acceptance: None,
+                            priority: None,
+                            blockers: None,
+                            blocked_reason: None,
+                            auto: None,
+                            not_before: None,
+                            rank: None,
+                            owner: None,
+                            repo: None,
+                            weight: None,
+                            resource_units: None,
+                            requires: None,
+                            tolerations: None,
+                            conflict_keys: None,
+                            affinity: None,
+                            preferred_runner: None,
+                            size: None,
+                            cooled: None,
+                            before: None,
+                            after: None,
+                            expedited: None,
+                            wait_for_device: None,
+                            proposal: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let run = dispatch_client
+                    .create_run(&CreateRun {
+                        task_id: Some(created.id.clone()),
+                        board: Some("factory".parse().unwrap()),
+                        kind: RunKind::Review,
+                        origin: RunOrigin::Managed,
+                        device: dev,
+                        runner: "acp".into(),
+                        agent_id: Some(judge_id.clone()),
+                        state: Some(RunState::Running),
+                        lease_ttl_secs: Some(300),
+                        lease_expires_at: None,
+                        worktree_branch: None,
+                        cwd: None,
+                        title: Some("review".into()),
+                        attach_hint: None,
+                        cost_units: 2,
+                        policy_version: None,
+                        conflict_keys: vec![],
+                    })
+                    .await
+                    .unwrap();
+                let pass = judge_client
+                    .add_note(
+                        &created.id,
+                        &AddNote {
+                            agent: judge_id,
+                            kind: NoteKind::Decision,
+                            text: format!(
+                                "decision: review: pass. OK.\npr: {pr_url}\nheadRefOid: {head}"
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                dispatch_client
+                    .update_run(
+                        &run.id,
+                        &UpdateRun {
+                            state: Some(RunState::Succeeded),
+                            ..UpdateRun::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                (created.id, pass)
+            }
+        };
+
+        let (t1, pass1) = make_passed_task("Task A on H1", &h1).await;
+        let (_t2, _pass2) = make_passed_task("Task B on H2", &h2).await;
+
+        let d1 = dispatch_client.task(&t1).await.unwrap();
+        let pr_h2 = PullRequest {
+            url: pr_url.to_owned(),
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: "task/shared".to_owned(),
+            head_oid: h2.clone(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Clean,
+            draft_mergeable: false,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Passed,
+            passed_checks: vec!["rust".into()],
+            billing_refused_checks: Vec::new(),
+        };
+
+        // Task A passed on H1, Task B passed on H2 (clean origin/main merge) -> NO HOLD!
+        let hold = check_shared_pr_merge_gate(
+            &board,
+            &dispatch_id,
+            &dispatch_client,
+            &d1,
+            &pass1,
+            pr_url,
+            &pr_h2,
+            Some(&work),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hold, None,
+            "shared PR merge gate must allow clean base merge with identical patch-id"
+        );
+
+        // Task C passed on H3 (extra non-merge commit) -> MUST HOLD!
+        let (_t3, _pass3) = make_passed_task("Task C on H3", &h3).await;
+        let pr_h3 = PullRequest {
+            head_oid: h3.clone(),
+            ..pr_h2
+        };
+        let d1_refreshed = dispatch_client.task(&t1).await.unwrap();
+        let hold_changed = check_shared_pr_merge_gate(
+            &board,
+            &dispatch_id,
+            &dispatch_client,
+            &d1_refreshed,
+            &pass1,
+            pr_url,
+            &pr_h3,
+            Some(&work),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            hold_changed.is_some(),
+            "shared PR merge gate must still hold when another task's pass head has new commits"
+        );
+
+        state.shutdown();
+        server_handle.abort();
     }
 }

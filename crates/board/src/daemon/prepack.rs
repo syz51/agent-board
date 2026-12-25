@@ -70,6 +70,9 @@ const REVIEW_BODY_BUDGET: usize = 2_200;
 const WORKER_CHILDREN_BUDGET: usize = 1_000;
 const WORKER_ACCEPTANCE_BUDGET: usize = 1_400;
 const WORKER_BODY_BUDGET: usize = 2_600;
+const WORKER_PRIOR_WORK_BUDGET: usize = 1_800;
+const WORKER_PRIOR_DIFF_STAT_BUDGET: usize = 1_000;
+const WORKER_PRIOR_LOG_BUDGET: usize = 450;
 const REVIEW_DIFF_STAT_BUDGET: usize = 2_000;
 /// Upper bound on pre-packed unified diff bytes for `RunKind::Review` (`24 KiB`).
 pub(crate) const REVIEW_DIFF_MAX_BYTES: usize = 24 * 1024;
@@ -825,12 +828,280 @@ pub(crate) fn format_curate_context(
     out.trim().to_owned()
 }
 
+/// Deterministic summary of prior pushed commits and/or an open (often draft) pull request
+/// left behind by an earlier (for example orphaned, preempted, or failed) worker run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PriorWorkerWork {
+    /// Prior branch name on `origin` (without the `origin/` prefix, e.g. `task/agent-board-1040`).
+    pub branch: String,
+    /// `true` when the new worker's worktree was already based on `origin/<branch>`.
+    pub worktree_based_on_prior: bool,
+    /// Full HEAD commit SHA of the prior branch (or the open PR's `headRefOid`).
+    pub head_sha: Option<String>,
+    /// Comparison base ref used for `ahead_commits`, `commit_log`, and `diff_stat`
+    /// (for example `origin/main`).
+    pub base_ref: Option<String>,
+    /// Number of commits on the prior branch ahead of `base_ref`.
+    pub ahead_commits: Option<usize>,
+    /// Compact `git log --oneline -n 5` of commits ahead of `base_ref`.
+    pub commit_log: Option<String>,
+    /// Output of `git diff --stat <base_ref>...<prior_ref>`.
+    pub diff_stat: Option<String>,
+    /// Open pull request URL referencing this task or branch, if any.
+    pub pr_url: Option<String>,
+    /// `true` when `pr_url` is a draft pull request.
+    pub pr_draft: bool,
+    /// Compact summary of the most recent prior interrupted/failed worker run, if any.
+    pub prior_run_summary: Option<String>,
+}
+
+/// Deterministically inspects `git_dir` for prior pushed work on `origin/<prior_branch>`
+/// (HEAD SHA, commit count, compact `git log --oneline`, and `git diff --stat`) and combines
+/// it with any open/draft PR metadata and prior run summary.
+///
+/// Returns `None` when there is no open PR and `origin/<prior_branch>` has zero commits ahead
+/// of the base branch (or could not be inspected at all), so clean tasks keep their exact
+/// default pre-packed context.
+pub(crate) async fn collect_prior_worker_work(
+    git_dir: &Path,
+    prior_branch: &str,
+    base_branch: Option<&str>,
+    worktree_based_on_prior: bool,
+    open_pr: Option<&PullRequest>,
+    prior_run_summary: Option<String>,
+) -> Option<PriorWorkerWork> {
+    let prior_branch = prior_branch.trim().trim_start_matches("origin/");
+    if prior_branch.is_empty() && open_pr.is_none() {
+        return None;
+    }
+    let prior_ref = (!prior_branch.is_empty()).then(|| format!("origin/{prior_branch}"));
+    let resolved_ref_sha = match prior_ref.as_deref() {
+        Some(r) => run_git_diff(git_dir, &["rev-parse", "--verify", "--quiet", r], 128)
+            .await
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        None => None,
+    };
+    let pr_head_sha = open_pr
+        .map(|pr| pr.head_oid.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let head_sha = resolved_ref_sha.clone().or(pr_head_sha);
+
+    let mut base_candidates: Vec<String> = Vec::new();
+    let mut push_base = |candidate: String| {
+        if !candidate.is_empty() && !base_candidates.contains(&candidate) {
+            base_candidates.push(candidate);
+        }
+    };
+    if let Some(pr) = open_pr {
+        let pr_base = pr.base_ref.trim().trim_start_matches("origin/");
+        if !pr_base.is_empty() {
+            push_base(format!("origin/{pr_base}"));
+        }
+    }
+    if let Some(b) = base_branch
+        .map(str::trim)
+        .map(|s| s.strip_prefix("origin/").unwrap_or(s).trim())
+        .filter(|s| !s.is_empty())
+    {
+        push_base(format!("origin/{b}"));
+    }
+    push_base("origin/HEAD".to_owned());
+    push_base("origin/main".to_owned());
+    push_base("origin/master".to_owned());
+
+    let mut cmp_base: Option<String> = None;
+    for candidate in &base_candidates {
+        if run_git_diff(
+            git_dir,
+            &["rev-parse", "--verify", "--quiet", candidate],
+            128,
+        )
+        .await
+        .is_some_and(|s| !s.trim().is_empty())
+        {
+            cmp_base = Some(candidate.clone());
+            break;
+        }
+    }
+
+    let tip_ref: Option<&str> = if resolved_ref_sha.is_some() {
+        prior_ref.as_deref()
+    } else {
+        None
+    };
+
+    let mut ahead_commits: Option<usize> = None;
+    let mut commit_log: Option<String> = None;
+    let mut diff_stat: Option<String> = None;
+    if let (Some(base), Some(tip)) = (cmp_base.as_deref(), tip_ref) {
+        let log_range = format!("{base}..{tip}");
+        let diff_range = format!("{base}...{tip}");
+        let count_raw = run_git_diff(git_dir, &["rev-list", "--count", &log_range], 64).await;
+        ahead_commits = count_raw.and_then(|s| s.trim().parse::<usize>().ok());
+        if ahead_commits.is_none_or(|c| c > 0) {
+            let log_args = ["log", "--oneline", "-n", "5", log_range.as_str()];
+            let stat_args = ["diff", "--stat", diff_range.as_str()];
+            let (log_res, stat_res) = tokio::join!(
+                run_git_diff(git_dir, &log_args, WORKER_PRIOR_LOG_BUDGET * 4),
+                run_git_diff(git_dir, &stat_args, WORKER_PRIOR_DIFF_STAT_BUDGET * 4),
+            );
+            commit_log = log_res
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            diff_stat = stat_res
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+    }
+
+    // If no open PR exists and the remote branch has 0 commits ahead of base (or could not be
+    // verified at all), treat the task as clean rather than injecting empty prior-work noise.
+    if open_pr.is_none() {
+        match ahead_commits {
+            Some(0) => return None,
+            None if diff_stat.is_none() && head_sha.is_none() => return None,
+            _ => {}
+        }
+    }
+
+    let branch = if !prior_branch.is_empty() {
+        prior_branch.to_owned()
+    } else {
+        open_pr
+            .map(|pr| pr.head_ref.trim().to_owned())
+            .unwrap_or_default()
+    };
+
+    Some(PriorWorkerWork {
+        branch,
+        worktree_based_on_prior,
+        head_sha,
+        base_ref: cmp_base,
+        ahead_commits,
+        commit_log,
+        diff_stat,
+        pr_url: open_pr
+            .map(|pr| pr.url.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        pr_draft: open_pr.is_some_and(|pr| pr.draft),
+        prior_run_summary: prior_run_summary
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+    })
+}
+
+fn format_prior_worker_work_section(prior: &PriorWorkerWork) -> String {
+    let mut section = String::from("\n#### Prior work to resume\n");
+    if !prior.branch.is_empty() {
+        let base_note = if prior.worktree_based_on_prior {
+            format!("worktree based on origin/{}", prior.branch)
+        } else {
+            format!("worktree on default base — fetch origin/{}", prior.branch)
+        };
+        let _ = writeln!(section, "prior_branch: {} ({base_note})", prior.branch);
+    }
+    if let Some(sha) = prior
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(section, "head_sha: {sha}");
+    }
+    if let Some(url) = prior
+        .pr_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let kind = if prior.pr_draft {
+            "draft, open"
+        } else {
+            "open"
+        };
+        let _ = writeln!(section, "pr: {url} ({kind})");
+    }
+    if let Some(summary) = prior
+        .prior_run_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(section, "prior_run: {}", one_line(summary, 220));
+    }
+    if let Some(count) = prior.ahead_commits {
+        match prior
+            .base_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(base) => {
+                let _ = writeln!(section, "commits_ahead_of_{base}: {count}");
+            }
+            None => {
+                let _ = writeln!(section, "commits_ahead: {count}");
+            }
+        }
+    }
+    if let Some(log) = prior
+        .commit_log
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let log_cap = WORKER_PRIOR_LOG_BUDGET
+            .min(WORKER_PRIOR_WORK_BUDGET.saturating_sub(section.chars().count() + 40));
+        if log_cap >= 40 {
+            let (log_cut, _) = truncate_chars_flag(log, log_cap);
+            let _ = writeln!(section, "```text\n{log_cut}\n```");
+        }
+    }
+    if let Some(stat) = prior
+        .diff_stat
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let stat_cap = WORKER_PRIOR_DIFF_STAT_BUDGET
+            .min(WORKER_PRIOR_WORK_BUDGET.saturating_sub(section.chars().count() + 40));
+        if stat_cap >= 40 {
+            let (stat_cut, truncated) = truncate_chars_flag(stat, stat_cap);
+            let _ = writeln!(section, "diff_stat:\n```text\n{stat_cut}\n```");
+            if truncated {
+                let _ = writeln!(
+                    section,
+                    "(prior diff stat truncated; run `git diff --stat` if needed)"
+                );
+            }
+        }
+    }
+    section
+}
+
 /// Formats an already-fetched [`TaskDetail`] for a `RunKind::Worker` run so the worker can
 /// act on Turn 1 without redundant `task_show` calls.
+#[cfg(test)]
 pub(crate) fn format_worker_context(
     detail: &TaskDetail,
     branch: Option<&str>,
     repo: Option<&str>,
+) -> String {
+    format_worker_context_with_prior(detail, branch, repo, None)
+}
+
+/// Formats an already-fetched [`TaskDetail`] for a `RunKind::Worker` run, optionally
+/// injecting a compact `#### Prior work to resume` section when an earlier (for example
+/// orphaned, preempted, or failed) worker left pushed commits or an open/draft PR.
+///
+/// When `prior_work` is `None`, output is byte-for-byte identical to [`format_worker_context`].
+pub(crate) fn format_worker_context_with_prior(
+    detail: &TaskDetail,
+    branch: Option<&str>,
+    repo: Option<&str>,
+    prior_work: Option<&PriorWorkerWork>,
 ) -> String {
     let mut out = String::new();
     let task = &detail.task;
@@ -869,6 +1140,9 @@ pub(crate) fn format_worker_context(
 
     let (children_section, children_truncated) =
         format_children_section(detail, WORKER_CHILDREN_BUDGET);
+    let prior_section = prior_work
+        .map(format_prior_worker_work_section)
+        .unwrap_or_default();
 
     let mut body_truncated = false;
     if !task.body.trim().is_empty() {
@@ -880,6 +1154,9 @@ pub(crate) fn format_worker_context(
         let (acc, cut) = truncate_chars_flag(task.acceptance.trim(), WORKER_ACCEPTANCE_BUDGET);
         body_truncated |= cut;
         let _ = writeln!(out, "\n#### Acceptance\n{acc}");
+    }
+    if !prior_section.is_empty() {
+        out.push_str(&prior_section);
     }
 
     let remaining_for_notes = SOFT_TOTAL_BUDGET
@@ -2609,6 +2886,7 @@ channel = "board"
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: vec!["rust".to_owned(), "web".to_owned()],
+            billing_refused_checks: Vec::new(),
         };
         let stat = " src/lib.rs | 10 +++++-----\n".repeat(120);
         let huge_diff = "diff --git a/a.rs b/a.rs\n".to_owned() + &"+🔥line\n".repeat(6_000);
@@ -2860,6 +3138,7 @@ channel = "board"
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: vec!["rust".to_owned()],
+            billing_refused_checks: Vec::new(),
         };
         let (stat, diff) =
             collect_review_git_diff(&work, Some(&pr), Some("origin/task/factory-9")).await;
@@ -3616,5 +3895,190 @@ channel = "board"
             "verdict prepack pointer must use plain board status: {verdict_ctx}"
         );
         assert!(!verdict_ctx.contains("board status --detailed"));
+    }
+
+    #[tokio::test]
+    async fn collect_prior_worker_work_inspects_branch_commits_and_skips_empty_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("origin.git");
+        let work = dir.path().join("repo");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&bare, &["init", "--bare", "--initial-branch=main"]);
+        run_git(&work, &["init", "--initial-branch=main"]);
+        run_git(&work, &["config", "user.email", "test@example.com"]);
+        run_git(&work, &["config", "user.name", "Test"]);
+        std::fs::write(work.join("README.md"), "hello\n").unwrap();
+        run_git(&work, &["add", "README.md"]);
+        run_git(&work, &["commit", "-m", "init"]);
+        run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_git(&work, &["push", "-u", "origin", "main"]);
+        run_git(&work, &["remote", "set-head", "origin", "main"]);
+
+        // Branch with 2 pushed commits ahead of origin/main.
+        run_git(&work, &["checkout", "-b", "task/factory-42"]);
+        std::fs::write(work.join("feature.rs"), "pub fn a() {}\n").unwrap();
+        run_git(&work, &["add", "feature.rs"]);
+        run_git(&work, &["commit", "-m", "feat: step 1"]);
+        std::fs::write(work.join("feature.rs"), "pub fn a() {}\npub fn b() {}\n").unwrap();
+        run_git(&work, &["add", "feature.rs"]);
+        run_git(&work, &["commit", "-m", "feat: step 2"]);
+        let expected_sha = run_git(&work, &["rev-parse", "HEAD"]);
+        run_git(&work, &["push", "origin", "task/factory-42"]);
+
+        // Empty branch at exact same commit as origin/main (0 commits ahead).
+        run_git(&work, &["checkout", "main"]);
+        run_git(&work, &["checkout", "-b", "task/factory-43"]);
+        run_git(&work, &["push", "origin", "task/factory-43"]);
+        run_git(&work, &["fetch", "origin"]);
+
+        let draft_pr = PullRequest {
+            url: "https://github.com/o/r/pull/42".to_owned(),
+            state: PrState::Open,
+            draft: true,
+            base_ref: "main".to_owned(),
+            head_ref: "task/factory-42".to_owned(),
+            head_oid: expected_sha.clone(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Waits,
+            draft_mergeable: true,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Pending,
+            passed_checks: Vec::new(),
+        };
+
+        let collected = collect_prior_worker_work(
+            &work,
+            "task/factory-42",
+            None,
+            true,
+            Some(&draft_pr),
+            Some("run-prev (orphaned) on pro".to_owned()),
+        )
+        .await
+        .expect("branch with commits must produce PriorWorkerWork");
+        assert_eq!(collected.branch, "task/factory-42");
+        assert!(collected.worktree_based_on_prior);
+        assert_eq!(collected.head_sha.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(collected.ahead_commits, Some(2));
+        assert!(
+            collected
+                .commit_log
+                .as_deref()
+                .is_some_and(|l| l.contains("feat: step 1") && l.contains("feat: step 2")),
+            "{collected:?}"
+        );
+        assert!(
+            collected
+                .diff_stat
+                .as_deref()
+                .is_some_and(|s| s.contains("feature.rs")),
+            "{collected:?}"
+        );
+        assert_eq!(
+            collected.pr_url.as_deref(),
+            Some("https://github.com/o/r/pull/42")
+        );
+        assert!(collected.pr_draft);
+        assert_eq!(
+            collected.prior_run_summary.as_deref(),
+            Some("run-prev (orphaned) on pro")
+        );
+
+        // Empty branch with 0 commits and no open PR returns None (clean start).
+        let empty =
+            collect_prior_worker_work(&work, "task/factory-43", None, true, None, None).await;
+        assert!(
+            empty.is_none(),
+            "0-commit branch without open PR must not inject prior work: {empty:?}"
+        );
+
+        // Empty branch WITH an open draft PR still surfaces the PR.
+        let mut empty_pr = draft_pr.clone();
+        empty_pr.head_ref = "task/factory-43".to_owned();
+        let with_pr =
+            collect_prior_worker_work(&work, "task/factory-43", None, true, Some(&empty_pr), None)
+                .await
+                .expect("open draft PR must still produce PriorWorkerWork");
+        assert_eq!(
+            with_pr.pr_url.as_deref(),
+            Some("https://github.com/o/r/pull/42")
+        );
+        assert!(with_pr.pr_draft);
+    }
+
+    #[test]
+    fn format_worker_context_with_prior_preserves_clean_output_and_injects_resume_section() {
+        let mut task = make_task("factory-42", "Resume orphaned branch", TaskStatus::Open);
+        task.body = "Implement recovery.".to_owned();
+        task.acceptance = "Tests pass.".to_owned();
+        let detail = make_detail(task, Vec::new(), Vec::new());
+
+        let clean = format_worker_context(&detail, Some("task/factory-42"), Some("github.com/o/r"));
+        let clean_via_with_prior = format_worker_context_with_prior(
+            &detail,
+            Some("task/factory-42"),
+            Some("github.com/o/r"),
+            None,
+        );
+        assert_eq!(
+            clean, clean_via_with_prior,
+            "clean tasks must produce byte-for-byte identical prepack context"
+        );
+        assert!(!clean.contains("Prior work to resume"));
+
+        let prior = PriorWorkerWork {
+            branch: "task/factory-42".to_owned(),
+            worktree_based_on_prior: true,
+            head_sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+            base_ref: Some("origin/main".to_owned()),
+            ahead_commits: Some(2),
+            commit_log: Some("0123456 feat: step 2\nabcdef0 feat: step 1".to_owned()),
+            diff_stat: Some(
+                " crates/board/src/daemon.rs | 42 ++++++++++++++++++++++++++++++++++++++++++\n 1 file changed, 42 insertions(+)"
+                    .to_owned(),
+            ),
+            pr_url: Some("https://github.com/o/r/pull/42".to_owned()),
+            pr_draft: true,
+            prior_run_summary: Some("run-9 (orphaned) on pro, branch `task/factory-42`".to_owned()),
+        };
+        let resumed = format_worker_context_with_prior(
+            &detail,
+            Some("task/factory-42-20261226-041900"),
+            Some("github.com/o/r"),
+            Some(&prior),
+        );
+        for needle in [
+            "#### Prior work to resume",
+            "prior_branch: task/factory-42 (worktree based on origin/task/factory-42)",
+            "head_sha: 0123456789abcdef0123456789abcdef01234567",
+            "pr: https://github.com/o/r/pull/42 (draft, open)",
+            "prior_run: run-9 (orphaned) on pro, branch `task/factory-42`",
+            "commits_ahead_of_origin/main: 2",
+            "0123456 feat: step 2",
+            "crates/board/src/daemon.rs | 42",
+        ] {
+            assert!(resumed.contains(needle), "missing {needle:?} in {resumed}");
+        }
+        let wrapped = crate::brief::append_prepacked_context(String::new(), &resumed);
+        assert!(
+            !wrapped.contains("... [truncated]"),
+            "resumed worker prepack must fit within outer fence"
+        );
     }
 }
