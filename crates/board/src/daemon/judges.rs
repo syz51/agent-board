@@ -7129,7 +7129,7 @@ mod tests {
             state: PrState::Open,
             draft: false,
             base_ref: "main".to_owned(),
-            head_ref: "task/vps-484".to_owned(),
+            head_ref: "task/acme-101".to_owned(),
             head_oid: head.to_owned(),
             cross_repository: false,
             merge_commit: None,

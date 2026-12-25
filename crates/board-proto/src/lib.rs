@@ -150,7 +150,7 @@ pub fn is_resumable_runner(runner: &str, device_capabilities: &[String]) -> bool
 }
 
 /// Extracts registered fleet devices explicitly targeted by `after merge:` check lines
-/// (for example `yizhemacbook-pro`, `sunmacbook-air`, `device:yizhemacbook-pro`, or unique
+/// (for example `laptop-pro`, `laptop-air`, `device:laptop-pro`, or unique
 /// trailing-segment aliases such as `Pro` / `Air` / `MacBook Pro` / `MacBook Air`).
 ///
 /// Pure and deterministic so both `board-server` pull dispatch and `board` legacy dispatch
@@ -161,8 +161,8 @@ pub fn targeted_devices_in_checks(checks: &[&str], devices: &[DeviceName]) -> Ve
         return Vec::new();
     }
 
-    // Build unique trailing hyphen-segment aliases (e.g. `yizhemacbook-pro` -> `pro`,
-    // `sunmacbook-air` -> `air`), excluding segments shorter than 3 chars, generic words,
+    // Build unique trailing hyphen-segment aliases (e.g. `laptop-pro` -> `pro`,
+    // `laptop-air` -> `air`), excluding segments shorter than 3 chars, generic words,
     // segments colliding with another device's full name, or ambiguous shared segments.
     const GENERIC_ALIASES: &[&str] = &[
         "all", "any", "api", "app", "bot", "box", "cli", "dev", "git", "host", "mac", "main",
@@ -299,7 +299,7 @@ pub fn targeted_devices_in_checks(checks: &[&str], devices: &[DeviceName]) -> Ve
                 }
             }
 
-            // 2. Unique trailing hyphen-segment alias (e.g. `Pro` -> `yizhemacbook-pro`).
+            // 2. Unique trailing hyphen-segment alias (e.g. `Pro` -> `laptop-pro`).
             if let Some((_, dev)) = unique_aliases.iter().find(|(alias, _)| alias == &lower)
                 && (cue_active || title_cased || followed_by_colon)
             {
@@ -623,22 +623,19 @@ mod tests {
 
     #[test]
     fn targeted_devices_in_checks_matches_names_aliases_and_avoids_false_positives() {
-        let pro: DeviceName = "yizhemacbook-pro".parse().unwrap();
-        let air: DeviceName = "sunmacbook-air".parse().unwrap();
+        let pro: DeviceName = "laptop-pro".parse().unwrap();
+        let air: DeviceName = "laptop-air".parse().unwrap();
         let sai: DeviceName = "sai".parse().unwrap();
         let svps: DeviceName = "svps".parse().unwrap();
         let fleet = vec![pro.clone(), air.clone(), sai.clone(), svps.clone()];
 
         // Full registered device names (with punctuation/backticks/device: prefix).
         assert_eq!(
-            targeted_devices_in_checks(
-                &["reload LaunchAgent on `yizhemacbook-pro` and verify"],
-                &fleet
-            ),
+            targeted_devices_in_checks(&["reload LaunchAgent on `laptop-pro` and verify"], &fleet),
             vec![pro.clone()]
         );
         assert_eq!(
-            targeted_devices_in_checks(&["run device:sunmacbook-air setup check"], &fleet),
+            targeted_devices_in_checks(&["run device:laptop-air setup check"], &fleet),
             vec![air.clone()]
         );
 

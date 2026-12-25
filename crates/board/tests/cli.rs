@@ -3019,7 +3019,7 @@ fn scheduler_holds_cli_queries_renders_and_validates() {
                 at: ts("2026-11-08T09:30:00Z"),
                 board: Some("vps".parse().unwrap()),
                 task_id: Some("vps-42".parse().unwrap()),
-                device: Some("sunmacbook-air".parse().unwrap()),
+                device: Some("laptop-a".parse().unwrap()),
                 reason: board_proto::DispatchHoldReason::Requires,
                 detail: Some("missing capability:\ndocker".into()),
                 conflict_key: None,
@@ -3030,7 +3030,7 @@ fn scheduler_holds_cli_queries_renders_and_validates() {
                 at: ts("2026-11-08T09:00:00Z"),
                 board: Some("vps".parse().unwrap()),
                 task_id: Some("vps-43".parse().unwrap()),
-                device: Some("yizhemacbook-pro".parse().unwrap()),
+                device: Some("laptop-b".parse().unwrap()),
                 reason: board_proto::DispatchHoldReason::ConflictKey,
                 detail: Some("held by active run".into()),
                 conflict_key: Some("repo:vps".into()),
@@ -3047,7 +3047,7 @@ fn scheduler_holds_cli_queries_renders_and_validates() {
         "--task",
         "vps-42",
         "--device",
-        "sunmacbook-air",
+        "laptop-a",
         "--reason",
         "requires",
         "--policy-version",
@@ -3066,18 +3066,20 @@ fn scheduler_holds_cli_queries_renders_and_validates() {
         "{text}"
     );
     assert!(
-        text.contains("requires · vps · vps-42 · on sunmacbook-air · policy=v1-default · missing capability: docker"),
+        text.contains(
+            "requires · vps · vps-42 · on laptop-a · policy=v1-default · missing capability: docker"
+        ),
         "{text}"
     );
     assert!(
         text.contains(
-            "conflict_key · vps · vps-43 · on yizhemacbook-pro · key=repo:vps · held by active run"
+            "conflict_key · vps · vps-43 · on laptop-b · key=repo:vps · held by active run"
         ),
         "{text}"
     );
     assert_eq!(
         e.stub.requests_to("GET /v1/scheduler/holds")[0].query,
-        "board=vps&task=vps-42&device=sunmacbook-air&reason=requires&policy_version=v1-default&since=2026-11-07T08%3A00%3A00Z&limit=2"
+        "board=vps&task=vps-42&device=laptop-a&reason=requires&policy_version=v1-default&since=2026-11-07T08%3A00%3A00Z&limit=2"
     );
 
     // `--json` prints the server's response unchanged, and `--since 6h` sends a computed timestamp.
@@ -4138,7 +4140,7 @@ fn local_repo_key_resolves_board_for_add_and_lists_in_boards() {
     );
     assert!(!text.contains("factory"), "{text}");
 
-    for bad in ["/Users/roy/masters", "local:///Users/roy/masters"] {
+    for bad in ["/Users/alice/project", "local:///Users/alice/project"] {
         let out = e.run(&["boards", "--repo", bad]);
         assert_eq!(out.status.code(), Some(1), "{bad}");
         assert!(
