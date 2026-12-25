@@ -8728,7 +8728,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         && t.settled
                         && !t.busy
                         && t.pending_requests == 0
-                        && !t.has_open_pr
+                        && !t.has_watched_pr
                         && unseen >= LOCAL_T3_IDLE_GRACE =>
                 {
                     Some((AgentState::Ended, "T3 thread is settled"))

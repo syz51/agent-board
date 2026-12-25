@@ -158,8 +158,15 @@ pub struct ThreadInfo {
     pub settled: bool,
     /// Pending user approval / input requests on the thread (`pendingRequestCount`).
     pub pending_requests: u64,
-    /// Whether the thread has an open or watched pull request (e.g. waiting on CI/review).
+    /// Whether the thread's snapshot reports any open or watched pull request
+    /// (`openPullRequestCount > 0` or an open/watched `linkedPullRequest` / `pullRequests` entry).
+    /// T3 does not refresh unwatched (`watching: false`) PR snapshots after merge, so
+    /// settled-thread cleanup gates on [`Self::has_watched_pr`] instead.
     pub has_open_pr: bool,
+    /// Whether the thread is actively watching a pull request (`watching: true` on
+    /// `linkedPullRequest` or any `pullRequests` entry, or a legacy payload omitting `watching`
+    /// with an open PR).
+    pub has_watched_pr: bool,
     pub runtime: Runtime,
     /// The thread's own git worktree, for one that runs in a worktree, not its project folder.
     pub worktree: Option<PathBuf>,
@@ -1008,18 +1015,39 @@ pub fn parse_thread_info(value: &Value) -> ThreadInfo {
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("open"))
     };
-    let has_open_pr = thread["openPullRequestCount"]
+    let pr_is_watched = |pr: &Value| {
+        pr.is_object()
+            && match pr["watching"].as_bool() {
+                Some(watching) => watching,
+                None => pr["state"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("open")),
+            }
+    };
+    let open_pr_count = thread["openPullRequestCount"]
         .as_u64()
-        .is_some_and(|n| n > 0)
-        || pr_is_open(&thread["linkedPullRequest"])
-        || thread["pullRequests"]
-            .as_array()
-            .is_some_and(|prs| prs.iter().any(pr_is_open));
+        .is_some_and(|n| n > 0);
+    let linked_pr = &thread["linkedPullRequest"];
+    let pull_requests = thread["pullRequests"].as_array();
+    let has_pr_details = linked_pr.as_object().is_some_and(|o| !o.is_empty())
+        || pull_requests.is_some_and(|prs| {
+            prs.iter()
+                .any(|pr| pr.as_object().is_some_and(|o| !o.is_empty()))
+        });
+    let has_open_pr = open_pr_count
+        || pr_is_open(linked_pr)
+        || pull_requests.is_some_and(|prs| prs.iter().any(pr_is_open));
+    let has_watched_pr = if has_pr_details {
+        pr_is_watched(linked_pr) || pull_requests.is_some_and(|prs| prs.iter().any(pr_is_watched))
+    } else {
+        open_pr_count
+    };
     ThreadInfo {
         archived: thread["archived"].as_bool().unwrap_or(false),
         settled: thread["settled"].as_bool().unwrap_or(false),
         pending_requests: thread["pendingRequestCount"].as_u64().unwrap_or(0),
         has_open_pr,
+        has_watched_pr,
         runtime: {
             let p = provider.to_ascii_lowercase();
             if p.contains("codex") {
@@ -1475,6 +1503,7 @@ mod tests {
                 settled: false,
                 pending_requests: 0,
                 has_open_pr: false,
+                has_watched_pr: false,
                 runtime: Runtime::Codex,
                 worktree: Some(PathBuf::from("/w/factory")),
                 runs: Some(543),
@@ -1491,6 +1520,7 @@ mod tests {
                 settled: false,
                 pending_requests: 0,
                 has_open_pr: false,
+                has_watched_pr: false,
                 runtime: Runtime::Claude,
                 worktree: None,
                 runs: None,
@@ -1515,43 +1545,89 @@ mod tests {
                 settled: true,
                 pending_requests: 0,
                 has_open_pr: false,
+                has_watched_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(4),
                 busy: false,
             }
         );
-        // Open PR, watched PR, openPullRequestCount, and pendingRequestCount all register.
-        let open_pr = parse_thread_info(&json!({"thread": {
+        // Unwatched stale open PR snapshots (with or without stale openPullRequestCount) still
+        // register has_open_pr but do NOT register has_watched_pr.
+        let stale_unwatched = parse_thread_info(&json!({"thread": {
             "providerInstanceId": "antigravity",
             "settled": true,
             "pendingRequestCount": 2,
-            "pullRequests": [{ "state": "open", "watching": false }],
+            "openPullRequestCount": 1,
+            "pullRequests": [{ "number": 525, "state": "open", "watching": false }],
         }}));
-        assert!(open_pr.settled);
-        assert_eq!(open_pr.pending_requests, 2);
-        assert!(open_pr.has_open_pr);
+        assert!(stale_unwatched.settled);
+        assert_eq!(stale_unwatched.pending_requests, 2);
+        assert!(stale_unwatched.has_open_pr);
+        assert!(!stale_unwatched.has_watched_pr);
 
+        let linked_unwatched = parse_thread_info(&json!({"thread": {
+            "providerInstanceId": "antigravity",
+            "settled": true,
+            "openPullRequestCount": 1,
+            "linkedPullRequest": { "state": "OPEN", "watching": false },
+        }}));
+        assert!(linked_unwatched.has_open_pr);
+        assert!(!linked_unwatched.has_watched_pr);
+
+        // Actively watched PRs (even in draft state, or mixed with unwatched PRs) register
+        // both has_open_pr and has_watched_pr.
         let watched_pr = parse_thread_info(&json!({"thread": {
             "providerInstanceId": "antigravity",
             "settled": true,
-            "pullRequests": [{ "state": "draft", "watching": true }],
+            "pullRequests": [
+                { "state": "open", "watching": false },
+                { "state": "draft", "watching": true },
+            ],
         }}));
         assert!(watched_pr.has_open_pr);
+        assert!(watched_pr.has_watched_pr);
 
-        let count_pr = parse_thread_info(&json!({"thread": {
+        let linked_watched = parse_thread_info(&json!({"thread": {
+            "providerInstanceId": "antigravity",
+            "settled": true,
+            "linkedPullRequest": { "state": "open", "watching": true },
+        }}));
+        assert!(linked_watched.has_open_pr);
+        assert!(linked_watched.has_watched_pr);
+
+        // Legacy payloads omitting `watching` preserve the guard when an open PR is reported.
+        let count_only = parse_thread_info(&json!({"thread": {
             "providerInstanceId": "antigravity",
             "settled": true,
             "openPullRequestCount": 1,
         }}));
-        assert!(count_pr.has_open_pr);
+        assert!(count_only.has_open_pr);
+        assert!(count_only.has_watched_pr);
 
-        let linked_pr = parse_thread_info(&json!({"thread": {
+        let legacy_open = parse_thread_info(&json!({"thread": {
             "providerInstanceId": "antigravity",
             "settled": true,
-            "linkedPullRequest": { "state": "OPEN", "watching": false },
+            "pullRequests": [{ "state": "open" }],
         }}));
-        assert!(linked_pr.has_open_pr);
+        assert!(legacy_open.has_open_pr);
+        assert!(legacy_open.has_watched_pr);
+
+        let legacy_linked_open = parse_thread_info(&json!({"thread": {
+            "providerInstanceId": "antigravity",
+            "settled": true,
+            "linkedPullRequest": { "state": "OPEN" },
+        }}));
+        assert!(legacy_linked_open.has_open_pr);
+        assert!(legacy_linked_open.has_watched_pr);
+
+        let legacy_merged = parse_thread_info(&json!({"thread": {
+            "providerInstanceId": "antigravity",
+            "settled": true,
+            "pullRequests": [{ "state": "merged" }],
+        }}));
+        assert!(!legacy_merged.has_open_pr);
+        assert!(!legacy_merged.has_watched_pr);
     }
 
     #[test]
@@ -1563,6 +1639,7 @@ mod tests {
             settled: false,
             pending_requests: 0,
             has_open_pr: false,
+            has_watched_pr: false,
             runtime: Runtime::Claude,
             worktree: worktree.map(Path::to_path_buf),
             runs: None,

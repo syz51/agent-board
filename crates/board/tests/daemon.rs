@@ -270,6 +270,7 @@ impl FakeT3 {
                 settled: false,
                 pending_requests: 0,
                 has_open_pr: false,
+                has_watched_pr: false,
                 runtime: Runtime::Claude,
                 worktree: None,
                 runs: None,
@@ -1301,6 +1302,7 @@ async fn an_ended_agent_whose_thread_is_archived_is_not_woken_and_says_so() {
             settled: false,
             pending_requests: 0,
             has_open_pr: false,
+            has_watched_pr: false,
             runtime: Runtime::Claude,
             worktree: None,
             runs: None,
@@ -10691,6 +10693,7 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
                 settled: false,
                 pending_requests: 0,
                 has_open_pr: false,
+                has_watched_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(1),
@@ -10835,6 +10838,7 @@ async fn reconcile_local_t3_agents_windows_tokens_for_resumed_interactive_sessio
             settled: false,
             pending_requests: 0,
             has_open_pr: false,
+            has_watched_pr: false,
             runtime: Runtime::Antigravity,
             worktree: None,
             runs: Some(1),
@@ -10908,6 +10912,7 @@ async fn reconcile_local_t3_agents_windows_tokens_for_resumed_interactive_sessio
             settled: false,
             pending_requests: 0,
             has_open_pr: false,
+            has_watched_pr: false,
             runtime: Runtime::Antigravity,
             worktree: None,
             runs: Some(2),
@@ -10982,6 +10987,7 @@ async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() 
                 settled: false,
                 pending_requests: 0,
                 has_open_pr: false,
+                has_watched_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(1),
@@ -12353,6 +12359,7 @@ async fn reconcile_local_t3_agents_skips_task_queries_without_local_idle_t3_agen
             settled: false,
             pending_requests: 0,
             has_open_pr: false,
+            has_watched_pr: false,
             runtime: Runtime::Antigravity,
             worktree: None,
             runs: Some(1),
@@ -12447,6 +12454,7 @@ async fn reconcile_local_t3_agents_skips_idle_queries_when_running_fills_sync_li
                 settled: false,
                 pending_requests: 0,
                 has_open_pr: false,
+                has_watched_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(1),
@@ -12530,6 +12538,7 @@ async fn reconcile_local_t3_agents_probes_idle_owners_by_owner_most_recently_see
                 settled: false,
                 pending_requests: 0,
                 has_open_pr: false,
+                has_watched_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(1),
@@ -12625,8 +12634,9 @@ async fn reconcile_local_t3_agents_ends_settled_threads_unless_waiting_on_user_c
  {
     let now = at() + chrono::Duration::minutes(2);
     let settled_ok_tid = "mcp:settle:done-1";
+    let unwatched_pr_tid = "mcp:settle:unwatched-pr-1b";
     let pending_user_tid = "mcp:settle:pending-user-2";
-    let open_pr_tid = "mcp:settle:open-pr-3";
+    let watched_pr_tid = "mcp:settle:watched-pr-3";
     let paused_reset_tid = "mcp:settle:paused-reset-4";
     let delegating_parent_tid = "mcp:settle:parent-5";
     let live_child_tid = "mcp:settle:child-6";
@@ -12653,34 +12663,77 @@ async fn reconcile_local_t3_agents_ends_settled_threads_unless_waiting_on_user_c
 
     let idle_agents = vec![
         make_idle(settled_ok_tid, None),
+        make_idle(unwatched_pr_tid, None),
         make_idle(pending_user_tid, None),
-        make_idle(open_pr_tid, None),
+        make_idle(watched_pr_tid, None),
         make_idle(paused_reset_tid, Some(now + chrono::Duration::hours(2))),
         make_idle(delegating_parent_tid, None),
     ];
 
     let mut e = env();
-    let thread = |settled: bool, pending_requests: u64, has_open_pr: bool, busy: bool| ThreadInfo {
+    let thread = |settled: bool,
+                  pending_requests: u64,
+                  has_open_pr: bool,
+                  has_watched_pr: bool,
+                  busy: bool| ThreadInfo {
         archived: false,
         settled,
         pending_requests,
         has_open_pr,
+        has_watched_pr,
         runtime: Runtime::Antigravity,
         worktree: None,
         runs: Some(1),
         busy,
     };
+    let unwatched_pr_info = board::t3::parse_thread_info(&serde_json::json!({"thread": {
+        "providerInstanceId": "antigravity",
+        "status": "completed",
+        "activeRunId": null,
+        "runCount": 1,
+        "archived": false,
+        "settled": true,
+        "pendingRequestCount": 0,
+        "openPullRequestCount": 1,
+        "pullRequests": [{ "number": 525, "state": "open", "watching": false }],
+    }}));
+    assert!(unwatched_pr_info.has_open_pr && !unwatched_pr_info.has_watched_pr);
+    let watched_pr_info = board::t3::parse_thread_info(&serde_json::json!({"thread": {
+        "providerInstanceId": "antigravity",
+        "status": "completed",
+        "activeRunId": null,
+        "runCount": 1,
+        "archived": false,
+        "settled": true,
+        "pendingRequestCount": 0,
+        "openPullRequestCount": 1,
+        "pullRequests": [{ "number": 531, "state": "open", "watching": true }],
+    }}));
+    assert!(watched_pr_info.has_open_pr && watched_pr_info.has_watched_pr);
     {
         let mut threads = e.t3.threads.lock().unwrap();
-        threads.insert(settled_ok_tid.to_owned(), thread(true, 0, false, false));
-        threads.insert(pending_user_tid.to_owned(), thread(true, 1, false, false));
-        threads.insert(open_pr_tid.to_owned(), thread(true, 0, true, false));
-        threads.insert(paused_reset_tid.to_owned(), thread(true, 0, false, false));
+        threads.insert(
+            settled_ok_tid.to_owned(),
+            thread(true, 0, false, false, false),
+        );
+        threads.insert(unwatched_pr_tid.to_owned(), unwatched_pr_info);
+        threads.insert(
+            pending_user_tid.to_owned(),
+            thread(true, 1, false, false, false),
+        );
+        threads.insert(watched_pr_tid.to_owned(), watched_pr_info);
+        threads.insert(
+            paused_reset_tid.to_owned(),
+            thread(true, 0, false, false, false),
+        );
         threads.insert(
             delegating_parent_tid.to_owned(),
-            thread(true, 0, false, false),
+            thread(true, 0, false, false, false),
         );
-        threads.insert(live_child_tid.to_owned(), thread(false, 0, false, true));
+        threads.insert(
+            live_child_tid.to_owned(),
+            thread(false, 0, false, false, true),
+        );
     }
 
     // All eligible non-paused idle agents own a review task so reconcile probes each one.
@@ -12702,8 +12755,9 @@ async fn reconcile_local_t3_agents_ends_settled_threads_unless_waiting_on_user_c
     }
     for tid in [
         settled_ok_tid,
+        unwatched_pr_tid,
         pending_user_tid,
-        open_pr_tid,
+        watched_pr_tid,
         paused_reset_tid,
         delegating_parent_tid,
     ] {
@@ -12716,8 +12770,8 @@ async fn reconcile_local_t3_agents_ends_settled_threads_unless_waiting_on_user_c
 
     let synced = e.daemon.reconcile_local_t3_agents(now).await;
     assert_eq!(
-        synced, 1,
-        "only the clean settled Antigravity thread must transition idle -> ended"
+        synced, 2,
+        "only the clean settled thread and the unwatched stale-PR thread must transition idle -> ended"
     );
 
     let state_calls: Vec<(String, Option<String>)> = e
@@ -12736,13 +12790,20 @@ async fn reconcile_local_t3_agents_ends_settled_threads_unless_waiting_on_user_c
         })
         .collect();
     let settled_ok_id = format!("t3:{settled_ok_tid}");
+    let unwatched_pr_id = format!("t3:{unwatched_pr_tid}");
     assert_eq!(
         state_calls,
-        vec![(
-            format!("/v1/agents/{}/state", enc(&settled_ok_id)),
-            Some("ended".to_owned()),
-        )],
-        "settled threads waiting on user, CI/PR, reset, or delegate must stay idle: {state_calls:?}"
+        vec![
+            (
+                format!("/v1/agents/{}/state", enc(&settled_ok_id)),
+                Some("ended".to_owned()),
+            ),
+            (
+                format!("/v1/agents/{}/state", enc(&unwatched_pr_id)),
+                Some("ended".to_owned()),
+            ),
+        ],
+        "settled threads waiting on user, watched PR, reset, or delegate must stay idle while unwatched stale PRs end: {state_calls:?}"
     );
 }
 
