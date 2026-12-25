@@ -112,6 +112,10 @@ pub const BUILD_CACHE_MAX_PER_REPO: usize = 6;
 /// Maximum time allowed for one CoW clone of a build cache `target/` directory.
 const COW_CLONE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Maximum time allowed for pre-installing locked Bun dependencies in one package directory
+/// inside a freshly created daemon worktree.
+const BUN_INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Maximum number of dirty `git status --porcelain` lines recorded per Trail Rule entry.
 const DIRTY_ENTRIES_MAX: usize = 50;
 
@@ -179,6 +183,17 @@ pub enum BuildCacheStashOutcome {
     NoTarget,
     Unsupported { reason: String },
     Failed { error: String },
+}
+
+/// Outcome of pre-installing locked Bun dependencies for one package directory inside a
+/// freshly created daemon worktree via [`WorktreeManager::seed_bun_deps`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BunDepsSeedOutcome {
+    Installed { package_dir: PathBuf },
+    AlreadyPresent { package_dir: PathBuf },
+    SkippedNotIgnored { package_dir: PathBuf },
+    SkippedNoBun { package_dir: PathBuf },
+    Failed { package_dir: PathBuf, error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,6 +587,8 @@ pub struct WorktreeManager {
     store: Arc<dyn WorktreeStore>,
     #[cfg(test)]
     cloner: BuildCacheCloner,
+    #[cfg(test)]
+    bun_bin: Option<Option<PathBuf>>,
 }
 
 impl WorktreeManager {
@@ -603,6 +620,8 @@ impl WorktreeManager {
             store,
             #[cfg(test)]
             cloner: BuildCacheCloner::CowOnly,
+            #[cfg(test)]
+            bun_bin: None,
         }
     }
 
@@ -613,6 +632,15 @@ impl WorktreeManager {
     #[must_use]
     pub fn with_test_copy_fallback(mut self) -> Self {
         self.cloner = BuildCacheCloner::TestCopyIfUnsupported;
+        self
+    }
+
+    /// Test-only helper overriding the `bun` binary used by [`Self::seed_bun_deps`] (pass
+    /// `None` to simulate a host without `bun` installed).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_bun_bin(mut self, bin: Option<PathBuf>) -> Self {
+        self.bun_bin = Some(bin);
         self
     }
 
@@ -683,14 +711,19 @@ impl WorktreeManager {
         )
         .await;
         match out {
-            Ok(out) if out.ok => Ok(WorktreeHandle {
-                id: record_id,
-                repo_slug: slug,
-                repo_root: project.to_path_buf(),
-                path,
-                branch,
-                base: spec.base.clone(),
-            }),
+            Ok(out) if out.ok => {
+                // Best-effort: pre-install git-ignored Bun dependencies so direct
+                // `bun --bun vp ...` calls work on turn 1 without dirtying the worktree.
+                self.seed_bun_deps(&path, now).await;
+                Ok(WorktreeHandle {
+                    id: record_id,
+                    repo_slug: slug,
+                    repo_root: project.to_path_buf(),
+                    path,
+                    branch,
+                    base: spec.base.clone(),
+                })
+            }
             Ok(out) => {
                 if !path.exists() {
                     let _ = self.store.remove(&record_id);
@@ -2109,6 +2142,327 @@ impl WorktreeManager {
         }
         outcome
     }
+
+    fn resolve_bun_bin(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref override_bin) = self.bun_bin {
+            return override_bin.clone();
+        }
+        locate_bun()
+    }
+
+    /// Best-effort pre-install of locked Bun dependencies (`bun install --frozen-lockfile
+    /// --ignore-scripts --no-progress`) for Bun package directories (worktree root and
+    /// immediate subdirectories containing real `package.json` + `bun.lock`/`bun.lockb`
+    /// files) inside a freshly created daemon worktree.
+    ///
+    /// Guarantees:
+    /// - Never runs lifecycle scripts (`--ignore-scripts`) or mutates lockfiles
+    ///   (`--frozen-lockfile`).
+    /// - Only installs when `<package_dir>/node_modules` is absent and ignored by git
+    ///   (`git check-ignore -q`), so fresh worktrees remain clean for `WorktreeManager::cleanup`.
+    /// - Never follows symlinked subdirectories.
+    /// - Cleans up any partial `node_modules` created by a failed or timed-out install and
+    ///   records a Trail Rule entry in `$BOARD_HOME/state/worktree-events.jsonl`.
+    pub async fn seed_bun_deps(&self, worktree: &Path, now: Timestamp) -> Vec<BunDepsSeedOutcome> {
+        let package_dirs = discover_bun_package_dirs(worktree).await;
+        if package_dirs.is_empty() {
+            return Vec::new();
+        }
+
+        let mut outcomes = Vec::with_capacity(package_dirs.len());
+        let mut cached_bun: Option<Option<PathBuf>> = None;
+
+        for package_dir in package_dirs {
+            let node_modules = package_dir.join("node_modules");
+            if tokio::fs::symlink_metadata(&node_modules).await.is_ok() {
+                outcomes.push(BunDepsSeedOutcome::AlreadyPresent { package_dir });
+                continue;
+            }
+
+            let rel_nm = match node_modules.strip_prefix(worktree) {
+                Ok(rel) => format!("{}/", rel.to_string_lossy().replace('\\', "/")),
+                Err(_) => continue,
+            };
+            let ignored = matches!(
+                git(worktree, &["check-ignore", "-q", "--", &rel_nm], LOCAL).await,
+                Ok(out) if out.ok
+            );
+            if !ignored {
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "bun_deps_seed_skipped",
+                        "worktree": worktree,
+                        "package_dir": package_dir,
+                        "reason": format!("{rel_nm} is not ignored by git"),
+                    }),
+                );
+                outcomes.push(BunDepsSeedOutcome::SkippedNotIgnored { package_dir });
+                continue;
+            }
+
+            let bun_bin = cached_bun.get_or_insert_with(|| self.resolve_bun_bin());
+            let Some(bun_bin) = bun_bin.as_ref() else {
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "bun_deps_seed_skipped",
+                        "worktree": worktree,
+                        "package_dir": package_dir,
+                        "reason": "bun binary not found",
+                    }),
+                );
+                outcomes.push(BunDepsSeedOutcome::SkippedNoBun { package_dir });
+                continue;
+            };
+
+            let mut cmd = tokio::process::Command::new(bun_bin);
+            cmd.args([
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--no-progress",
+            ])
+            .current_dir(&package_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("CI", "1")
+            .kill_on_drop(true);
+
+            let child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) => {
+                    let error = format!("spawning {}: {err}", bun_bin.display());
+                    tracing::warn!(
+                        "worktree {}: bun deps seed failed in {}: {error}",
+                        worktree.display(),
+                        package_dir.display()
+                    );
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "bun_deps_seed_failed",
+                            "worktree": worktree,
+                            "package_dir": package_dir,
+                            "bun_bin": bun_bin,
+                            "error": error,
+                        }),
+                    );
+                    outcomes.push(BunDepsSeedOutcome::Failed { package_dir, error });
+                    continue;
+                }
+            };
+
+            match tokio::time::timeout(BUN_INSTALL_TIMEOUT, child.wait_with_output()).await {
+                Ok(Ok(out)) if out.status.success() => {
+                    tracing::info!(
+                        "worktree {}: seeded Bun dependencies in {}",
+                        worktree.display(),
+                        package_dir.display()
+                    );
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "bun_deps_seeded",
+                            "worktree": worktree,
+                            "package_dir": package_dir,
+                            "bun_bin": bun_bin,
+                        }),
+                    );
+                    outcomes.push(BunDepsSeedOutcome::Installed { package_dir });
+                }
+                Ok(Ok(out)) => {
+                    let _ = tokio::fs::remove_dir_all(&node_modules).await;
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    let error = if stderr.is_empty() {
+                        format!("bun install exited with status {}", out.status)
+                    } else {
+                        format!("bun install failed ({}): {stderr}", out.status)
+                    };
+                    tracing::warn!(
+                        "worktree {}: bun deps seed failed in {}: {error}",
+                        worktree.display(),
+                        package_dir.display()
+                    );
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "bun_deps_seed_failed",
+                            "worktree": worktree,
+                            "package_dir": package_dir,
+                            "bun_bin": bun_bin,
+                            "error": error,
+                        }),
+                    );
+                    outcomes.push(BunDepsSeedOutcome::Failed { package_dir, error });
+                }
+                Ok(Err(err)) => {
+                    let _ = tokio::fs::remove_dir_all(&node_modules).await;
+                    let error = format!("waiting for bun install: {err}");
+                    tracing::warn!(
+                        "worktree {}: bun deps seed failed in {}: {error}",
+                        worktree.display(),
+                        package_dir.display()
+                    );
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "bun_deps_seed_failed",
+                            "worktree": worktree,
+                            "package_dir": package_dir,
+                            "bun_bin": bun_bin,
+                            "error": error,
+                        }),
+                    );
+                    outcomes.push(BunDepsSeedOutcome::Failed { package_dir, error });
+                }
+                Err(_) => {
+                    let _ = tokio::fs::remove_dir_all(&node_modules).await;
+                    let error = format!(
+                        "bun install timed out after {}s",
+                        BUN_INSTALL_TIMEOUT.as_secs()
+                    );
+                    tracing::warn!(
+                        "worktree {}: bun deps seed timed out in {}: {error}",
+                        worktree.display(),
+                        package_dir.display()
+                    );
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "bun_deps_seed_failed",
+                            "worktree": worktree,
+                            "package_dir": package_dir,
+                            "bun_bin": bun_bin,
+                            "error": error,
+                        }),
+                    );
+                    outcomes.push(BunDepsSeedOutcome::Failed { package_dir, error });
+                }
+            }
+        }
+
+        outcomes
+    }
+}
+
+async fn is_real_file(path: &Path) -> bool {
+    matches!(
+        tokio::fs::symlink_metadata(path).await,
+        Ok(meta) if meta.file_type().is_file()
+    )
+}
+
+async fn is_bun_package_dir(dir: &Path) -> bool {
+    is_real_file(&dir.join("package.json")).await
+        && (is_real_file(&dir.join("bun.lock")).await || is_real_file(&dir.join("bun.lockb")).await)
+}
+
+async fn discover_bun_package_dirs(worktree: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if is_bun_package_dir(worktree).await {
+        dirs.push(worktree.to_path_buf());
+    }
+    let Ok(mut rd) = tokio::fs::read_dir(worktree).await else {
+        return dirs;
+    };
+    let mut subdirs = Vec::new();
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.')
+            || matches!(
+                name_str.as_ref(),
+                "target" | "node_modules" | "dist" | "vendor"
+            )
+        {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        subdirs.push(entry.path());
+    }
+    subdirs.sort();
+    for subdir in subdirs {
+        if is_bun_package_dir(&subdir).await {
+            dirs.push(subdir);
+        }
+    }
+    dirs
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Locates `bun` from `PATH`, `$BUN_INSTALL/bin`, `~/.bun/bin`, or standard user/system
+/// bin directories (a daemon started by `launchd` or `systemd` has a short `PATH`).
+pub fn locate_bun() -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let bun_install = std::env::var_os("BUN_INSTALL")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home = dirs::home_dir();
+    locate_bun_in(
+        path_env.as_deref(),
+        bun_install.as_deref(),
+        home.as_deref(),
+        &[
+            Path::new("/opt/homebrew/bin"),
+            Path::new("/usr/local/bin"),
+            Path::new("/usr/bin"),
+        ],
+    )
+}
+
+fn locate_bun_in(
+    path_env: Option<&OsStr>,
+    bun_install: Option<&Path>,
+    home: Option<&Path>,
+    fallback_dirs: &[&Path],
+) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "bun.exe" } else { "bun" };
+    let mut dirs = path_env
+        .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if let Some(install_root) = bun_install {
+        dirs.push(install_root.join("bin"));
+    }
+    if let Some(home_dir) = home {
+        dirs.push(home_dir.join(".bun").join("bin"));
+        dirs.push(home_dir.join(".local").join("bin"));
+    }
+    dirs.extend(fallback_dirs.iter().map(|p| p.to_path_buf()));
+    dirs.into_iter()
+        .map(|dir| dir.join(bin_name))
+        .find(|candidate| is_executable_file(candidate))
 }
 
 pub(crate) fn same_path_paths(a: &Path, b: &Path) -> bool {
@@ -6434,5 +6788,308 @@ mod tests {
         assert_eq!(tb_default.source, WorkerBase::DefaultBase);
         assert_eq!(tb_default.worktree.base, "origin/fork");
         assert!(tb_default.fetch_error.is_some());
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locate_bun_in_prefers_path_then_bun_install_then_home_and_ignores_non_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_dir = dir.path().join("path-bin");
+        let bun_install = dir.path().join("custom-bun");
+        let home = dir.path().join("home");
+        let fallback = dir.path().join("fallback-bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(bun_install.join("bin")).unwrap();
+        std::fs::create_dir_all(home.join(".bun/bin")).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        // Missing everywhere -> None.
+        assert_eq!(
+            locate_bun_in(
+                Some(path_dir.as_os_str()),
+                Some(&bun_install),
+                Some(&home),
+                &[fallback.as_path()],
+            ),
+            None
+        );
+
+        // Non-executable file on PATH is ignored; falls through to ~/.bun/bin.
+        std::fs::write(path_dir.join("bun"), "#!/bin/sh\nexit 0\n").unwrap();
+        let home_bun = home.join(".bun/bin/bun");
+        write_executable_script(&home_bun, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            locate_bun_in(
+                Some(path_dir.as_os_str()),
+                Some(&bun_install),
+                Some(&home),
+                &[fallback.as_path()],
+            ),
+            Some(home_bun.clone())
+        );
+
+        // $BUN_INSTALL/bin takes precedence over ~/.bun/bin.
+        let install_bun = bun_install.join("bin/bun");
+        write_executable_script(&install_bun, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            locate_bun_in(
+                Some(path_dir.as_os_str()),
+                Some(&bun_install),
+                Some(&home),
+                &[fallback.as_path()],
+            ),
+            Some(install_bun)
+        );
+
+        // Executable bun on PATH takes precedence over everything else.
+        let path_bun = path_dir.join("bun");
+        write_executable_script(&path_bun, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            locate_bun_in(
+                Some(path_dir.as_os_str()),
+                Some(&bun_install),
+                Some(&home),
+                &[fallback.as_path()],
+            ),
+            Some(path_bun)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_manager_create_seeds_gitignored_bun_deps_and_cleans_up_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = clone(dir.path(), "main");
+        let origin = dir.path().join("origin");
+
+        // Configure a `web/` Bun package whose `.gitignore` uses a trailing-slash
+        // `node_modules/` pattern (without root `.gitignore` mentioning it), plus a root
+        // Bun package with `bun.lockb`, to prove both root and depth-1 discovery work and
+        // directory-only gitignore rules match before `node_modules` exists on disk.
+        std::fs::write(origin.join(".gitignore"), "/node_modules\n").unwrap();
+        std::fs::write(origin.join("package.json"), "{\"name\":\"root\"}\n").unwrap();
+        std::fs::write(origin.join("bun.lockb"), "lockb").unwrap();
+        std::fs::create_dir_all(origin.join("web")).unwrap();
+        std::fs::write(origin.join("web/.gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(origin.join("web/package.json"), "{\"name\":\"web\"}\n").unwrap();
+        std::fs::write(origin.join("web/bun.lock"), "{}\n").unwrap();
+        run(
+            &origin,
+            &["add", ".gitignore", "package.json", "bun.lockb", "web"],
+        );
+        run(&origin, &["commit", "-m", "add bun packages"]);
+        run(&repo, &["fetch", "origin"]);
+
+        let log_file = dir.path().join("bun-invocations.log");
+        let fake_bun = dir.path().join("fake-bun");
+        write_executable_script(
+            &fake_bun,
+            &format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 printf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}'\n\
+                 mkdir -p node_modules/.bin\n\
+                 printf '#!/bin/sh\\nexit 0\\n' > node_modules/.bin/vp\n\
+                 chmod +x node_modules/.bin/vp\n",
+                log_file.display()
+            ),
+        );
+
+        let home = Home::at(dir.path().join("board-home"));
+        let manager = WorktreeManager::for_home(home.clone()).with_bun_bin(Some(fake_bun));
+        let task = first_task();
+
+        let handle = manager
+            .prepare_worker(
+                &repo,
+                Some("github.com/org/agent-board"),
+                &task,
+                "run-bun-1",
+                at(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Direct `node_modules/.bin/vp` is immediately present in both packages after creation.
+        assert!(handle.path.join("node_modules/.bin/vp").is_file());
+        assert!(handle.path.join("web/node_modules/.bin/vp").is_file());
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        let expected_root = handle.path.canonicalize().unwrap();
+        let expected_web = handle.path.join("web").canonicalize().unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 bun install calls: {log:?}");
+        let mut seen_cwds = Vec::new();
+        for line in lines {
+            let (cwd, args) = line.split_once('|').unwrap();
+            seen_cwds.push(Path::new(cwd).canonicalize().unwrap());
+            assert_eq!(
+                args,
+                "install --frozen-lockfile --ignore-scripts --no-progress"
+            );
+        }
+        assert_eq!(seen_cwds, vec![expected_root, expected_web]);
+
+        // Trail Rule event recorded in worktree-events.jsonl.
+        let events =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            events.contains("\"action\":\"bun_deps_seeded\""),
+            "expected bun_deps_seeded event, got: {events}"
+        );
+
+        // Fresh worktree stays completely clean and removes cleanly via WorktreeManager::cleanup.
+        let status = git(&handle.path, &["status", "--porcelain"], LOCAL)
+            .await
+            .unwrap();
+        assert!(
+            status.stdout.trim().is_empty(),
+            "dirty worktree: {:?}",
+            status.stdout
+        );
+        let outcome = manager.cleanup(&handle.id, at()).await.unwrap().unwrap();
+        assert!(
+            matches!(outcome, CleanupOutcome::Removed { .. }),
+            "expected clean removal, got {outcome:?}"
+        );
+
+        // Review worktrees go through `WorktreeManager::create` too and are seeded on creation.
+        let prepared = manager
+            .prepare_review(
+                &repo,
+                Some("github.com/org/agent-board"),
+                &task,
+                "run-bun-review-1",
+                ReviewTarget::None,
+                at(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            prepared
+                .handle
+                .path
+                .join("web/node_modules/.bin/vp")
+                .is_file()
+        );
+        let review_status = git(&prepared.handle.path, &["status", "--porcelain"], LOCAL)
+            .await
+            .unwrap();
+        assert!(
+            review_status.stdout.trim().is_empty(),
+            "dirty review worktree: {:?}",
+            review_status.stdout
+        );
+        let review_cleanup = manager
+            .cleanup(&prepared.handle.id, at())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(review_cleanup, CleanupOutcome::Removed { .. }),
+            "expected clean review removal, got {review_cleanup:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_manager_seed_bun_deps_handles_unignored_existing_missing_bun_symlinks_and_failure_cleanup()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = clone(dir.path(), "main");
+        let origin = dir.path().join("origin");
+
+        // 1. Package with unignored `node_modules`, plus a symlinked subdir pointing at it.
+        std::fs::create_dir_all(origin.join("unignored")).unwrap();
+        std::fs::write(origin.join("unignored/package.json"), "{\"name\":\"u\"}\n").unwrap();
+        std::fs::write(origin.join("unignored/bun.lock"), "{}\n").unwrap();
+        std::os::unix::fs::symlink("unignored", origin.join("linked-pkg")).unwrap();
+
+        // 2. Package with ignored `node_modules`.
+        std::fs::create_dir_all(origin.join("web")).unwrap();
+        std::fs::write(origin.join("web/.gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(origin.join("web/package.json"), "{\"name\":\"web\"}\n").unwrap();
+        std::fs::write(origin.join("web/bun.lock"), "{}\n").unwrap();
+
+        run(&origin, &["add", "unignored", "linked-pkg", "web"]);
+        run(&origin, &["commit", "-m", "add test packages"]);
+        run(&repo, &["fetch", "origin"]);
+
+        // Case A: Missing bun binary skips cleanly without failing worktree creation.
+        let home_a = Home::at(dir.path().join("home-missing-bun"));
+        let mgr_missing = WorktreeManager::for_home(home_a.clone()).with_bun_bin(None);
+        let wt_a = mgr_missing
+            .prepare_worker(&repo, Some("org/repo"), &first_task(), "run-no-bun", at())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!wt_a.path.join("web/node_modules").exists());
+        assert!(!wt_a.path.join("unignored/node_modules").exists());
+
+        let outcomes_a = mgr_missing.seed_bun_deps(&wt_a.path, at()).await;
+        // Symlink `linked-pkg` must NOT appear in discovered packages.
+        assert_eq!(outcomes_a.len(), 2, "{outcomes_a:?}");
+        assert!(outcomes_a.contains(&BunDepsSeedOutcome::SkippedNotIgnored {
+            package_dir: wt_a.path.join("unignored"),
+        }));
+        assert!(outcomes_a.contains(&BunDepsSeedOutcome::SkippedNoBun {
+            package_dir: wt_a.path.join("web"),
+        }));
+
+        // Case B: Failing bun creates partial node_modules then exits 1 -> partial dir is
+        // removed, create() still succeeds, and Trail Rule records `bun_deps_seed_failed`.
+        let failing_bun = dir.path().join("failing-bun");
+        write_executable_script(
+            &failing_bun,
+            "#!/bin/sh\n\
+             mkdir -p node_modules/partial\n\
+             echo broken > node_modules/partial/file\n\
+             echo 'simulated lockfile mismatch' >&2\n\
+             exit 1\n",
+        );
+        let home_b = Home::at(dir.path().join("home-failing-bun"));
+        let mgr_fail = WorktreeManager::for_home(home_b.clone()).with_bun_bin(Some(failing_bun));
+        let wt_b = mgr_fail
+            .prepare_worker(&repo, Some("org/repo"), &first_task(), "run-fail-bun", at())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !wt_b.path.join("web/node_modules").exists(),
+            "partial node_modules must be removed after failed bun install"
+        );
+        let events_b =
+            std::fs::read_to_string(home_b.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            events_b.contains("\"action\":\"bun_deps_seed_failed\"")
+                && events_b.contains("simulated lockfile mismatch"),
+            "expected bun_deps_seed_failed trail event, got: {events_b}"
+        );
+
+        // Case C: Already-present node_modules is left untouched (AlreadyPresent).
+        std::fs::create_dir_all(wt_b.path.join("web/node_modules")).unwrap();
+        std::fs::write(wt_b.path.join("web/node_modules/sentinel"), "keep").unwrap();
+        let outcomes_c = mgr_fail.seed_bun_deps(&wt_b.path, at()).await;
+        assert!(outcomes_c.contains(&BunDepsSeedOutcome::AlreadyPresent {
+            package_dir: wt_b.path.join("web"),
+        }));
+        assert_eq!(
+            std::fs::read_to_string(wt_b.path.join("web/node_modules/sentinel")).unwrap(),
+            "keep"
+        );
     }
 }

@@ -1,6 +1,6 @@
 # agent-board web view
 
-Phone-friendly, read-mostly operations UI embedded into `board-server` (`web/dist/`) and served at `/` over the tailnet using same-origin `/v1/...` calls authenticated by `Tailscale-User-Login`. Routes live in `src/router.tsx` (including `/health`, `/schedules`, `/runs`, `/boards/$slug`, `/tasks/$id`, `/asks`, `/agents`), scripts in `package.json` (which run `scripts/ensure-deps.ts` automatically so fresh worktrees install locked dependencies on first use and no-op once up to date), and visual design rules in `DESIGN-NOTE.md`.
+Phone-friendly, read-mostly operations UI embedded into `board-server` (`web/dist/`) and served at `/` over the tailnet using same-origin `/v1/...` calls authenticated by `Tailscale-User-Login`. Routes live in `src/router.tsx` (including `/health`, `/schedules`, `/runs`, `/boards/$slug`, `/tasks/$id`, `/asks`, `/agents`), scripts in `package.json` (which run `scripts/ensure-deps.ts` automatically so fresh worktrees install locked dependencies on first use and no-op once up to date — use `bun run test` / `bun run test -- <file>` / `bun run check`, or run `bun scripts/ensure-deps.ts` before invoking `bun --bun vp ...` directly in worktrees without `web/node_modules`), and visual design rules in `DESIGN-NOTE.md`.
 
 ## Architectural choices
 
