@@ -5613,7 +5613,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     let title = claimed.run.title.clone().unwrap_or_else(|| {
                         format!("after-merge {} {}", detail.task.id, detail.task.title)
                     });
-                    let effort = classify_review_effort(&detail.task, true, &[], false);
+                    let effort = classify_review_effort(&detail.task, true, &[], false, false);
                     let model = self.ctx.config.model_for_review(effort, &runner_kind);
                     tracing::debug!(
                         "{}: after-merge review effort={effort:?} runner={runner_kind}",
@@ -5907,19 +5907,148 @@ impl<T: T3 + 'static> Daemon<T> {
                         wt.as_ref().map(|w| w.base.as_str()),
                     )
                     .await;
+                    // Tier 0 ($0 deterministic auto-pass): skip spawning an LLM review judge
+                    // when adaptive review is enabled on a single-task pre-merge review that
+                    // satisfies every strict fast-path gate simultaneously.
+                    if self.ctx.config.adaptive_review_effort()
+                        && tasks.len() == 1
+                        && claimed.task_id.as_ref() == Some(&detail.task.id)
+                    {
+                        let dispatch_agent = self.dispatch_agent();
+                        let diff_summary = judges::Tier0DiffSummary {
+                            changed_files: &prepacked.changed_files,
+                            files_truncated: prepacked.files_truncated,
+                            line_counts: prepacked.line_counts,
+                            diff_stat: prepacked.diff_stat.as_deref(),
+                            head_oid_verified: prepacked.head_oid_verified,
+                        };
+                        match judges::evaluate_tier0_review_fast_path(
+                            detail,
+                            &board.repos,
+                            pr_view.as_deref(),
+                            &diff_summary,
+                            &dispatch_agent,
+                        ) {
+                            judges::Tier0Decision::Pass(evidence) => {
+                                let dispatch_agent = self.ensure_dispatch_registered().await?;
+                                self.client()
+                                    .update_run(
+                                        run_id,
+                                        &UpdateRun {
+                                            state: Some(RunState::Running),
+                                            agent_id: Some(Some(dispatch_agent.clone())),
+                                            lease_ttl_secs: Some(RUN_LEASE_TTL_SECS_DEFAULT),
+                                            ..UpdateRun::default()
+                                        },
+                                    )
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "marking review run {run_id} running with {dispatch_agent} for Tier 0 deterministic auto-pass"
+                                        )
+                                    })?;
+                                let agent_client =
+                                    self.client().with_agent(Some(dispatch_agent.clone()));
+                                let recorded = match judges::record_tier0_review_pass(
+                                    &dispatch_agent,
+                                    &agent_client,
+                                    detail,
+                                    &evidence,
+                                    Some(run_id),
+                                )
+                                .await
+                                {
+                                    Ok(recorded) => recorded,
+                                    Err(err) => {
+                                        let reason = clip_run_reason(&format!(
+                                            "Tier 0 deterministic review auto-pass failed writing decision note: {err:#}"
+                                        ));
+                                        self.cancel_pre_review_run(
+                                            claimed,
+                                            &reason,
+                                            Some(serde_json::json!({
+                                                "status": "tier0_note_write_failed",
+                                                "tier": 0,
+                                                "skipped_llm": true,
+                                            })),
+                                            now,
+                                        )
+                                        .await;
+                                        return Err(err);
+                                    }
+                                };
+                                let total_lines =
+                                    evidence.additions.saturating_add(evidence.deletions);
+                                let outcome = serde_json::json!({
+                                    "status": if recorded {
+                                        "tier0_deterministic_pass"
+                                    } else {
+                                        "noop"
+                                    },
+                                    "tier": 0,
+                                    "basis": evidence.basis.as_str(),
+                                    "pr_url": evidence.pr_url,
+                                    "head_oid": evidence.head_oid,
+                                    "changed_files": evidence.changed_files,
+                                    "additions": evidence.additions,
+                                    "deletions": evidence.deletions,
+                                    "passed_checks": evidence.passed_checks,
+                                    "skipped_llm": true,
+                                });
+                                if recorded {
+                                    let reason = clip_run_reason(&format!(
+                                        "Tier 0 deterministic review auto-pass ({}, {} file(s), {total_lines} lines, green CI on {})",
+                                        evidence.basis.as_str(),
+                                        evidence.changed_files.len(),
+                                        evidence.head_oid.chars().take(12).collect::<String>(),
+                                    ));
+                                    self.finish_pre_review_run(
+                                        claimed,
+                                        RunState::Succeeded,
+                                        &reason,
+                                        Some(outcome),
+                                        now,
+                                    )
+                                    .await;
+                                } else {
+                                    let reason = clip_run_reason(&format!(
+                                        "Tier 0 deterministic review auto-pass skipped: {} was no longer in review",
+                                        detail.task.id
+                                    ));
+                                    self.cancel_pre_review_run(
+                                        claimed,
+                                        &reason,
+                                        Some(outcome),
+                                        now,
+                                    )
+                                    .await;
+                                }
+                                return Ok((ClaimedExecution::default(), false));
+                            }
+                            judges::Tier0Decision::Skip(why) => {
+                                tracing::debug!(
+                                    "{}: tier0 review fast-path skipped ({why})",
+                                    detail.task.id
+                                );
+                            }
+                        }
+                    }
+                    let has_prior_fail = judges::has_prior_review_fail_or_finding(&detail.notes);
                     let effort = classify_review_effort(
                         &detail.task,
                         false,
                         &prepacked.changed_files,
                         prepacked.files_truncated,
+                        has_prior_fail,
                     );
                     let model = self.ctx.config.model_for_review(effort, &runner_kind);
                     tracing::debug!(
-                        "{}: pre-merge review effort={effort:?} size={:?} files={} truncated={} runner={runner_kind}",
+                        "{}: pre-merge review effort={effort:?} size={:?} files={} truncated={} prior_fail={} runner={runner_kind}",
                         detail.task.id,
                         detail.task.size,
                         prepacked.changed_files.len(),
-                        prepacked.files_truncated
+                        prepacked.files_truncated,
+                        has_prior_fail
                     );
                     let brief = crate::brief::append_prepacked_context_with_limit(
                         brief,
@@ -6501,13 +6630,32 @@ impl<T: T3 + 'static> Daemon<T> {
         outcome: Option<serde_json::Value>,
         now: Timestamp,
     ) {
+        self.finish_pre_review_run(claimed, RunState::Cancelled, reason, outcome, now)
+            .await;
+    }
+
+    /// Terminates a pre-review run (`Cancelled` or `Succeeded`) on the server without
+    /// starting an LLM session, persisting a `pending_terminal_sync` retry row if the PATCH
+    /// fails transiently.
+    async fn finish_pre_review_run(
+        &self,
+        claimed: &ClaimedRun,
+        server_state: RunState,
+        reason: &str,
+        outcome: Option<serde_json::Value>,
+        now: Timestamp,
+    ) {
         let run_id = &claimed.run.id;
+        let local_state = match server_state {
+            RunState::Succeeded => LocalRunState::Finished,
+            _ => LocalRunState::Cancelled,
+        };
         match self
             .client()
             .update_run(
                 run_id,
                 &UpdateRun {
-                    state: Some(RunState::Cancelled),
+                    state: Some(server_state),
                     reason: Some(reason.to_owned()),
                     outcome: outcome.clone().map(Some),
                     ..UpdateRun::default()
@@ -6516,30 +6664,24 @@ impl<T: T3 + 'static> Daemon<T> {
             .await
         {
             Ok(_) => {
-                let _ = self.db.update_local_run_state(
-                    run_id.as_str(),
-                    LocalRunState::Cancelled,
-                    None,
-                    now,
-                );
+                let _ = self
+                    .db
+                    .update_local_run_state(run_id.as_str(), local_state, None, now);
             }
             Err(err) if is_terminal_patch_settled(&err) => {
-                let _ = self.db.update_local_run_state(
-                    run_id.as_str(),
-                    LocalRunState::Cancelled,
-                    None,
-                    now,
-                );
+                let _ = self
+                    .db
+                    .update_local_run_state(run_id.as_str(), local_state, None, now);
             }
             Err(err) => {
                 tracing::warn!(
-                    "cancelling pre-review run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                    "finishing pre-review run {run_id} ({server_state:?}) on server: {err:#}; keeping local_runs row active for retry"
                 );
                 self.defer_local_run_terminal_sync(
                     run_id,
                     &PendingTerminalSync {
-                        server_state: RunState::Cancelled,
-                        local_state: LocalRunState::Cancelled,
+                        server_state,
+                        local_state,
                         reason: Some(reason.to_owned()),
                         outcome,
                     },
@@ -18666,23 +18808,25 @@ pub(super) fn append_worktree_note(existing: Option<String>, extra: &str) -> Str
     }
 }
 
-/// Classifies the reasoning-effort tier for a `RunKind::Review` judge run.
+/// Classifies the reasoning-effort tier for an LLM `RunKind::Review` judge run (Tiers 1-3
+/// of the 4-tier review ladder; Tier 0 deterministic auto-pass runs beforehand in
+/// [`judges::evaluate_tier0_review_fast_path`]).
 ///
 /// Conservative policy:
-/// - `after_merge` verification reviews -> [`crate::config::ReviewEffort::Medium`].
-/// - Non-empty, non-truncated diffs where every changed file is a doc or prompt file ->
-///   [`crate::config::ReviewEffort::Medium`].
-/// - Security-sensitive diffs (sensitive code/config/CI/deploy/auth/crypto/guard paths, or
-///   security-sensitive task metadata when the diff is not docs/prompt-only) ->
-///   [`crate::config::ReviewEffort::High`] (overrides `xs`).
-/// - Non-security `TaskSize::Xs` PRs -> [`crate::config::ReviewEffort::Medium`].
-/// - Substantive code PRs (`s`, `m`, `l`, `unknown`, or unestimated `None`) ->
-///   [`crate::config::ReviewEffort::High`].
+/// - Tier 2 (`ReviewEffort::Medium`): `after_merge` verification reviews, OR a retry on an
+///   `xs` / docs-only PR that already has a prior `review: fail` or open finding note.
+/// - Tier 1 (`ReviewEffort::Low`): non-truncated docs/prompt-only diffs or non-security
+///   `TaskSize::Xs` PRs (without truncated file lists) that missed a Tier 0 gate and have
+///   no prior `review: fail` or open finding note.
+/// - Tier 3 (`ReviewEffort::High`): all `s`/`m`/`l`/`unknown`/unestimated code PRs,
+///   truncated file lists, and EVERY security/hook/scheduler/migration/deploy PR regardless
+///   of size.
 pub(crate) fn classify_review_effort(
     task: &Task,
     after_merge: bool,
     changed_files: &[String],
     files_truncated: bool,
+    has_prior_fail_or_finding: bool,
 ) -> crate::config::ReviewEffort {
     use crate::config::ReviewEffort;
     use board_proto::TaskSize;
@@ -18690,21 +18834,120 @@ pub(crate) fn classify_review_effort(
     if after_merge {
         return ReviewEffort::Medium;
     }
-    let docs_or_prompts_only = !files_truncated
-        && !changed_files.is_empty()
-        && changed_files.iter().all(|p| is_doc_or_prompt_path(p));
+    if files_truncated {
+        return ReviewEffort::High;
+    }
+    let docs_or_prompts_only =
+        !changed_files.is_empty() && changed_files.iter().all(|p| is_doc_or_prompt_path(p));
     if docs_or_prompts_only {
-        return ReviewEffort::Medium;
+        return if has_prior_fail_or_finding {
+            ReviewEffort::Medium
+        } else {
+            ReviewEffort::Low
+        };
     }
     if is_security_sensitive_review(task, changed_files) {
         return ReviewEffort::High;
     }
     match task.size {
-        Some(TaskSize::Xs) => ReviewEffort::Medium,
+        Some(TaskSize::Xs) => {
+            if has_prior_fail_or_finding {
+                ReviewEffort::Medium
+            } else {
+                ReviewEffort::Low
+            }
+        }
         Some(TaskSize::S | TaskSize::M | TaskSize::L | TaskSize::Unknown) | None => {
             ReviewEffort::High
         }
     }
+}
+
+/// Returns `true` when `path` is a prompt or agent-instruction file that steers agent
+/// behavior (excluded from Tier 0 deterministic auto-pass; falls back to Tier 1 `Low`).
+pub(crate) fn is_prompt_path(raw: &str) -> bool {
+    let norm = raw.replace('\\', "/");
+    let norm = norm.trim_start_matches("./").trim();
+    if norm.is_empty() {
+        return false;
+    }
+    let lower = norm.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.starts_with("prompts/")
+        || lower.starts_with("prompt/")
+        || lower.contains("/prompts/")
+        || lower.contains("/prompt/")
+        || basename.ends_with(".prompt")
+        || basename.ends_with(".prompt.md")
+        || matches!(
+            basename,
+            "agents.md" | "claude.md" | "gemini.md" | "copilot-instructions.md"
+        )
+}
+
+/// Returns `true` when `path` is a strict non-prompt documentation file eligible for Tier 0
+/// docs-only deterministic auto-pass (`*.md` / non-manifest `*.txt`, explicitly excluding
+/// `prompts/`, `prompt/`, and agent instruction files).
+pub(crate) fn is_tier0_doc_path(raw: &str) -> bool {
+    !is_prompt_path(raw) && !is_tier0_excluded_path(raw) && is_doc_or_prompt_path(raw)
+}
+
+/// Returns `true` when `path` is a package/build manifest or lockfile excluded from Tier 0
+/// deterministic auto-pass.
+fn is_manifest_or_lockfile_path(raw: &str) -> bool {
+    let norm = raw.replace('\\', "/");
+    let norm = norm.trim_start_matches("./").trim();
+    if norm.is_empty() {
+        return false;
+    }
+    let lower = norm.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(
+        basename,
+        "cargo.toml"
+            | "cargo.lock"
+            | "package.json"
+            | "bun.lock"
+            | "bun.lockb"
+            | "package-lock.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "pyproject.toml"
+            | "uv.lock"
+            | "poetry.lock"
+            | "pipfile"
+            | "pipfile.lock"
+            | "setup.py"
+            | "setup.cfg"
+            | "go.mod"
+            | "go.sum"
+            | "gemfile"
+            | "gemfile.lock"
+            | "flake.nix"
+            | "flake.lock"
+            | "rust-toolchain.toml"
+            | "rust-toolchain"
+            | "cmakelists.txt"
+            | "makefile"
+            | "justfile"
+    ) || ((basename.starts_with("requirements") || basename.starts_with("constraints"))
+        && basename.ends_with(".txt"))
+}
+
+/// Returns `true` when `path` is excluded from Tier 0 deterministic auto-pass (prompts,
+/// manifests/lockfiles, `.github/`, or any security/hook/scheduler/migration/deploy path).
+pub(crate) fn is_tier0_excluded_path(raw: &str) -> bool {
+    let norm = raw.replace('\\', "/");
+    let norm = norm.trim_start_matches("./").trim();
+    if norm.is_empty() {
+        return true;
+    }
+    let lower = norm.to_ascii_lowercase();
+    is_prompt_path(norm)
+        || is_manifest_or_lockfile_path(norm)
+        || lower.starts_with(".github/")
+        || lower.contains("/.github/")
+        || is_security_sensitive_path(norm)
 }
 
 /// Returns `true` when `path` is a non-executable documentation or prompt file.
@@ -18764,7 +19007,7 @@ fn is_doc_or_prompt_path(raw: &str) -> bool {
     }
 }
 
-fn is_security_sensitive_review(task: &Task, changed_files: &[String]) -> bool {
+pub(crate) fn is_security_sensitive_review(task: &Task, changed_files: &[String]) -> bool {
     if changed_files
         .iter()
         .any(|p| !is_doc_or_prompt_path(p) && is_security_sensitive_path(p))
@@ -18787,6 +19030,16 @@ fn is_security_sensitive_path(raw: &str) -> bool {
         || lower.contains("/.github/workflows/")
         || lower.starts_with("deploy/")
         || lower.contains("/deploy/")
+        || lower.starts_with("hooks/")
+        || lower.contains("/hooks/")
+        || lower.starts_with("hook/")
+        || lower.contains("/hook/")
+        || lower.starts_with(".githooks/")
+        || lower.contains("/.githooks/")
+        || lower.starts_with("migrations/")
+        || lower.contains("/migrations/")
+        || basename == "hook.rs"
+        || basename == "dispatch.rs"
         || basename == ".gitlab-ci.yml"
         || basename == ".env"
         || basename.starts_with(".env.")
@@ -18867,6 +19120,9 @@ fn is_security_sensitive_path(raw: &str) -> bool {
                 | "passwd"
                 | "keystore"
                 | "signing"
+                | "migration"
+                | "migrations"
+                | "scheduler"
         )
     })
 }
@@ -21404,6 +21660,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         cross_repository: false,
                         merge_commit: Some("2222222222222222222222222222222222222222".to_owned()),
                         merge_state: crate::gh::MergeState::Clean,
+                        draft_mergeable: false,
                         review_decision: crate::gh::ReviewDecision::Approved,
                         checks: crate::gh::Checks::Passed,
                         passed_checks: vec!["rust".to_owned()],
@@ -22677,7 +22934,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         let files =
             |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
 
-        // 1. Substantive code PRs (s, m, l, unknown, None) stay High.
+        // 1. Substantive code PRs (s, m, l, unknown, None) stay Tier 3 High.
         for size in [
             Some(TaskSize::S),
             Some(TaskSize::M),
@@ -22691,6 +22948,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                     &task,
                     false,
                     &files(&["crates/board/src/daemon.rs"]),
+                    false,
                     false
                 ),
                 ReviewEffort::High,
@@ -22698,20 +22956,43 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             );
         }
 
-        // 2. Non-security `xs` PR drops to Medium (with code files or when diff is unavailable).
+        // 2. Non-security `xs` PR without prior fail/finding falls to Tier 1 Low;
+        //    with a prior fail/finding note it escalates to Tier 2 Medium.
         let xs_task = make_task("Fix typo in render output", "", Some(TaskSize::Xs));
         assert_eq!(
             classify_review_effort(
                 &xs_task,
                 false,
                 &files(&["crates/board/src/render.rs"]),
+                false,
                 false
+            ),
+            ReviewEffort::Low
+        );
+        assert_eq!(
+            classify_review_effort(
+                &xs_task,
+                false,
+                &files(&["crates/board/src/render.rs"]),
+                false,
+                true
             ),
             ReviewEffort::Medium
         );
         assert_eq!(
-            classify_review_effort(&xs_task, false, &[], false),
-            ReviewEffort::Medium
+            classify_review_effort(&xs_task, false, &[], false, false),
+            ReviewEffort::Low
+        );
+        // Truncated file list stays conservatively High even for `xs`.
+        assert_eq!(
+            classify_review_effort(
+                &xs_task,
+                false,
+                &files(&["crates/board/src/render.rs"]),
+                true,
+                false
+            ),
+            ReviewEffort::High
         );
         // LLM-token wording in an xs title is NOT misclassified as auth-token security work.
         let xs_llm_tokens = make_task(
@@ -22724,12 +23005,13 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 &xs_llm_tokens,
                 false,
                 &files(&["crates/board/src/daemon/prepack.rs"]),
+                false,
                 false
             ),
-            ReviewEffort::Medium
+            ReviewEffort::Low
         );
 
-        // 3. Security-sensitive PRs ALWAYS stay High even when size is `xs`.
+        // 3. Security/hook/scheduler/migration/deploy PRs ALWAYS stay Tier 3 High even when `xs`.
         for sec_path in [
             "crates/board-server/src/auth.rs",
             "crates/board/src/mcp_http/oauth.rs",
@@ -22737,12 +23019,17 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             "deploy/upgrade.sh",
             ".env.production",
             "hooks/guard-pr-merge.sh",
+            "crates/board/src/hook.rs",
+            "crates/board/src/hook/launch.rs",
+            "crates/board-server/src/ops/dispatch.rs",
+            "crates/board-server/migrations/001_init.sql",
+            "crates/board/src/scheduler.rs",
             "Dockerfile",
         ] {
             assert_eq!(
-                classify_review_effort(&xs_task, false, &files(&[sec_path]), false),
+                classify_review_effort(&xs_task, false, &files(&[sec_path]), false, false),
                 ReviewEffort::High,
-                "security path {sec_path} must override xs"
+                "security/hook/scheduler/migration/deploy path {sec_path} must override xs"
             );
         }
         for (title, body) in [
@@ -22756,13 +23043,13 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         ] {
             let sec_task = make_task(title, body, Some(TaskSize::Xs));
             assert_eq!(
-                classify_review_effort(&sec_task, false, &files(&["src/api.rs"]), false),
+                classify_review_effort(&sec_task, false, &files(&["src/api.rs"]), false, false),
                 ReviewEffort::High,
                 "security task {title:?} must override xs"
             );
         }
 
-        // 4. Docs / prompt-only diffs drop to Medium even for larger/unestimated tasks.
+        // 4. Docs / prompt-only diffs drop to Tier 1 Low on first pass and Tier 2 Medium on retry.
         let m_docs_task = make_task("Document auth token rotation", "", Some(TaskSize::M));
         assert_eq!(
             classify_review_effort(
@@ -22775,7 +23062,18 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                     "docs/notes.txt",
                     "LICENSE",
                 ]),
+                false,
                 false
+            ),
+            ReviewEffort::Low
+        );
+        assert_eq!(
+            classify_review_effort(
+                &m_docs_task,
+                false,
+                &files(&["docs/DEPLOY.md", "prompts/judges/review.md"]),
+                false,
+                true
             ),
             ReviewEffort::Medium
         );
@@ -22785,6 +23083,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 &m_docs_task,
                 false,
                 &files(&["docs/DESIGN.md", "crates/board/src/daemon.rs"]),
+                false,
                 false
             ),
             ReviewEffort::High
@@ -22792,29 +23091,35 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         // Build/dependency `.txt` files are NOT docs-only.
         let s_task = make_task("Bump dependencies", "", Some(TaskSize::S));
         assert_eq!(
-            classify_review_effort(&s_task, false, &files(&["requirements.txt"]), false),
+            classify_review_effort(&s_task, false, &files(&["requirements.txt"]), false, false),
             ReviewEffort::High
         );
         assert_eq!(
-            classify_review_effort(&s_task, false, &files(&["CMakeLists.txt"]), false),
+            classify_review_effort(&s_task, false, &files(&["CMakeLists.txt"]), false, false),
             ReviewEffort::High
         );
         // Truncated file lists must NOT be assumed docs-only.
         assert_eq!(
-            classify_review_effort(&m_docs_task, false, &files(&["docs/DESIGN.md"]), true),
+            classify_review_effort(
+                &m_docs_task,
+                false,
+                &files(&["docs/DESIGN.md"]),
+                true,
+                false
+            ),
             ReviewEffort::High
         );
         // Empty file list with unestimated size stays High conservatively.
         let unestimated = make_task("Review something", "", None);
         assert_eq!(
-            classify_review_effort(&unestimated, false, &[], false),
+            classify_review_effort(&unestimated, false, &[], false, false),
             ReviewEffort::High
         );
 
-        // 5. After-merge verification reviews drop to Medium regardless of task size/title.
+        // 5. After-merge verification reviews drop to Tier 2 Medium regardless of task size/title.
         let large_sec = make_task("Harden OAuth token flow", "", Some(TaskSize::L));
         assert_eq!(
-            classify_review_effort(&large_sec, true, &files(&["src/oauth.rs"]), false),
+            classify_review_effort(&large_sec, true, &files(&["src/oauth.rs"]), false, false),
             ReviewEffort::Medium
         );
     }
@@ -22846,7 +23151,13 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 )
             }
 
-            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+            fn ready<'a>(&'a self, _project: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                if let Some(entry) = self.0.lock().unwrap().get_mut(pr) {
+                    entry.draft = false;
+                    if entry.merge_state == crate::gh::MergeState::Waits {
+                        entry.merge_state = crate::gh::MergeState::Clean;
+                    }
+                }
                 Box::pin(async { Ok(()) })
             }
 
@@ -22861,9 +23172,14 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             fn merge<'a>(
                 &'a self,
                 _project: &'a Path,
-                _pr: &'a str,
+                pr: &'a str,
                 _head: &'a str,
             ) -> BoxFuture<'a, Result<()>> {
+                if let Some(entry) = self.0.lock().unwrap().get_mut(pr) {
+                    entry.state = PrState::Merged;
+                    entry.merge_commit =
+                        Some("9999999999999999999999999999999999999999".to_owned());
+                }
                 Box::pin(async { Ok(()) })
             }
 
@@ -23217,6 +23533,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         cross_repository: false,
                         merge_commit: None,
                         merge_state: crate::gh::MergeState::Clean,
+                        draft_mergeable: false,
                         review_decision: crate::gh::ReviewDecision::None,
                         checks: crate::gh::Checks::Passed,
                         passed_checks: vec!["rust".to_owned()],
@@ -23302,11 +23619,15 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             "xs security-sensitive diff must stay high"
         );
 
-        // Case C: Size::Xs non-security code PR -> thought_level = "medium".
+        // Case C: Size::Xs non-security trivial code PR (<= 40 LOC, <= 2 files, green CI,
+        // clean PR) -> Tier 0 $0 deterministic auto-pass (0 LLM spawns, Trail Rule pass note
+        // accepted as standing_review_pass by board-server, then advances straight to Merge
+        // and closes `done` at $0!).
         let t_xs = create_review_task("Fix tiny formatting bug", Some(TaskSize::Xs)).await;
         let b_xs = format!("task/{t_xs}");
         let sha_xs = make_branch(&b_xs, "src/lib.rs", "pub fn a() { 2; }\n");
-        let pr_xs = register_pr_for_task(&t_xs, 103, &b_xs, sha_xs);
+        let pr_xs = register_pr_for_task(&t_xs, 103, &b_xs, sha_xs.clone());
+        pr_map.lock().unwrap().get_mut(&pr_xs).unwrap().draft = false;
         let _ = worker_client
             .add_note(
                 &t_xs,
@@ -23319,21 +23640,109 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             .await
             .unwrap();
         park_worker_idle().await;
+        let spawns_before_t0 = fake_runner.spawns().len();
+        // In a single reconcile tick, Tier 0 auto-passes `t_xs` at $0, board-server accepts
+        // the pass as `standing_review_pass` and immediately issues `RunKind::Merge`, and
+        // `DeterministicRunner` merges `pr_xs` and closes `t_xs` to `TaskStatus::Done`.
+        daemon.reconcile(t0 + TimeDelta::minutes(2)).await.unwrap();
         assert_eq!(
-            run_case(
-                &mut daemon,
-                &fake_runner,
-                &user_client,
-                t_xs,
-                t0 + TimeDelta::minutes(2)
+            fake_runner.spawns().len(),
+            spawns_before_t0,
+            "Tier 0 -> Merge must finish at $0 LLM spawns"
+        );
+        let merged_xs = user_client.task(&t_xs).await.unwrap();
+        assert_eq!(
+            merged_xs.task.status,
+            TaskStatus::Done,
+            "Tier 0 auto-passed PR must advance straight through Merge to Done"
+        );
+        let pass_xs = merged_xs
+            .notes
+            .iter()
+            .find(|n| n.kind == NoteKind::Decision && n.text.contains(judges::TIER0_PASS_MARKER))
+            .expect("Trail Rule Tier 0 review: pass note must be recorded on task");
+        assert!(pass_xs.text.contains(&sha_xs), "{}", pass_xs.text);
+        assert!(pass_xs.text.contains("rust"), "{}", pass_xs.text);
+        assert!(pass_xs.text.contains("src/lib.rs"), "{}", pass_xs.text);
+
+        // Case C2: Size::M small docs-only PR (docs/DESIGN.md) -> Tier 0 $0 auto-pass.
+        let t_doc_t0 = create_review_task("Fix typo in design doc", Some(TaskSize::M)).await;
+        let b_doc_t0 = format!("task/{t_doc_t0}");
+        let sha_doc_t0 = make_branch(&b_doc_t0, "docs/DESIGN.md", "# Design\nTypo fixed.\n");
+        let pr_doc_t0 = register_pr_for_task(&t_doc_t0, 108, &b_doc_t0, sha_doc_t0.clone());
+        let _ = worker_client
+            .add_note(
+                &t_doc_t0,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("pr: {pr_doc_t0}"),
+                },
             )
             .await
-            .as_deref(),
-            Some("medium"),
-            "xs non-security PR must downgrade to medium"
+            .unwrap();
+        park_worker_idle().await;
+        let spawns_before_doc_t0 = fake_runner.spawns().len();
+        daemon
+            .reconcile(t0 + TimeDelta::minutes(2) + TimeDelta::seconds(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            fake_runner.spawns().len(),
+            spawns_before_doc_t0,
+            "Tier 0 docs-only PR must NOT spawn an LLM review judge"
         );
+        let standing_doc = state
+            .standing_review_pass(&t_doc_t0)
+            .await
+            .unwrap()
+            .expect("board-server must accept Tier 0 docs-only pass");
+        assert!(
+            standing_doc.text.contains("docs-only") && standing_doc.text.contains(&sha_doc_t0),
+            "{}",
+            standing_doc.text
+        );
+        let d_doc_t0 = user_client.task(&t_doc_t0).await.unwrap();
+        user_client
+            .update_task(
+                &t_doc_t0,
+                &UpdateTask {
+                    agent: None,
+                    version: d_doc_t0.task.version,
+                    status: Some(TaskStatus::Dropped),
+                    reason: Some("done testing tier0 docs case".into()),
+                    title: None,
+                    body: None,
+                    acceptance: None,
+                    priority: None,
+                    blockers: None,
+                    blocked_reason: None,
+                    auto: None,
+                    not_before: None,
+                    rank: None,
+                    owner: None,
+                    repo: None,
+                    weight: None,
+                    resource_units: None,
+                    requires: None,
+                    tolerations: None,
+                    conflict_keys: None,
+                    affinity: None,
+                    preferred_runner: None,
+                    size: None,
+                    cooled: None,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                    wait_for_device: None,
+                    proposal: None,
+                },
+            )
+            .await
+            .unwrap();
 
-        // Case D: Size::M docs/prompt-only PR -> thought_level = "medium".
+        // Case D: Size::M prompt-only PR (prompts/judges/review.md) -> excluded from Tier 0,
+        // falls cleanly to Tier 1 Low (`thought_level = "low"`).
         let t_docs = create_review_task("Rewrite review guidance", Some(TaskSize::M)).await;
         let b_docs = format!("task/{t_docs}");
         let sha_docs = make_branch(
@@ -23364,8 +23773,221 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             )
             .await
             .as_deref(),
+            Some("low"),
+            "prompts/ PR must miss Tier 0 and fall to Tier 1 low"
+        );
+
+        // Case D2: Size::Xs PR with Checks::None (empty passed_checks) -> misses Tier 0,
+        // falls cleanly to Tier 1 Low (`thought_level = "low"`).
+        let t_no_ci = create_review_task("Tweak format helper", Some(TaskSize::Xs)).await;
+        let b_no_ci = format!("task/{t_no_ci}");
+        let sha_no_ci = make_branch(&b_no_ci, "src/lib.rs", "pub fn a() { 3; }\n");
+        let pr_no_ci = register_pr_for_task(&t_no_ci, 105, &b_no_ci, sha_no_ci);
+        pr_map
+            .lock()
+            .unwrap()
+            .get_mut(&pr_no_ci)
+            .unwrap()
+            .passed_checks
+            .clear();
+        let _ = worker_client
+            .add_note(
+                &t_no_ci,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("pr: {pr_no_ci}"),
+                },
+            )
+            .await
+            .unwrap();
+        park_worker_idle().await;
+        assert_eq!(
+            run_case(
+                &mut daemon,
+                &fake_runner,
+                &user_client,
+                t_no_ci,
+                t0 + TimeDelta::minutes(3) + TimeDelta::seconds(10)
+            )
+            .await
+            .as_deref(),
+            Some("low"),
+            "Checks::None xs PR must miss Tier 0 and fall to Tier 1 low"
+        );
+
+        // Case D3: Size::Xs retry with prior `review: fail` -> misses Tier 0 and escalates to
+        // Tier 2 Medium (`thought_level = "medium"`).
+        let t_retry = create_review_task("Fix tiny retry helper", Some(TaskSize::Xs)).await;
+        let b_retry = format!("task/{t_retry}");
+        let sha_retry = make_branch(&b_retry, "src/lib.rs", "pub fn a() { 4; }\n");
+        let pr_retry = register_pr_for_task(&t_retry, 106, &b_retry, sha_retry);
+        let _ = worker_client
+            .add_note(
+                &t_retry,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("pr: {pr_retry}"),
+                },
+            )
+            .await
+            .unwrap();
+        let _ = review_client
+            .add_note(
+                &t_retry,
+                &AddNote {
+                    agent: review_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "decision: review: fail. Fix edge case.".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        park_worker_idle().await;
+        assert_eq!(
+            run_case(
+                &mut daemon,
+                &fake_runner,
+                &user_client,
+                t_retry,
+                t0 + TimeDelta::minutes(3) + TimeDelta::seconds(20)
+            )
+            .await
+            .as_deref(),
             Some("medium"),
-            "docs/prompt-only PR must downgrade to medium"
+            "xs retry with prior review: fail must escalate to Tier 2 medium"
+        );
+
+        // Case D4: Size::Xs PR with >40 changed lines -> misses Tier 0, falls to Tier 1 Low.
+        let t_big_xs = create_review_task("Add small helper table", Some(TaskSize::Xs)).await;
+        let b_big_xs = format!("task/{t_big_xs}");
+        let big_body = (0..45)
+            .map(|i| format!("pub fn f{i}() {{}}\n"))
+            .collect::<String>();
+        let sha_big_xs = make_branch(&b_big_xs, "src/lib.rs", &big_body);
+        let pr_big_xs = register_pr_for_task(&t_big_xs, 109, &b_big_xs, sha_big_xs);
+        let _ = worker_client
+            .add_note(
+                &t_big_xs,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("pr: {pr_big_xs}"),
+                },
+            )
+            .await
+            .unwrap();
+        park_worker_idle().await;
+        assert_eq!(
+            run_case(
+                &mut daemon,
+                &fake_runner,
+                &user_client,
+                t_big_xs,
+                t0 + TimeDelta::minutes(3) + TimeDelta::seconds(30)
+            )
+            .await
+            .as_deref(),
+            Some("low"),
+            ">40 LOC xs PR must miss Tier 0 and fall to Tier 1 low"
+        );
+
+        // Case D5: Size::Xs PR with live-host acceptance -> misses Tier 0, falls to Tier 1 Low.
+        let t_live = create_review_task("Adjust health timeout", Some(TaskSize::Xs)).await;
+        let d_live = user_client.task(&t_live).await.unwrap();
+        user_client
+            .update_task(
+                &t_live,
+                &UpdateTask {
+                    agent: None,
+                    version: d_live.task.version,
+                    status: None,
+                    title: None,
+                    body: None,
+                    acceptance: Some("Verify on sai via ssh after rollout".to_owned()),
+                    priority: None,
+                    blockers: None,
+                    blocked_reason: None,
+                    auto: None,
+                    not_before: None,
+                    rank: None,
+                    owner: None,
+                    reason: None,
+                    repo: None,
+                    weight: None,
+                    resource_units: None,
+                    requires: None,
+                    tolerations: None,
+                    conflict_keys: None,
+                    affinity: None,
+                    preferred_runner: None,
+                    size: None,
+                    cooled: None,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                    wait_for_device: None,
+                    proposal: None,
+                },
+            )
+            .await
+            .unwrap();
+        let b_live = format!("task/{t_live}");
+        let sha_live = make_branch(&b_live, "src/lib.rs", "pub fn a() { 5; }\n");
+        let pr_live = register_pr_for_task(&t_live, 110, &b_live, sha_live);
+        let _ = worker_client
+            .add_note(
+                &t_live,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("pr: {pr_live}"),
+                },
+            )
+            .await
+            .unwrap();
+        park_worker_idle().await;
+        assert_eq!(
+            run_case(
+                &mut daemon,
+                &fake_runner,
+                &user_client,
+                t_live,
+                t0 + TimeDelta::minutes(3) + TimeDelta::seconds(40)
+            )
+            .await
+            .as_deref(),
+            Some("low"),
+            "live-host acceptance xs PR must miss Tier 0 and fall to Tier 1 low"
+        );
+
+        // Case D6: Size::Xs task with `pr: none` -> misses Tier 0, falls to Tier 1 Low.
+        let t_pr_none = create_review_task("Record board decision", Some(TaskSize::Xs)).await;
+        let _ = worker_client
+            .add_note(
+                &t_pr_none,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: "pr: none".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        park_worker_idle().await;
+        assert_eq!(
+            run_case(
+                &mut daemon,
+                &fake_runner,
+                &user_client,
+                t_pr_none,
+                t0 + TimeDelta::minutes(3) + TimeDelta::seconds(50)
+            )
+            .await
+            .as_deref(),
+            Some("low"),
+            "pr: none xs task must miss Tier 0 and fall to Tier 1 low"
         );
 
         // Case E: After-merge verification review -> thought_level = "medium".
@@ -28461,6 +29083,7 @@ done
                 cross_repository: false,
                 merge_commit: None,
                 merge_state: crate::gh::MergeState::Conflict,
+                draft_mergeable: false,
                 review_decision: crate::gh::ReviewDecision::None,
                 checks: crate::gh::Checks::Passed,
                 passed_checks: Vec::new(),
@@ -28478,6 +29101,7 @@ done
                 cross_repository: false,
                 merge_commit: None,
                 merge_state: crate::gh::MergeState::Clean,
+                draft_mergeable: false,
                 review_decision: crate::gh::ReviewDecision::None,
                 checks: crate::gh::Checks::Passed,
                 passed_checks: Vec::new(),

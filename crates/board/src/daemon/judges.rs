@@ -21,9 +21,9 @@
 use std::collections::{HashMap, HashSet};
 
 use board_proto::{
-    AskKind, CreateAsk, DeviceName, DeviceStatus, DoneTask, EvidenceKind, Judge, JudgeKind,
-    NewEvidence, Note, RegisterJudge, RunFilter, RunOrigin, SUMMARY_CHARS_MAX, TaskDetail,
-    UpdateTask,
+    AskKind, AskStatus, CreateAsk, DeviceName, DeviceStatus, DoneTask, EvidenceKind, Judge,
+    JudgeKind, NewEvidence, Note, RegisterJudge, RunFilter, RunOrigin, SUMMARY_CHARS_MAX,
+    TaskDetail, TaskSize, UpdateTask,
 };
 use futures_util::future::join_all;
 
@@ -4276,6 +4276,368 @@ pub(crate) async fn reopen_failed_checks_review_task(
     Ok(true)
 }
 
+/// Maximum total changed lines (`additions + deletions`) eligible for Tier 0 deterministic
+/// review auto-pass.
+pub(crate) const TIER0_MAX_CHANGED_LINES: usize = 40;
+
+/// Maximum changed files eligible for Tier 0 deterministic review auto-pass.
+pub(crate) const TIER0_MAX_CHANGED_FILES: usize = 2;
+
+/// Marker embedded in Trail Rule decision notes written by Tier 0 deterministic auto-pass.
+pub(crate) const TIER0_PASS_MARKER: &str = "deterministic fast-path:";
+
+/// Diff summary inputs passed into [`evaluate_tier0_review_fast_path`].
+#[derive(Debug, Clone)]
+pub(crate) struct Tier0DiffSummary<'a> {
+    pub changed_files: &'a [String],
+    pub files_truncated: bool,
+    pub line_counts: Option<crate::daemon::prepack::DiffLineCounts>,
+    pub diff_stat: Option<&'a str>,
+    pub head_oid_verified: bool,
+}
+
+/// Primary eligibility basis that qualified a PR for Tier 0 deterministic auto-pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tier0Basis {
+    XsSize,
+    DocsOnly,
+}
+
+impl Tier0Basis {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::XsSize => "xs",
+            Self::DocsOnly => "docs-only",
+        }
+    }
+}
+
+/// Verified evidence captured when every strict Tier 0 gate passes simultaneously.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tier0PassEvidence {
+    pub basis: Tier0Basis,
+    pub pr_url: String,
+    pub head_oid: String,
+    pub changed_files: Vec<String>,
+    pub additions: usize,
+    pub deletions: usize,
+    pub passed_checks: Vec<String>,
+    pub diff_stat: Option<String>,
+}
+
+/// Outcome of evaluating the Tier 0 ($0 deterministic auto-pass) gate set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Tier0Decision {
+    Pass(Tier0PassEvidence),
+    Skip(&'static str),
+}
+
+/// Returns `true` when `notes` contain any finding note (`NoteKind::Finding`) or any prior
+/// `review: fail` decision note.
+pub(crate) fn has_prior_review_fail_or_finding(notes: &[Note]) -> bool {
+    notes.iter().any(|n| {
+        n.kind == NoteKind::Finding || decision_review_verdict(n) == Some(ReviewVerdict::Fail)
+    })
+}
+
+/// Returns `true` when the task's acceptance criteria, body, or notes declare any
+/// `after merge:` / `after-merge:` check requirement.
+pub(crate) fn has_any_after_merge_requirement(detail: &TaskDetail) -> bool {
+    if !after_merge_checks(&detail.task.acceptance).is_empty()
+        || !after_merge_checks(&detail.task.body).is_empty()
+        || detail
+            .notes
+            .iter()
+            .any(|n| !after_merge_checks(&n.text).is_empty())
+    {
+        return true;
+    }
+    let acc_lower = detail.task.acceptance.to_ascii_lowercase();
+    acc_lower.contains("after merge") || acc_lower.contains("after-merge")
+}
+
+/// Returns `true` when `task.title` marks a `Revisit:` or `climb:` task (with optional
+/// leading `Proposal:` prefix).
+pub(crate) fn is_revisit_or_climb_task(task: &Task) -> bool {
+    let mut title = task.title.trim().to_ascii_lowercase();
+    if let Some(rest) = title.strip_prefix("proposal:") {
+        title = rest.trim_start().to_owned();
+    }
+    title.starts_with("revisit:")
+        || title.starts_with("climb:")
+        || title.starts_with("ui-climb:")
+        || title.starts_with("ui climb:")
+}
+
+/// Returns `true` when acceptance criteria mention live-host or deploy verification keywords
+/// (`ssh`, `sai`, `svps`, `deploy`, `install`, `verify on`, `Pro`, `Air`, etc.) that CI
+/// cannot verify deterministically.
+pub(crate) fn has_live_host_or_deploy_acceptance(acceptance: &str) -> bool {
+    let trimmed = acceptance.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let collapsed_ws = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if collapsed_ws.contains("verify on")
+        || collapsed_ws.contains("verified on")
+        || collapsed_ws.contains("live host")
+        || collapsed_ws.contains("live-host")
+    {
+        return true;
+    }
+    trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            matches!(
+                tok.to_ascii_lowercase().as_str(),
+                "ssh"
+                    | "sai"
+                    | "svps"
+                    | "deploy"
+                    | "deployed"
+                    | "deploying"
+                    | "deployment"
+                    | "redeploy"
+                    | "redeployed"
+                    | "install"
+                    | "installed"
+                    | "installing"
+                    | "reinstall"
+                    | "reinstalled"
+                    | "pro"
+                    | "air"
+            )
+        })
+}
+
+/// Evaluates whether a pre-merge review meets ALL strict Tier 0 ($0 deterministic auto-pass)
+/// gates simultaneously. Fails closed (`Tier0Decision::Skip`) on any missing, truncated,
+/// unverified, sensitive, or non-CI-verifiable condition so the PR falls back to LLM review.
+pub(crate) fn evaluate_tier0_review_fast_path(
+    detail: &TaskDetail,
+    board_repos: &[String],
+    pr: Option<&PullRequest>,
+    diff: &Tier0DiffSummary<'_>,
+    dispatch_agent: &AgentId,
+) -> Tier0Decision {
+    if detail.task.status != TaskStatus::Review {
+        return Tier0Decision::Skip("not_in_review");
+    }
+    if detail.task.owner.as_ref() == Some(dispatch_agent) {
+        return Tier0Decision::Skip("self_review_owner");
+    }
+    if noted_pr_none(detail, board_repos) {
+        return Tier0Decision::Skip("pr_none");
+    }
+    let Some(pr) = pr else {
+        return Tier0Decision::Skip("missing_pr");
+    };
+    if pr.state != PrState::Open {
+        return Tier0Decision::Skip("pr_not_open");
+    }
+    if pr.cross_repository {
+        return Tier0Decision::Skip("cross_repository");
+    }
+    if pr.url.is_empty() || pr.head_oid.is_empty() {
+        return Tier0Decision::Skip("missing_head_oid");
+    }
+    if !board_repos.is_empty()
+        && !repo_of(&pr.url).is_some_and(|r| board_repos.iter().any(|k| k.eq_ignore_ascii_case(&r)))
+    {
+        return Tier0Decision::Skip("pr_repo_unknown");
+    }
+    if matches!(
+        pr.review_decision,
+        ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested
+    ) {
+        return Tier0Decision::Skip("review_decision_blocked");
+    }
+    let merge_clean = pr.merge_state == MergeState::Clean
+        || (pr.draft && pr.merge_state == MergeState::Waits && pr.draft_mergeable);
+    if !merge_clean {
+        return Tier0Decision::Skip("merge_state_not_clean");
+    }
+    // Require real passing CI/CodeQL checks on exact headRefOid — NEVER auto-pass when no
+    // checks ran (`passed_checks.is_empty()` / `Checks::None`).
+    if pr.checks != Checks::Passed || pr.passed_checks.is_empty() {
+        return Tier0Decision::Skip("no_passing_checks");
+    }
+    if detail.asks.iter().any(|a| a.status == AskStatus::Open) {
+        return Tier0Decision::Skip("open_ask");
+    }
+    if has_prior_review_fail_or_finding(&detail.notes) {
+        return Tier0Decision::Skip("prior_fail_or_finding");
+    }
+    if has_any_after_merge_requirement(detail) {
+        return Tier0Decision::Skip("after_merge_check");
+    }
+    if is_revisit_or_climb_task(&detail.task) {
+        return Tier0Decision::Skip("revisit_or_climb");
+    }
+    if has_live_host_or_deploy_acceptance(&detail.task.acceptance) {
+        return Tier0Decision::Skip("live_host_acceptance");
+    }
+    if detail.task.wait_for_device.is_some()
+        || detail
+            .task
+            .requires
+            .iter()
+            .any(|r| r.starts_with(board_proto::DEVICE_CAPABILITY_PREFIX))
+    {
+        return Tier0Decision::Skip("device_targeted");
+    }
+    if diff.files_truncated || !diff.head_oid_verified {
+        return Tier0Decision::Skip("diff_truncated_or_unverified");
+    }
+    let Some(counts) = diff.line_counts else {
+        return Tier0Decision::Skip("diff_empty_or_binary");
+    };
+    if diff.changed_files.is_empty() {
+        return Tier0Decision::Skip("diff_empty_or_binary");
+    }
+    if diff.changed_files.len() > TIER0_MAX_CHANGED_FILES {
+        return Tier0Decision::Skip("too_many_files");
+    }
+    let total_lines = counts.total();
+    if total_lines == 0 {
+        return Tier0Decision::Skip("zero_line_diff");
+    }
+    if total_lines > TIER0_MAX_CHANGED_LINES {
+        return Tier0Decision::Skip("too_many_lines");
+    }
+    if crate::daemon::is_security_sensitive_review(&detail.task, diff.changed_files) {
+        return Tier0Decision::Skip("security_sensitive");
+    }
+    if diff
+        .changed_files
+        .iter()
+        .any(|p| crate::daemon::is_tier0_excluded_path(p))
+    {
+        return Tier0Decision::Skip("excluded_path");
+    }
+    let docs_only = diff
+        .changed_files
+        .iter()
+        .all(|p| crate::daemon::is_tier0_doc_path(p));
+    let basis = if detail.task.size == Some(TaskSize::Xs) {
+        Tier0Basis::XsSize
+    } else if docs_only {
+        Tier0Basis::DocsOnly
+    } else {
+        return Tier0Decision::Skip("not_xs_or_docs_only");
+    };
+    Tier0Decision::Pass(Tier0PassEvidence {
+        basis,
+        pr_url: pr.url.clone(),
+        head_oid: pr.head_oid.clone(),
+        changed_files: diff.changed_files.to_vec(),
+        additions: counts.additions,
+        deletions: counts.deletions,
+        passed_checks: pr.passed_checks.clone(),
+        diff_stat: diff.diff_stat.map(str::to_owned),
+    })
+}
+
+fn clip_inline(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let clipped: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{clipped}...")
+    } else {
+        clipped
+    }
+}
+
+/// Formats the Trail Rule `decision` note recorded when Tier 0 deterministically passes a
+/// trivial `xs` or docs-only PR at $0 without spawning an LLM review judge.
+pub(crate) fn tier0_review_pass_note(ev: &Tier0PassEvidence, run_id: Option<&RunId>) -> String {
+    let basis = ev.basis.as_str();
+    let file_word = if ev.changed_files.len() == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    let total = ev.additions.saturating_add(ev.deletions);
+    let checks_list = clip_inline(&ev.passed_checks.join(", "), 240);
+    let run_part = run_id.map(|id| format!(" (run {id})")).unwrap_or_default();
+    let mut text = format!(
+        "decision: review: pass ({TIER0_PASS_MARKER} {basis}, {} {file_word}, +{}/-{} ({total} lines); green CI: {checks_list}){run_part}.\n\
+         pr: {}\n\
+         headRefOid: {}\n\
+         check: CI ({checks_list}) => 0",
+        ev.changed_files.len(),
+        ev.additions,
+        ev.deletions,
+        ev.pr_url,
+        ev.head_oid,
+    );
+    if let Some(stat) = ev
+        .diff_stat
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let compact = clip_inline(
+            &stat
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | "),
+            360,
+        );
+        if !compact.is_empty() {
+            text.push_str("\ndiff_stat: ");
+            text.push_str(&compact);
+        }
+    }
+    clip_note(text)
+}
+
+/// Records a deduplicated Trail Rule `decision: review: pass (deterministic fast-path: ...)`
+/// note for a Tier 0 auto-passed task in `review`. Returns `Ok(false)` without acting when
+/// the task is no longer in `review`.
+pub(crate) async fn record_tier0_review_pass(
+    agent: &AgentId,
+    client: &Client,
+    detail: &TaskDetail,
+    ev: &Tier0PassEvidence,
+    run_id: Option<&RunId>,
+) -> Result<bool> {
+    if detail.task.status != TaskStatus::Review {
+        return Ok(false);
+    }
+    let parked_at = parked_in_review_at(detail);
+    let already_noted = detail.notes.iter().any(|n| {
+        n.kind == NoteKind::Decision
+            && n.agent == *agent
+            && n.at >= parked_at
+            && review_verdict(&n.text) == Some(ReviewVerdict::Pass)
+            && n.text.contains(&ev.pr_url)
+            && n.text.contains(&ev.head_oid)
+    });
+    if !already_noted {
+        let text = tier0_review_pass_note(ev, run_id);
+        add_note(client, &detail.task.id, agent, NoteKind::Decision, text).await?;
+    }
+    let short_head: String = ev.head_oid.chars().take(12).collect();
+    tracing::info!(
+        "{}: Tier 0 deterministic review auto-pass ({}, {} file(s), +{}/-{}, head {short_head}, CI: {})",
+        detail.task.id,
+        ev.basis.as_str(),
+        ev.changed_files.len(),
+        ev.additions,
+        ev.deletions,
+        ev.passed_checks.join(", ")
+    );
+    Ok(true)
+}
+
 /// Creates (or reuses an existing open) action ask waking the user for a required human
 /// review, then moves `task` from `review` to `blocked` naming that ask.
 async fn ask_for_human_review(
@@ -5035,6 +5397,7 @@ mod tests {
             cross_repository: false,
             merge_commit: Some("deadbeef1234".to_owned()),
             merge_state: MergeState::Clean,
+            draft_mergeable: false,
             checks: Checks::Passed,
             passed_checks: Vec::new(),
             review_decision: ReviewDecision::None,
@@ -5442,6 +5805,7 @@ mod tests {
             cross_repository: false,
             merge_commit: None,
             merge_state: MergeState::Conflict,
+            draft_mergeable: false,
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: Vec::new(),
@@ -5666,6 +6030,7 @@ mod tests {
             cross_repository: false,
             merge_commit: None,
             merge_state: MergeState::Clean,
+            draft_mergeable: false,
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: Vec::new(),
@@ -5896,6 +6261,7 @@ mod tests {
             cross_repository: false,
             merge_commit: None,
             merge_state: MergeState::Unknown,
+            draft_mergeable: false,
             review_decision: ReviewDecision::None,
             checks,
             passed_checks: Vec::new(),
@@ -6053,6 +6419,7 @@ mod tests {
             cross_repository: false,
             merge_commit: None,
             merge_state: MergeState::Waits,
+            draft_mergeable: false,
             review_decision: ReviewDecision::None,
             checks: Checks::Failed(vec!["rust".into(), "CodeQL".into()]),
             passed_checks: Vec::new(),
@@ -6068,5 +6435,358 @@ mod tests {
         assert!(note_text.contains("0123456789abcdef0123456789abcdef01234567"));
         assert!(note_text.contains("rust, CodeQL"));
         assert!(note_text.contains("`task/factory-77`"));
+    }
+
+    #[test]
+    fn tier0_review_fast_path_enforces_every_gate_and_exclusion() {
+        use crate::daemon::prepack::DiffLineCounts;
+
+        let dispatch: AgentId = "dispatch:mac-pro".parse().unwrap();
+        let repos = vec!["github.com/o/r".to_owned()];
+        let head = "abcdef0123456789abcdef0123456789abcdef01";
+
+        let base_detail = || {
+            let mut d = detail(Vec::new(), serde_json::json!([]));
+            d.task.status = TaskStatus::Review;
+            d.task.owner = Some("claude:worker".parse().unwrap());
+            d.task.size = Some(TaskSize::Xs);
+            d.task.title = "Fix typo in error message".to_owned();
+            d.task.body = "Tighten formatting in render helper".to_owned();
+            d.task.acceptance = "cargo test --workspace passes".to_owned();
+            d
+        };
+        let base_pr = || PullRequest {
+            url: "https://github.com/o/r/pull/42".to_owned(),
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: "task/factory-1".to_owned(),
+            head_oid: head.to_owned(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Clean,
+            draft_mergeable: false,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Passed,
+            passed_checks: vec!["rust".to_owned(), "CodeQL".to_owned()],
+        };
+        fn make_diff<'a>(files: &'a [String], add: usize, del: usize) -> Tier0DiffSummary<'a> {
+            Tier0DiffSummary {
+                changed_files: files,
+                files_truncated: false,
+                line_counts: Some(DiffLineCounts {
+                    additions: add,
+                    deletions: del,
+                }),
+                diff_stat: Some(
+                    " crates/board/src/render.rs | 4 ++--\n 1 file changed, 2 insertions(+), 2 deletions(-)",
+                ),
+                head_oid_verified: true,
+            }
+        }
+
+        // 1. Happy path: xs code PR with <= 40 lines, <= 2 files, green CI, MergeState::Clean.
+        let d = base_detail();
+        let pr = base_pr();
+        let files_xs = vec!["crates/board/src/render.rs".to_owned()];
+        let diff_xs = make_diff(&files_xs, 20, 20); // exact 40-line boundary
+        match evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_xs, &dispatch) {
+            Tier0Decision::Pass(ev) => {
+                assert_eq!(ev.basis, Tier0Basis::XsSize);
+                assert_eq!(ev.pr_url, pr.url);
+                assert_eq!(ev.head_oid, head);
+                assert_eq!(ev.additions, 20);
+                assert_eq!(ev.deletions, 20);
+                assert_eq!(ev.passed_checks, vec!["rust", "CodeQL"]);
+            }
+            other => panic!("expected Tier0 Pass on boundary xs PR, got {other:?}"),
+        }
+
+        // 1b. Happy path: draft PR that GitHub reports mergeable + DRAFT (not BLOCKED).
+        let mut draft_ok = base_pr();
+        draft_ok.draft = true;
+        draft_ok.merge_state = MergeState::Waits;
+        draft_ok.draft_mergeable = true;
+        assert!(matches!(
+            evaluate_tier0_review_fast_path(&d, &repos, Some(&draft_ok), &diff_xs, &dispatch),
+            Tier0Decision::Pass(_)
+        ));
+
+        // 1c. Happy path: size == M docs-only PR (README.md + docs/notes.txt, 2 files, <= 40 LOC).
+        let mut d_docs = base_detail();
+        d_docs.task.size = Some(TaskSize::M);
+        d_docs.task.title = "Clarify quickstart docs".to_owned();
+        let files_docs = vec!["README.md".to_owned(), "docs/notes.txt".to_owned()];
+        let diff_docs = make_diff(&files_docs, 15, 5);
+        match evaluate_tier0_review_fast_path(&d_docs, &repos, Some(&pr), &diff_docs, &dispatch) {
+            Tier0Decision::Pass(ev) => assert_eq!(ev.basis, Tier0Basis::DocsOnly),
+            other => panic!("expected Tier0 Pass on docs-only PR, got {other:?}"),
+        }
+
+        // 2. Exclusions: prompts/ and agent instruction files NEVER auto-pass Tier 0.
+        for prompt_path in [
+            "prompts/judges/review.md",
+            "prompt/worker.md",
+            "t3code/sweep.prompt.md",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "GEMINI.md",
+        ] {
+            let f = vec![prompt_path.to_owned()];
+            let diff = make_diff(&f, 2, 1);
+            assert_eq!(
+                evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff, &dispatch),
+                Tier0Decision::Skip("excluded_path"),
+                "prompt path {prompt_path} must be excluded from Tier 0"
+            );
+        }
+
+        // 3. Exclusions: manifests, lockfiles, .github/, hooks/, dispatch.rs, auth, migrations/, deploy/.
+        for bad_path in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "package.json",
+            "web/bun.lock",
+            "requirements.txt",
+            ".github/dependabot.yml",
+            ".github/workflows/ci.yml",
+            "hooks/guard-pr-merge.sh",
+            "crates/board/src/hook.rs",
+            "crates/board-server/src/ops/dispatch.rs",
+            "crates/board-server/src/auth.rs",
+            "crates/board-server/migrations/001_init.sql",
+            "deploy/upgrade.sh",
+            "deploy/README.md",
+        ] {
+            let f = vec![bad_path.to_owned()];
+            let diff = make_diff(&f, 2, 1);
+            let res = evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff, &dispatch);
+            assert!(
+                matches!(
+                    res,
+                    Tier0Decision::Skip("security_sensitive" | "excluded_path")
+                ),
+                "sensitive/manifest path {bad_path} must be excluded from Tier 0, got {res:?}"
+            );
+        }
+
+        // 4. Size limits: >40 changed lines or >2 changed files or truncated/binary/unverified.
+        let diff_41 = make_diff(&files_xs, 21, 20);
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_41, &dispatch),
+            Tier0Decision::Skip("too_many_lines")
+        );
+        let files_3 = vec!["a.rs".into(), "b.rs".into(), "c.rs".into()];
+        let diff_3 = make_diff(&files_3, 3, 0);
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_3, &dispatch),
+            Tier0Decision::Skip("too_many_files")
+        );
+        let mut diff_trunc = make_diff(&files_xs, 2, 1);
+        diff_trunc.files_truncated = true;
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_trunc, &dispatch),
+            Tier0Decision::Skip("diff_truncated_or_unverified")
+        );
+        let mut diff_unverified = make_diff(&files_xs, 2, 1);
+        diff_unverified.head_oid_verified = false;
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_unverified, &dispatch),
+            Tier0Decision::Skip("diff_truncated_or_unverified")
+        );
+        let mut diff_bin = make_diff(&files_xs, 2, 1);
+        diff_bin.line_counts = None;
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_bin, &dispatch),
+            Tier0Decision::Skip("diff_empty_or_binary")
+        );
+
+        // 5. Checks::None (empty passed_checks) and non-Clean merge states NEVER auto-pass.
+        let mut pr_no_checks = base_pr();
+        pr_no_checks.passed_checks.clear();
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr_no_checks), &diff_xs, &dispatch),
+            Tier0Decision::Skip("no_passing_checks")
+        );
+        let mut pr_pending = base_pr();
+        pr_pending.checks = Checks::Pending;
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr_pending), &diff_xs, &dispatch),
+            Tier0Decision::Skip("no_passing_checks")
+        );
+        for bad_state in [
+            MergeState::Waits,
+            MergeState::Behind,
+            MergeState::Conflict,
+            MergeState::Unknown,
+        ] {
+            let mut pr_bad = base_pr();
+            pr_bad.merge_state = bad_state;
+            assert_eq!(
+                evaluate_tier0_review_fast_path(&d, &repos, Some(&pr_bad), &diff_xs, &dispatch),
+                Tier0Decision::Skip("merge_state_not_clean"),
+                "merge_state={bad_state:?} must fail Tier 0"
+            );
+        }
+        // Draft PR with BLOCKED/UNKNOWN (`draft_mergeable == false`) must fail Tier 0.
+        let mut pr_draft_blocked = base_pr();
+        pr_draft_blocked.draft = true;
+        pr_draft_blocked.merge_state = MergeState::Waits;
+        pr_draft_blocked.draft_mergeable = false;
+        assert_eq!(
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                Some(&pr_draft_blocked),
+                &diff_xs,
+                &dispatch
+            ),
+            Tier0Decision::Skip("merge_state_not_clean")
+        );
+        let mut pr_req_rev = base_pr();
+        pr_req_rev.review_decision = ReviewDecision::ReviewRequired;
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr_req_rev), &diff_xs, &dispatch),
+            Tier0Decision::Skip("review_decision_blocked")
+        );
+
+        // 6. pr: none, open finding, prior review: fail, after merge:, Revisit:/climb:, live-host.
+        let mut d_pr_none = base_detail();
+        d_pr_none.notes.push(note(
+            1,
+            "claude:worker",
+            NoteKind::Note,
+            "pr: none",
+            "2026-12-25T10:00:00Z",
+        ));
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d_pr_none, &repos, Some(&pr), &diff_xs, &dispatch),
+            Tier0Decision::Skip("pr_none")
+        );
+
+        let mut d_finding = base_detail();
+        d_finding.notes.push(note(
+            1,
+            "t3:rev",
+            NoteKind::Finding,
+            "finding: edge case",
+            "2026-12-25T10:00:00Z",
+        ));
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d_finding, &repos, Some(&pr), &diff_xs, &dispatch),
+            Tier0Decision::Skip("prior_fail_or_finding")
+        );
+
+        let mut d_fail = base_detail();
+        d_fail.notes.push(note(
+            1,
+            "t3:rev",
+            NoteKind::Decision,
+            "decision: review: fail. Needs test.",
+            "2026-12-25T10:00:00Z",
+        ));
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d_fail, &repos, Some(&pr), &diff_xs, &dispatch),
+            Tier0Decision::Skip("prior_fail_or_finding")
+        );
+
+        let mut d_after = base_detail();
+        d_after.task.acceptance = "after merge: check service health".to_owned();
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d_after, &repos, Some(&pr), &diff_xs, &dispatch),
+            Tier0Decision::Skip("after_merge_check")
+        );
+
+        for title in [
+            "Revisit: check rate limit",
+            "Proposal: Revisit: stale cache",
+            "climb: polish dashboard layout",
+            "ui-climb: tighten header spacing",
+        ] {
+            let mut d_rc = base_detail();
+            d_rc.task.title = title.to_owned();
+            assert_eq!(
+                evaluate_tier0_review_fast_path(&d_rc, &repos, Some(&pr), &diff_xs, &dispatch),
+                Tier0Decision::Skip("revisit_or_climb"),
+                "title {title:?} must fail Tier 0"
+            );
+        }
+
+        for acc in [
+            "Run ssh check on host",
+            "Confirm service runs on sai",
+            "Restart daemon on svps",
+            "Deploy updated binary",
+            "Install CLI tool locally",
+            "Verify on staging host",
+            "Smoke test on Pro",
+            "Smoke test on Air",
+        ] {
+            let mut d_live = base_detail();
+            d_live.task.acceptance = acc.to_owned();
+            assert_eq!(
+                evaluate_tier0_review_fast_path(&d_live, &repos, Some(&pr), &diff_xs, &dispatch),
+                Tier0Decision::Skip("live_host_acceptance"),
+                "acceptance {acc:?} must fail Tier 0"
+            );
+        }
+        // Non-matching lookalike words ("project", "pair", "said") must NOT false-positive.
+        let mut d_safe_words = base_detail();
+        d_safe_words.task.acceptance =
+            "Project pair logic handles what the user said cleanly; cargo test passes".to_owned();
+        assert!(matches!(
+            evaluate_tier0_review_fast_path(&d_safe_words, &repos, Some(&pr), &diff_xs, &dispatch),
+            Tier0Decision::Pass(_)
+        ));
+
+        // 7. Non-xs code PR fails Tier 0.
+        let mut d_small = base_detail();
+        d_small.task.size = Some(TaskSize::S);
+        assert_eq!(
+            evaluate_tier0_review_fast_path(&d_small, &repos, Some(&pr), &diff_xs, &dispatch),
+            Tier0Decision::Skip("not_xs_or_docs_only")
+        );
+    }
+
+    #[test]
+    fn tier0_review_pass_note_parses_as_valid_pass_with_pr_head_checks_and_diff_stat() {
+        let ev = Tier0PassEvidence {
+            basis: Tier0Basis::XsSize,
+            pr_url: "https://github.com/o/r/pull/42".to_owned(),
+            head_oid: "abcdef0123456789abcdef0123456789abcdef01".to_owned(),
+            changed_files: vec!["crates/board/src/render.rs".to_owned()],
+            additions: 3,
+            deletions: 1,
+            passed_checks: vec!["rust".to_owned(), "web".to_owned()],
+            diff_stat: Some(
+                " crates/board/src/render.rs | 4 ++--\n 1 file changed, 3 insertions(+), 1 deletion(-)"
+                    .to_owned(),
+            ),
+        };
+        let run_id: RunId = "run-tier0abc123".parse().unwrap();
+        let text = tier0_review_pass_note(&ev, Some(&run_id));
+        assert_eq!(review_verdict(&text), Some(ReviewVerdict::Pass));
+        assert!(text.contains(TIER0_PASS_MARKER), "{text}");
+        assert!(text.contains("rust, web"), "{text}");
+        assert!(text.contains(&ev.head_oid), "{text}");
+        assert!(text.contains("crates/board/src/render.rs"), "{text}");
+        assert!(text.contains("run-tier0abc123"), "{text}");
+        assert!(after_merge_checks(&text).is_empty(), "{text}");
+        let n = note(
+            10,
+            "dispatch:mac-pro",
+            NoteKind::Decision,
+            &text,
+            "2026-12-25T10:00:00Z",
+        );
+        assert_eq!(passed_head(&n).as_deref(), Some(ev.head_oid.as_str()));
+        let d = detail(vec![n.clone()], serde_json::json!([]));
+        assert_eq!(
+            passed_pr(&d, &n, &["github.com/o/r".to_owned()]),
+            PassedPr::Url(ev.pr_url.clone())
+        );
+        let checks = passed_checks(&text);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].exit_code, Some(0));
     }
 }

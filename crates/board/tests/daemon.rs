@@ -5292,6 +5292,7 @@ fn open_pr(merge_state: MergeState, checks: Checks) -> PullRequest {
         cross_repository: false,
         merge_commit: None,
         merge_state,
+        draft_mergeable: false,
         review_decision: ReviewDecision::None,
         checks,
         passed_checks: Vec::new(),

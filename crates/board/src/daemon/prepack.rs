@@ -919,12 +919,33 @@ pub(crate) fn format_worker_context(
     out.trim().to_owned()
 }
 
-/// Pre-packed context plus changed file paths for a pre-merge `RunKind::Review` judge.
+/// Exact line-change counts parsed from non-truncated `git diff --no-renames --numstat`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiffLineCounts {
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+impl DiffLineCounts {
+    pub(crate) fn total(self) -> usize {
+        self.additions.saturating_add(self.deletions)
+    }
+}
+
+/// Pre-packed context plus changed file paths and diff metrics for a pre-merge
+/// `RunKind::Review` judge.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewContext {
     pub text: String,
+    pub diff_stat: Option<String>,
     pub changed_files: Vec<String>,
     pub files_truncated: bool,
+    /// Exact `(additions, deletions)` when `--numstat` succeeded cleanly without truncation
+    /// or binary diffs. `None` when truncated, binary, or unavailable (fail closed).
+    pub line_counts: Option<DiffLineCounts>,
+    /// `true` only when the diff was computed directly from `origin/<base_ref>...<head_oid>`
+    /// matching `pr.head_oid`.
+    pub head_oid_verified: bool,
 }
 
 /// Collected `git diff` artifacts for a pre-merge `RunKind::Review` judge.
@@ -934,11 +955,14 @@ pub(crate) struct ReviewGitDiff {
     pub unified: Option<String>,
     pub changed_files: Vec<String>,
     pub files_truncated: bool,
+    pub line_counts: Option<DiffLineCounts>,
+    pub head_oid_verified: bool,
 }
 
 /// Best-effort pre-packed context for a pre-merge `RunKind::Review` judge: combines the
 /// task detail, `gh.view` PR metadata (URL, head SHA, CI check summary), `git diff --stat`,
-/// a bounded unified diff (`<= 24 KiB`), and the list of changed file paths read from `git_dir`.
+/// a bounded unified diff (`<= 24 KiB`), and the list of changed file paths and line counts
+/// read from `git_dir`.
 pub(crate) async fn build_review_context_with_files(
     detail: &TaskDetail,
     pr: Option<&PullRequest>,
@@ -950,8 +974,11 @@ pub(crate) async fn build_review_context_with_files(
         format_review_context_with_pr(detail, pr, diff.stat.as_deref(), diff.unified.as_deref());
     ReviewContext {
         text,
+        diff_stat: diff.stat,
         changed_files: diff.changed_files,
         files_truncated: diff.files_truncated,
+        line_counts: diff.line_counts,
+        head_oid_verified: diff.head_oid_verified,
     }
 }
 
@@ -1139,33 +1166,33 @@ pub(crate) async fn collect_review_git_diff(
     (diff.stat, diff.unified)
 }
 
-/// Best-effort read of `git diff --stat`, unified `git diff`, and `--no-renames --name-only`
-/// changed paths from `git_dir` for a pre-merge review judge.
+/// Best-effort read of `git diff --stat`, unified `git diff`, and `--no-renames --numstat`
+/// changed paths + line counts from `git_dir` for a pre-merge review judge.
 pub(crate) async fn collect_review_git_diff_details(
     git_dir: &Path,
     pr: Option<&PullRequest>,
     worktree_base: Option<&str>,
 ) -> ReviewGitDiff {
-    let candidates: Vec<String> = if let Some(pr) = pr {
+    let candidates: Vec<(String, bool)> = if let Some(pr) = pr {
         if pr.state == PrState::Merged {
             pr.merge_commit
                 .as_deref()
                 .filter(|c| !c.is_empty())
-                .map(|c| vec![format!("{c}^1..{c}")])
+                .map(|c| vec![(format!("{c}^1..{c}"), false)])
                 .unwrap_or_default()
         } else if !pr.base_ref.is_empty() && !pr.head_ref.is_empty() {
             let mut ranges = Vec::new();
             if !pr.head_oid.is_empty() {
-                ranges.push(format!("origin/{}...{}", pr.base_ref, pr.head_oid));
+                ranges.push((format!("origin/{}...{}", pr.base_ref, pr.head_oid), true));
             }
             let remote_head = format!("origin/{}...origin/{}", pr.base_ref, pr.head_ref);
-            if !ranges.contains(&remote_head) {
-                ranges.push(remote_head);
+            if !ranges.iter().any(|(r, _)| r == &remote_head) {
+                ranges.push((remote_head, false));
             }
             if let Some(base) = worktree_base.filter(|b| !b.is_empty()) {
                 let alt = format!("origin/{}...{base}", pr.base_ref);
-                if !ranges.contains(&alt) {
-                    ranges.push(alt);
+                if !ranges.iter().any(|(r, _)| r == &alt) {
+                    ranges.push((alt, false));
                 }
             }
             ranges
@@ -1174,45 +1201,38 @@ pub(crate) async fn collect_review_git_diff_details(
         }
     } else if let Some(head) = worktree_base.filter(|b| !b.is_empty()) {
         vec![
-            format!("origin/HEAD...{head}"),
-            format!("origin/main...{head}"),
+            (format!("origin/HEAD...{head}"), false),
+            (format!("origin/main...{head}"), false),
         ]
     } else {
         Vec::new()
     };
 
-    for range in candidates {
+    for (range, matches_head_oid) in candidates {
         let stat_args = ["diff", "--stat", range.as_str()];
         let unified_args = ["diff", range.as_str()];
-        let files_args = [
+        let numstat_args = [
             "-c",
             "core.quotePath=false",
             "diff",
             "--no-renames",
-            "--name-only",
+            "--numstat",
             range.as_str(),
         ];
-        let (stat, unified, files_raw) = tokio::join!(
+        let (stat, unified, numstat_raw) = tokio::join!(
             run_git_diff(git_dir, &stat_args, REVIEW_DIFF_STAT_BUDGET * 4),
             run_git_diff(git_dir, &unified_args, REVIEW_DIFF_MAX_BYTES),
-            run_git_diff_bounded(git_dir, &files_args, REVIEW_DIFF_FILES_MAX_BYTES),
+            run_git_diff_bounded(git_dir, &numstat_args, REVIEW_DIFF_FILES_MAX_BYTES),
         );
         let Some(stat) = stat else {
             continue;
         };
-        let (changed_files, files_truncated) = match files_raw {
+        let (changed_files, files_truncated, line_counts) = match numstat_raw {
             Some((raw, truncated)) => {
-                let mut seen = BTreeSet::new();
-                let mut paths = Vec::new();
-                for line in raw.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-                        paths.push(trimmed.to_owned());
-                    }
-                }
-                (paths, truncated)
+                let (paths, counts) = parse_numstat(&raw, truncated);
+                (paths, truncated, counts)
             }
-            None => (Vec::new(), false),
+            None => (Vec::new(), false, None),
         };
         if stat.trim().is_empty()
             && unified.as_deref().is_none_or(|d| d.trim().is_empty())
@@ -1225,9 +1245,64 @@ pub(crate) async fn collect_review_git_diff_details(
             unified: unified.filter(|d| !d.trim().is_empty()),
             changed_files,
             files_truncated,
+            line_counts,
+            head_oid_verified: matches_head_oid,
         };
     }
     ReviewGitDiff::default()
+}
+
+/// Parses `git diff --no-renames --numstat` output into unique changed file paths and exact
+/// `(additions, deletions)` counts. Fails closed (`None` counts) on truncation, malformed
+/// rows, or binary (`-`) entries so deterministic gates never undercount a diff.
+pub(crate) fn parse_numstat(raw: &str, truncated: bool) -> (Vec<String>, Option<DiffLineCounts>) {
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::new();
+    let mut additions: usize = 0;
+    let mut deletions: usize = 0;
+    let mut counts_valid = !truncated;
+
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let (Some(add_s), Some(del_s), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            counts_valid = false;
+            continue;
+        };
+        let path = path.trim();
+        if path.is_empty() {
+            counts_valid = false;
+            continue;
+        }
+        if seen.insert(path.to_owned()) {
+            paths.push(path.to_owned());
+        }
+        if add_s == "-" || del_s == "-" {
+            counts_valid = false;
+            continue;
+        }
+        match (add_s.parse::<usize>(), del_s.parse::<usize>()) {
+            (Ok(a), Ok(d)) => {
+                if let (Some(na), Some(nd)) = (additions.checked_add(a), deletions.checked_add(d)) {
+                    additions = na;
+                    deletions = nd;
+                } else {
+                    counts_valid = false;
+                }
+            }
+            _ => counts_valid = false,
+        }
+    }
+
+    let counts = (counts_valid && !paths.is_empty()).then_some(DiffLineCounts {
+        additions,
+        deletions,
+    });
+    (paths, counts)
 }
 
 /// Runs `git` and streams at most `max_bytes + 1` bytes from stdout so multi-MB diffs
@@ -2530,6 +2605,7 @@ channel = "board"
             cross_repository: false,
             merge_commit: None,
             merge_state: MergeState::Clean,
+            draft_mergeable: false,
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: vec!["rust".to_owned(), "web".to_owned()],
@@ -2780,6 +2856,7 @@ channel = "board"
             cross_repository: false,
             merge_commit: None,
             merge_state: MergeState::Clean,
+            draft_mergeable: false,
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: vec!["rust".to_owned()],
@@ -2795,6 +2872,42 @@ channel = "board"
             collect_review_git_diff_details(&work, Some(&pr), Some("origin/task/factory-9")).await;
         assert_eq!(details.changed_files, vec!["hello.txt".to_owned()]);
         assert!(!details.files_truncated);
+        assert!(details.head_oid_verified);
+        assert_eq!(
+            details.line_counts,
+            Some(DiffLineCounts {
+                additions: 1,
+                deletions: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_numstat_counts_lines_and_fails_closed_on_binary_or_truncation() {
+        let (files, counts) = parse_numstat("12\t4\tsrc/lib.rs\n3\t1\tREADME.md\n", false);
+        assert_eq!(files, vec!["src/lib.rs", "README.md"]);
+        assert_eq!(
+            counts,
+            Some(DiffLineCounts {
+                additions: 15,
+                deletions: 5,
+            })
+        );
+        assert_eq!(counts.unwrap().total(), 20);
+
+        // Binary entry (`-\t-\t...`) keeps path but fails closed on counts.
+        let (bin_files, bin_counts) = parse_numstat("1\t0\tREADME.md\n-\t-\tlogo.png\n", false);
+        assert_eq!(bin_files, vec!["README.md", "logo.png"]);
+        assert_eq!(bin_counts, None);
+
+        // Truncated numstat fails closed on counts.
+        let (_, trunc_counts) = parse_numstat("1\t0\tREADME.md\n", true);
+        assert_eq!(trunc_counts, None);
+
+        // Empty numstat yields empty files and None counts.
+        let (empty_files, empty_counts) = parse_numstat("", false);
+        assert!(empty_files.is_empty());
+        assert_eq!(empty_counts, None);
     }
 
     #[test]
