@@ -62,6 +62,12 @@ fn delegated_thread(id: &str) -> bool {
 /// Maximum time `PostToolUse` spends verifying a locally interrupted or organized T3
 /// thread's status via `t3 thread show` when `statev2.sqlite` cannot answer directly.
 const T3_SYNC_BUDGET: Duration = Duration::from_millis(600);
+/// Maximum time `resolve_target_t3_syncs` spends reading one target's local T3 token
+/// usage on a blocking worker before proceeding without telemetry.
+const TARGET_T3_TOKEN_READ_TIMEOUT: Duration = Duration::from_millis(150);
+/// Total time `resolve_target_t3_syncs` may spend on local T3 token reads across all
+/// targets in one `PostToolUse` invocation.
+const TARGET_T3_TOKEN_READ_BUDGET: Duration = Duration::from_millis(300);
 /// Maximum number of target T3 threads synced in a single `PostToolUse` invocation.
 const TARGET_T3_SYNC_LIMIT: usize = 8;
 
@@ -2219,6 +2225,7 @@ async fn resolve_target_t3_syncs(
         .and_then(|s| s.t3_state_db.as_ref())
         .is_some();
     let explicit_cli = config.t3_bin.is_some();
+    let mut remaining_token_budget = TARGET_T3_TOKEN_READ_BUDGET;
 
     let mut out = Vec::new();
     for target in targets {
@@ -2284,9 +2291,51 @@ async fn resolve_target_t3_syncs(
         }
 
         if let Some(state) = desired {
-            let token_usage = t3_state_db
-                .and_then(|db| crate::runner::read_t3_thread_token_usage(db, &target.thread_id))
-                .map(board_proto::TokenUsage::from);
+            let token_usage = if let Some(db_path) = t3_state_db {
+                let token_timeout = TARGET_T3_TOKEN_READ_TIMEOUT.min(remaining_token_budget);
+                if token_timeout.is_zero() {
+                    None
+                } else {
+                    let started = tokio::time::Instant::now();
+                    let home = home.clone();
+                    let agent_id_for_read = agent_id.clone();
+                    let db_path = db_path.to_path_buf();
+                    let tid = target.thread_id.clone();
+                    let task = tokio::task::spawn_blocking(move || {
+                        let session_since =
+                            state::load_agent(&home, &agent_id_for_read).session_started_at;
+                        crate::runner::read_t3_thread_token_usage_window(
+                            &db_path,
+                            &tid,
+                            session_since,
+                            Some(now),
+                        )
+                    });
+                    let usage = match tokio::time::timeout(token_timeout, task).await {
+                        Ok(Ok(usage)) => usage.map(board_proto::TokenUsage::from),
+                        Ok(Err(err)) => {
+                            tracing::debug!(
+                                "target T3 token read task failed for {}: {err:#}",
+                                agent_id
+                            );
+                            None
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                "timed out reading target T3 tokens for {} after {}ms",
+                                agent_id,
+                                token_timeout.as_millis()
+                            );
+                            None
+                        }
+                    };
+                    remaining_token_budget =
+                        remaining_token_budget.saturating_sub(started.elapsed());
+                    usage
+                }
+            } else {
+                None
+            };
             out.push(ResolvedTargetSync {
                 agent_id,
                 state,
@@ -7532,6 +7581,170 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].agent_id.as_str(), "t3:target-b");
         assert_eq!(second[0].state, AgentState::Idle);
+    }
+
+    #[tokio::test]
+    async fn resolve_target_t3_syncs_windows_tokens_for_resumed_target_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let tid = "target-resumed";
+        let agent_id: AgentId = format!("t3:{tid}").parse().unwrap();
+
+        let t3_db_path = dir.path().join("statev2.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&t3_db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE orchestration_v2_projection_threads (
+                     thread_id TEXT PRIMARY KEY,
+                     default_provider TEXT NOT NULL,
+                     provider_instance_id TEXT,
+                     archived_at TEXT,
+                     deleted_at TEXT,
+                     payload_json TEXT NOT NULL
+                 );
+                 CREATE TABLE orchestration_v2_projection_runs (
+                     run_id TEXT PRIMARY KEY,
+                     thread_id TEXT NOT NULL,
+                     status TEXT NOT NULL
+                 );
+                 CREATE TABLE orchestration_v2_projection_provider_turns (
+                     provider_turn_id TEXT PRIMARY KEY,
+                     thread_id TEXT NOT NULL,
+                     started_at TEXT,
+                     completed_at TEXT,
+                     payload_json TEXT NOT NULL
+                 );
+                 INSERT INTO orchestration_v2_projection_threads VALUES
+                     ('target-resumed', 'antigravity', 'antigravity', NULL, NULL, '{}');
+                 INSERT INTO orchestration_v2_projection_runs VALUES
+                     ('r-1', 'target-resumed', 'completed');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (
+                    "turn-session-1",
+                    tid,
+                    "2030-01-01T10:01:00Z",
+                    "2030-01-01T10:03:00Z",
+                    r#"{"turnTokenUsage":{"inputTokens":10000,"cachedInputTokens":4000,"outputTokens":500,"reasoningTokens":100}}"#,
+                ),
+            )
+            .unwrap();
+        }
+        let mut config = Config::default();
+        config.schedules = Some(crate::config::SchedulesConfig {
+            t3_state_db: Some(t3_db_path.clone()),
+            ..Default::default()
+        });
+
+        let targets = vec![ThreadSyncTarget {
+            thread_id: tid.into(),
+            action: ThreadSyncAction::Interrupt,
+        }];
+
+        // Session 1 starts at 10:00Z and is interrupted at 10:05Z -> Idle with only session 1 tokens.
+        let s1_start: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
+        let s1_now: Timestamp = "2030-01-01T10:05:00Z".parse().unwrap();
+        state::save_agent(
+            &home,
+            &agent_id,
+            &AgentLocal {
+                session_started_at: Some(s1_start),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let first =
+            resolve_target_t3_syncs(&home, &config, Some(&t3_db_path), &targets, s1_now).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].agent_id, agent_id);
+        assert_eq!(first[0].state, AgentState::Idle);
+        assert_eq!(
+            first[0].token_usage,
+            Some(board_proto::TokenUsage {
+                tokens_in: 10_000,
+                cached_tokens: 4_000,
+                tokens_out: 500,
+                reasoning_tokens: 100,
+            }),
+            "session 1 sync must report only session 1 tokens"
+        );
+
+        // Session 2 resumes the same thread at 10:20Z, runs a turn at 10:21Z..10:23Z,
+        // and is archived at 10:25Z (a later turn at 10:30Z falls outside [10:20Z, 10:25Z]).
+        {
+            let conn = rusqlite::Connection::open(&t3_db_path).unwrap();
+            conn.execute(
+                "UPDATE orchestration_v2_projection_threads
+                 SET archived_at = '2030-01-01T10:25:00Z'
+                 WHERE thread_id = ?1",
+                [tid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (
+                    "turn-session-2",
+                    tid,
+                    "2030-01-01T10:21:00Z",
+                    "2030-01-01T10:23:00Z",
+                    r#"{"turnTokenUsage":{"inputTokens":3000,"cachedInputTokens":1000,"outputTokens":200,"reasoningTokens":50}}"#,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (
+                    "turn-future",
+                    tid,
+                    "2030-01-01T10:30:00Z",
+                    "2030-01-01T10:31:00Z",
+                    r#"{"turnTokenUsage":{"inputTokens":99000,"cachedInputTokens":0,"outputTokens":900,"reasoningTokens":0}}"#,
+                ),
+            )
+            .unwrap();
+        }
+
+        let s2_start: Timestamp = "2030-01-01T10:20:00Z".parse().unwrap();
+        let s2_now: Timestamp = "2030-01-01T10:25:00Z".parse().unwrap();
+        state::save_agent(
+            &home,
+            &agent_id,
+            &AgentLocal {
+                session_started_at: Some(s2_start),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let archive_targets = vec![ThreadSyncTarget {
+            thread_id: tid.into(),
+            action: ThreadSyncAction::Archive,
+        }];
+        let second =
+            resolve_target_t3_syncs(&home, &config, Some(&t3_db_path), &archive_targets, s2_now)
+                .await;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].agent_id, agent_id);
+        assert_eq!(second[0].state, AgentState::Ended);
+        assert_eq!(
+            second[0].token_usage,
+            Some(board_proto::TokenUsage {
+                tokens_in: 3_000,
+                cached_tokens: 1_000,
+                tokens_out: 200,
+                reasoning_tokens: 50,
+            }),
+            "resumed session 2 sync must not double-count session 1 or include turns past now"
+        );
     }
 
     #[test]
