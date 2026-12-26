@@ -1,5 +1,5 @@
 # The board server image: the web view built with Bun, embedded into the `board` binary.
-FROM oven/bun:1.4.5-slim AS web
+FROM oven/bun:1.5.0-slim AS web
 WORKDIR /src/web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile
