@@ -14,7 +14,9 @@ use anyhow::Result;
 use board::client::Client;
 use board::config::{Config, Home, JudgeModels, ThreadModel};
 use board::daemon::{Daemon, RELEASE_GRACE};
-use board::gh::{Checks, Gh, MergeState, PrState, PullRequest, ReviewDecision, Updated};
+use board::gh::{
+    Checks, Gh, MergeState, MergeSubmit, PrState, PullRequest, ReviewDecision, Updated,
+};
 use board::identity::RepoInfo;
 use board::ops::Ctx;
 use board::t3::{
@@ -196,7 +198,12 @@ impl Gh for FakeGh {
         })
     }
 
-    fn merge<'a>(&'a self, _: &'a Path, pr: &'a str, head: &'a str) -> BoxFuture<'a, Result<()>> {
+    fn merge<'a>(
+        &'a self,
+        _: &'a Path,
+        pr: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<MergeSubmit>> {
         Box::pin(async move {
             self.calls
                 .lock()
@@ -206,7 +213,7 @@ impl Gh for FakeGh {
             let pr = prs.get_mut(pr).unwrap();
             pr.state = PrState::Merged;
             pr.merge_commit = Some(MERGE_COMMIT.to_owned());
-            Ok(())
+            Ok(MergeSubmit::Submitted)
         })
     }
 }

@@ -105,6 +105,10 @@ const MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS: [i64; 7] = [
 const MERGE_WAIT_LEASE_GRACE_MS: i64 = 15 * 60 * 1000;
 /// Deferred outcome reason emitted by `advance_pr` when `MergeState::Unknown` persists.
 const MERGE_REASON_COMPUTING_MERGEABILITY: &str = "waiting for GitHub to compute PR mergeability";
+/// Deferred outcome reason emitted by `advance_pr` when `gh pr merge` reports a merge is
+/// already in progress on GitHub and the immediate re-read still sees the PR open.
+const MERGE_REASON_ALREADY_IN_PROGRESS: &str =
+    "merge already in progress on GitHub; waiting for merged state";
 /// Maximum time (25 minutes) a `branch_updated` pre-merge run in `waiting_external` may hold
 /// its repo's single-file pre-merge queue before sibling PRs are allowed to advance.
 const ACTIVE_MERGE_HEAD_MAX_WAIT_MS: i64 = 25 * 60 * 1000;
@@ -8150,6 +8154,7 @@ fn is_serializing_merge_head_run(run: &Run, now_ms: i64) -> bool {
                 Some(
                     "checks still pending"
                         | "merge submitted; waiting for GitHub to report merged state"
+                        | MERGE_REASON_ALREADY_IN_PROGRESS
                         | MERGE_REASON_COMPUTING_MERGEABILITY
                 )
             ));

@@ -110,6 +110,23 @@ pub enum Updated {
     Conflict,
 }
 
+/// What `gh pr merge` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeSubmit {
+    /// `gh pr merge` exited cleanly.
+    Submitted,
+    /// GitHub reported the pull request's merge is already in progress or already completed
+    /// (for example, auto-merge raced with `gh pr merge`). Callers should re-read PR state.
+    AlreadyInProgress,
+}
+
+/// Returns `true` when `gh pr merge` failed solely because GitHub is already merging or has
+/// already merged the pull request.
+pub(crate) fn is_merge_already_in_progress_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("merge already in progress") || lower.contains("already merged")
+}
+
 /// One review submitted on a pull request, extracted from `gh pr view --json reviews`
 /// (or a `sai` GitHub webhook payload).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -204,13 +221,14 @@ pub trait Gh: Send + Sync {
 
     /// Merges the pull request by the repository's rules: with a merge commit where the
     /// repository allows one, else squashed, else rebased. Only while its branch is still
-    /// at `head`, the commit whose checks were read.
+    /// at `head`, the commit whose checks were read. Returns [`MergeSubmit::AlreadyInProgress`]
+    /// instead of an error when GitHub reports a merge is already in progress or completed.
     fn merge<'a>(
         &'a self,
         project: &'a Path,
         pr: &'a str,
         head: &'a str,
-    ) -> BoxFuture<'a, Result<()>>;
+    ) -> BoxFuture<'a, Result<MergeSubmit>>;
 
     /// Checks the latest status of named check run `check_name` (for example `"image"`) on
     /// commit `sha` in the repository of `pr_url` (or `project`).
@@ -593,15 +611,18 @@ impl Gh for GhCli {
         project: &'a Path,
         pr: &'a str,
         head: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
+    ) -> BoxFuture<'a, Result<MergeSubmit>> {
         Box::pin(async move {
             let flag = self.merge_flag(project, pr).await?;
             let args = ["pr", "merge", pr, flag, "--match-head-commit", head];
             let (ok, _, stderr) = self.run(project, &args).await?;
-            if !ok {
-                bail!("gh pr merge {flag} failed: {}", stderr.trim());
+            if ok {
+                return Ok(MergeSubmit::Submitted);
             }
-            Ok(())
+            if is_merge_already_in_progress_stderr(&stderr) {
+                return Ok(MergeSubmit::AlreadyInProgress);
+            }
+            bail!("gh pr merge {flag} failed: {}", stderr.trim());
         })
     }
 
@@ -3685,12 +3706,18 @@ exit 1
         crate::test_script::write_script(&fake_gh, &script);
 
         let cli = GhCli::new(fake_gh);
-        cli.merge(dir.path(), "https://github.com/o/r/pull/1", "aaa111")
-            .await
-            .unwrap();
-        cli.merge(dir.path(), "https://github.com/o/r/pull/2", "bbb222")
-            .await
-            .unwrap();
+        assert_eq!(
+            cli.merge(dir.path(), "https://github.com/o/r/pull/1", "aaa111")
+                .await
+                .unwrap(),
+            MergeSubmit::Submitted
+        );
+        assert_eq!(
+            cli.merge(dir.path(), "https://github.com/o/r/pull/2", "bbb222")
+                .await
+                .unwrap(),
+            MergeSubmit::Submitted
+        );
 
         let calls: Vec<String> = std::fs::read_to_string(&log)
             .unwrap()
@@ -3711,6 +3738,98 @@ exit 1
                 .any(|l| l.contains("pr merge https://github.com/o/r/pull/2 --squash")),
             "calls: {calls:?}"
         );
+    }
+
+    #[test]
+    fn merge_already_in_progress_stderr_matcher_is_case_insensitive_and_specific() {
+        assert!(is_merge_already_in_progress_stderr(
+            "GraphQL: Merge already in progress (mergePullRequest)"
+        ));
+        assert!(is_merge_already_in_progress_stderr(
+            "graphql: MERGE ALREADY IN PROGRESS (mergePullRequest)"
+        ));
+        assert!(is_merge_already_in_progress_stderr(
+            "GraphQL: Pull request is already merged (mergePullRequest)"
+        ));
+        assert!(is_merge_already_in_progress_stderr(
+            "X Pull request #572 was Already Merged"
+        ));
+
+        // Genuine merge failures must never be treated as already-in-progress.
+        assert!(!is_merge_already_in_progress_stderr(
+            "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)"
+        ));
+        assert!(!is_merge_already_in_progress_stderr(
+            "GraphQL: Pull Request is not mergeable (mergePullRequest)"
+        ));
+        assert!(!is_merge_already_in_progress_stderr(
+            "GraphQL: Resource not accessible by integration (mergePullRequest)"
+        ));
+        assert!(!is_merge_already_in_progress_stderr(
+            "GraphQL: Required status check \"rust\" is expected. (mergePullRequest)"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gh_cli_merge_handles_already_in_progress_and_propagates_genuine_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_gh = dir.path().join("gh");
+        let stderr_file = dir.path().join("merge_stderr.txt");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"repo\" ]; then\n  echo '{{\"mergeCommitAllowed\":true,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":false}}'\n  exit 0\nfi\nif [ -s \"{}\" ]; then\n  cat \"{}\" >&2\n  exit 1\nfi\n",
+            stderr_file.display(),
+            stderr_file.display(),
+        );
+        crate::test_script::write_script(&fake_gh, &script);
+
+        let cli = GhCli::new(fake_gh);
+        let url = "https://github.com/o/r/pull/584";
+        let head = "1111111111111111111111111111111111111111";
+
+        // 1. Clean merge exits 0 -> Submitted.
+        std::fs::write(&stderr_file, "").unwrap();
+        assert_eq!(
+            cli.merge(dir.path(), url, head).await.unwrap(),
+            MergeSubmit::Submitted
+        );
+
+        // 2. GraphQL "Merge already in progress" -> non-fatal AlreadyInProgress.
+        std::fs::write(
+            &stderr_file,
+            "GraphQL: Merge already in progress (mergePullRequest)\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cli.merge(dir.path(), url, head).await.unwrap(),
+            MergeSubmit::AlreadyInProgress
+        );
+
+        // 3. "already merged" -> non-fatal AlreadyInProgress.
+        std::fs::write(
+            &stderr_file,
+            "GraphQL: Pull request is already merged (mergePullRequest)\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cli.merge(dir.path(), url, head).await.unwrap(),
+            MergeSubmit::AlreadyInProgress
+        );
+
+        // 4. Genuine failures (head mismatch, unmergeable, permission) still return Err.
+        for genuine in [
+            "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)",
+            "GraphQL: Pull Request is not mergeable (mergePullRequest)",
+            "GraphQL: Resource not accessible by integration (mergePullRequest)",
+        ] {
+            std::fs::write(&stderr_file, format!("{genuine}\n")).unwrap();
+            let err = cli.merge(dir.path(), url, head).await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("gh pr merge --merge failed:") && msg.contains(genuine),
+                "expected genuine failure error for {genuine:?}, got: {msg}"
+            );
+        }
     }
 
     #[test]

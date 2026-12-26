@@ -1600,7 +1600,9 @@ async fn follow_event_stream_deduplicates_unreachable_warns_wakes_on_recovery_an
 #[tokio::test]
 async fn worker_redispatch_resumes_orphaned_branch_and_unnoted_draft_pr_while_clean_task_unchanged()
 {
-    use crate::gh::{Checks, Gh, MergeState, PrState, PullRequest, ReviewDecision, Updated};
+    use crate::gh::{
+        Checks, Gh, MergeState, MergeSubmit, PrState, PullRequest, ReviewDecision, Updated,
+    };
 
     struct BranchLookupGh {
         by_branch: BTreeMap<String, PullRequest>,
@@ -1628,8 +1630,8 @@ async fn worker_redispatch_resumes_orphaned_branch_and_unnoted_draft_pr_while_cl
             _project: &'a Path,
             _pr: &'a str,
             _head: &'a str,
-        ) -> BoxFuture<'a, Result<()>> {
-            Box::pin(async { Ok(()) })
+        ) -> BoxFuture<'a, Result<MergeSubmit>> {
+            Box::pin(async { Ok(MergeSubmit::Submitted) })
         }
         fn find_open_pr_for_branch<'a>(
             &'a self,

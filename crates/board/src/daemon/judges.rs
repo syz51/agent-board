@@ -30,8 +30,8 @@ use futures_util::future::join_all;
 use super::*;
 use crate::deterministic_runner::{StandingReview, standing_review};
 use crate::gh::{
-    Checks, Gh, MergeState, PrState, PullRequest, ReviewDecision, Updated, pull_request_url,
-    pull_request_url_in, pull_request_urls_in, repo_of,
+    Checks, Gh, MergeState, MergeSubmit, PrState, PullRequest, ReviewDecision, Updated,
+    pull_request_url, pull_request_url_in, pull_request_urls_in, repo_of,
 };
 
 /// The most judges of one board at work at once; the rest wait, the oldest need first.
@@ -64,6 +64,12 @@ pub const PR_READ_EVERY: TimeDelta = TimeDelta::minutes(2);
 /// `board-server/src/ops/dispatch.rs::MERGE_REASON_COMPUTING_MERGEABILITY`).
 pub(crate) const MERGE_REASON_COMPUTING_MERGEABILITY: &str =
     "waiting for GitHub to compute PR mergeability";
+
+/// Deferred merge reason recorded when `gh pr merge` reports a merge is already in progress
+/// (or already completed) on GitHub and the immediate `gh pr view` re-read still sees the PR
+/// open (matches `board-server/src/ops/dispatch.rs::MERGE_REASON_ALREADY_IN_PROGRESS`).
+pub(crate) const MERGE_REASON_ALREADY_IN_PROGRESS: &str =
+    "merge already in progress on GitHub; waiting for merged state";
 
 /// Trail Rule `note` prefix posted once per `(pr_url, head_oid)` when `advance_pr` defers
 /// a passed PR on a recognized GitHub Actions billing/budget refusal without charging the
@@ -4359,10 +4365,17 @@ pub(crate) async fn advance_pr(
         (MergeState::Clean, false, Checks::Passed) => {
             merge.clear_hold();
             merges.insert(task.id.clone(), merge.clone());
-            gh.merge(project, url, &pr.head_oid)
+            let submitted = gh
+                .merge(project, url, &pr.head_oid)
                 .await
                 .with_context(|| format!("merging {url}"))?;
-            tracing::info!("{}: merged {url}", task.id);
+            match submitted {
+                MergeSubmit::Submitted => tracing::info!("{}: merged {url}", task.id),
+                MergeSubmit::AlreadyInProgress => tracing::info!(
+                    "{}: merge of {url} is already in progress or completed on GitHub; re-reading PR state",
+                    task.id
+                ),
+            }
             let after = gh
                 .view(project, url)
                 .await
@@ -4370,8 +4383,14 @@ pub(crate) async fn advance_pr(
             if after.state == PrState::Merged {
                 Ok(AdvanceOutcome::Merged(after))
             } else {
+                let reason = match submitted {
+                    MergeSubmit::Submitted => {
+                        "merge submitted; waiting for GitHub to report merged state"
+                    }
+                    MergeSubmit::AlreadyInProgress => MERGE_REASON_ALREADY_IN_PROGRESS,
+                };
                 Ok(AdvanceOutcome::Deferred {
-                    reason: "merge submitted; waiting for GitHub to report merged state".to_owned(),
+                    reason: reason.to_owned(),
                     head_sha: Some(after.head_oid),
                 })
             }
@@ -7374,8 +7393,8 @@ mod tests {
                 _project: &'a Path,
                 _pr: &'a str,
                 _head: &'a str,
-            ) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
+            ) -> BoxFuture<'a, Result<MergeSubmit>> {
+                Box::pin(async { Ok(MergeSubmit::Submitted) })
             }
         }
 
@@ -7595,7 +7614,7 @@ mod tests {
                 _project: &'a Path,
                 _pr: &'a str,
                 _head: &'a str,
-            ) -> BoxFuture<'a, Result<()>> {
+            ) -> BoxFuture<'a, Result<MergeSubmit>> {
                 panic!("unexpected gh.merge call")
             }
         }
@@ -8642,7 +8661,7 @@ mod tests {
                 _project: &'a Path,
                 _pr: &'a str,
                 _head: &'a str,
-            ) -> BoxFuture<'a, Result<()>> {
+            ) -> BoxFuture<'a, Result<MergeSubmit>> {
                 panic!("merge should not be called")
             }
         }
@@ -9661,5 +9680,215 @@ mod tests {
 
         state.shutdown();
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn advance_pr_handles_merge_already_in_progress_and_propagates_genuine_errors() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ScriptedMergeGh {
+            merge_result: Mutex<Option<Result<MergeSubmit>>>,
+            after_view: Mutex<Option<PullRequest>>,
+            view_calls: AtomicUsize,
+        }
+
+        impl Gh for ScriptedMergeGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                _url: &'a str,
+            ) -> BoxFuture<'a, Result<PullRequest>> {
+                self.view_calls.fetch_add(1, Ordering::SeqCst);
+                let pr = self
+                    .after_view
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("expected after_view PR");
+                Box::pin(async move { Ok(pr) })
+            }
+
+            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                panic!("unexpected gh.ready call")
+            }
+
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<Updated>> {
+                panic!("unexpected gh.update_branch call")
+            }
+
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<MergeSubmit>> {
+                let res = self
+                    .merge_result
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("expected merge_result");
+                Box::pin(async move { res })
+            }
+        }
+
+        let agent: AgentId = "dispatch:test".parse().unwrap();
+        let client = Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+        let url = "https://github.com/o/r/pull/584";
+        let head = "c15d7b41b96fbfa34dc88752c9026807991baefc";
+        let merge_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let d = detail(Vec::new(), serde_json::json!([]));
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-26T20:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let make_pr = |state: PrState, commit: Option<&str>| PullRequest {
+            url: url.to_owned(),
+            state,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: "task/acme-101".to_owned(),
+            head_oid: head.to_owned(),
+            cross_repository: false,
+            merge_commit: commit.map(str::to_owned),
+            merge_state: MergeState::Clean,
+            draft_mergeable: false,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Passed,
+            passed_checks: vec!["rust".to_owned()],
+            billing_refused_checks: Vec::new(),
+        };
+
+        // 1. Merge already in progress -> gh.view sees PrState::Merged -> AdvanceOutcome::Merged.
+        let gh_merged = ScriptedMergeGh {
+            merge_result: Mutex::new(Some(Ok(MergeSubmit::AlreadyInProgress))),
+            after_view: Mutex::new(Some(make_pr(PrState::Merged, Some(merge_commit)))),
+            view_calls: AtomicUsize::new(0),
+        };
+        let mut merges = BTreeMap::new();
+        let mut merge = Merge::new(t0);
+        let outcome = advance_pr(
+            &agent,
+            &client,
+            &gh_merged,
+            Path::new("."),
+            &d,
+            url,
+            make_pr(PrState::Open, None),
+            &mut merges,
+            &mut merge,
+            t0,
+        )
+        .await
+        .unwrap();
+        match outcome {
+            AdvanceOutcome::Merged(after) => {
+                assert_eq!(after.state, PrState::Merged);
+                assert_eq!(after.merge_commit.as_deref(), Some(merge_commit));
+            }
+            other => panic!("expected AdvanceOutcome::Merged, got {other:?}"),
+        }
+        assert_eq!(gh_merged.view_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Merge already in progress -> gh.view still sees PrState::Open -> AdvanceOutcome::Deferred.
+        let gh_open = ScriptedMergeGh {
+            merge_result: Mutex::new(Some(Ok(MergeSubmit::AlreadyInProgress))),
+            after_view: Mutex::new(Some(make_pr(PrState::Open, None))),
+            view_calls: AtomicUsize::new(0),
+        };
+        let mut merges = BTreeMap::new();
+        let mut merge = Merge::new(t0);
+        let outcome = advance_pr(
+            &agent,
+            &client,
+            &gh_open,
+            Path::new("."),
+            &d,
+            url,
+            make_pr(PrState::Open, None),
+            &mut merges,
+            &mut merge,
+            t0,
+        )
+        .await
+        .unwrap();
+        match outcome {
+            AdvanceOutcome::Deferred { reason, head_sha } => {
+                assert_eq!(reason, MERGE_REASON_ALREADY_IN_PROGRESS);
+                assert_eq!(head_sha.as_deref(), Some(head));
+            }
+            other => panic!("expected AdvanceOutcome::Deferred, got {other:?}"),
+        }
+        assert_eq!(gh_open.view_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Normal MergeSubmit::Submitted -> still open keeps the original submitted reason.
+        let gh_submitted_open = ScriptedMergeGh {
+            merge_result: Mutex::new(Some(Ok(MergeSubmit::Submitted))),
+            after_view: Mutex::new(Some(make_pr(PrState::Open, None))),
+            view_calls: AtomicUsize::new(0),
+        };
+        let mut merges = BTreeMap::new();
+        let mut merge = Merge::new(t0);
+        let outcome = advance_pr(
+            &agent,
+            &client,
+            &gh_submitted_open,
+            Path::new("."),
+            &d,
+            url,
+            make_pr(PrState::Open, None),
+            &mut merges,
+            &mut merge,
+            t0,
+        )
+        .await
+        .unwrap();
+        match outcome {
+            AdvanceOutcome::Deferred { reason, head_sha } => {
+                assert_eq!(
+                    reason,
+                    "merge submitted; waiting for GitHub to report merged state"
+                );
+                assert_eq!(head_sha.as_deref(), Some(head));
+            }
+            other => panic!("expected AdvanceOutcome::Deferred, got {other:?}"),
+        }
+        assert_eq!(gh_submitted_open.view_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Genuine gh.merge error propagates as Err without calling gh.view.
+        let gh_err = ScriptedMergeGh {
+            merge_result: Mutex::new(Some(Err(anyhow::anyhow!(
+                "gh pr merge --merge failed: GraphQL: Head branch was modified (mergePullRequest)"
+            )))),
+            after_view: Mutex::new(None),
+            view_calls: AtomicUsize::new(0),
+        };
+        let mut merges = BTreeMap::new();
+        let mut merge = Merge::new(t0);
+        let err = advance_pr(
+            &agent,
+            &client,
+            &gh_err,
+            Path::new("."),
+            &d,
+            url,
+            make_pr(PrState::Open, None),
+            &mut merges,
+            &mut merge,
+            t0,
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!("merging {url}")) && msg.contains("Head branch was modified"),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(gh_err.view_calls.load(Ordering::SeqCst), 0);
     }
 }
