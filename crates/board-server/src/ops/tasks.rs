@@ -5441,6 +5441,7 @@ pub(crate) struct SurfaceLaunchOutcome {
     pub native_id_key: String,
     pub session_id: String,
     pub agent_id: AgentId,
+    pub runtime: Option<board_proto::Runtime>,
     pub deep_link: Option<String>,
     pub project: Option<String>,
     pub worktree: Option<String>,
@@ -5769,6 +5770,7 @@ pub(crate) fn prepare_surface(
 fn runtime_for_surface_host(host_kind: &str) -> board_proto::Runtime {
     match host_kind.trim().to_ascii_lowercase().as_str() {
         "t3" => board_proto::Runtime::Claude,
+        "orca" => board_proto::Runtime::Antigravity,
         "herdr" | "herder" => board_proto::Runtime::Herder,
         "pi" => board_proto::Runtime::Pi,
         "opencode" => board_proto::Runtime::Opencode,
@@ -5841,9 +5843,13 @@ pub(crate) fn commit_surface(
         }
     }
 
+    let runtime = launch
+        .runtime
+        .filter(|rt| *rt != board_proto::Runtime::Unknown)
+        .unwrap_or_else(|| runtime_for_surface_host(&launch.host_kind));
     let reg_req = board_proto::RegisterAgent {
         id: launch.agent_id.clone(),
-        runtime: runtime_for_surface_host(&launch.host_kind),
+        runtime,
         device: launch.device.clone(),
         role: board_proto::AgentRole::Worker,
         title: launch
@@ -5992,4 +5998,22 @@ pub(crate) fn commit_surface(
         note_id: Some(note.id),
         previous_owner,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runtime_for_surface_host;
+    use board_proto::Runtime;
+
+    #[test]
+    fn runtime_for_surface_host_maps_orca_to_antigravity() {
+        assert_eq!(runtime_for_surface_host("orca"), Runtime::Antigravity);
+        assert_eq!(runtime_for_surface_host(" Orca "), Runtime::Antigravity);
+        assert_eq!(runtime_for_surface_host("t3"), Runtime::Claude);
+        assert_eq!(runtime_for_surface_host("herder"), Runtime::Herder);
+        assert_eq!(runtime_for_surface_host("herdr"), Runtime::Herder);
+        assert_eq!(runtime_for_surface_host("pi"), Runtime::Pi);
+        assert_eq!(runtime_for_surface_host("opencode"), Runtime::Opencode);
+        assert_eq!(runtime_for_surface_host("unknown"), Runtime::Acp);
+    }
 }

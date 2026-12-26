@@ -1251,6 +1251,16 @@ auto_surface_ask_reasons = ["design", "intent"]
         surfaced_detail.task.owner.as_ref().map(AgentId::as_str),
         Some("herder:orca-99")
     );
+    let orca_agents = user_client.agents(None).await.unwrap();
+    let surfaced_orca = orca_agents
+        .iter()
+        .find(|a| a.id.as_str() == "herder:orca-99")
+        .expect("registered surfaced Orca agent");
+    assert_eq!(
+        surfaced_orca.runtime,
+        Runtime::Antigravity,
+        "Orca host without session_info runtime must default to Runtime::Antigravity, never Runtime::Acp"
+    );
     assert!(
         surfaced_detail
             .notes
@@ -3310,6 +3320,343 @@ async fn auto_surface_real_failure_records_trail_note_and_bounds_retries() {
         "expected final Trail Rule note recording max attempts reached: {:?}",
         detail_capped.notes
     );
+
+    stopper.stop();
+    let _ = rpc_handle.await;
+}
+
+struct ConfigurableOrcaHost {
+    next_session_id: Mutex<String>,
+    reported_runtime: Mutex<Option<Runtime>>,
+}
+
+impl InteractiveHost for ConfigurableOrcaHost {
+    fn kind(&self) -> &'static str {
+        "orca"
+    }
+
+    fn agent_source(&self) -> AgentSource {
+        AgentSource::Orca
+    }
+
+    fn native_id_key(&self) -> &'static str {
+        "orca_session_id"
+    }
+
+    fn session_info<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+        let runtime = *self.reported_runtime.lock().unwrap();
+        Box::pin(async move {
+            Ok(runtime.map(|rt| SessionInfo {
+                archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
+                has_watched_pr: false,
+                runtime: rt,
+                worktree: None,
+                runs: Some(1),
+                busy: true,
+            }))
+        })
+    }
+
+    fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recent_messages<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn read_session<'a>(
+        &'a self,
+        _: &'a str,
+        _: usize,
+    ) -> BoxFuture<'a, Result<Option<SessionDetail>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn launch_session<'a>(
+        &'a self,
+        _: &'a Path,
+        _: &'a str,
+        _: &'a LaunchOptions<'a>,
+    ) -> BoxFuture<'a, Result<String>> {
+        let sid = self.next_session_id.lock().unwrap().clone();
+        Box::pin(async move { Ok(sid) })
+    }
+}
+
+#[tokio::test]
+async fn surface_task_propagates_orca_session_runtime_and_falls_back_to_antigravity() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+    let project_dir = dir.path().join("orca-runtime-project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let server = start_server(dir.path(), "orca-modern").await;
+    let legacy_token = board_server::create_device(
+        &dir.path().join("board.db"),
+        &"orca-legacy".parse::<DeviceName>().unwrap(),
+        false,
+    )
+    .unwrap();
+
+    let user_client = Client::new(&server.base_url, server.user_token.clone(), None, None).unwrap();
+    let modern_client =
+        Client::new(&server.base_url, server.device_token.clone(), None, None).unwrap();
+    let legacy_client = Client::new(&server.base_url, legacy_token, None, None).unwrap();
+    let modern_dev: DeviceName = "orca-modern".parse().unwrap();
+    let legacy_dev: DeviceName = "orca-legacy".parse().unwrap();
+
+    let board_slug: BoardSlug = "orca-rt".parse().unwrap();
+    user_client
+        .create_board(&CreateBoard {
+            slug: board_slug.clone(),
+            title: "Orca Runtime".into(),
+            goal: "Verify Orca surface runtime propagation".into(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![modern_dev.clone(), legacy_dev.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let acp_agent: AgentId = "acp:run-orca-rt".parse().unwrap();
+    let acp_client = modern_client.with_agent(Some(acp_agent.clone()));
+    acp_client
+        .register(&RegisterAgent {
+            id: acp_agent.clone(),
+            runtime: Runtime::Acp,
+            device: modern_dev.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+
+    let mk_task = |title: &str| CreateTask {
+        board: board_slug.clone(),
+        title: title.into(),
+        body: "Surface runtime propagation test.".into(),
+        acceptance: "Registers expected runtime.".into(),
+        priority: Priority::P2,
+        parent: None,
+        blockers: vec![],
+        auto: Some(true),
+        agent: acp_agent.clone(),
+        claim: false,
+        not_before: None,
+        rank: None,
+        repo: None,
+        weight: None,
+        resource_units: None,
+        requires: vec![],
+        tolerations: vec![],
+        conflict_keys: vec![],
+        affinity: None,
+        preferred_runner: None,
+        origin: None,
+        size: None,
+        rank_top: false,
+        before: None,
+        after: None,
+        expedited: None,
+        wait_for_device: None,
+        proposal: None,
+    };
+
+    let t_claude = acp_client
+        .create_task(&mk_task("Orca Claude session"))
+        .await
+        .unwrap();
+    let t_antigravity = acp_client
+        .create_task(&mk_task("Orca Antigravity session"))
+        .await
+        .unwrap();
+    let t_legacy_omitted = acp_client
+        .create_task(&mk_task("Older daemon omitting runtime"))
+        .await
+        .unwrap();
+    let t_unknown_runtime = acp_client
+        .create_task(&mk_task("Future daemon unknown runtime"))
+        .await
+        .unwrap();
+
+    for (client, dev) in [(&modern_client, &modern_dev), (&legacy_client, &legacy_dev)] {
+        client
+            .device_heartbeat(
+                dev,
+                &DeviceHeartbeat {
+                    os: Some("macos".into()),
+                    arch: Some("aarch64".into()),
+                    capacity: None,
+                    free_units: Some(4),
+                    capabilities: vec![],
+                    runners: vec!["acp".into()],
+                    repos: vec![],
+                    protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                    t3_list_holds: None,
+                    harness_list_holds: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut cfg = Config {
+        server: Some(server.base_url.clone()),
+        device: Some(modern_dev.clone()),
+        interactive_host: Some(InteractiveHostConfig {
+            kind: InteractiveHostKind::Orca,
+            ..Default::default()
+        }),
+        ..Config::default()
+    };
+    cfg.board_projects.insert(board_slug.clone(), project_dir);
+
+    let orca_impl = Arc::new(ConfigurableOrcaHost {
+        next_session_id: Mutex::new("sess-claude-1".to_owned()),
+        reported_runtime: Mutex::new(Some(Runtime::Claude)),
+    });
+    let orca_host: Arc<dyn InteractiveHost> = orca_impl.clone();
+    let (_cfg_tx, cfg_rx) = watch::channel(cfg);
+    let (stopper, shutdown) = Shutdown::manual();
+    let rpc_handle = device_rpc::spawn_with_home(
+        modern_client.clone(),
+        modern_dev.clone(),
+        cfg_rx,
+        Some(orca_host),
+        home,
+        shutdown,
+    );
+
+    // 1. Orca session reporting Runtime::Claude via session_info registers as Runtime::Claude.
+    let resp_claude = user_client
+        .surface_task(
+            &t_claude.id,
+            &SurfaceTaskRequest {
+                device: Some(modern_dev.clone()),
+                ask_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_claude.agent_id.as_str(), "orca:sess-claude-1");
+
+    // 2. Orca session reporting Runtime::Antigravity registers as Runtime::Antigravity.
+    *orca_impl.next_session_id.lock().unwrap() = "sess-agy-2".to_owned();
+    *orca_impl.reported_runtime.lock().unwrap() = Some(Runtime::Antigravity);
+    let resp_agy = user_client
+        .surface_task(
+            &t_antigravity.id,
+            &SurfaceTaskRequest {
+                device: Some(modern_dev.clone()),
+                ask_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_agy.agent_id.as_str(), "orca:sess-agy-2");
+
+    // 3. Older daemon omitting `runtime` in raw `task.surface` RPC reply falls back to Antigravity.
+    let legacy_poll_client = legacy_client.clone();
+    let legacy_poll_dev = legacy_dev.clone();
+    let legacy_responder = tokio::spawn(async move {
+        let mut handled = 0usize;
+        while handled < 2 {
+            let calls = legacy_poll_client
+                .poll_device_rpc(&legacy_poll_dev, 5)
+                .await
+                .unwrap();
+            for call in calls {
+                handled += 1;
+                let result = if handled == 1 {
+                    serde_json::json!({
+                        "host_kind": "orca",
+                        "agent_source": "orca",
+                        "native_id_key": "orca_session_id",
+                        "session_id": "legacy-sess-3",
+                        "agent_id": "orca:legacy-sess-3",
+                    })
+                } else {
+                    serde_json::json!({
+                        "host_kind": "orca",
+                        "agent_source": "orca",
+                        "native_id_key": "orca_session_id",
+                        "session_id": "future-sess-4",
+                        "agent_id": "orca:future-sess-4",
+                        "runtime": "future_harness",
+                    })
+                };
+                legacy_poll_client
+                    .reply_device_rpc(
+                        &legacy_poll_dev,
+                        &call.id,
+                        &board_proto::DeviceRpcReply {
+                            ok: true,
+                            result: Some(result),
+                            error: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    let resp_legacy = user_client
+        .surface_task(
+            &t_legacy_omitted.id,
+            &SurfaceTaskRequest {
+                device: Some(legacy_dev.clone()),
+                ask_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_legacy.agent_id.as_str(), "orca:legacy-sess-3");
+
+    // 4. Future daemon reporting an unknown runtime string falls back cleanly to Antigravity.
+    let resp_unknown = user_client
+        .surface_task(
+            &t_unknown_runtime.id,
+            &SurfaceTaskRequest {
+                device: Some(legacy_dev.clone()),
+                ask_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_unknown.agent_id.as_str(), "orca:future-sess-4");
+
+    legacy_responder.await.unwrap();
+
+    let agents = user_client.agents(None).await.unwrap();
+    let runtime_of = |id: &str| {
+        agents
+            .iter()
+            .find(|a| a.id.as_str() == id)
+            .unwrap_or_else(|| panic!("missing agent {id}"))
+            .runtime
+    };
+    assert_eq!(runtime_of("orca:sess-claude-1"), Runtime::Claude);
+    assert_eq!(runtime_of("orca:sess-agy-2"), Runtime::Antigravity);
+    assert_eq!(runtime_of("orca:legacy-sess-3"), Runtime::Antigravity);
+    assert_eq!(runtime_of("orca:future-sess-4"), Runtime::Antigravity);
 
     stopper.stop();
     let _ = rpc_handle.await;

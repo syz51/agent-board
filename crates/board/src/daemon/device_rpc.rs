@@ -1838,6 +1838,7 @@ fi
                         archived: false,
                         settled: false,
                         run_count: Some(1),
+                        runtime: None,
                         worktree: None,
                         branch: Some("main".into()),
                         updated_at: Some("2026-12-25T10:00:00Z".into()),

@@ -1358,6 +1358,11 @@ fn parse_session_detail(
     } else {
         None
     };
+    let runtime = Some(map_orca_runtime(
+        place
+            .and_then(|p| p["agent"].as_str())
+            .or_else(|| show_raw["agent"].as_str()),
+    ));
     SessionDetail {
         session_id,
         title,
@@ -1366,6 +1371,7 @@ fn parse_session_detail(
         archived,
         settled: false,
         run_count,
+        runtime,
         worktree,
         branch: None,
         updated_at,

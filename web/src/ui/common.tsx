@@ -330,6 +330,7 @@ export function agentIndex(agents: Agent[] | undefined): Map<string, Agent> {
 
 const HARNESS_NAMES: Record<string, string> = {
   t3: "T3 Code",
+  orca: "Orca",
   herder: "Herder",
   pi: "Pi",
   opencode: "OpenCode",

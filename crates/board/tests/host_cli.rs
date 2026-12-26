@@ -143,6 +143,7 @@ impl InteractiveHost for MockHost {
                 archived: false,
                 settled: false,
                 run_count: Some(3),
+                runtime: None,
                 worktree: Some("/tmp/wt-busy".into()),
                 branch: Some("feat/contract-a".into()),
                 updated_at: Some("2026-12-25T12:00:00Z".into()),
