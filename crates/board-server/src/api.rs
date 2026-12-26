@@ -2738,28 +2738,51 @@ async fn decline_secret(
     caller.require_user()?;
     let id = board_proto::validate_secret_request_id(&id)
         .map_err(|msg| not_found(msg, "check the secret request id in the path"))?;
-    let (view, meta) = state
-        .secret_broker()
-        .decline(&id, state.now(), state.public_url())?;
+    let (view, meta, decline_guard) =
+        state
+            .secret_broker()
+            .begin_decline(&id, state.now(), state.public_url())?;
     if state.device_rpc().has_active_poller(&meta.device) {
-        let st = state.clone();
-        tokio::spawn(async move {
-            let rpc_req = device_rpc::ValidatedRpcRequest {
-                method: "secret.cancel".to_owned(),
-                params: serde_json::json!({
-                    "request_id": meta.request_id,
-                    "agent": meta.agent,
-                    "label": meta.label,
-                    "status": "declined",
-                    "wake": meta.detached,
-                }),
-                timeout_secs: 5,
-            };
-            let _ = st
+        let rpc_req = device_rpc::ValidatedRpcRequest {
+            method: "secret.cancel".to_owned(),
+            params: serde_json::json!({
+                "request_id": meta.request_id,
+                "agent": meta.agent,
+                "label": meta.label,
+                "status": "declined",
+                "wake": meta.detached,
+            }),
+            timeout_secs: 5,
+        };
+        if meta.detached {
+            // Await the daemon's `secret.cancel` wake result before releasing `/wait`
+            // callers so `board mcp` sees `woken = true` when `board watch` already woke
+            // the session, and still falls back to waking if the daemon failed or did not wake.
+            let woken = match state
                 .device_rpc()
-                .call(&meta.device, rpc_req, st.stopped())
-                .await;
-        });
+                .call(&meta.device, rpc_req, state.stopped())
+                .await
+            {
+                Ok(resp) if resp.ok => resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r["woken"].as_bool())
+                    .unwrap_or(false),
+                _ => false,
+            };
+            decline_guard.finish(woken);
+        } else {
+            decline_guard.finish(false);
+            let st = state.clone();
+            tokio::spawn(async move {
+                let _ = st
+                    .device_rpc()
+                    .call(&meta.device, rpc_req, st.stopped())
+                    .await;
+            });
+        }
+    } else {
+        decline_guard.finish(false);
     }
     Ok(Json(view))
 }

@@ -1553,8 +1553,18 @@ async fn coordinate_ui_surfaces(
                             return (SecretToolOutcome::Declined, false);
                         }
                         Ok(DesktopOutcome::Cancelled) => {
-                            if web_open && let Some(c) = client {
-                                let _ = c.cancel_secret(request_id, &CancelSecretPrompt::default()).await;
+                            if web_open
+                                && let Some(c) = client
+                                && let Ok(view) = c
+                                    .cancel_secret(request_id, &CancelSecretPrompt::default())
+                                    .await
+                                && view.status != SecretPromptStatus::Cancelled
+                            {
+                                // Another surface (e.g. Web UI decline via `board watch`
+                                // `secret.cancel`) already resolved the prompt and dismissed
+                                // our local UDS card. Fall through to `web_fut` so we receive
+                                // the canonical status and `woken` flag without a duplicate wake.
+                                continue;
                             }
                             return (SecretToolOutcome::Cancelled, false);
                         }

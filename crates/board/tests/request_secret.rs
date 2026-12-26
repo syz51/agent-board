@@ -1167,3 +1167,426 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
     }
     assert!(user_client.list_secrets().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn detached_web_decline_wakes_once_when_both_board_watch_and_board_mcp_are_alive() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "laptop-a".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent: AgentId = "t3:thread-decline-dedup".parse().unwrap();
+    let agent_client =
+        Client::new(&base_url, dev_token.clone(), Some(agent.clone()), None).unwrap();
+    let daemon_client = Client::new(&base_url, dev_token, None, None).unwrap();
+    let user_client = Client::new(&base_url, user_token, None, None).unwrap();
+
+    let (host, wakes) = MockWakeHost::new();
+    let host_arc: Arc<dyn InteractiveHost> = Arc::new(host);
+
+    // Start `board watch` device_rpc poller with the same InteractiveHost.
+    let (_cfg_tx, cfg_rx) = watch::channel(Config::default());
+    let (trigger, shutdown) = Shutdown::manual();
+    let rpc_task = device_rpc::spawn(
+        daemon_client,
+        dev_name.clone(),
+        cfg_rx,
+        Some(Arc::clone(&host_arc)),
+        shutdown,
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 1. Detached `board mcp` prompt while BOTH `board watch` and `board mcp` are alive.
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let params = RequestSecretParams::validate(
+        "Deploy token".to_owned(),
+        "Verify single wake on detached Web decline".to_owned(),
+        vec![],
+        None,
+        Some(300),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = SecretRuntime {
+        vault,
+        desktop_socket: None,
+        client: Some(agent_client.clone()),
+        device: Some(dev_name.clone()),
+        agent: Some(agent.clone()),
+        config: Config::default(),
+        host: Some(Arc::clone(&host_arc)),
+        sync_wait: Duration::from_millis(80),
+        telegram_delay_secs: 0,
+        prompt_ttl_secs: 300,
+    };
+    let request_id = match execute_request_secret(params, runtime).await.unwrap() {
+        SecretToolOutcome::Pending { request_id, .. } => request_id,
+        other => panic!("expected Pending after sync_wait detach, got {other:?}"),
+    };
+
+    // Let background `/wait` long-poll settle, then decline via Web UI.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let declined = user_client.decline_secret(&request_id).await.unwrap();
+    assert_eq!(declined.status, SecretPromptStatus::Declined);
+
+    // Allow any racing background `/wait` wake to fire if deduplication failed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "detached Web decline must wake at most once when both board watch and board mcp are alive; got {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "thread-decline-dedup");
+        assert!(recorded[0].1.contains(&request_id));
+        assert!(recorded[0].1.contains("declined"));
+    }
+
+    // 2. When `board mcp` has exited (no `/wait` caller), `board watch` still wakes once.
+    let second = agent_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-decline-exited-mcp".to_owned()),
+            device: dev_name,
+            agent: Some(agent),
+            session: "t3_thread-decline-dedup".to_owned(),
+            label: "API key".to_owned(),
+            reason: "Verify board watch wake when board mcp exited".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: None,
+            ttl_secs: Some(300),
+            prompt_ttl_secs: Some(300),
+            notify_telegram_after_secs: Some(0),
+        })
+        .await
+        .unwrap();
+    let _ = agent_client
+        .detach_secret(&second.request_id)
+        .await
+        .unwrap();
+    let declined2 = user_client
+        .decline_secret(&second.request_id)
+        .await
+        .unwrap();
+    assert_eq!(declined2.status, SecretPromptStatus::Declined);
+
+    let matching: Vec<_> = wakes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, msg)| msg.contains("sec-decline-exited-mcp") && msg.contains("declined"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "board watch must wake detached session once when board mcp has exited"
+    );
+
+    trigger.stop();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rpc_task).await;
+}
+
+#[tokio::test]
+async fn detached_web_decline_falls_back_to_board_mcp_wake_when_daemon_does_not_wake() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "laptop-a".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent: AgentId = "t3:thread-decline-fallback".parse().unwrap();
+    let agent_client =
+        Client::new(&base_url, dev_token.clone(), Some(agent.clone()), None).unwrap();
+    let daemon_client = Client::new(&base_url, dev_token, None, None).unwrap();
+    let user_client = Client::new(&base_url, user_token, None, None).unwrap();
+
+    let (host, wakes) = MockWakeHost::new();
+    let host_arc: Arc<dyn InteractiveHost> = Arc::new(host);
+
+    // Start `board watch` WITHOUT an InteractiveHost so `secret.cancel` returns `woken: false`.
+    let (_cfg_tx, cfg_rx) = watch::channel(Config::default());
+    let (trigger, shutdown) = Shutdown::manual();
+    let rpc_task = device_rpc::spawn(daemon_client, dev_name.clone(), cfg_rx, None, shutdown);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let params = RequestSecretParams::validate(
+        "Registry key".to_owned(),
+        "Fallback to board mcp wake when daemon returns woken=false".to_owned(),
+        vec![],
+        None,
+        Some(300),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = SecretRuntime {
+        vault,
+        desktop_socket: None,
+        client: Some(agent_client),
+        device: Some(dev_name),
+        agent: Some(agent),
+        config: Config::default(),
+        host: Some(host_arc),
+        sync_wait: Duration::from_millis(80),
+        telegram_delay_secs: 0,
+        prompt_ttl_secs: 300,
+    };
+    let request_id = match execute_request_secret(params, runtime).await.unwrap() {
+        SecretToolOutcome::Pending { request_id, .. } => request_id,
+        other => panic!("expected Pending after sync_wait detach, got {other:?}"),
+    };
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let declined = user_client.decline_secret(&request_id).await.unwrap();
+    assert_eq!(declined.status, SecretPromptStatus::Declined);
+
+    let mut woke_once = false;
+    for _ in 0..40 {
+        if !wakes.lock().unwrap().is_empty() {
+            woke_once = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        woke_once,
+        "board mcp should wake once when daemon secret.cancel returns woken=false"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    {
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected single fallback wake; got {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "thread-decline-fallback");
+        assert!(recorded[0].1.contains(&request_id));
+        assert!(recorded[0].1.contains("declined"));
+    }
+
+    trigger.stop();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rpc_task).await;
+}
+
+/// Spawns a fake `desktopd` UDS server where `cancel_secret_prompt` resolves the open
+/// `request_secret_prompt` stream with `{"status": "cancelled"}` (matching real `desktopd`).
+#[cfg(unix)]
+fn spawn_cancellable_uds_server(sock_path: &std::path::Path) {
+    let listener = tokio::net::UnixListener::bind(sock_path).unwrap();
+    let open: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<()>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let open_conn = Arc::clone(&open);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut buf = BufReader::new(reader);
+                let mut line = String::new();
+                if buf.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                    return;
+                };
+                let method = req["method"]["method"].as_str().unwrap_or("");
+                let req_id = req["method"]["params"]["request_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                match method {
+                    "request_secret_prompt" => {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        open_conn.lock().unwrap().insert(req_id, tx);
+                        if rx.await.is_ok() {
+                            let reply = json!({
+                                "id": req["id"],
+                                "ok": "ok",
+                                "result": { "status": "cancelled" },
+                            });
+                            let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                            let _ = writer.flush().await;
+                        }
+                    }
+                    "cancel_secret_prompt" => {
+                        if let Some(tx) = open_conn.lock().unwrap().remove(&req_id) {
+                            let _ = tx.send(());
+                        }
+                        let ack = json!({ "id": req["id"], "ok": "ok", "result": {} });
+                        let _ = writer.write_all(format!("{ack}\n").as_bytes()).await;
+                        let _ = writer.flush().await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+}
+
+#[cfg(unix)]
+struct CancelUdsOnWakeHost {
+    wakes: RecordedWakes,
+    sock_path: std::path::PathBuf,
+    cancel_id: Arc<Mutex<Option<String>>>,
+}
+
+#[cfg(unix)]
+impl InteractiveHost for CancelUdsOnWakeHost {
+    fn kind(&self) -> &'static str {
+        "t3"
+    }
+
+    fn agent_source(&self) -> AgentSource {
+        AgentSource::T3
+    }
+
+    fn native_id_key(&self) -> &'static str {
+        "t3_thread"
+    }
+
+    fn session_info<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn send<'a>(
+        &'a self,
+        session_id: &'a str,
+        message: &'a str,
+        _mode: SendMode,
+    ) -> BoxFuture<'a, Result<()>> {
+        let sid = session_id.to_owned();
+        let msg = message.to_owned();
+        let wakes = Arc::clone(&self.wakes);
+        let sock_path = self.sock_path.clone();
+        let cancel_id = self.cancel_id.lock().unwrap().take();
+        Box::pin(async move {
+            // Simulate `board watch` dismissing the local macOS UDS card while
+            // `secret.cancel` is still in flight (so `entry.wake_pending` is true and
+            // `board mcp`'s UDS branch receives `DesktopOutcome::Cancelled` BEFORE `/wait`
+            // unblocks).
+            if let Some(req_id) = cancel_id {
+                board::secret::desktop_cancel_secret_prompt(&sock_path, &req_id).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            wakes.lock().unwrap().push((sid, msg));
+            Ok(())
+        })
+    }
+
+    fn interrupt<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recent_messages<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detached_web_decline_with_open_uds_card_wakes_once_and_preserves_declined_status() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "laptop-a".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent: AgentId = "t3:thread-decline-uds".parse().unwrap();
+    let agent_client =
+        Client::new(&base_url, dev_token.clone(), Some(agent.clone()), None).unwrap();
+    let daemon_client = Client::new(&base_url, dev_token, None, None).unwrap();
+    let user_client = Client::new(&base_url, user_token, None, None).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let sock_path = dir.path().join("desktopd.sock");
+    spawn_cancellable_uds_server(&sock_path);
+
+    let wakes: RecordedWakes = Arc::new(Mutex::new(Vec::new()));
+    let cancel_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let daemon_host: Arc<dyn InteractiveHost> = Arc::new(CancelUdsOnWakeHost {
+        wakes: Arc::clone(&wakes),
+        sock_path: sock_path.clone(),
+        cancel_id: Arc::clone(&cancel_id),
+    });
+    let mcp_host: Arc<dyn InteractiveHost> = Arc::new(MockWakeHost {
+        wakes: Arc::clone(&wakes),
+    });
+
+    let (_cfg_tx, cfg_rx) = watch::channel(Config::default());
+    let (trigger, shutdown) = Shutdown::manual();
+    let rpc_task = device_rpc::spawn(
+        daemon_client,
+        dev_name.clone(),
+        cfg_rx,
+        Some(daemon_host),
+        shutdown,
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let params = RequestSecretParams::validate(
+        "SSH passphrase".to_owned(),
+        "Verify UDS cancel during Web decline does not double-wake".to_owned(),
+        vec![],
+        None,
+        Some(300),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = SecretRuntime {
+        vault,
+        desktop_socket: Some(sock_path),
+        client: Some(agent_client),
+        device: Some(dev_name),
+        agent: Some(agent),
+        config: Config::default(),
+        host: Some(mcp_host),
+        sync_wait: Duration::from_millis(80),
+        telegram_delay_secs: 15,
+        prompt_ttl_secs: 300,
+    };
+    let request_id = match execute_request_secret(params, runtime).await.unwrap() {
+        SecretToolOutcome::Pending { request_id, .. } => request_id,
+        other => panic!("expected Pending after sync_wait detach, got {other:?}"),
+    };
+    *cancel_id.lock().unwrap() = Some(request_id.clone());
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let declined = user_client.decline_secret(&request_id).await.unwrap();
+    assert_eq!(declined.status, SecretPromptStatus::Declined);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "UDS cancel during detached Web decline must not trigger a second wake; got {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "thread-decline-uds");
+        assert!(recorded[0].1.contains(&request_id));
+        assert!(recorded[0].1.contains("declined"));
+    }
+
+    trigger.stop();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rpc_task).await;
+}
