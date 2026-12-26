@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
+use axum::extract::{Path as AxumPath, State as AxumState};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use board::client::Client;
 use board::config::Config;
 use board::daemon::{Shutdown, device_rpc};
@@ -25,8 +28,8 @@ use board::secret::{
 };
 use board::t3::SendMode;
 use board_proto::{
-    AgentId, AgentSource, DeviceName, SecretFieldSpec, SecretPromptStatus, SubmitSecretPrompt,
-    Timestamp,
+    AgentId, AgentSource, CreateSecretPrompt, DeviceName, SecretFieldSpec, SecretPromptStatus,
+    SecretPromptView, SecretWaitResponse, SubmitSecretPrompt, Timestamp,
 };
 use board_server::{AppState, Db, ServerConfig, SystemClock, app};
 use chrono::TimeDelta;
@@ -618,4 +621,549 @@ async fn device_rpc_secret_deliver_writes_0600_file_and_wakes_without_leaking_pl
     assert_eq!(recorded[0].0, "thread-rpc-1");
     assert!(recorded[0].1.contains(file_path));
     assert!(!recorded[0].1.contains(plaintext));
+}
+
+#[test]
+fn vault_sweep_expired_respects_orphan_grace_window() {
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let session_dir = vault.root().join("t3_orphan-race");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(vault.root(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Simulate the race window in `write_secret` where `<request_id>` has landed on disk
+    // before `<request_id>.meta.json` has been renamed into place.
+    let orphan_path = session_dir.join("sec-in-flight");
+    std::fs::write(&orphan_path, "in-flight-secret").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&orphan_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mtime = Timestamp::from(
+        std::fs::symlink_metadata(&orphan_path)
+            .unwrap()
+            .modified()
+            .unwrap(),
+    );
+
+    // Within the 5s grace window, `sweep_expired` must leave the newly written secret intact.
+    assert_eq!(vault.sweep_expired(mtime + TimeDelta::seconds(2)), 0);
+    assert!(orphan_path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&orphan_path).unwrap(),
+        "in-flight-secret"
+    );
+
+    // Once the grace window has elapsed, a true orphan without `.meta.json` is zeroized & unlinked.
+    assert_eq!(vault.sweep_expired(mtime + TimeDelta::seconds(5)), 1);
+    assert!(!orphan_path.exists());
+    assert!(!session_dir.exists());
+}
+
+#[cfg(unix)]
+struct MockUdsRecorder {
+    prompted: Arc<Mutex<Vec<String>>>,
+    cancelled: Arc<Mutex<Vec<String>>>,
+}
+
+/// Spawns a multi-connection fake `desktopd` UDS server that holds `request_secret_prompt`
+/// streams open (simulating a native card waiting for user input) and immediately acks
+/// `cancel_secret_prompt` while recording every prompted and cancelled `request_id`.
+#[cfg(unix)]
+fn spawn_holding_uds_server(sock_path: &std::path::Path) -> MockUdsRecorder {
+    let listener = tokio::net::UnixListener::bind(sock_path).unwrap();
+    let prompted = Arc::new(Mutex::new(Vec::new()));
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    let prompted_bg = Arc::clone(&prompted);
+    let cancelled_bg = Arc::clone(&cancelled);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let prompted_conn = Arc::clone(&prompted_bg);
+            let cancelled_conn = Arc::clone(&cancelled_bg);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut buf = BufReader::new(reader);
+                let mut line = String::new();
+                if buf.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                    return;
+                };
+                let method = req["method"]["method"].as_str().unwrap_or("");
+                let req_id = req["method"]["params"]["request_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                match method {
+                    "request_secret_prompt" => {
+                        prompted_conn.lock().unwrap().push(req_id);
+                        // Hold connection open until client drops/aborts it.
+                        let mut eof = String::new();
+                        let _ = buf.read_line(&mut eof).await;
+                    }
+                    "cancel_secret_prompt" => {
+                        cancelled_conn.lock().unwrap().push(req_id);
+                        let ack = json!({ "id": req["id"], "ok": "ok", "result": {} });
+                        let _ = writer.write_all(format!("{ack}\n").as_bytes()).await;
+                        let _ = writer.flush().await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    MockUdsRecorder {
+        prompted,
+        cancelled,
+    }
+}
+
+#[derive(Clone)]
+struct DetachBoundaryMockState {
+    detach_notify: Arc<tokio::sync::Notify>,
+    detach_response: Arc<Mutex<Option<SecretWaitResponse>>>,
+    wait_response: Arc<Mutex<Option<SecretWaitResponse>>>,
+}
+
+async fn spawn_detach_boundary_mock_server(
+    detach_resp: SecretWaitResponse,
+    wait_resp: SecretWaitResponse,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let state = DetachBoundaryMockState {
+        detach_notify: Arc::new(tokio::sync::Notify::new()),
+        detach_response: Arc::new(Mutex::new(Some(detach_resp))),
+        wait_response: Arc::new(Mutex::new(Some(wait_resp))),
+    };
+
+    async fn mock_create(Json(req): Json<CreateSecretPrompt>) -> Json<SecretPromptView> {
+        let now: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let req_id = req.request_id.unwrap_or_else(|| "sec-mock-1".to_owned());
+        Json(SecretPromptView {
+            web_url: Some(format!("https://board.example.ts.net/secrets/{req_id}")),
+            request_id: req_id,
+            device: req.device,
+            agent: req.agent,
+            label: req.label,
+            reason: req.reason,
+            fields: req.fields,
+            url: req.url,
+            sudo_scope: req.sudo_scope,
+            ttl_secs: req.ttl_secs.unwrap_or(900),
+            status: SecretPromptStatus::Pending,
+            created_at: now,
+            expires_at: now + TimeDelta::seconds(900),
+        })
+    }
+
+    async fn mock_wait(
+        AxumState(state): AxumState<DetachBoundaryMockState>,
+        AxumPath(id): AxumPath<String>,
+    ) -> Json<SecretWaitResponse> {
+        // Hold `/wait` until `/detach` runs so this deterministically exercises the race where
+        // `detach_secret` returns a terminal outcome concurrently with the background waiter.
+        state.detach_notify.notified().await;
+        let mut resp = state
+            .wait_response
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("wait_response configured");
+        resp.request_id = id;
+        Json(resp)
+    }
+
+    async fn mock_detach(
+        AxumState(state): AxumState<DetachBoundaryMockState>,
+        AxumPath(id): AxumPath<String>,
+    ) -> Json<SecretWaitResponse> {
+        let mut resp = state
+            .detach_response
+            .lock()
+            .unwrap()
+            .take()
+            .expect("detach_response configured");
+        resp.request_id = id;
+        state.detach_notify.notify_waiters();
+        Json(resp)
+    }
+
+    let router = Router::new()
+        .route("/v1/secrets", post(mock_create))
+        .route("/v1/secrets/{id}/wait", get(mock_wait))
+        .route("/v1/secrets/{id}/detach", post(mock_detach))
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_boundary_direct_submit_writes_0600_file_cancels_uds_and_does_not_wake() {
+    let secret_plaintext = "detach-boundary-direct-secret";
+    let expires_at: Timestamp = "2026-12-27T00:00:00Z".parse().unwrap();
+
+    // `detach_secret` consumes `direct_values` (`values: Some(...)`), while the concurrent
+    // background `/wait` sees `status: Saved` with `values: None`.
+    let detach_resp = SecretWaitResponse {
+        request_id: String::new(),
+        status: SecretPromptStatus::Saved,
+        file: None,
+        expires_at: Some(expires_at),
+        delivered_by_daemon: false,
+        woken: false,
+        values: Some(BTreeMap::from([(
+            "value".to_owned(),
+            secret_plaintext.to_owned(),
+        )])),
+    };
+    let wait_resp = SecretWaitResponse {
+        request_id: String::new(),
+        status: SecretPromptStatus::Saved,
+        file: None,
+        expires_at: Some(expires_at),
+        delivered_by_daemon: false,
+        woken: false,
+        values: None,
+    };
+    let (base_url, _server_handle) =
+        spawn_detach_boundary_mock_server(detach_resp, wait_resp).await;
+
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let sock_path = dir.path().join("desktopd.sock");
+    let uds = spawn_holding_uds_server(&sock_path);
+
+    let agent: AgentId = "t3:thread-detach-direct".parse().unwrap();
+    let dev_name: DeviceName = "laptop-a".parse().unwrap();
+    let client = Client::new(&base_url, "tok-test".to_owned(), Some(agent.clone()), None).unwrap();
+    let (host, wakes) = MockWakeHost::new();
+
+    let params = RequestSecretParams::validate(
+        "Deploy key".to_owned(),
+        "Test detach-vs-direct-submit boundary".to_owned(),
+        vec![],
+        None,
+        Some(600),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = SecretRuntime {
+        vault,
+        desktop_socket: Some(sock_path),
+        client: Some(client),
+        device: Some(dev_name),
+        agent: Some(agent),
+        config: Config::default(),
+        host: Some(Arc::new(host)),
+        sync_wait: Duration::from_millis(80),
+        telegram_delay_secs: 15,
+        prompt_ttl_secs: 900,
+    };
+
+    let outcome = execute_request_secret(params, runtime).await.unwrap();
+    let saved_file = match outcome {
+        SecretToolOutcome::Saved { file, .. } => file,
+        other => panic!("expected synchronous Saved at detach boundary, got {other:?}"),
+    };
+
+    assert_eq!(
+        std::fs::read_to_string(&saved_file).unwrap(),
+        secret_plaintext
+    );
+    let mode = std::fs::metadata(&saved_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Local UDS card must be cancelled when returning synchronously.
+    let prompted_id = uds.prompted.lock().unwrap().first().cloned().unwrap();
+    let mut cancelled = false;
+    for _ in 0..20 {
+        if uds
+            .cancelled
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == &prompted_id)
+        {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancelled,
+        "local UDS card should be cancelled when detach_secret resolves synchronously"
+    );
+
+    // Background coordinator must NOT fire a spurious wake (neither Saved nor Cancelled).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        wakes.lock().unwrap().is_empty(),
+        "expected zero wakes when detach_secret returned synchronously, got {:?}",
+        wakes.lock().unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_boundary_daemon_submit_returns_sync_cancels_uds_and_does_not_wake() {
+    let dir = TempDir::new().unwrap();
+    let daemon_file = dir.path().join("daemon-saved-secret").display().to_string();
+    let expires_at: Timestamp = "2026-12-27T00:00:00Z".parse().unwrap();
+
+    // Daemon delivered the secret just before `detach_secret` ran (`woken: false`).
+    let daemon_resp = SecretWaitResponse {
+        request_id: String::new(),
+        status: SecretPromptStatus::Saved,
+        file: Some(daemon_file.clone()),
+        expires_at: Some(expires_at),
+        delivered_by_daemon: true,
+        woken: false,
+        values: None,
+    };
+    let (base_url, _server_handle) =
+        spawn_detach_boundary_mock_server(daemon_resp.clone(), daemon_resp).await;
+
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let sock_path = dir.path().join("desktopd.sock");
+    let uds = spawn_holding_uds_server(&sock_path);
+
+    let agent: AgentId = "t3:thread-detach-daemon".parse().unwrap();
+    let dev_name: DeviceName = "laptop-a".parse().unwrap();
+    let client = Client::new(&base_url, "tok-test".to_owned(), Some(agent.clone()), None).unwrap();
+    let (host, wakes) = MockWakeHost::new();
+
+    let params = RequestSecretParams::validate(
+        "Registry token".to_owned(),
+        "Test detach-vs-daemon-submit boundary".to_owned(),
+        vec![],
+        None,
+        Some(600),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = SecretRuntime {
+        vault,
+        desktop_socket: Some(sock_path),
+        client: Some(client),
+        device: Some(dev_name),
+        agent: Some(agent),
+        config: Config::default(),
+        host: Some(Arc::new(host)),
+        sync_wait: Duration::from_millis(80),
+        telegram_delay_secs: 15,
+        prompt_ttl_secs: 900,
+    };
+
+    let outcome = execute_request_secret(params, runtime).await.unwrap();
+    match outcome {
+        SecretToolOutcome::Saved {
+            file,
+            expires_at: e,
+        } => {
+            assert_eq!(file, daemon_file);
+            assert_eq!(e, expires_at);
+        }
+        other => panic!("expected synchronous Saved from daemon submit, got {other:?}"),
+    }
+
+    let prompted_id = uds.prompted.lock().unwrap().first().cloned().unwrap();
+    let mut cancelled = false;
+    for _ in 0..20 {
+        if uds
+            .cancelled
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == &prompted_id)
+        {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancelled,
+        "local UDS card should be cancelled when daemon submit resolves at detach boundary"
+    );
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        wakes.lock().unwrap().is_empty(),
+        "expected zero duplicate wakes when detach_secret returned Saved synchronously, got {:?}",
+        wakes.lock().unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_uds() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "laptop-a".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent: AgentId = "t3:thread-idem-1".parse().unwrap();
+    let agent_client = Client::new(&base_url, dev_token, Some(agent.clone()), None).unwrap();
+    let user_client = Client::new(&base_url, user_token, None, None).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let sock_path = dir.path().join("desktopd.sock");
+    let uds = spawn_holding_uds_server(&sock_path);
+
+    let params = RequestSecretParams::validate(
+        "Signing passphrase".to_owned(),
+        "Deduplicate in-flight request".to_owned(),
+        vec![],
+        None,
+        Some(600),
+        None,
+        None,
+        Some("idem-inflight-key-1".to_owned()),
+    )
+    .unwrap();
+
+    // 1. First call opens UDS + Web prompt and detaches, leaving it pending on the server.
+    let runtime1 = SecretRuntime {
+        vault: vault.clone(),
+        desktop_socket: Some(sock_path.clone()),
+        client: Some(agent_client.clone()),
+        device: Some(dev_name.clone()),
+        agent: Some(agent.clone()),
+        config: Config::default(),
+        host: None,
+        sync_wait: Duration::from_millis(80),
+        telegram_delay_secs: 15,
+        prompt_ttl_secs: 900,
+    };
+    let (id1, web_url1) = match execute_request_secret(params.clone(), runtime1)
+        .await
+        .unwrap()
+    {
+        SecretToolOutcome::Pending {
+            request_id,
+            web_url,
+            ..
+        } => (request_id, web_url),
+        other => panic!("expected Pending from first call, got {other:?}"),
+    };
+    assert_eq!(
+        web_url1.as_deref(),
+        Some(format!("https://board.example.ts.net/secrets/{id1}").as_str())
+    );
+
+    // 2. Second call with the same `idempotency_key` while the first prompt is still pending
+    //    must adopt `view.request_id` (`id1`), return matching `request_id` + `web_url`, and
+    //    cancel its duplicate local UDS prompt instead of leaving two UDS cards open.
+    let runtime2 = SecretRuntime {
+        vault: vault.clone(),
+        desktop_socket: Some(sock_path),
+        client: Some(agent_client.clone()),
+        device: Some(dev_name.clone()),
+        agent: Some(agent.clone()),
+        config: Config::default(),
+        host: None,
+        sync_wait: Duration::from_millis(80),
+        telegram_delay_secs: 15,
+        prompt_ttl_secs: 900,
+    };
+    let (id2, web_url2) = match execute_request_secret(params.clone(), runtime2)
+        .await
+        .unwrap()
+    {
+        SecretToolOutcome::Pending {
+            request_id,
+            web_url,
+            ..
+        } => (request_id, web_url),
+        other => panic!("expected Pending from deduplicated second call, got {other:?}"),
+    };
+    assert_eq!(
+        id2, id1,
+        "deduplicated Pending must reuse server view.request_id"
+    );
+    assert_eq!(web_url2, web_url1);
+
+    // The duplicate UDS prompt created by call #2 must have been cancelled, while `id1` stays open.
+    let mut dup_cancelled = false;
+    for _ in 0..20 {
+        {
+            let cancelled = uds.cancelled.lock().unwrap();
+            if cancelled.iter().any(|c| c != &id1) {
+                assert!(
+                    !cancelled.iter().any(|c| c == &id1),
+                    "deduplication must cancel only the discarded duplicate UDS ID, not id1"
+                );
+                dup_cancelled = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dup_cancelled,
+        "expected second call to cancel its duplicate local UDS prompt"
+    );
+
+    // Server still tracks only the single pending prompt `id1`.
+    let pending = user_client.list_secrets().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id, id1);
+
+    // 3. Third call joins the same in-flight prompt synchronously; submitting `id1` on Web UI
+    //    resolves the call to `Saved` (proving `wait_secret` used `id1`, not a nonexistent ID).
+    let runtime3 = SecretRuntime {
+        vault: vault.clone(),
+        desktop_socket: None,
+        client: Some(agent_client),
+        device: Some(dev_name),
+        agent: Some(agent),
+        config: Config::default(),
+        host: None,
+        sync_wait: Duration::from_secs(5),
+        telegram_delay_secs: 0,
+        prompt_ttl_secs: 900,
+    };
+    let join_task = tokio::spawn(execute_request_secret(params, runtime3));
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let submitted = user_client
+        .submit_secret(
+            &id1,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), "dedup-secret-99".to_owned())]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted.status, SecretPromptStatus::Saved);
+
+    let outcome3 = join_task.await.unwrap().unwrap();
+    match outcome3 {
+        SecretToolOutcome::Saved { file, .. } => {
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "dedup-secret-99");
+            assert!(
+                file.ends_with(&id1),
+                "saved file {file} should use canonical deduplicated request_id {id1}"
+            );
+        }
+        other => panic!("expected Saved from deduplicated waiter, got {other:?}"),
+    }
+    assert!(user_client.list_secrets().await.unwrap().is_empty());
 }

@@ -31,7 +31,7 @@ use chrono::{TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use zeroize::Zeroize as _;
 
 use crate::client::Client;
@@ -49,6 +49,10 @@ const LOCAL_UDS_TELEGRAM_DELAY_SECS: u64 = 15;
 /// Brief probe window to detect immediate `desktopd` refusal / `--headless` `backend_error`
 /// before opening the Web fallback card.
 const UDS_FAST_PROBE_MS: u64 = 150;
+/// Grace window before `sweep_expired` purges a secret file lacking a `.meta.json` sidecar,
+/// preventing a concurrent `write_secret` from having its newly written secret deleted before
+/// its metadata rename lands.
+const ORPHAN_GRACE_SECS: i64 = 5;
 /// Exact note text returned when `request_secret` detaches after the synchronous wait window.
 pub const PENDING_DETACH_NOTE: &str =
     "Secret card is still open. End your turn now; you will be woken automatically when answered.";
@@ -59,6 +63,14 @@ pub fn zeroize_values(values: &mut BTreeMap<String, String>) {
         val.zeroize();
     }
     values.clear();
+}
+
+struct ZeroizeValuesGuard<'a>(&'a mut BTreeMap<String, String>);
+
+impl Drop for ZeroizeValuesGuard<'_> {
+    fn drop(&mut self) {
+        zeroize_values(self.0);
+    }
 }
 
 /// Non-secret metadata stored beside each `0600` secret file (`<id>.meta.json`).
@@ -153,6 +165,7 @@ impl SecretVault {
         idempotency_key: Option<String>,
         now: Timestamp,
     ) -> Result<SavedSecret> {
+        let values_guard = ZeroizeValuesGuard(values);
         let session = validate_secret_session(session).map_err(anyhow::Error::msg)?;
         let request_id = validate_secret_request_id(request_id).map_err(anyhow::Error::msg)?;
         Self::ensure_0700_dir(&self.root)?;
@@ -160,15 +173,19 @@ impl SecretVault {
         Self::ensure_0700_dir(&dir)?;
 
         let mut payload: Vec<u8> = if fields_count <= 1 {
-            if let Some(raw) = values.get("value").or_else(|| values.values().next()) {
+            if let Some(raw) = values_guard
+                .0
+                .get("value")
+                .or_else(|| values_guard.0.values().next())
+            {
                 raw.as_bytes().to_vec()
             } else {
                 Vec::new()
             }
         } else {
-            serde_json::to_vec(values).context("serializing multi-field secret")?
+            serde_json::to_vec(&*values_guard.0).context("serializing multi-field secret")?
         };
-        zeroize_values(values);
+        drop(values_guard);
 
         let target = dir.join(&request_id);
         let write_res = atomic_write_0600(&dir, &target, &payload);
@@ -195,6 +212,32 @@ impl SecretVault {
             request_id,
             file: target,
             expires_at,
+        })
+    }
+
+    /// Finds an existing unexpired `0600` regular secret file for `(session, request_id)`.
+    pub fn find_by_request_id(
+        &self,
+        session: &str,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Option<SavedSecret> {
+        let dir = self.session_dir(session).ok()?;
+        let req_id = validate_secret_request_id(request_id).ok()?;
+        let meta_path = dir.join(format!("{req_id}.meta.json"));
+        let raw = fs::read(&meta_path).ok()?;
+        let meta = serde_json::from_slice::<SecretFileMeta>(&raw).ok()?;
+        if meta.expires_at <= now {
+            return None;
+        }
+        let secret_path = dir.join(&req_id);
+        if !is_verified_0600_file(&secret_path) {
+            return None;
+        }
+        Some(SavedSecret {
+            request_id: meta.request_id,
+            file: secret_path,
+            expires_at: meta.expires_at,
         })
     }
 
@@ -315,8 +358,10 @@ impl SecretVault {
                 } else if !name.ends_with(".tmp") {
                     let meta_path = session_path.join(format!("{name}.meta.json"));
                     if !meta_path.exists() {
-                        // Orphan secret file without metadata: zeroize and unlink.
-                        if zeroize_and_unlink(&path).unwrap_or(false) {
+                        if is_recent_orphan(&path, now) {
+                            has_live = true;
+                        } else if zeroize_and_unlink(&path).unwrap_or(false) {
+                            // Stale orphan secret file without metadata: zeroize and unlink.
                             purged += 1;
                         }
                     }
@@ -428,6 +473,19 @@ pub fn zeroize_and_unlink(path: &Path) -> Result<bool> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err.into()),
     }
+}
+
+fn is_recent_orphan(path: &Path, now: Timestamp) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    now - Timestamp::from(mtime) < TimeDelta::seconds(ORPHAN_GRACE_SECS)
 }
 
 fn is_verified_0600_file(path: &Path) -> bool {
@@ -882,11 +940,100 @@ impl SecretRuntime {
     }
 }
 
-#[derive(Default)]
+enum DetachState {
+    /// Still inside the synchronous wait window; coordinator delivers via `sync_tx`.
+    Waiting(Option<oneshot::Sender<SecretToolOutcome>>),
+    /// `sync_wait` expired; caller is checking `detach_secret` before deciding whether to
+    /// return synchronously or detach. Background coordinator waits before calling `wake_session`.
+    Detaching,
+    /// Caller already returned a terminal outcome synchronously; background coordinator must not wake.
+    ReturnedSync,
+    /// Caller returned `Pending`; background coordinator owns asynchronous `wake_session`.
+    Detached,
+}
+
 struct DetachGate {
-    detached: bool,
-    resolved: Option<SecretToolOutcome>,
-    sync_tx: Option<oneshot::Sender<SecretToolOutcome>>,
+    state: DetachState,
+    resolved: Option<(SecretToolOutcome, bool)>,
+    state_notify: Arc<Notify>,
+}
+
+/// Ensures `DetachState::Detaching` always transitions cleanly (even if `execute_request_secret`
+/// is cancelled mid-`detach_secret`) so the background coordinator never stalls waiting to wake.
+struct DetachPhaseGuard {
+    gate: Arc<Mutex<DetachGate>>,
+    armed: bool,
+}
+
+impl DetachPhaseGuard {
+    fn new(gate: Arc<Mutex<DetachGate>>) -> Self {
+        Self { gate, armed: true }
+    }
+
+    fn finish_sync(mut self) {
+        self.armed = false;
+        let notify = {
+            let mut g = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            g.state = DetachState::ReturnedSync;
+            Arc::clone(&g.state_notify)
+        };
+        notify.notify_waiters();
+    }
+
+    fn finish_detached_or_take_resolved(mut self) -> Option<SecretToolOutcome> {
+        self.armed = false;
+        let (resolved, notify) = {
+            let mut g = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((outcome, _)) = g.resolved.clone() {
+                g.state = DetachState::ReturnedSync;
+                (Some(outcome), Arc::clone(&g.state_notify))
+            } else {
+                g.state = DetachState::Detached;
+                (None, Arc::clone(&g.state_notify))
+            }
+        };
+        notify.notify_waiters();
+        resolved
+    }
+}
+
+impl Drop for DetachPhaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let notify = {
+                let mut g = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(g.state, DetachState::Detaching) {
+                    g.state = DetachState::Detached;
+                }
+                Arc::clone(&g.state_notify)
+            };
+            notify.notify_waiters();
+        }
+    }
+}
+
+async fn wait_for_gate_resolved(
+    gate: &Mutex<DetachGate>,
+    resolved_notify: &Notify,
+    timeout: Duration,
+) -> Option<SecretToolOutcome> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let notified = resolved_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        {
+            let g = gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((outcome, _)) = g.resolved.clone() {
+                return Some(outcome);
+            }
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            let g = gate.lock().unwrap_or_else(PoisonError::into_inner);
+            return g.resolved.as_ref().map(|(o, _)| o.clone());
+        }
+    }
 }
 
 /// Executes a full `request_secret` call:
@@ -930,8 +1077,8 @@ pub async fn execute_request_secret(
         });
     }
 
-    let request_id = format!("sec-{}", random_hex_12());
-    let prompt_expires_at = now + TimeDelta::seconds(runtime.prompt_ttl_secs as i64);
+    let mut request_id = format!("sec-{}", random_hex_12());
+    let mut prompt_expires_at = now + TimeDelta::seconds(runtime.prompt_ttl_secs as i64);
 
     // 1. Start local macOS `agent-desktop` UDS prompt when a socket path exists.
     let mut uds_handle = runtime.desktop_socket.clone().and_then(|sock| {
@@ -1022,6 +1169,23 @@ pub async fn execute_request_secret(
             Ok(view) => {
                 web_open = true;
                 web_url = view.web_url;
+                prompt_expires_at = view.expires_at;
+                if view.request_id != request_id {
+                    // Deduplicated against an existing in-flight prompt for
+                    // `(device, session, idempotency_key)`. Cancel any duplicate local UDS
+                    // prompt started under the discarded local ID and adopt `view.request_id`
+                    // for all server calls (`wait`/`detach`/`cancel`) and `Pending`.
+                    let discarded_local_id = std::mem::replace(&mut request_id, view.request_id);
+                    if let Some(h) = uds_handle.take() {
+                        h.abort();
+                    }
+                    if uds_active {
+                        uds_active = false;
+                        if let Some(sock) = runtime.desktop_socket.as_deref() {
+                            desktop_cancel_secret_prompt(sock, &discarded_local_id).await;
+                        }
+                    }
+                }
             }
             Err(err) => {
                 if !uds_active {
@@ -1042,17 +1206,22 @@ pub async fn execute_request_secret(
         );
     }
 
+    let uds_abort_handle = uds_handle.as_ref().map(|h| h.abort_handle());
     let (sync_tx, sync_rx) = oneshot::channel::<SecretToolOutcome>();
+    let resolved_notify = Arc::new(Notify::new());
+    let state_notify = Arc::new(Notify::new());
     let gate = Arc::new(Mutex::new(DetachGate {
-        detached: false,
+        state: DetachState::Waiting(Some(sync_tx)),
         resolved: None,
-        sync_tx: Some(sync_tx),
+        state_notify: Arc::clone(&state_notify),
     }));
 
     // 3. Background coordinator racing local UDS vs Tailscale Web fallback. Stays alive after
     //    the 45s sync detach so an answer at any later point writes the 0600 file and wakes
     //    the session via `InteractiveHost::wake`.
     let bg_gate = Arc::clone(&gate);
+    let bg_resolved_notify = Arc::clone(&resolved_notify);
+    let bg_state_notify = Arc::clone(&state_notify);
     let bg_vault = runtime.vault.clone();
     let bg_desktop_socket = runtime.desktop_socket.clone();
     let bg_client = runtime.client.clone();
@@ -1077,14 +1246,46 @@ pub async fn execute_request_secret(
         )
         .await;
 
-        let should_wake = {
-            let mut g = bg_gate.lock().unwrap_or_else(PoisonError::into_inner);
-            g.resolved = Some(outcome.clone());
-            if let Some(tx) = g.sync_tx.take() {
-                let _ = tx.send(outcome.clone());
-                false
-            } else {
-                g.detached
+        let should_wake = loop {
+            let notified = bg_state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let wait = {
+                let mut g = bg_gate.lock().unwrap_or_else(PoisonError::into_inner);
+                if g.resolved.is_none() {
+                    g.resolved = Some((outcome.clone(), already_woken));
+                }
+                match &mut g.state {
+                    DetachState::Waiting(tx_slot) => {
+                        let tx = tx_slot.take();
+                        g.state = DetachState::ReturnedSync;
+                        drop(g);
+                        bg_resolved_notify.notify_waiters();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(outcome.clone());
+                        }
+                        break false;
+                    }
+                    DetachState::Detaching => {
+                        drop(g);
+                        bg_resolved_notify.notify_waiters();
+                        true
+                    }
+                    DetachState::ReturnedSync => {
+                        drop(g);
+                        bg_resolved_notify.notify_waiters();
+                        break false;
+                    }
+                    DetachState::Detached => {
+                        drop(g);
+                        bg_resolved_notify.notify_waiters();
+                        break true;
+                    }
+                }
+            };
+            if wait {
+                notified.await;
             }
         };
 
@@ -1116,39 +1317,104 @@ pub async fn execute_request_secret(
         Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(_)) => Ok(SecretToolOutcome::Cancelled),
         Err(_) => {
-            // Atomically flip `detached = true` and check if the coordinator just finished.
+            // Atomically enter `Detaching` (pausing background wakes while `detach_secret` is
+            // checked) or return immediately if the coordinator already finished.
             let already = {
                 let mut g = gate.lock().unwrap_or_else(PoisonError::into_inner);
-                g.sync_tx = None;
-                g.detached = true;
-                g.resolved.clone()
+                if let Some((outcome, _)) = g.resolved.clone() {
+                    g.state = DetachState::ReturnedSync;
+                    Some(outcome)
+                } else {
+                    g.state = DetachState::Detaching;
+                    None
+                }
             };
             if let Some(outcome) = already {
+                state_notify.notify_waiters();
                 return Ok(outcome);
             }
+            let detach_guard = DetachPhaseGuard::new(Arc::clone(&gate));
+
             // Inform `board-server` that this request has detached so a subsequent Web UI
             // delivery via `board watch` triggers `InteractiveHost::wake` directly.
             if web_open
                 && let Some(client) = runtime.client.as_ref()
-                && let Ok(Ok(resp)) =
+                && let Ok(Ok(mut resp)) =
                     tokio::time::timeout(Duration::from_secs(2), client.detach_secret(&request_id))
                         .await
                 && resp.status != SecretPromptStatus::Pending
             {
-                if resp.status == SecretPromptStatus::Saved
-                    && let (Some(file), Some(expires_at)) = (resp.file, resp.expires_at)
+                let outcome = if resp.status == SecretPromptStatus::Saved
+                    && !resp.delivered_by_daemon
+                    && resp.values.is_none()
                 {
-                    return Ok(SecretToolOutcome::Saved { file, expires_at });
+                    // Another local surface (background `wait_secret` or local UDS) already
+                    // consumed the payload and is writing the 0600 file; wait briefly for it.
+                    if let Some(coord_outcome) =
+                        wait_for_gate_resolved(&gate, &resolved_notify, Duration::from_secs(2))
+                            .await
+                    {
+                        coord_outcome
+                    } else {
+                        finish_web_response(
+                            Some(resp),
+                            &runtime.vault,
+                            &session,
+                            &request_id,
+                            &params,
+                        )
+                        .await
+                        .0
+                    }
+                } else if resp.status == SecretPromptStatus::Saved && resp.values.is_some() {
+                    // `detach_secret` consumed the one-shot `direct_values`; write the 0600
+                    // file and zeroize `resp.values` right here.
+                    finish_web_response(Some(resp), &runtime.vault, &session, &request_id, &params)
+                        .await
+                        .0
+                } else {
+                    let existing = {
+                        let g = gate.lock().unwrap_or_else(PoisonError::into_inner);
+                        g.resolved.as_ref().map(|(o, _)| o.clone())
+                    };
+                    if let Some(outcome) = existing
+                        && !matches!(resp.status, SecretPromptStatus::Saved)
+                    {
+                        if let Some(ref mut vals) = resp.values {
+                            zeroize_values(vals);
+                        }
+                        outcome
+                    } else {
+                        finish_web_response(
+                            Some(resp),
+                            &runtime.vault,
+                            &session,
+                            &request_id,
+                            &params,
+                        )
+                        .await
+                        .0
+                    }
+                };
+
+                // Returning terminal outcome synchronously: suppress any background wake and
+                // dismiss any still-open local UDS card.
+                detach_guard.finish_sync();
+                if let Some(abort) = uds_abort_handle {
+                    let was_open = !abort.is_finished();
+                    abort.abort();
+                    if was_open
+                        && uds_active
+                        && let Some(sock) = runtime.desktop_socket.as_deref()
+                    {
+                        desktop_cancel_secret_prompt(sock, &request_id).await;
+                    }
                 }
-                if resp.status == SecretPromptStatus::Declined {
-                    return Ok(SecretToolOutcome::Declined);
-                }
-                if resp.status == SecretPromptStatus::TimedOut {
-                    return Ok(SecretToolOutcome::TimedOut);
-                }
-                if resp.status == SecretPromptStatus::Cancelled {
-                    return Ok(SecretToolOutcome::Cancelled);
-                }
+                return Ok(outcome);
+            }
+
+            if let Some(outcome) = detach_guard.finish_detached_or_take_resolved() {
+                return Ok(outcome);
             }
             Ok(SecretToolOutcome::Pending {
                 request_id,
@@ -1230,15 +1496,6 @@ async fn coordinate_ui_surfaces(
                             continue;
                         }
                         Ok(DesktopOutcome::Saved(mut values)) => {
-                            if web_open && let Some(c) = client {
-                                let _ = c.cancel_secret(
-                                    request_id,
-                                    &CancelSecretPrompt {
-                                        reason: Some("answered locally".to_owned()),
-                                        answered_locally: true,
-                                    },
-                                ).await;
-                            }
                             match vault.write_secret(
                                 session,
                                 request_id,
@@ -1251,6 +1508,15 @@ async fn coordinate_ui_surfaces(
                                 Utc::now(),
                             ) {
                                 Ok(saved) => {
+                                    if web_open && let Some(c) = client {
+                                        let _ = c.cancel_secret(
+                                            request_id,
+                                            &CancelSecretPrompt {
+                                                reason: Some("answered locally".to_owned()),
+                                                answered_locally: true,
+                                            },
+                                        ).await;
+                                    }
                                     return (
                                         SecretToolOutcome::Saved {
                                             file: saved.file.display().to_string(),
@@ -1260,6 +1526,15 @@ async fn coordinate_ui_surfaces(
                                     );
                                 }
                                 Err(err) => {
+                                    if web_open && let Some(c) = client {
+                                        let _ = c.cancel_secret(
+                                            request_id,
+                                            &CancelSecretPrompt {
+                                                reason: Some("saving local secret failed".to_owned()),
+                                                answered_locally: false,
+                                            },
+                                        ).await;
+                                    }
                                     tracing::error!("writing local secret file failed: {err:#}");
                                     return (SecretToolOutcome::Cancelled, false);
                                 }
@@ -1298,18 +1573,18 @@ async fn coordinate_ui_surfaces(
                     if let Some(sock) = desktop_socket {
                         desktop_cancel_secret_prompt(sock, request_id).await;
                     }
-                    return finish_web_response(web_res, vault, session, request_id, params);
+                    return finish_web_response(web_res, vault, session, request_id, params).await;
                 }
             }
         } else {
             let web_res = (&mut web_fut).await;
-            return finish_web_response(web_res, vault, session, request_id, params);
+            return finish_web_response(web_res, vault, session, request_id, params).await;
         }
     }
 }
 
 #[allow(clippy::disallowed_methods)]
-fn finish_web_response(
+async fn finish_web_response(
     resp: Option<board_proto::SecretWaitResponse>,
     vault: &SecretVault,
     session: &str,
@@ -1349,7 +1624,27 @@ fn finish_web_response(
                     }
                 }
             } else {
-                SecretToolOutcome::Cancelled
+                // Another local surface (a sibling deduplicated `wait_secret` or local UDS
+                // answering and cancelling with `answered_locally = true`) may have just
+                // written the 0600 secret file to the local vault.
+                let mut found = vault.find_by_request_id(session, request_id, Utc::now());
+                if found.is_none() {
+                    for _ in 0..25 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        found = vault.find_by_request_id(session, request_id, Utc::now());
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                }
+                if let Some(saved) = found {
+                    SecretToolOutcome::Saved {
+                        file: saved.file.display().to_string(),
+                        expires_at: saved.expires_at,
+                    }
+                } else {
+                    SecretToolOutcome::Cancelled
+                }
             }
         }
         SecretPromptStatus::Declined => SecretToolOutcome::Declined,
