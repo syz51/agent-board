@@ -2633,11 +2633,17 @@ async fn submit_secret(
     Path(id): Path<String>,
     Body(req): Body<SubmitSecretPrompt>,
 ) -> Result<Json<SecretPromptView>> {
+    let mut raw_values = ZeroizeOnDrop(req.values);
     caller.require_user()?;
     let id = board_proto::validate_secret_request_id(&id)
         .map_err(|msg| not_found(msg, "check the secret request id in the path"))?;
-    let meta = state.secret_broker().prepare_submit(&id, state.now())?;
-    let mut values = ZeroizeOnDrop(secret_broker::validate_submission(&meta.fields, req)?);
+    let (meta, submit_guard) = state.secret_broker().begin_submit(&id, state.now())?;
+    let mut values = ZeroizeOnDrop(secret_broker::validate_submission(
+        &meta.fields,
+        SubmitSecretPrompt {
+            values: std::mem::take(&mut raw_values.0),
+        },
+    )?);
 
     // Primary path: deliver directly over Tailscale to the target host's `board watch` daemon
     // via in-memory `device_rpc`, so secrets never touch `sai` SQLite and work even after the
@@ -2681,8 +2687,7 @@ async fn submit_secret(
                         "target host daemon saved secret without returning file path".into(),
                     ));
                 }
-                let view = state.secret_broker().complete_daemon_delivery(
-                    &id,
+                let view = submit_guard.complete_daemon_delivery(
                     file,
                     file_expires_at,
                     woken,
@@ -2721,12 +2726,8 @@ async fn submit_secret(
     // Fallback when `board watch` is offline or predates `secret.deliver`: hand off strictly
     // in memory to an actively connected `GET /v1/secrets/{id}/wait` caller.
     let handoff = std::mem::take(&mut values.0);
-    let view = state.secret_broker().complete_direct_waiter_delivery(
-        &id,
-        handoff,
-        state.now(),
-        state.public_url(),
-    )?;
+    let view =
+        submit_guard.complete_direct_waiter_delivery(handoff, state.now(), state.public_url())?;
     Ok(Json(view))
 }
 

@@ -18,7 +18,7 @@ use anyhow::Result;
 use axum::extract::{Path as AxumPath, State as AxumState};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use board::client::Client;
+use board::client::{Client, error_code};
 use board::config::Config;
 use board::daemon::{Shutdown, device_rpc};
 use board::interactive_host::{InteractiveHost, RecentMessages, SessionInfo};
@@ -28,8 +28,9 @@ use board::secret::{
 };
 use board::t3::SendMode;
 use board_proto::{
-    AgentId, AgentSource, CreateSecretPrompt, DeviceName, SecretFieldSpec, SecretPromptStatus,
-    SecretPromptView, SecretWaitResponse, SubmitSecretPrompt, Timestamp,
+    AgentId, AgentSource, CreateSecretPrompt, DeviceName, DeviceRpcReply, ErrorCode,
+    SecretFieldSpec, SecretPromptStatus, SecretPromptView, SecretWaitResponse, SubmitSecretPrompt,
+    Timestamp,
 };
 use board_server::{AppState, Db, ServerConfig, SystemClock, app};
 use chrono::TimeDelta;
@@ -1589,4 +1590,451 @@ async fn detached_web_decline_with_open_uds_card_wakes_once_and_preserves_declin
 
     trigger.stop();
     let _ = tokio::time::timeout(Duration::from_secs(2), rpc_task).await;
+}
+
+/// Polls `device_rpc` for `secret.deliver`, writes into `vault` via
+/// `handle_secret_deliver_with_vault`, explicitly dismisses the test UDS card at `sock_path`
+/// BEFORE replying to `board-server` (mirroring real `board watch`), and pauses `delay` so
+/// racing `POST /v1/secrets/{id}/cancel` and concurrent `submit_secret` calls reliably overlap
+/// the in-flight RPC.
+#[cfg(unix)]
+fn spawn_delayed_deliver_poller(
+    daemon_client: Client,
+    dev_name: DeviceName,
+    vault: SecretVault,
+    host: Option<Arc<dyn InteractiveHost>>,
+    sock_path: std::path::PathBuf,
+    in_flight_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    delay: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok(calls) = daemon_client.poll_device_rpc(&dev_name, 5).await else {
+                break;
+            };
+            for call in calls {
+                if call.method == "secret.deliver" {
+                    let req_id = call.params["request_id"].as_str().unwrap_or("").to_owned();
+                    let outcome = device_rpc::handle_secret_deliver_with_vault(
+                        host.as_deref(),
+                        &Config::default(),
+                        call.params.clone(),
+                        &vault,
+                    )
+                    .await;
+                    board::secret::desktop_cancel_secret_prompt(&sock_path, &req_id).await;
+                    if let Some(tx) = in_flight_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::time::sleep(delay).await;
+                    let reply = match outcome {
+                        Ok(result) => DeviceRpcReply {
+                            ok: true,
+                            result: Some(result),
+                            error: None,
+                        },
+                        Err(err) => DeviceRpcReply {
+                            ok: false,
+                            result: None,
+                            error: Some(format!("{err:#}")),
+                        },
+                    };
+                    let _ = daemon_client
+                        .reply_device_rpc(&dev_name, &call.id, &reply)
+                        .await;
+                }
+            }
+        }
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detached_web_submit_with_open_uds_card_resolves_saved_without_409_and_wakes_once() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "laptop-a".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent: AgentId = "t3:thread-submit-uds-detached".parse().unwrap();
+    let agent_client =
+        Client::new(&base_url, dev_token.clone(), Some(agent.clone()), None).unwrap();
+    let daemon_client = Client::new(&base_url, dev_token, None, None).unwrap();
+    let user_client = Client::new(&base_url, user_token, None, None).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let sock_path = dir.path().join("desktopd.sock");
+    spawn_cancellable_uds_server(&sock_path);
+
+    let (wake_host, wakes) = MockWakeHost::new();
+    let host_arc: Arc<dyn InteractiveHost> = Arc::new(wake_host);
+
+    let (in_flight_tx, in_flight_rx) = tokio::sync::oneshot::channel();
+    let poller = spawn_delayed_deliver_poller(
+        daemon_client,
+        dev_name.clone(),
+        vault.clone(),
+        Some(Arc::clone(&host_arc)),
+        sock_path.clone(),
+        Arc::new(Mutex::new(Some(in_flight_tx))),
+        Duration::from_millis(150),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let params = RequestSecretParams::validate(
+        "Production API key".to_owned(),
+        "Verify detached Web submit with open UDS card avoids 409 and double-wake".to_owned(),
+        vec![],
+        None,
+        Some(300),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = SecretRuntime {
+        vault: vault.clone(),
+        desktop_socket: Some(sock_path),
+        client: Some(agent_client),
+        device: Some(dev_name),
+        agent: Some(agent),
+        config: Config::default(),
+        host: Some(host_arc),
+        sync_wait: Duration::from_millis(80),
+        telegram_delay_secs: 15,
+        prompt_ttl_secs: 300,
+    };
+    let request_id = match execute_request_secret(params, runtime).await.unwrap() {
+        SecretToolOutcome::Pending { request_id, .. } => request_id,
+        other => panic!("expected Pending after sync_wait detach, got {other:?}"),
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Kick off first Web UI submit; once `secret.deliver` is in flight (and has dismissed the
+    // local UDS card so `board mcp` races `POST /v1/secrets/{id}/cancel`), fire a concurrent
+    // second submit and verify it is rejected with 409 Conflict.
+    let user_client_first = user_client.clone();
+    let req_id_first = request_id.clone();
+    let first_submit = tokio::spawn(async move {
+        user_client_first
+            .submit_secret(
+                &req_id_first,
+                &SubmitSecretPrompt {
+                    values: BTreeMap::from([("value".to_owned(), "web-secret-uds-1".to_owned())]),
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), in_flight_rx)
+        .await
+        .expect("secret.deliver never started")
+        .unwrap();
+    let second_err = user_client
+        .submit_secret(
+            &request_id,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), "duplicate-submit".to_owned())]),
+            },
+        )
+        .await
+        .expect_err("concurrent double-submit while secret.deliver is in flight must fail");
+    assert_eq!(
+        error_code(&second_err),
+        Some(ErrorCode::VersionConflict),
+        "expected 409 Conflict for concurrent double-submit, got {second_err:#}"
+    );
+
+    let first_view = first_submit
+        .await
+        .unwrap()
+        .expect("Web submit_secret must resolve to Saved without 409 Conflict");
+    assert_eq!(first_view.status, SecretPromptStatus::Saved);
+
+    // Wait briefly to ensure no spurious second wake fires from `board mcp`.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "detached Web submit with open UDS card must wake at most once; got {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "thread-submit-uds-detached");
+        assert!(recorded[0].1.contains(&request_id));
+        assert!(recorded[0].1.contains("saved"));
+        assert!(!recorded[0].1.contains("web-secret-uds-1"));
+    }
+
+    let file_path = vault
+        .root()
+        .join("t3_thread-submit-uds-detached")
+        .join(&request_id);
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "web-secret-uds-1"
+    );
+
+    poller.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sync_web_submit_with_open_uds_card_returns_saved_not_cancelled() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "laptop-a".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent: AgentId = "t3:thread-submit-uds-sync".parse().unwrap();
+    let agent_client =
+        Client::new(&base_url, dev_token.clone(), Some(agent.clone()), None).unwrap();
+    let daemon_client = Client::new(&base_url, dev_token, None, None).unwrap();
+    let user_client = Client::new(&base_url, user_token, None, None).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let sock_path = dir.path().join("desktopd.sock");
+    spawn_cancellable_uds_server(&sock_path);
+
+    let (in_flight_tx, _in_flight_rx) = tokio::sync::oneshot::channel();
+    let poller = spawn_delayed_deliver_poller(
+        daemon_client,
+        dev_name.clone(),
+        vault.clone(),
+        None,
+        sock_path.clone(),
+        Arc::new(Mutex::new(Some(in_flight_tx))),
+        Duration::from_millis(120),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let params = RequestSecretParams::validate(
+        "Database password".to_owned(),
+        "Verify sync Web submit with open UDS card returns Saved".to_owned(),
+        vec![],
+        None,
+        Some(300),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = SecretRuntime {
+        vault: vault.clone(),
+        desktop_socket: Some(sock_path),
+        client: Some(agent_client),
+        device: Some(dev_name),
+        agent: Some(agent),
+        config: Config::default(),
+        host: None,
+        sync_wait: Duration::from_secs(5),
+        telegram_delay_secs: 15,
+        prompt_ttl_secs: 300,
+    };
+    let mcp_task = tokio::spawn(execute_request_secret(params, runtime));
+
+    // Wait for prompt creation on board-server, then submit via Web UI while UDS card is open.
+    let mut pending_id = None;
+    for _ in 0..40 {
+        let pending = user_client.list_secrets().await.unwrap();
+        if let Some(first) = pending.first() {
+            pending_id = Some(first.request_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let request_id = pending_id.expect("expected pending secret prompt");
+
+    let view = user_client
+        .submit_secret(
+            &request_id,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), "sync-web-secret-42".to_owned())]),
+            },
+        )
+        .await
+        .expect("sync Web submit_secret must resolve to Saved without 409 Conflict");
+    assert_eq!(view.status, SecretPromptStatus::Saved);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(3), mcp_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match outcome {
+        SecretToolOutcome::Saved { file, .. } => {
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "sync-web-secret-42"
+            );
+        }
+        other => panic!("expected synchronous Saved outcome, got {other:?}"),
+    }
+
+    poller.abort();
+}
+
+#[tokio::test]
+async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retry() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "laptop-a".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent: AgentId = "t3:thread-submit-fallback".parse().unwrap();
+    let agent_client =
+        Client::new(&base_url, dev_token.clone(), Some(agent.clone()), None).unwrap();
+    let daemon_client = Client::new(&base_url, dev_token, None, None).unwrap();
+    let user_client = Client::new(&base_url, user_token, None, None).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+
+    // Fake poller: first `secret.deliver` call fails, second succeeds, third fails.
+    let attempt = Arc::new(Mutex::new(0usize));
+    let attempt_bg = Arc::clone(&attempt);
+    let daemon_bg = daemon_client.clone();
+    let dev_bg = dev_name.clone();
+    let vault_bg = vault.clone();
+    let poller = tokio::spawn(async move {
+        loop {
+            let Ok(calls) = daemon_bg.poll_device_rpc(&dev_bg, 5).await else {
+                break;
+            };
+            for call in calls {
+                if call.method == "secret.deliver" {
+                    let n = {
+                        let mut g = attempt_bg.lock().unwrap();
+                        *g += 1;
+                        *g
+                    };
+                    let reply = if n == 2 {
+                        let result = device_rpc::handle_secret_deliver_with_vault(
+                            None,
+                            &Config::default(),
+                            call.params.clone(),
+                            &vault_bg,
+                        )
+                        .await
+                        .unwrap();
+                        DeviceRpcReply {
+                            ok: true,
+                            result: Some(result),
+                            error: None,
+                        }
+                    } else {
+                        DeviceRpcReply {
+                            ok: false,
+                            result: None,
+                            error: Some("simulated daemon failure".to_owned()),
+                        }
+                    };
+                    let _ = daemon_bg.reply_device_rpc(&dev_bg, &call.id, &reply).await;
+                }
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. No live `/wait` caller + daemon RPC error -> returns Refused, rolls back
+    //    `submit_in_flight`, and a retry succeeds via daemon delivery.
+    let prompt1 = agent_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-retry-after-fail".to_owned()),
+            device: dev_name.clone(),
+            agent: Some(agent.clone()),
+            session: "t3_thread-submit-fallback".to_owned(),
+            label: "Retry token".to_owned(),
+            reason: "Verify rollback allows retry after daemon error".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: None,
+            ttl_secs: Some(300),
+            prompt_ttl_secs: Some(300),
+            notify_telegram_after_secs: Some(0),
+        })
+        .await
+        .unwrap();
+
+    let err = user_client
+        .submit_secret(
+            &prompt1.request_id,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), "retry-secret-1".to_owned())]),
+            },
+        )
+        .await
+        .expect_err("first daemon failure with no waiter should return error");
+    assert_eq!(error_code(&err), Some(ErrorCode::ClaimRefused));
+
+    let retried = user_client
+        .submit_secret(
+            &prompt1.request_id,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), "retry-secret-2".to_owned())]),
+            },
+        )
+        .await
+        .expect("retry after SubmitGuard rollback must succeed");
+    assert_eq!(retried.status, SecretPromptStatus::Saved);
+
+    // 2. Live `/wait` caller + daemon RPC error -> falls through seamlessly to direct waiter
+    //    delivery while holding the same SubmitGuard.
+    let prompt2 = agent_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-fallthrough-waiter".to_owned()),
+            device: dev_name,
+            agent: Some(agent),
+            session: "t3_thread-submit-fallback".to_owned(),
+            label: "Fallback token".to_owned(),
+            reason: "Verify fallthrough to direct waiter on daemon error".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: None,
+            ttl_secs: Some(300),
+            prompt_ttl_secs: Some(300),
+            notify_telegram_after_secs: Some(0),
+        })
+        .await
+        .unwrap();
+
+    let waiter_client = agent_client.clone();
+    let req_id2 = prompt2.request_id.clone();
+    let wait_task = tokio::spawn(async move { waiter_client.wait_secret(&req_id2, 5).await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let saved = user_client
+        .submit_secret(
+            &prompt2.request_id,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), "direct-fallthrough-77".to_owned())]),
+            },
+        )
+        .await
+        .expect("daemon failure with live waiter must fall through to direct waiter delivery");
+    assert_eq!(saved.status, SecretPromptStatus::Saved);
+
+    let wait_resp = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(wait_resp.status, SecretPromptStatus::Saved);
+    assert!(!wait_resp.delivered_by_daemon);
+    assert_eq!(
+        wait_resp.values,
+        Some(BTreeMap::from([(
+            "value".to_owned(),
+            "direct-fallthrough-77".to_owned()
+        )]))
+    );
+
+    poller.abort();
 }
