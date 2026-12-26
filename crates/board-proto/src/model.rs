@@ -1906,11 +1906,15 @@ pub struct Agent {
 
 impl Agent {
     /// Whether a local daemon or interactive harness can wake this agent when it goes idle.
-    /// Falls back to `self.id.source() == AgentSource::T3` when decoding an older server
-    /// that omitted `wakeable`.
+    /// Falls back to `matches!(self.id.source(), AgentSource::T3 | AgentSource::Orca)` when
+    /// decoding an older server that omitted `wakeable`.
     pub fn is_wakeable(&self) -> bool {
-        self.wakeable
-            .unwrap_or_else(|| self.id.source() == crate::AgentSource::T3)
+        self.wakeable.unwrap_or_else(|| {
+            matches!(
+                self.id.source(),
+                crate::AgentSource::T3 | crate::AgentSource::Orca
+            )
+        })
     }
 
     /// The delegating parent agent id, preferring first-class `parent_agent` and falling

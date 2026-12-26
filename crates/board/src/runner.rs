@@ -96,6 +96,7 @@ pub struct RunHandle {
 pub fn runner_agent_source(runner_kind: &str) -> AgentSource {
     match runner_kind {
         "t3" => AgentSource::T3,
+        "orca" => AgentSource::Orca,
         "claude" => AgentSource::Claude,
         "codex" => AgentSource::Codex,
         "opencode" => AgentSource::Opencode,

@@ -5,6 +5,7 @@
 //! Code), allowing `board watch` to run with `InteractiveHost = None` (pure ACP / headless)
 //! or plug in alternative interactive hosts (`t3`, `herder`, `pi`, `opencode`, `board-web`).
 
+pub mod orca;
 pub mod remote;
 pub mod t3;
 
@@ -298,6 +299,14 @@ pub trait InteractiveHost: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Links a pull request URL to `session_id` (or its workspace) when supported.
+    fn link_pr<'a>(&'a self, _session_id: &'a str, _pr_url: &'a str) -> BoxFuture<'a, Result<()>> {
+        let kind = self.kind();
+        Box::pin(async move {
+            anyhow::bail!("interactive host `{kind}` does not support linking pull requests")
+        })
+    }
+
     /// Active sessions titled `title` in `project` (used for legacy unfinished-start adoption).
     fn sessions_titled<'a>(
         &'a self,
@@ -548,8 +557,15 @@ pub async fn host_info(host: Option<&dyn InteractiveHost>, config: &Config) -> H
 }
 
 /// Resolves the local one-shot [`InteractiveHost`] for `board host` CLI commands from `config`,
-/// or `None` when `[interactive_host]` is `"none"`, an unattached adapter (`"orca"` / `"herdr"`),
+/// or `None` when `[interactive_host]` is `"none"`, an unattached adapter (`"herdr"`),
 /// or `"auto"` with no installed/active host.
 pub fn resolve_local_host(config: &Config) -> Option<Arc<dyn InteractiveHost>> {
-    t3::resolve_t3_cli_host(config)
+    match config.interactive_host_kind() {
+        InteractiveHostKind::Orca => Some(Arc::new(orca::OrcaHost::locate(config))),
+        InteractiveHostKind::T3 => t3::resolve_t3_cli_host(config),
+        InteractiveHostKind::Auto => {
+            t3::resolve_t3_cli_host(config).or_else(|| orca::resolve_orca_cli_host(config))
+        }
+        InteractiveHostKind::None | InteractiveHostKind::Herdr => None,
+    }
 }

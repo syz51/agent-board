@@ -265,6 +265,18 @@ fn resolve_registration_runtime(config: &Config, agent: &AgentId) -> Runtime {
         AgentSource::Acp => Runtime::Acp,
         AgentSource::Pi => Runtime::Pi,
         AgentSource::Herder => Runtime::Herder,
+        AgentSource::Orca => {
+            if std::env::var_os(crate::identity::CLAUDE_SESSION_ENV).is_some_and(|v| !v.is_empty())
+            {
+                Runtime::Claude
+            } else if std::env::var_os(crate::identity::OPENCODE_SESSION_ENV)
+                .is_some_and(|v| !v.is_empty())
+            {
+                Runtime::Opencode
+            } else {
+                Runtime::Antigravity
+            }
+        }
         AgentSource::T3 => crate::hook::t3_state_db_path(config)
             .and_then(|db_path| {
                 match crate::interactive_host::t3::read_t3_thread_status(&db_path, agent.native()) {

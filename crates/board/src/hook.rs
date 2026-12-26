@@ -4719,6 +4719,9 @@ impl Hook<'_> {
         if let Some(thread) = &thread {
             native.insert("t3_thread".to_owned(), thread.clone());
         }
+        if self.agent.source() == AgentSource::Orca {
+            native.insert("orca_session_id".to_owned(), self.agent.native().to_owned());
+        }
         let facts = self.t3.as_ref().map(|t| &t.facts);
         // The server keeps a delegated child's edits and its parent's out of each other's
         // overlaps and alerts.

@@ -715,7 +715,7 @@ fn require_local_host<'a>(
             "interactive host is disabled on this device ([interactive_host] kind = \"none\")",
             "set `[interactive_host] kind = \"t3\"` in config.toml or pass `--device <alias>` to target a device with an interactive host",
         )),
-        InteractiveHostKind::Orca | InteractiveHostKind::Herdr => {
+        InteractiveHostKind::Herdr => {
             let kind = config.interactive_host_kind().as_str();
             Err(HostError::new(
                 "host_unavailable",
@@ -723,15 +723,17 @@ fn require_local_host<'a>(
                     "interactive host `{kind}` is configured in config.toml, but no local `{kind}` adapter is attached"
                 ),
                 format!(
-                    "install/configure the `{kind}` host adapter, switch `[interactive_host] kind = \"t3\"`, or pass `--device <alias>`"
+                    "install/configure the `{kind}` host adapter, switch `[interactive_host] kind = \"orca\"` or `\"t3\"`, or pass `--device <alias>`"
                 ),
             ))
         }
-        InteractiveHostKind::Auto | InteractiveHostKind::T3 => Err(HostError::new(
-            "no_interactive_host",
-            "no interactive host is configured or detected on this device",
-            "install/start an interactive host and set `[interactive_host] kind = \"t3\"` in config.toml, or pass `--device <alias>`",
-        )),
+        InteractiveHostKind::Auto | InteractiveHostKind::T3 | InteractiveHostKind::Orca => {
+            Err(HostError::new(
+                "no_interactive_host",
+                "no interactive host is configured or detected on this device",
+                "install/start an interactive host and set `[interactive_host] kind = \"orca\"` or `\"t3\"` in config.toml, or pass `--device <alias>`",
+            ))
+        }
     }
 }
 
@@ -772,7 +774,18 @@ pub fn classify_error(err: anyhow::Error) -> HostError {
             "enable `[interactive_host]` on the target device or pass `--device <alias>` for a device with an interactive host",
         );
     }
+    if lower.contains("unsupported:")
+        || lower.contains("does not support")
+        || lower.contains("does not provide")
+    {
+        return HostError::new(
+            "unsupported",
+            raw,
+            "check `board host info` for supported capabilities on this interactive host",
+        );
+    }
     if lower.contains("session_not_found")
+        || lower.contains("agent_unknown")
         || lower.contains("no such session")
         || lower.contains("unknown session")
         || lower.contains("unknown thread")
@@ -802,6 +815,8 @@ pub fn classify_error(err: anyhow::Error) -> HostError {
         || lower.contains("no such file or directory")
         || lower.contains("connection refused")
         || lower.contains("failed to run t3")
+        || lower.contains("failed to run orca")
+        || lower.contains("orca runtime")
         || lower.contains("timed out")
         || lower.contains("did not answer rpc")
         || lower.contains("no online device")

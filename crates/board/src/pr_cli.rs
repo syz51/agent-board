@@ -96,11 +96,12 @@ pub enum PrCommand {
 }
 
 /// Resolves the current interactive session id from explicit argument or standard environment
-/// variables (`T3_THREAD_ID`, `ORCA_SESSION_ID`, `HERDR_SESSION_ID`, `BOARD_SESSION_ID`,
-/// or `BOARD_AGENT`).
+/// variables (`BOARD_SESSION_ID`, `ORCA_AGENT_SESSION_ID`, `ORCA_SESSION_ID`,
+/// `HERDR_SESSION_ID`, `T3CODE_THREAD_ID`, or `BOARD_AGENT`).
 pub fn resolve_session_id(explicit: Option<&str>) -> std::result::Result<String, HostError> {
     if let Some(raw) = explicit.filter(|s| !s.trim().is_empty()) {
-        return validate_session_id(raw).map_err(|e| {
+        let normalized = crate::identity::normalize_orca_session_id(raw);
+        return validate_session_id(normalized).map_err(|e| {
             HostError::new(
                 "invalid",
                 format!("{e:#}"),
@@ -110,6 +111,7 @@ pub fn resolve_session_id(explicit: Option<&str>) -> std::result::Result<String,
     }
     for key in [
         "BOARD_SESSION_ID",
+        crate::identity::ORCA_SESSION_ENV,
         "ORCA_SESSION_ID",
         "HERDR_SESSION_ID",
         crate::identity::T3_THREAD_ENV,
@@ -117,7 +119,13 @@ pub fn resolve_session_id(explicit: Option<&str>) -> std::result::Result<String,
         if let Ok(val) = std::env::var(key)
             && !val.trim().is_empty()
         {
-            return validate_session_id(&val).map_err(|e| {
+            let normalized = if key == crate::identity::ORCA_SESSION_ENV || key == "ORCA_SESSION_ID"
+            {
+                crate::identity::normalize_orca_session_id(&val)
+            } else {
+                val.trim()
+            };
+            return validate_session_id(normalized).map_err(|e| {
                 HostError::new(
                     "invalid",
                     format!("{e:#}"),

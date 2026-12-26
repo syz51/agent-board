@@ -1131,6 +1131,31 @@ fn agent_parent_wakeable_and_heartbeat_harness_holds_are_v1_additive() {
         Some("t3:parent-1")
     );
 
+    // Additive AgentSource::Orca (`orca:<uuid>`) defaults to wakeable=true when omitted.
+    let orca: Agent = serde_json::from_value(json!({
+        "id": "orca:3540ecf3-47c3-4876-b825-81bf5d6b3595",
+        "handle": "orca:abcd",
+        "runtime": "antigravity",
+        "device": "mac",
+        "role": "worker",
+        "title": null,
+        "repo": null,
+        "branch": null,
+        "cwd": null,
+        "native_ids": { "orca_session_id": "3540ecf3-47c3-4876-b825-81bf5d6b3595" },
+        "forked_from": null,
+        "state": "running",
+        "paused_until": null,
+        "boards": [],
+        "last_seen": ts,
+        "created_at": ts
+    }))
+    .unwrap();
+    assert_eq!(orca.id.source(), AgentSource::Orca);
+    assert_eq!(orca.id.source().as_str(), "orca");
+    assert_eq!(orca.id.native(), "3540ecf3-47c3-4876-b825-81bf5d6b3595");
+    assert!(orca.is_wakeable());
+
     // Current server sending explicit parent_agent and wakeable for non-T3 harness.
     let herder: Agent = serde_json::from_value(json!({
         "id": "herder:child-2",

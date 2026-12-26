@@ -202,7 +202,7 @@ pub(crate) fn register(
         let cursor = cx.max_seq()?;
         let wakeable = req
             .wakeable
-            .unwrap_or_else(|| req.id.source() == AgentSource::T3);
+            .unwrap_or_else(|| matches!(req.id.source(), AgentSource::T3 | AgentSource::Orca));
         cx.db.execute(
             "INSERT INTO agents (id, handle, runtime, device, role, title, repo, branch, cwd, \
              native_ids, forked_from, parent_agent, wakeable, state, paused_until, last_seen, \

@@ -308,6 +308,19 @@ pub struct InteractiveHostConfig {
     /// worker opens an ask on a task. Empty by default (disabled).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_surface_ask_reasons: Vec<String>,
+    /// Optional explicit path to the stock signed `orca` CLI binary when `kind = "orca"`
+    /// (overrides `ORCA_CLI_COMMAND`, `PATH`, and
+    /// `/Applications/Orca.app/Contents/Resources/bin/orca`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_bin: Option<PathBuf>,
+    /// Optional Orca `--environment <selector>` targeting a paired Orca host (for example
+    /// `"laptop-air"` or `"local"`). Overrides `ORCA_ENVIRONMENT` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// Optional default Orca agent id passed to `orca agent launch --agent <id>` and
+    /// `orca worktree create --agent <id>` (defaults to `"antigravity"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl Config {
@@ -323,6 +336,31 @@ impl Config {
         self.interactive_host
             .as_ref()
             .map_or(&[], |c| c.auto_surface_ask_reasons.as_slice())
+    }
+
+    /// Optional explicit `[interactive_host].orca_bin` override.
+    pub fn interactive_host_orca_bin(&self) -> Option<&Path> {
+        self.interactive_host
+            .as_ref()
+            .and_then(|c| c.orca_bin.as_deref())
+    }
+
+    /// Optional `[interactive_host].environment` selector for paired Orca hosts.
+    pub fn interactive_host_environment(&self) -> Option<&str> {
+        self.interactive_host
+            .as_ref()
+            .and_then(|c| c.environment.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Optional `[interactive_host].agent` override for Orca launches.
+    pub fn interactive_host_agent(&self) -> Option<&str> {
+        self.interactive_host
+            .as_ref()
+            .and_then(|c| c.agent.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     /// Whether daemon PR watch polling is enabled (defaults to `true`).

@@ -2356,7 +2356,7 @@ fn idle_notice_for(
     }
     let wakeable = wakeable.unwrap_or_else(|| {
         away.parse::<AgentId>()
-            .is_ok_and(|a| a.source() == AgentSource::T3)
+            .is_ok_and(|a| matches!(a.source(), AgentSource::T3 | AgentSource::Orca))
     });
     let long =
         since.is_some_and(|s| cx.now - s >= TimeDelta::milliseconds(2 * cx.s.doing_idle_ms()));
