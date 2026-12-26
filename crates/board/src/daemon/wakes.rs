@@ -528,12 +528,34 @@ pub(super) fn format_sticky_wake_message(wake: &StickyWake) -> String {
     )
 }
 
+/// Delivery target for a sticky wake (`poll_sticky_wakes` / `execute_cancel_wake`).
+pub(super) enum StickyWakeTarget {
+    Runner {
+        runner: Arc<dyn Runner>,
+        handle: RunHandle,
+        agent_id: AgentId,
+    },
+    InteractiveHost {
+        host: Arc<dyn InteractiveHost>,
+        agent_id: AgentId,
+    },
+}
+
+impl StickyWakeTarget {
+    pub(super) fn agent_id(&self) -> &AgentId {
+        match self {
+            Self::Runner { agent_id, .. } | Self::InteractiveHost { agent_id, .. } => agent_id,
+        }
+    }
+}
+
 impl Daemon {
     /// Polls `GET /v1/devices/{name}/wakes`, verifies any previously timed-out sticky wakes
     /// in `daemon.db`'s `unsure_sends` (acknowledging ones confirmed delivered, allowing at
     /// most one resend for ones confirmed missing), delivers new pending sticky wakes via
-    /// [`Runner::send`] (persisting `unsure_sends` BEFORE sending), and acknowledges delivered
-    /// wakes via `POST /v1/wakes/{id}/ack`.
+    /// [`Runner::send`] or an attached non-runner [`InteractiveHost::send`] (persisting
+    /// `unsure_sends` BEFORE sending), and acknowledges delivered wakes via
+    /// `POST /v1/wakes/{id}/ack`.
     pub async fn poll_sticky_wakes(&mut self, now: Timestamp) -> Result<usize> {
         if self.wakes_unsupported {
             return Ok(0);
@@ -560,14 +582,15 @@ impl Daemon {
             if self.is_sticky_wake_unsure(wake.id) || self.sticky_exhausted.contains(&wake.id) {
                 continue;
             }
-            let Some((runner, handle, agent_id)) = self.resolve_sticky_wake_target(&wake) else {
+            let Some(target) = self.resolve_sticky_wake_target(&wake) else {
                 tracing::debug!(
-                    "sticky wake #{} ({}) has no live local runner target; leaving pending",
+                    "sticky wake #{} ({}) has no live local runner or interactive host target; leaving pending",
                     wake.id,
                     wake.kind
                 );
                 continue;
             };
+            let agent_id = target.agent_id().clone();
             let base_msg = format_sticky_wake_message(&wake);
             let digest = wake_digest(&base_msg, now);
             let marked_msg = format!("{base_msg}\n{}", wake_marker(&digest));
@@ -596,7 +619,8 @@ impl Daemon {
                 resent: is_resend,
             };
             // Write-before-send: durably record digest in daemon.db's `unsure_sends` BEFORE
-            // calling `Runner::send` so a crash mid-send leaves a durable trail.
+            // calling `Runner::send` / `InteractiveHost::send` so a crash mid-send leaves a
+            // durable trail.
             let unsure_msg = UnsureMessage {
                 digest: digest.clone(),
                 wakes: vec![wake_record],
@@ -619,10 +643,23 @@ impl Daemon {
                 continue;
             }
 
-            let steer = SteerMessage::new(marked_msg)
-                .with_digest(digest.clone())
-                .with_mode(sticky_wake_send_mode(&wake.kind));
-            match tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.send(&handle, &steer)).await {
+            let mode = sticky_wake_send_mode(&wake.kind);
+            let send_outcome = match target {
+                StickyWakeTarget::Runner { runner, handle, .. } => {
+                    let steer = SteerMessage::new(marked_msg)
+                        .with_digest(digest.clone())
+                        .with_mode(mode);
+                    tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.send(&handle, &steer)).await
+                }
+                StickyWakeTarget::InteractiveHost { host, .. } => {
+                    tokio::time::timeout(
+                        WAKE_SEND_TIMEOUT,
+                        host.send(agent_id.native(), &marked_msg, mode),
+                    )
+                    .await
+                }
+            };
+            match send_outcome {
                 Ok(Ok(())) => {
                     self.invalidate_interactive_running_cache();
                     self.remove_unsure_digest(&agent_id, &digest);
@@ -814,10 +851,7 @@ impl Daemon {
         acked
     }
 
-    pub(super) fn resolve_sticky_wake_target(
-        &self,
-        wake: &StickyWake,
-    ) -> Option<(Arc<dyn Runner>, RunHandle, AgentId)> {
+    pub(super) fn resolve_sticky_wake_target(&self, wake: &StickyWake) -> Option<StickyWakeTarget> {
         let managed = wake
             .run_id
             .as_ref()
@@ -844,9 +878,23 @@ impl Daemon {
                 .or_else(|| wake.agent_id.clone())
                 .or_else(|| handle.resolve_agent_id().ok())?;
             handle = handle.with_agent_id(agent_id.clone());
-            return Some((runner, handle, agent_id));
+            return Some(StickyWakeTarget::Runner {
+                runner,
+                handle,
+                agent_id,
+            });
         }
         let agent_id = wake.agent_id.clone()?;
+        if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| agent_id.source() == h.agent_source() && self.runner.kind() != h.kind())
+        {
+            return Some(StickyWakeTarget::InteractiveHost {
+                host: Arc::clone(host),
+                agent_id,
+            });
+        }
         let runner_kind = if let Some(host) = self
             .interactive_host
             .as_ref()
@@ -868,7 +916,11 @@ impl Daemon {
             .ok()?;
         let handle =
             RunHandle::new(runner.kind(), agent_id.native()).with_agent_id(agent_id.clone());
-        Some((runner, handle, agent_id))
+        Some(StickyWakeTarget::Runner {
+            runner,
+            handle,
+            agent_id,
+        })
     }
 
     pub(super) fn remove_unsure_digest(&mut self, agent: &AgentId, digest: &str) {
@@ -881,8 +933,11 @@ impl Daemon {
     }
 
     /// Executes a `kind = "cancel"` sticky wake: flushes final events, calls
-    /// [`Runner::cancel`], transitions the server `Run` to [`RunState::Cancelled`], cleans up
-    /// `resource_ledger` and worktree, enqueues transcript archival, and acknowledges the wake.
+    /// [`Runner::cancel`] (or [`InteractiveHost::interrupt`] when targeting an attached
+    /// non-runner interactive host that supports interrupts, else records a Trail Rule
+    /// `sticky_cancel_unsupported` drop and acks), transitions the server `Run` to
+    /// [`RunState::Cancelled`], cleans up `resource_ledger` and worktree, enqueues transcript
+    /// archival, and acknowledges the wake.
     pub(super) async fn execute_cancel_wake(&mut self, wake: &StickyWake, now: Timestamp) -> bool {
         let reason = wake
             .payload
@@ -898,9 +953,55 @@ impl Daemon {
             let _ = self.flush_run_events_for(rid, now).await;
         }
         let target = self.resolve_sticky_wake_target(wake);
-        if let Some((ref runner, ref handle, ref agent_id)) = target {
-            let cancel_outcome =
-                tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.cancel(handle, reason)).await;
+        if let Some(ref target) = target {
+            let agent_id = target.agent_id();
+            let cancel_outcome = match target {
+                StickyWakeTarget::Runner { runner, handle, .. } => {
+                    tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.cancel(handle, reason)).await
+                }
+                StickyWakeTarget::InteractiveHost { host, agent_id } => {
+                    let handle = RunHandle::new(host.kind(), agent_id.native())
+                        .with_agent_id(agent_id.clone());
+                    if host.capabilities().supports_interrupt {
+                        match crate::runner::record_cancel_trail(
+                            &self.ctx.home,
+                            now,
+                            host.kind(),
+                            &handle,
+                            reason,
+                            "interrupted",
+                            true,
+                        ) {
+                            Ok(_) => {
+                                tokio::time::timeout(
+                                    WAKE_SEND_TIMEOUT,
+                                    host.interrupt(agent_id.native()),
+                                )
+                                .await
+                            }
+                            Err(err) => Ok(Err(err)),
+                        }
+                    } else {
+                        let trail_path = crate::runner::record_cancel_trail(
+                            &self.ctx.home,
+                            now,
+                            host.kind(),
+                            &handle,
+                            reason,
+                            "unsupported",
+                            false,
+                        )
+                        .unwrap_or_else(|_| self.ctx.home.state_dir().join("runner-cancels.jsonl"));
+                        Ok(Err(CancelUnsupported {
+                            runner: host.kind().to_owned(),
+                            native_id: agent_id.native().to_owned(),
+                            reason: reason.to_owned(),
+                            trail_path,
+                        }
+                        .into()))
+                    }
+                }
+            };
             self.invalidate_interactive_running_cache();
             match cancel_outcome {
                 Ok(Ok(())) => {}
@@ -909,10 +1010,26 @@ impl Daemon {
                         "sticky cancel wake #{} on {agent_id} unsupported by runner: {err:#}; keeping run live until session exits",
                         wake.id
                     );
+                    let drop_board = managed.as_ref().map(|r| r.board.clone()).or_else(|| {
+                        wake.payload
+                            .get("board")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse().ok())
+                    });
+                    let drop_task =
+                        managed
+                            .as_ref()
+                            .and_then(|r| r.task_id.clone())
+                            .or_else(|| {
+                                wake.payload
+                                    .get("task_id")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| s.parse().ok())
+                            });
                     self.record_drop(
                         "sticky_cancel_unsupported",
-                        managed.as_ref().map(|r| &r.board),
-                        managed.as_ref().and_then(|r| r.task_id.as_ref()),
+                        drop_board.as_ref(),
+                        drop_task.as_ref(),
                         Some(agent_id),
                         &format!(
                             "runner cannot cancel live session for wake #{}: {err:#}",
@@ -952,8 +1069,13 @@ impl Daemon {
             // removing the run from `managed_runs`.
             let _ = self.flush_run_events_for(rid, now).await;
             let outcome = match target.as_ref() {
-                Some((runner, handle, _)) => runner
+                Some(StickyWakeTarget::Runner { runner, handle, .. }) => runner
                     .collect_token_usage(handle)
+                    .await
+                    .filter(RunTokenUsage::is_non_zero)
+                    .map(|usage| Some(usage.to_outcome_json())),
+                Some(StickyWakeTarget::InteractiveHost { host, agent_id }) => host
+                    .read_session_token_usage(agent_id.native(), None, None)
                     .await
                     .filter(RunTokenUsage::is_non_zero)
                     .map(|usage| Some(usage.to_outcome_json())),

@@ -1774,6 +1774,7 @@ impl Daemon {
         } else {
             match agent.source() {
                 AgentSource::T3 => "t3",
+                AgentSource::Orca => "orca",
                 AgentSource::Antigravity => "acp",
                 _ => self.runner.kind(),
             }
