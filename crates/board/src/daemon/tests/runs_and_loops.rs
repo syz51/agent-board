@@ -3475,3 +3475,316 @@ async fn acp_runner_sticky_cancel_wake_routes_to_interactive_host_interrupt_and_
         );
     }
 }
+
+#[tokio::test]
+async fn acp_runner_with_orca_host_syncs_resource_ledger_and_does_not_stall_pull_when_closed() {
+    use crate::interactive_host::{InteractiveHost, RunningBatch, SessionInfo};
+    use crate::local_db::{ResourceEntry, ResourceOrigin};
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MockOrcaHost {
+        available: AtomicBool,
+        fail_listing: AtomicBool,
+        running: Mutex<Vec<String>>,
+    }
+
+    impl MockOrcaHost {
+        fn new(available: bool, running: Vec<String>) -> Self {
+            Self {
+                available: AtomicBool::new(available),
+                fail_listing: AtomicBool::new(false),
+                running: Mutex::new(running),
+            }
+        }
+    }
+
+    impl InteractiveHost for MockOrcaHost {
+        fn kind(&self) -> &'static str {
+            "orca"
+        }
+        fn agent_source(&self) -> AgentSource {
+            AgentSource::Orca
+        }
+        fn native_id_key(&self) -> &'static str {
+            "orca_session_id"
+        }
+        fn is_available(&self) -> BoxFuture<'_, bool> {
+            let avail = self.available.load(Ordering::SeqCst);
+            Box::pin(async move { avail })
+        }
+        fn session_info<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<crate::interactive_host::RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn running_sessions<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<Vec<String>>> {
+            let avail = self.available.load(Ordering::SeqCst);
+            let fail = self.fail_listing.load(Ordering::SeqCst);
+            let ids = self.running.lock().unwrap().clone();
+            Box::pin(async move {
+                if !avail || fail {
+                    anyhow::bail!("orca CLI unreachable");
+                }
+                Ok(ids)
+            })
+        }
+        fn running_sessions_batch<'a>(
+            &'a self,
+            _: &'a [&'a Path],
+        ) -> BoxFuture<'a, Option<RunningBatch>> {
+            let avail = self.available.load(Ordering::SeqCst);
+            let fail = self.fail_listing.load(Ordering::SeqCst);
+            let ids = self.running.lock().unwrap().clone();
+            Box::pin(async move {
+                if !avail || fail {
+                    return None;
+                }
+                Some(RunningBatch {
+                    sessions: ids.into_iter().collect(),
+                    unread: Vec::new(),
+                    holds: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let project_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let srv = UsageStubServer::start().await;
+    let t0: Timestamp = "2026-12-26T09:00:00Z".parse().unwrap();
+    let t1: Timestamp = "2026-12-26T09:01:00Z".parse().unwrap();
+    let t2: Timestamp = "2026-12-26T09:02:00Z".parse().unwrap();
+    let device: DeviceName = "test-mac".parse().unwrap();
+    let dispatch_agent: AgentId = format!("dispatch:{device}").parse().unwrap();
+
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("PUT".to_owned(), format!("/v1/devices/{device}/heartbeat")),
+            (
+                StatusCode::OK,
+                serde_json::json!({ "name": device, "status": "online" }),
+            ),
+        );
+        resps.insert(
+            ("POST".to_owned(), "/v1/agents".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::to_value(Agent {
+                    id: dispatch_agent.clone(),
+                    handle: dispatch_agent.as_str().to_owned(),
+                    runtime: Runtime::Antigravity,
+                    device: device.clone(),
+                    role: AgentRole::Coordinator,
+                    title: None,
+                    repo: None,
+                    branch: None,
+                    cwd: None,
+                    native_ids: BTreeMap::new(),
+                    forked_from: None,
+                    parent_agent: None,
+                    wakeable: Some(false),
+                    state: AgentState::Running,
+                    paused_until: None,
+                    boards: vec![],
+                    last_seen: t0,
+                    created_at: t0,
+                })
+                .unwrap(),
+            ),
+        );
+        resps.insert(
+            ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+            (StatusCode::OK, serde_json::json!({ "claimed": [] })),
+        );
+        resps.insert(
+            ("GET".to_owned(), format!("/v1/devices/{device}/wakes")),
+            (StatusCode::OK, serde_json::json!({ "wakes": [] })),
+        );
+    }
+
+    let mut projects = BTreeMap::new();
+    projects.insert("github.com/syz51/agent-board".to_owned(), project_dir);
+    let cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some(device.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        weight_units: Some(8),
+        reserve_runs: Some(1), // reserve = 2 units
+        projects,
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: device.clone(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+
+    let host = Arc::new(MockOrcaHost::new(true, vec!["orca-live-1".to_owned()]));
+    let mut daemon = Daemon::new_headless(ctx)
+        .with_runner(crate::runner::FakeRunner::new("acp"))
+        .with_interactive_host(Some(Arc::clone(&host) as Arc<dyn InteractiveHost>))
+        .with_clock(Arc::new(move || t0));
+    daemon.dispatch_claim_supported = Some(true);
+
+    // Seed passive hook.sock rows for other runtimes plus a stale Orca row.
+    for (entry_id, agent_id) in [
+        ("interactive:claude:passive-1", "claude:passive-1"),
+        ("interactive:orca:stale-old", "orca:stale-old"),
+    ] {
+        daemon
+            .db
+            .upsert_resource(&ResourceEntry {
+                entry_id: entry_id.to_owned(),
+                origin: ResourceOrigin::Interactive,
+                agent_id: Some(agent_id.to_owned()),
+                run_id: None,
+                cost_units: 2,
+                updated_at: t0,
+            })
+            .unwrap();
+    }
+
+    // 1. Orca open with 1 active turn: heartbeat syncs `interactive:orca:orca-live-1`,
+    //    clears `interactive:orca:stale-old`, preserves passive `interactive:claude:passive-1`,
+    //    and reports `free_units` reflecting both interactive entries (8 - max(2, 4) = 4).
+    assert!(daemon.send_heartbeat(t0).await.unwrap());
+    let ids: Vec<String> = daemon
+        .db
+        .list_resources()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.entry_id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "interactive:claude:passive-1",
+            "interactive:orca:orca-live-1",
+        ]
+    );
+    let hb_open = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, p, _)| m == "PUT" && p.ends_with("/heartbeat"))
+        .map(|(_, _, b)| b.clone())
+        .expect("heartbeat request");
+    assert_eq!(hb_open["free_units"], 4);
+
+    // 2. Orca closed (`is_available() == false`): `reconcile_pull` clears stale
+    //    `interactive:orca:orca-live-1`, preserves passive `interactive:claude:passive-1`,
+    //    does NOT set `load_unknown()`, and still requests LLM `worker` claims in pull dispatch.
+    host.available.store(false, Ordering::SeqCst);
+    srv.bodies.lock().unwrap().clear();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    assert!(daemon.reconcile_pull(&[], t1, deadline).await.unwrap());
+    assert!(
+        daemon.load_unknown().is_none(),
+        "closed non-runner OrcaHost must not set load_unknown()"
+    );
+    assert!(
+        daemon.dispatcher_warnings.device_hold.is_none(),
+        "closed non-runner OrcaHost must not persist a t3_list_hold warning"
+    );
+    let ids_closed: Vec<String> = daemon
+        .db
+        .list_resources()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.entry_id)
+        .collect();
+    assert_eq!(ids_closed, vec!["interactive:claude:passive-1"]);
+    let claim_body = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/v1/dispatch/claim")
+        .map(|(_, _, b)| b.clone())
+        .expect("ACP pull claim while Orca is closed");
+    let kinds: Vec<&str> = claim_body["supported_kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        kinds.contains(&"worker"),
+        "closed OrcaHost must not withhold LLM pull claim kinds: {kinds:?}"
+    );
+    assert_eq!(claim_body["free_units"], 6);
+
+    // 3. Even if Orca reports available then fails mid-listing, ACP pull dispatch is still
+    //    not stalled by `load_unknown()` holds.
+    host.available.store(true, Ordering::SeqCst);
+    host.fail_listing.store(true, Ordering::SeqCst);
+    srv.bodies.lock().unwrap().clear();
+    assert!(daemon.reconcile_pull(&[], t2, deadline).await.unwrap());
+    assert!(daemon.load_unknown().is_none());
+    let claim_body_err = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/v1/dispatch/claim")
+        .map(|(_, _, b)| b.clone())
+        .expect("ACP pull claim when non-runner listing fails");
+    let kinds_err: Vec<&str> = claim_body_err["supported_kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        kinds_err.contains(&"worker"),
+        "transient non-runner listing failure must not stall ACP pull claims: {kinds_err:?}"
+    );
+
+    // 4. Legacy `read_running` + `sync_resource_ledger` also picks up non-runner Orca sessions.
+    host.fail_listing.store(false, Ordering::SeqCst);
+    daemon.running = None;
+    daemon.read_running().await;
+    assert_eq!(daemon.other_turns(), vec!["orca-live-1"]);
+    daemon.sync_resource_ledger(t2);
+    let ids_legacy: Vec<String> = daemon
+        .db
+        .list_resources()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.entry_id)
+        .collect();
+    assert_eq!(
+        ids_legacy,
+        vec![
+            "interactive:claude:passive-1",
+            "interactive:orca:orca-live-1",
+        ]
+    );
+}

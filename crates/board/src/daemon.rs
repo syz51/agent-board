@@ -948,11 +948,15 @@ impl Daemon {
     /// dispatcher's runs for a board this device no longer hosts. Empty until
     /// [`Self::read_running`] read them in this reconcile.
     fn other_turns(&self) -> Vec<&str> {
-        let workers = self.state.workers.iter();
-        let workers = workers.filter(|(task, _)| self.counts_runs(&task.board()));
-        let judges = self.state.judges.iter();
-        let judges = judges.filter(|run| self.counts_judges(&run.board));
         let interactive_kind = self.interactive_kind();
+        let workers = self.state.workers.iter().filter(|(task, worker)| {
+            self.counts_runs(&task.board())
+                && interactive_kind.is_some_and(|k| worker.runner.as_deref().unwrap_or("t3") == k)
+        });
+        let judges = self.state.judges.iter().filter(|run| {
+            self.counts_judges(&run.board)
+                && interactive_kind.is_some_and(|k| run.runner.as_deref().unwrap_or("t3") == k)
+        });
         let own: BTreeSet<&str> = workers
             .filter_map(|(_, worker)| worker.thread.as_deref())
             .chain(judges.filter_map(|run| run.thread.as_deref()))
@@ -969,28 +973,68 @@ impl Daemon {
         running.filter(|thread| !own.contains(thread)).collect()
     }
 
+    /// Whether the attached [`InteractiveHost`] is also the active managed [`Runner`] on
+    /// this device (e.g. a T3-runner daemon with `T3Host`).
+    ///
+    /// Runner-backed hosts fail closed (`load_unknown()` holds) when their live sessions
+    /// cannot be read; non-runner desktop hosts (e.g. `OrcaHost` or a non-runner `T3Host` on
+    /// an ACP device) clear stale scraped rows without stalling ACP dispatch when closed or
+    /// unreachable.
+    pub(super) fn interactive_host_is_managed_runner(&self, host: &dyn InteractiveHost) -> bool {
+        self.runner.kind() == host.kind() && self.runners.get(host.kind()).is_some()
+    }
+
+    /// Queries live sessions on `host`, applying fail-closed hold semantics only for
+    /// runner-backed hosts. For non-runner desktop hosts (such as `OrcaHost` on an ACP
+    /// device), an unavailable/closed host returns an empty snapshot so stale scraped rows
+    /// are cleared without triggering `load_unknown()` holds, and transient listing errors
+    /// are logged without stalling ACP dispatch.
+    pub(super) async fn query_interactive_running(
+        &self,
+        host: &dyn InteractiveHost,
+    ) -> device::Running {
+        if self.interactive_host_is_managed_runner(host) {
+            return device::running_sessions(host, &self.ctx.config).await;
+        }
+        if !host.is_available().await {
+            return device::Running::default();
+        }
+        let mut running = device::running_sessions(host, &self.ctx.config).await;
+        if let Some(unknown) = running.unknown() {
+            tracing::warn!(
+                "non-runner interactive host `{}` session listing incomplete ({unknown}); ignoring hold so {} dispatch continues",
+                host.kind(),
+                self.runner.kind(),
+            );
+            running.unread.clear();
+            running.holds.clear();
+        }
+        running
+    }
+
     /// What takes the device's slots now: the dispatcher's runs, and the turns of every
     /// other thread that runs on the device.
     fn runs(&self) -> usize {
         self.own_runs() + self.other_turns().len()
     }
 
-    /// Reads the threads that run on this device, once in a reconcile: before the first
-    /// start it decides on. A device without a limit reads none. Non-T3 runners do not
-    /// query T3's project thread listing.
+    /// Reads the active sessions that run on this device's attached interactive host, once in
+    /// a reconcile: before the first start it decides on. A device without a limit or without
+    /// an attached interactive host reads none.
     async fn read_running(&mut self) {
         if self.running.is_none()
             && (self.run_limit() != usize::MAX || self.ctx.config.weight_units.is_some())
         {
-            let Some(host) = self.interactive_host.as_ref() else {
+            let Some(host) = self
+                .interactive_host
+                .as_ref()
+                .filter(|h| h.kind() != "none")
+                .cloned()
+            else {
                 self.running = Some(device::Running::default());
                 return;
             };
-            if self.runner.kind() != host.kind() {
-                self.running = Some(device::Running::default());
-                return;
-            }
-            let running = device::running_sessions(host.as_ref(), &self.ctx.config).await;
+            let running = self.query_interactive_running(host.as_ref()).await;
             if let Some(unknown) = running.unknown() {
                 tracing::warn!("{unknown}; the dispatcher starts nothing in this pass");
             }
@@ -1292,16 +1336,20 @@ impl Daemon {
                 let _ = self.db.remove_resource(&format!("interactive:{aid}"));
             }
         }
-        // Reconcile only T3-scraped interactive turns (never on non-T3 runners where
-        // `self.running` is an empty placeholder), using canonical `interactive:t3:<thread>`
-        // ids so passive `hook.sock` rows for non-T3 runtimes (`claude:`, `codex:`,
-        // `opencode:`, `antigravity:`) are preserved (`agent-board-689`).
-        if let Some(host) = self.interactive_host.as_ref()
-            && self.runner.kind() == host.kind()
+        // Reconcile scraped interactive turns for any attached `InteractiveHost` (whether
+        // managed-runner-backed like `T3Host` or a non-runner desktop host like `OrcaHost`
+        // on an ACP device), using canonical `interactive:<source>:<session>` ids so passive
+        // `hook.sock` rows for all other runtimes (`claude:`, `codex:`, `opencode:`,
+        // `antigravity:`) are preserved (`agent-board-689`, `agent-board-1084`).
+        if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| h.kind() != "none")
             && self.running.is_some()
             && self.load_unknown().is_none()
         {
-            let src = host.agent_source().as_str();
+            let source = host.agent_source();
+            let src = source.as_str();
             let interactive: Vec<ResourceEntry> = self
                 .other_turns()
                 .into_iter()
@@ -1314,7 +1362,10 @@ impl Daemon {
                     updated_at: now,
                 })
                 .collect();
-            if let Err(err) = self.db.replace_t3_interactive_resources(&interactive) {
+            if let Err(err) = self
+                .db
+                .replace_interactive_host_resources(source, &interactive)
+            {
                 tracing::warn!("syncing interactive resource_ledger entries: {err:#}");
             }
         }
@@ -1437,11 +1488,13 @@ impl Daemon {
         if self.heartbeat_unsupported {
             return Ok(false);
         }
-        if let Some(host) = self.interactive_host.as_ref()
-            && self.runner.kind() == host.kind()
-            && self.runners.get(host.kind()).is_some()
+        if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| h.kind() != "none")
+            .cloned()
         {
-            let running = device::running_sessions(host.as_ref(), &self.ctx.config).await;
+            let running = self.query_interactive_running(host.as_ref()).await;
             self.running = Some(running);
             self.sync_t3_hold_warning(now);
         }
