@@ -10,17 +10,18 @@ use board_proto::{
     ApprovedTaskTake, ApprovedUsageReserve, Ask, Board, BoardSlug, CancelRunRequest,
     CancelRunResponse, CancelSecretPrompt, ClaimCoordinator, ClaimTask, ClientError, CreateAsk,
     CreateBoard, CreateFeedback, CreateLeases, CreateRun, CreateSecretPrompt, CreateTask,
-    CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry, DeviceHeartbeat, DeviceName,
-    DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DispatchClaimRequest,
-    DispatchClaimResponse, DispatchHoldReason, DoneTask, ErrorCode, ErrorLog, EventType,
-    EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen, Note,
-    PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
-    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
-    RunId, SchedulerHoldsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
-    SecretPromptView, SecretWaitResponse, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
-    Stats, SteerRunRequest, SteerRunResponse, StickyWake, SubmitSecretPrompt, SurfaceTaskRequest,
-    SurfaceTaskResponse, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult,
-    Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
+    CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry,
+    DeviceHeartbeat, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
+    DeviceRpcResponse, DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DoneTask,
+    ErrorCode, ErrorLog, EventType, EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease,
+    LeaseResult, MarkSeen, Note, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket,
+    PutUsageBucketReserve, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
+    RunEventRecord, RunFilter, RunId, SchedulerHoldsResponse, SchedulerPolicy,
+    SchedulerPolicyResponse, SchedulerStats, SecretPromptView, SecretWaitResponse, SeenCursor,
+    Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake,
+    SubmitSecretPrompt, SurfaceTaskRequest, SurfaceTaskResponse, Task, TaskAction, TaskDetail,
+    TaskId, TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask,
+    Updates, Usage, UsageBucket, UsageReserve,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Serialize;
@@ -687,6 +688,12 @@ pub struct SchedulerHoldsQuery {
 /// server that accepts and never answers cannot hold it up.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Minimum per-request timeout for [`Client::surface_task`] (`POST /v1/tasks/{id}/surface`),
+/// exceeding the server's `DEVICE_RPC_TIMEOUT_SECS_MAX` (60s) device-RPC budget so a live
+/// interactive-host launch (e.g. Orca worktree creation + chat startup) returns cleanly
+/// from the server instead of aborting client-side and orphaning the session.
+pub const SURFACE_TASK_TIMEOUT: Duration = Duration::from_secs(DEVICE_RPC_TIMEOUT_SECS_MAX + 30);
+
 /// The pauses before each repeat of a read that the reverse proxy failed (502, 503, and 504
 /// where safe), as it does for a few seconds while the server restarts.
 pub const READ_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(1), Duration::from_secs(2)];
@@ -1255,15 +1262,26 @@ impl Client {
         .await
     }
 
+    /// Per-request timeout used by [`Client::surface_task`]: at least
+    /// [`SURFACE_TASK_TIMEOUT`] (exceeding the server's `DEVICE_RPC_TIMEOUT_SECS_MAX` RPC
+    /// budget), preserving any larger caller-configured timeout.
+    pub(crate) fn surface_task_timeout(&self) -> Duration {
+        self.timeout
+            .map_or(SURFACE_TASK_TIMEOUT, |t| t.max(SURFACE_TASK_TIMEOUT))
+    }
+
     /// Surfaces a task into an interactive host cockpit session on an online device
     /// (`POST /v1/tasks/{id}/surface`), transferring task ownership cleanly and holding
-    /// autopilot dispatch.
+    /// autopilot dispatch. Uses a per-request timeout exceeding the server's `task.surface`
+    /// RPC timeout so launches taking >20s do not abort client-side and orphan sessions.
     pub async fn surface_task(
         &self,
         id: &TaskId,
         body: &SurfaceTaskRequest,
     ) -> Result<SurfaceTaskResponse> {
-        self.with_body(Method::POST, &format!("/v1/tasks/{id}/surface"), body)
+        let client = self.clone().with_timeout(self.surface_task_timeout());
+        client
+            .with_body(Method::POST, &format!("/v1/tasks/{id}/surface"), body)
             .await
     }
 
@@ -2664,5 +2682,118 @@ mod tests {
             "timed-out lease request must not retry"
         );
         silent_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn surface_task_uses_dedicated_timeout_exceeding_request_and_rpc_timeouts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Timeout budget invariants: strictly above both default REQUEST_TIMEOUT (20s)
+        //    and server DEVICE_RPC_TIMEOUT_SECS_MAX (60s), while preserving any larger
+        //    caller-configured timeout.
+        assert!(SURFACE_TASK_TIMEOUT > REQUEST_TIMEOUT);
+        assert!(SURFACE_TASK_TIMEOUT > Duration::from_secs(DEVICE_RPC_TIMEOUT_SECS_MAX));
+
+        let default_cli = Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+        assert_eq!(default_cli.surface_task_timeout(), SURFACE_TASK_TIMEOUT);
+
+        let daemon_cli = Client::new(
+            "http://127.0.0.1:9",
+            "tok".into(),
+            None,
+            Some(REQUEST_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(daemon_cli.surface_task_timeout(), SURFACE_TASK_TIMEOUT);
+
+        let long_timeout = SURFACE_TASK_TIMEOUT + Duration::from_secs(30);
+        let long_cli =
+            Client::new("http://127.0.0.1:9", "tok".into(), None, Some(long_timeout)).unwrap();
+        assert_eq!(long_cli.surface_task_timeout(), long_timeout);
+
+        // 2. End-to-end HTTP verification: a client with a short per-request timeout (50ms)
+        //    times out on a normal request when the server takes 150ms, whereas `surface_task`
+        //    overrides the timeout with `SURFACE_TASK_TIMEOUT` and completes cleanly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let ts = "2026-12-26T18:45:00Z";
+        let surface_body = serde_json::json!({
+            "task": {
+                "id": "app-1",
+                "board": "app",
+                "parent": null,
+                "title": "Slow Orca surface",
+                "body": "",
+                "acceptance": "",
+                "status": "doing",
+                "priority": "p2",
+                "blocked_reason": null,
+                "owner": "orca:sess-1",
+                "owner_stale": false,
+                "blockers": [],
+                "ready": false,
+                "auto": true,
+                "created_by": "acp:run-1",
+                "version": 2,
+                "created_at": ts,
+                "updated_at": ts
+            },
+            "device": "mac-pro",
+            "host_kind": "orca",
+            "session_id": "sess-1",
+            "agent_id": "orca:sess-1",
+            "worktree_id": "repo-1::/tmp/wt-app-1"
+        })
+        .to_string();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let surface_body = surface_body.clone();
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if socket.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if read_http_request(&mut socket, first[0]).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let body = if first[0] == b'G' {
+                        "[]".to_owned()
+                    } else {
+                        surface_body
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let short_client =
+            Client::new(&url, "tok".into(), None, Some(Duration::from_millis(50))).unwrap();
+        let boards_err = short_client.boards().await.unwrap_err();
+        assert!(
+            boards_err
+                .chain()
+                .find_map(|c| c.downcast_ref::<reqwest::Error>())
+                .is_some_and(reqwest::Error::is_timeout),
+            "ordinary request must time out under 50ms client timeout: {boards_err:#}"
+        );
+
+        let task_id: TaskId = "app-1".parse().unwrap();
+        let resp = short_client
+            .surface_task(&task_id, &SurfaceTaskRequest::default())
+            .await
+            .expect("surface_task must override short default timeout with SURFACE_TASK_TIMEOUT");
+        assert_eq!(resp.session_id, "sess-1");
+        assert_eq!(resp.worktree_id.as_deref(), Some("repo-1::/tmp/wt-app-1"));
+
+        srv.abort();
     }
 }

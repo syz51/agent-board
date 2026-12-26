@@ -1266,9 +1266,27 @@ fn surface_task_wire_types_are_additive() {
     .unwrap();
     assert_eq!(minimal_resp.deep_link, None);
     assert_eq!(minimal_resp.worktree, None);
+    assert_eq!(minimal_resp.worktree_id, None);
     assert_eq!(minimal_resp.branch, None);
     assert_eq!(minimal_resp.transcript_path, None);
     assert_eq!(minimal_resp.ask_id, None);
     assert_eq!(minimal_resp.note_id, None);
     assert_eq!(minimal_resp.previous_owner, None);
+    let minimal_encoded = serde_json::to_value(&minimal_resp).unwrap();
+    assert!(
+        minimal_encoded.get("worktree_id").is_none(),
+        "optional worktree_id must be omitted when None"
+    );
+
+    let mut with_wt_id = minimal_resp.clone();
+    with_wt_id.worktree_id = Some("repo-1::/tmp/wt-app-1".to_owned());
+    let encoded_with_wt_id = serde_json::to_value(&with_wt_id).unwrap();
+    assert_eq!(
+        encoded_with_wt_id["worktree_id"],
+        json!("repo-1::/tmp/wt-app-1")
+    );
+    assert_eq!(
+        serde_json::from_value::<SurfaceTaskResponse>(encoded_with_wt_id).unwrap(),
+        with_wt_id
+    );
 }

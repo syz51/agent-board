@@ -430,6 +430,7 @@ impl<T: T3Rpc + 'static> InteractiveHost for T3RpcHost<T> {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
+                worktree_id: None,
                 branch: thread["branch"]
                     .as_str()
                     .filter(|s| !s.is_empty())

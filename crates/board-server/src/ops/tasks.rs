@@ -5445,6 +5445,7 @@ pub(crate) struct SurfaceLaunchOutcome {
     pub deep_link: Option<String>,
     pub project: Option<String>,
     pub worktree: Option<String>,
+    pub worktree_id: Option<String>,
     pub branch: Option<String>,
     pub transcript_path: Option<String>,
     pub title: Option<String>,
@@ -5935,6 +5936,9 @@ pub(crate) fn commit_surface(
     if let Some(ref wt) = launch.worktree {
         taken_payload["worktree"] = serde_json::json!(wt);
     }
+    if let Some(ref wt_id) = launch.worktree_id {
+        taken_payload["worktree_id"] = serde_json::json!(wt_id);
+    }
     if let Some(ref transcript) = launch.transcript_path {
         taken_payload["transcript_path"] = serde_json::json!(transcript);
     }
@@ -5967,6 +5971,9 @@ pub(crate) fn commit_surface(
     if let Some(ref wt) = launch.worktree {
         note_parts.push(format!("worktree: {wt}"));
     }
+    if let Some(ref wt_id) = launch.worktree_id {
+        note_parts.push(format!("worktree_id: {wt_id}"));
+    }
     if let Some(aid) = launch.ask_id {
         note_parts.push(format!("ask: #{aid}"));
     }
@@ -5992,6 +5999,7 @@ pub(crate) fn commit_surface(
         deep_link: launch.deep_link,
         project: launch.project,
         worktree: launch.worktree,
+        worktree_id: launch.worktree_id,
         branch: launch.branch,
         transcript_path: launch.transcript_path,
         ask_id: launch.ask_id,

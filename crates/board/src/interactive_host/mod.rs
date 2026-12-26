@@ -220,6 +220,7 @@ pub struct SessionDetail {
     pub run_count: Option<u64>,
     pub runtime: Option<Runtime>,
     pub worktree: Option<String>,
+    pub worktree_id: Option<String>,
     pub branch: Option<String>,
     pub updated_at: Option<String>,
     pub deep_link: Option<String>,
@@ -234,6 +235,11 @@ pub struct LaunchOptions<'a> {
     pub branch: Option<&'a str>,
     pub local: bool,
     pub model: Option<&'a ThreadModel>,
+    /// Whether to reveal/focus the newly launched session in the interactive host UI
+    /// (for example `--activate` on `orca worktree create` or `--focus` on `orca agent launch`).
+    /// Defaults to `false` so background `launch_session` calls never hijack focus;
+    /// set to `true` by `task.surface`.
+    pub reveal: bool,
 }
 
 /// Object-safe boundary for an optional interactive agent host attached to `board watch`

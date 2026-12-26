@@ -311,6 +311,7 @@ export const surfaceTaskResponse = object({
   deep_link: nullable(string),
   project: nullable(string),
   worktree: nullable(string),
+  worktree_id: nullable(string),
   branch: nullable(string),
   transcript_path: nullable(string),
   ask_id: nullable(integer),
