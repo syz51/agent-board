@@ -501,6 +501,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "POST /v1/tasks/{id}/approved-take",
     "POST /v1/tasks/{id}/approved-accept",
     "POST /v1/tasks/{id}/approved-expedite",
+    "POST /v1/tasks/{id}/surface",
     "POST /v1/tasks/{id}/done",
     "POST /v1/tasks/{id}/notes",
     "GET /v1/leases",
@@ -1299,6 +1300,47 @@ pub struct ApprovedTaskExpedite {
     pub said: String,
     /// Whether to expedite (`true`) or clear expedited (`false`) on the task.
     pub expedited: bool,
+}
+
+/// `POST /v1/tasks/{id}/surface`: surface a task into an interactive host cockpit session
+/// on an online device (via `task.surface` device RPC) and transfer ownership cleanly to
+/// that session while holding autopilot dispatch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceTaskRequest {
+    /// Optional target device alias. When omitted, the server picks the best online device
+    /// advertising `device-rpc-v1` (preferring the task's active run/owner device and
+    /// devices that hold the task's repo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceName>,
+    /// Optional open ask id to highlight in the interactive takeover brief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<i64>,
+}
+
+/// Answer to `POST /v1/tasks/{id}/surface`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceTaskResponse {
+    pub task: Task,
+    pub device: DeviceName,
+    pub host_kind: String,
+    pub session_id: String,
+    pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_owner: Option<AgentId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

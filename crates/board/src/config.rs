@@ -303,6 +303,11 @@ impl InteractiveHostKind {
 pub struct InteractiveHostConfig {
     #[serde(default)]
     pub kind: InteractiveHostKind,
+    /// Optional ask `Reason:` categories (for example `["design", "intent"]`) that
+    /// `board watch` automatically surfaces into the local interactive host when a headless
+    /// worker opens an ask on a task. Empty by default (disabled).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_surface_ask_reasons: Vec<String>,
 }
 
 impl Config {
@@ -311,6 +316,13 @@ impl Config {
         self.interactive_host
             .as_ref()
             .map_or(InteractiveHostKind::Auto, |c| c.kind)
+    }
+
+    /// Configured `[interactive_host].auto_surface_ask_reasons` (empty/off by default).
+    pub fn auto_surface_ask_reasons(&self) -> &[String] {
+        self.interactive_host
+            .as_ref()
+            .map_or(&[], |c| c.auto_surface_ask_reasons.as_slice())
     }
 
     /// Whether daemon PR watch polling is enabled (defaults to `true`).

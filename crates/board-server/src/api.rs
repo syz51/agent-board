@@ -30,8 +30,9 @@ use board_proto::{
     ScheduleState, SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerHoldsResponse,
     SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SecretPromptView, SecretWaitResponse,
     SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
-    StickyWake, SubmitSecretPrompt, Task, TaskAction, TaskDetail, TaskId, Timestamp, TouchResult,
-    Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
+    StickyWake, SubmitSecretPrompt, SurfaceTaskRequest, SurfaceTaskResponse, Task, TaskAction,
+    TaskDetail, TaskId, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask,
+    Updates, Usage, UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -155,6 +156,7 @@ pub(crate) fn router(state: AppState) -> Router {
             "/tasks/{id}/approved-expedite",
             post(approved_expedite_task),
         )
+        .route("/tasks/{id}/surface", post(surface_task))
         .route("/tasks/{id}/done", post(done_task))
         .route("/tasks/{id}/notes", post(add_note))
         .route("/leases", get(list_leases).post(create_leases))
@@ -1309,6 +1311,158 @@ async fn approved_expedite_task(
         })
         .await?;
     Ok(Json(task))
+}
+
+fn is_surface_fallback_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no interactive host")
+        || lower.contains("unknown project")
+        || lower.contains("unknown device rpc method")
+        || lower.contains("did not answer rpc")
+}
+
+/// `POST /v1/tasks/{id}/surface`: surface a task into an interactive host cockpit session on
+/// an online device (`task.surface` device RPC) and atomically transfer ownership to it.
+///
+/// Authorized for browser/CLI user callers (targeting any online device) or a device's own
+/// `board watch` daemon (for `[interactive_host] auto_surface_ask_reasons` targeting itself).
+async fn surface_task(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Body(req): Body<SurfaceTaskRequest>,
+) -> Result<Json<SurfaceTaskResponse>> {
+    let id = parse_task_id(&id)?;
+    let own_daemon_self = caller.device().is_some_and(|own| {
+        req.device.as_ref() == Some(own)
+            && (caller.agent.is_none()
+                || caller
+                    .agent
+                    .as_ref()
+                    .and_then(AgentId::dispatch_device)
+                    .as_ref()
+                    == Some(own))
+    });
+    if !caller.is_user() && !own_daemon_self {
+        caller.require_user()?;
+    }
+
+    let actor = caller.actor();
+    let explicit_device = req.device.clone();
+    let ask_id = req.ask_id;
+    let id_for_read = id.clone();
+    let prepared = state
+        .read(move |cx| tasks::prepare_surface(cx, &id_for_read, explicit_device.as_ref(), ask_id))
+        .await?;
+
+    let mut last_error: Option<String> = None;
+    let mut launched: Option<(DeviceName, serde_json::Value)> = None;
+    let allow_fallback = req.device.is_none();
+
+    for device in &prepared.candidates {
+        let rpc_req = device_rpc::validate_request(DeviceRpcRequest {
+            method: "task.surface".to_owned(),
+            params: prepared.rpc_params.clone(),
+            timeout_secs: Some(45),
+        })?;
+        let resp = state
+            .device_rpc()
+            .call(device, rpc_req, state.stopped())
+            .await?;
+        if resp.ok {
+            launched = Some((
+                device.clone(),
+                resp.result.unwrap_or(serde_json::Value::Null),
+            ));
+            break;
+        }
+        let err_msg = resp
+            .error
+            .unwrap_or_else(|| format!("device {device} RPC task.surface failed"));
+        if allow_fallback && is_surface_fallback_error(&err_msg) {
+            last_error = Some(format!("{device}: {err_msg}"));
+            continue;
+        }
+        return Err(crate::error::refused(
+            err_msg,
+            format!(
+                "ensure `board watch` with an interactive host is running on {device}, or pass \
+                 a different `--device`"
+            ),
+        ));
+    }
+
+    let Some((device, val)) = launched else {
+        let detail = last_error.unwrap_or_else(|| {
+            format!("no online device could surface {id} into an interactive host")
+        });
+        return Err(crate::error::refused(
+            detail,
+            "ensure an online device has `[interactive_host]` enabled and the task's repo configured in `config.toml`, then retry",
+        ));
+    };
+
+    let host_kind = val["host_kind"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_owned();
+    let native_id_key = val["native_id_key"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("session_id")
+        .to_owned();
+    let session_id = val["session_id"]
+        .as_str()
+        .or_else(|| val["thread_id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::Internal(format!(
+                "device {device} task.surface response missing session_id"
+            ))
+        })?
+        .to_owned();
+    let agent_id_raw = val["agent_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{host_kind}:{session_id}"));
+    let agent_id: AgentId = agent_id_raw.parse().map_err(|e| {
+        Error::Internal(format!(
+            "device {device} task.surface returned invalid agent_id {agent_id_raw:?}: {e}"
+        ))
+    })?;
+
+    let opt_str = |key: &str| {
+        val[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let outcome = tasks::SurfaceLaunchOutcome {
+        device,
+        host_kind,
+        native_id_key,
+        session_id,
+        agent_id,
+        deep_link: opt_str("deep_link"),
+        project: opt_str("project"),
+        worktree: opt_str("worktree").or_else(|| opt_str("cwd")),
+        branch: opt_str("branch"),
+        transcript_path: opt_str("transcript_path"),
+        title: opt_str("title"),
+        repo: prepared.repo,
+        ask_id: prepared.focused_ask_id,
+    };
+    let resp = state
+        .write(move |cx| tasks::commit_surface(cx, &id, &actor, outcome))
+        .await?;
+    Ok(Json(resp))
 }
 
 async fn done_task(

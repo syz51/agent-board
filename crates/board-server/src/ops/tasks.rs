@@ -5421,3 +5421,465 @@ pub(crate) fn parse_task_id(raw: &str) -> Result<TaskId> {
         )
     })
 }
+
+/// Device-RPC protocol feature token advertised by online daemons that poll `/rpc/poll`.
+const DEVICE_RPC_FEATURE: &str = "device-rpc-v1";
+
+/// Read-only context gathered before calling `task.surface` over device RPC.
+pub(crate) struct PreparedSurface {
+    pub candidates: Vec<DeviceName>,
+    pub rpc_params: serde_json::Value,
+    pub focused_ask_id: Option<i64>,
+    pub repo: Option<String>,
+}
+
+/// Parsed device-RPC result from `task.surface` ready to be committed atomically on the server.
+pub(crate) struct SurfaceLaunchOutcome {
+    pub device: DeviceName,
+    pub host_kind: String,
+    pub native_id_key: String,
+    pub session_id: String,
+    pub agent_id: AgentId,
+    pub deep_link: Option<String>,
+    pub project: Option<String>,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    pub transcript_path: Option<String>,
+    pub title: Option<String>,
+    pub repo: Option<String>,
+    pub ask_id: Option<i64>,
+}
+
+fn clip_surface_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Validates a `POST /v1/tasks/{id}/surface` request and gathers bounded task, ask, handoff,
+/// run, note, and target-device context for the `task.surface` device RPC.
+pub(crate) fn prepare_surface(
+    cx: &Ctx<'_>,
+    id: &TaskId,
+    explicit_device: Option<&DeviceName>,
+    ask_id: Option<i64>,
+) -> Result<PreparedSurface> {
+    let detail = crate::store::task_detail(cx, id)?;
+    let task = &detail.task;
+    if task.status.is_closed() {
+        return Err(bad_transition(
+            format!("{id} is {}", status_str(task.status)),
+            format!("reopen it first (board update {id} --status open) before surfacing"),
+        ));
+    }
+    let board = get_board_uncounted(cx, &task.board)?;
+
+    if let Some(aid) = ask_id {
+        let ask = crate::store::get_ask(cx, aid)?;
+        if ask.task.as_ref() != Some(id) {
+            return Err(invalid(
+                format!("ask #{aid} is not attached to task {id}"),
+                format!("omit ask_id or pass an open ask attached to {id}"),
+            ));
+        }
+        if ask.status != board_proto::AskStatus::Open {
+            return Err(bad_transition(
+                format!("ask #{aid} is already {}", enum_str(&ask.status)),
+                format!("omit ask_id to surface {id} without focusing a closed ask"),
+            ));
+        }
+    }
+
+    let mut open_asks: Vec<&board_proto::Ask> = detail
+        .asks
+        .iter()
+        .filter(|a| a.status == board_proto::AskStatus::Open)
+        .collect();
+    if let Some(aid) = ask_id {
+        open_asks.sort_by_key(|a| (a.id != aid, a.id));
+    }
+    let focused_ask_id = ask_id.or_else(|| open_asks.first().map(|a| a.id));
+
+    let owner_agent = match task.owner.as_ref() {
+        Some(owner) => find_agent(cx, owner)?,
+        None => None,
+    };
+
+    let mut handoff = None;
+    if let Some(owner) = task.owner.as_ref() {
+        handoff = crate::store::find_handoff(cx, owner)?;
+    }
+    if handoff.is_none()
+        && let Some(first_ask) = open_asks.first()
+    {
+        handoff = crate::store::find_handoff(cx, &first_ask.agent)?;
+    }
+
+    let task_runs = crate::ops::runs::list(
+        cx,
+        board_proto::RunFilter {
+            task: Some(id.clone()),
+            limit: Some(10),
+            ..Default::default()
+        },
+    )?;
+    let latest_run = task_runs
+        .iter()
+        .find(|r| r.kind == board_proto::RunKind::Worker && r.state.is_active())
+        .or_else(|| {
+            task_runs
+                .iter()
+                .find(|r| r.kind == board_proto::RunKind::Worker)
+        })
+        .or_else(|| task_runs.first());
+
+    let repo = task.repo.clone().or_else(|| board.repos.first().cloned());
+
+    let preferred_device = latest_run
+        .map(|r| r.device.clone())
+        .or_else(|| owner_agent.as_ref().map(|a| a.device.clone()));
+
+    let candidates = if let Some(dev) = explicit_device {
+        crate::ops::devices::get_active_entry(cx, dev)?;
+        vec![dev.clone()]
+    } else {
+        let entries = crate::ops::devices::list_entries(cx)?;
+        let mut eligible: Vec<board_proto::DeviceEntry> = entries
+            .into_iter()
+            .filter(|d| {
+                d.status == board_proto::DeviceStatus::Online
+                    && d.status_source == board_proto::DeviceStatusSource::Heartbeat
+                    && d.protocol_features.iter().any(|f| f == DEVICE_RPC_FEATURE)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return Err(refused(
+                format!(
+                    "no online device advertising {DEVICE_RPC_FEATURE} is available to surface {id}"
+                ),
+                "start `board watch` on a device with an interactive host and retry, or pass --device <alias>",
+            ));
+        }
+        let repo_targets: Vec<String> = repo
+            .iter()
+            .cloned()
+            .chain(board.repos.iter().cloned())
+            .collect();
+        let has_repo = |d: &board_proto::DeviceEntry| -> bool {
+            !repo_targets.is_empty()
+                && d.repos
+                    .iter()
+                    .any(|r| repo_targets.iter().any(|t| t.eq_ignore_ascii_case(r)))
+        };
+        eligible.sort_by(|a, b| {
+            a.drain
+                .cmp(&b.drain)
+                .then_with(|| has_repo(b).cmp(&has_repo(a)))
+                .then_with(|| {
+                    (preferred_device.as_ref() == Some(&b.name))
+                        .cmp(&(preferred_device.as_ref() == Some(&a.name)))
+                })
+                .then_with(|| b.preference.cmp(&a.preference))
+                .then_with(|| b.free_units.unwrap_or(0).cmp(&a.free_units.unwrap_or(0)))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        eligible.into_iter().map(|d| d.name).collect()
+    };
+
+    let open_asks_json: Vec<serde_json::Value> = open_asks
+        .iter()
+        .take(5)
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "kind": enum_str(&a.kind),
+                "agent": a.agent,
+                "question": clip_surface_text(&a.question, 1_500),
+                "options": a.options,
+                "created_at": a.created_at,
+            })
+        })
+        .collect();
+
+    let recent_notes_json: Vec<serde_json::Value> = detail
+        .notes
+        .iter()
+        .rev()
+        .take(6)
+        .map(|n| {
+            serde_json::json!({
+                "id": n.id,
+                "kind": enum_str(&n.kind),
+                "agent": n.agent,
+                "text": clip_surface_text(&n.text, 600),
+                "at": n.at,
+            })
+        })
+        .collect();
+
+    let handoff_json = handoff.map(|h| {
+        serde_json::json!({
+            "agent": h.agent,
+            "now": clip_surface_text(&h.now, 1_000),
+            "next": clip_surface_text(&h.next, 800),
+            "blockers": clip_surface_text(&h.blockers, 800),
+            "updated_at": h.updated_at,
+        })
+    });
+
+    let latest_run_json = latest_run.map(|r| {
+        serde_json::json!({
+            "id": r.id,
+            "runner": r.runner,
+            "device": r.device,
+            "state": r.state,
+            "worktree_branch": r.worktree_branch,
+            "cwd": r.cwd,
+            "transcript_uri": r.transcript_uri,
+        })
+    });
+
+    let rpc_params = serde_json::json!({
+        "task_id": task.id,
+        "board": task.board,
+        "title": clip_surface_text(&task.title, 300),
+        "status": status_str(task.status),
+        "priority": priority_str(task.priority),
+        "body": clip_surface_text(&task.body, 3_000),
+        "acceptance": clip_surface_text(&task.acceptance, 1_200),
+        "blocked_reason": task.blocked_reason.as_deref().map(|r| clip_surface_text(r, 600)),
+        "repo": repo,
+        "board_repos": board.repos,
+        "owner": task.owner,
+        "previous_branch": latest_run
+            .and_then(|r| r.worktree_branch.as_deref())
+            .or_else(|| owner_agent.as_ref().and_then(|a| a.branch.as_deref())),
+        "previous_cwd": latest_run
+            .and_then(|r| r.cwd.as_deref())
+            .or_else(|| owner_agent.as_ref().and_then(|a| a.cwd.as_deref())),
+        "ask_id": focused_ask_id,
+        "open_asks": open_asks_json,
+        "handoff": handoff_json,
+        "latest_run": latest_run_json,
+        "recent_notes": recent_notes_json,
+    });
+
+    Ok(PreparedSurface {
+        candidates,
+        rpc_params,
+        focused_ask_id,
+        repo,
+    })
+}
+
+fn runtime_for_surface_host(host_kind: &str) -> board_proto::Runtime {
+    match host_kind.trim().to_ascii_lowercase().as_str() {
+        "t3" => board_proto::Runtime::Claude,
+        "herdr" | "herder" => board_proto::Runtime::Herder,
+        "pi" => board_proto::Runtime::Pi,
+        "opencode" => board_proto::Runtime::Opencode,
+        _ => board_proto::Runtime::Acp,
+    }
+}
+
+/// Atomically registers the newly launched interactive session, cancels any active managed
+/// runs for `id`, transfers task ownership into `doing` (holding autopilot dispatch), and
+/// writes a durable Trail Rule note recording the handoff.
+pub(crate) fn commit_surface(
+    cx: &mut Ctx<'_>,
+    id: &TaskId,
+    actor: &str,
+    launch: SurfaceLaunchOutcome,
+) -> Result<board_proto::SurfaceTaskResponse> {
+    let task = get_task(cx, id)?;
+    if task.status.is_closed() {
+        return Err(bad_transition(
+            format!("{id} is {}", status_str(task.status)),
+            format!("reopen it first (board update {id} --status open) before surfacing"),
+        ));
+    }
+    let previous_owner = task.owner.clone();
+
+    let mut native_ids = std::collections::BTreeMap::new();
+    let native_key = launch.native_id_key.trim();
+    if !native_key.is_empty() && native_key.len() <= 64 {
+        native_ids.insert(native_key.to_owned(), launch.session_id.clone());
+    }
+    native_ids.insert("surfaced_task".to_owned(), id.to_string());
+    if !launch.host_kind.trim().is_empty() {
+        native_ids.insert("host_kind".to_owned(), launch.host_kind.trim().to_owned());
+    }
+    if let Some(link) = launch
+        .deep_link
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= board_proto::NATIVE_ID_CHARS_MAX)
+    {
+        if link.starts_with(board_proto::T3_LINK_PREFIX)
+            && link.len() > board_proto::T3_LINK_PREFIX.len()
+            && !link.chars().any(char::is_whitespace)
+        {
+            if launch.host_kind == "t3" {
+                native_ids.insert("t3_link".to_owned(), link.to_owned());
+            }
+            native_ids.insert("session_link".to_owned(), link.to_owned());
+        } else if !link.chars().any(|c| c.is_control()) {
+            native_ids.insert("cockpit_link".to_owned(), link.to_owned());
+        }
+    }
+
+    let reg_req = board_proto::RegisterAgent {
+        id: launch.agent_id.clone(),
+        runtime: runtime_for_surface_host(&launch.host_kind),
+        device: launch.device.clone(),
+        role: board_proto::AgentRole::Worker,
+        title: launch
+            .title
+            .as_deref()
+            .map(|t| clip_surface_text(t, board_proto::AGENT_TITLE_CHARS_MAX))
+            .filter(|t| !t.trim().is_empty()),
+        repo: launch.repo.clone(),
+        branch: launch
+            .branch
+            .as_deref()
+            .map(|b| clip_surface_text(b, 200))
+            .filter(|b| !b.trim().is_empty()),
+        cwd: launch
+            .worktree
+            .as_deref()
+            .map(|w| clip_surface_text(w, 1000))
+            .filter(|w| !w.trim().is_empty()),
+        native_ids,
+        forked_from: previous_owner
+            .as_ref()
+            .filter(|prev| *prev != &launch.agent_id)
+            .cloned(),
+        parent_agent: None,
+        wakeable: Some(true),
+    };
+    let reg = crate::ops::agents::validate_register(reg_req)?;
+    crate::ops::agents::register(cx, reg, true)?;
+
+    let cancel_reason = format!(
+        "task {id} surfaced into {} session {} on {} by {actor}",
+        launch.host_kind, launch.session_id, launch.device
+    );
+    let cancelled_runs =
+        crate::ops::runs::cancel_active_managed_runs_for_task(cx, id, actor, &cancel_reason)?;
+
+    let now = cx.now_ms();
+    cx.db.execute(
+        "UPDATE tasks SET owner = ?2, status = 'doing', blocked_reason = NULL, \
+         wait_for_device = NULL, wait_resume_status = NULL, \
+         cooled_at = NULL, ready_at = NULL, doing_since = ?3, version = version + 1, \
+         updated_at = ?3 WHERE id = ?1",
+        params![id.as_str(), launch.agent_id.as_str(), now],
+    )?;
+    if let Some(ref prev) = previous_owner
+        && prev != &launch.agent_id
+    {
+        crate::ops::leases::release_for_task_owner(
+            cx,
+            id,
+            &task.board,
+            prev,
+            launch.agent_id.as_str(),
+        )?;
+    }
+    join_board(cx, &task.board, &launch.agent_id)?;
+    crate::ops::runs::sync_agent_doing_task(cx, &launch.agent_id)?;
+    if let Some(ref prev) = previous_owner
+        && prev != &launch.agent_id
+    {
+        crate::ops::runs::sync_agent_doing_task(cx, prev)?;
+    }
+
+    let mut taken_payload = serde_json::json!({
+        "from": previous_owner,
+        "status": TaskStatus::Doing,
+        "surfaced": true,
+        "actor": actor,
+        "device": launch.device,
+        "host_kind": launch.host_kind,
+        "session_id": launch.session_id,
+        "cancelled_managed_runs": cancelled_runs,
+    });
+    if let Some(ref link) = launch.deep_link {
+        taken_payload["deep_link"] = serde_json::json!(link);
+    }
+    if let Some(aid) = launch.ask_id {
+        taken_payload["ask_id"] = serde_json::json!(aid);
+    }
+    if let Some(ref branch) = launch.branch {
+        taken_payload["branch"] = serde_json::json!(branch);
+    }
+    if let Some(ref wt) = launch.worktree {
+        taken_payload["worktree"] = serde_json::json!(wt);
+    }
+    if let Some(ref transcript) = launch.transcript_path {
+        taken_payload["transcript_path"] = serde_json::json!(transcript);
+    }
+    cx.emit(
+        Some(&task.board),
+        launch.agent_id.as_str(),
+        EventType::TaskTaken,
+        Some(id),
+        taken_payload,
+    )?;
+
+    // Durable Trail Rule note recording timestamp, cause, acting caller, previous owner,
+    // session id/link, workspace branch/worktree, ask id, and transcript path.
+    let mut note_parts = vec![format!(
+        "Surfaced {id} at {} into {} session {} (agent {}) on {} by {actor} (autopilot held while owned interactively; previous status: {}, previous owner: {}, cancelled managed runs: {cancelled_runs}).",
+        cx.now.to_rfc3339(),
+        launch.host_kind,
+        launch.session_id,
+        launch.agent_id,
+        launch.device,
+        status_str(task.status),
+        previous_owner.as_ref().map_or("none", AgentId::as_str),
+    )];
+    if let Some(ref link) = launch.deep_link {
+        note_parts.push(format!("link: {link}"));
+    }
+    if let Some(ref branch) = launch.branch {
+        note_parts.push(format!("branch: {branch}"));
+    }
+    if let Some(ref wt) = launch.worktree {
+        note_parts.push(format!("worktree: {wt}"));
+    }
+    if let Some(aid) = launch.ask_id {
+        note_parts.push(format!("ask: #{aid}"));
+    }
+    if let Some(ref transcript) = launch.transcript_path {
+        note_parts.push(format!("transcript: {transcript}"));
+    }
+    let note = insert_note(
+        cx,
+        &task.board,
+        id,
+        &launch.agent_id,
+        NoteKind::Note,
+        note_parts.join("\n"),
+    )?;
+
+    let updated_task = get_task(cx, id)?;
+    Ok(board_proto::SurfaceTaskResponse {
+        task: updated_task,
+        device: launch.device,
+        host_kind: launch.host_kind,
+        session_id: launch.session_id,
+        agent_id: launch.agent_id,
+        deep_link: launch.deep_link,
+        project: launch.project,
+        worktree: launch.worktree,
+        branch: launch.branch,
+        transcript_path: launch.transcript_path,
+        ask_id: launch.ask_id,
+        note_id: Some(note.id),
+        previous_owner,
+    })
+}

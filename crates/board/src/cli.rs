@@ -228,6 +228,11 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "pr notify",
         "{checked, woken, paused, stopped, filtered_bots, errors}",
     ),
+    ("task", "see each subcommand's --help"),
+    (
+        "task surface",
+        "{task, device, host_kind, session_id, agent_id, deep_link?, project?, worktree?, branch?, transcript_path?, ask_id?, note_id?, previous_owner?}",
+    ),
 ];
 
 /// Commands that print no JSON and ignore `--json`, with their subcommands.
@@ -777,6 +782,9 @@ pub enum Command {
     Host(crate::host_cli::HostArgs),
     /// Layer-4 PR watch reactor commands (`watch`, `unwatch`, `list`, `poll`, `notify`).
     Pr(crate::pr_cli::PrArgs),
+    /// Task lifecycle helpers (`surface`).
+    #[command(subcommand)]
+    Task(crate::task_surface::TaskCommand),
     /// List active devices in the fleet registry with live status, capacity, role, and taints.
     Devices,
     /// List unified runs (managed and interactive) across all devices.
@@ -2350,6 +2358,9 @@ pub async fn run(cli: Cli) -> i32 {
         Command::Pr(args) => {
             return crate::pr_cli::run_cli(args, cli.json).await;
         }
+        Command::Task(cmd) => {
+            return crate::task_surface::run_cli(cmd, cli.json).await;
+        }
         _ => {}
     }
     let code = match dispatch(cli).await {
@@ -3098,7 +3109,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         | Command::Serve { .. }
         | Command::Admin(_)
         | Command::Host(_)
-        | Command::Pr(_) => {
+        | Command::Pr(_)
+        | Command::Task(_) => {
             unreachable!("handled in run")
         }
     };

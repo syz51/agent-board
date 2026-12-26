@@ -29,6 +29,7 @@ import {
   Who,
 } from "@/ui/common.tsx";
 import { Icon } from "@/ui/icons.tsx";
+import { isHeadlessTaskAsk, SurfaceCockpitControl } from "@/ui/surface-cockpit.tsx";
 import { HandoffView } from "./agents.tsx";
 
 const asksRoute = getRouteApi("/asks");
@@ -322,6 +323,11 @@ function AskCard({
       <div className="text-sm leading-normal text-foreground">
         <Markdown text={ask.question} />
       </div>
+      {ask.task && isHeadlessTaskAsk(ask, agents) && (
+        <div className="border-t pt-2.5">
+          <SurfaceCockpitControl taskId={ask.task} board={ask.board} askId={ask.id} />
+        </div>
+      )}
       {ask.status === "open" && <AnswerForm ask={ask} />}
       {ask.status === "answered" && (
         <div className="grid gap-1 rounded-sm bg-status-ready-soft px-3.5 py-3">
