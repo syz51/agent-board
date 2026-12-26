@@ -570,3 +570,154 @@ pub fn resolve_local_host(config: &Config) -> Option<Arc<dyn InteractiveHost>> {
         InteractiveHostKind::None | InteractiveHostKind::Herdr => None,
     }
 }
+
+/// Resolves any additional locally installed/reachable [`InteractiveHost`] backends for
+/// `board watch` local-session reconciliation (for example, local T3 when Orca is the
+/// configured primary `[interactive_host]`, or local Orca when T3 is primary).
+///
+/// Always returns an empty list when `[interactive_host] kind = "none"` (explicit pure ACP /
+/// headless opt-out). Any backend whose [`InteractiveHost::agent_source`] matches `primary` is
+/// omitted so each `AgentSource` is reconciled by a single host instance.
+pub fn resolve_secondary_hosts_for_watch(
+    config: &Config,
+    primary: Option<&dyn InteractiveHost>,
+) -> Vec<Arc<dyn InteractiveHost>> {
+    resolve_secondary_hosts_with(
+        config,
+        primary,
+        t3::resolve_t3_reconcile_host,
+        orca::resolve_orca_reconcile_host,
+    )
+}
+
+fn resolve_secondary_hosts_with(
+    config: &Config,
+    primary: Option<&dyn InteractiveHost>,
+    resolve_t3: impl Fn(&Config) -> Option<Arc<dyn InteractiveHost>>,
+    resolve_orca: impl Fn(&Config) -> Option<Arc<dyn InteractiveHost>>,
+) -> Vec<Arc<dyn InteractiveHost>> {
+    if config.interactive_host_kind() == InteractiveHostKind::None {
+        return Vec::new();
+    }
+    let primary_source = primary.map(InteractiveHost::agent_source);
+    let mut secondary = Vec::new();
+    if primary_source != Some(AgentSource::T3)
+        && let Some(host) = resolve_t3(config)
+    {
+        secondary.push(host);
+    }
+    if primary_source != Some(AgentSource::Orca)
+        && let Some(host) = resolve_orca(config)
+    {
+        secondary.push(host);
+    }
+    secondary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::InteractiveHostConfig;
+
+    struct StubHost {
+        kind: &'static str,
+        source: AgentSource,
+        native_key: &'static str,
+    }
+
+    impl InteractiveHost for StubHost {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn agent_source(&self) -> AgentSource {
+            self.source
+        }
+        fn native_id_key(&self) -> &'static str {
+            self.native_key
+        }
+        fn session_info<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[test]
+    fn resolve_secondary_hosts_covers_dual_host_and_none_opt_out() {
+        let mk_t3 = |_: &Config| -> Option<Arc<dyn InteractiveHost>> {
+            Some(Arc::new(StubHost {
+                kind: "t3",
+                source: AgentSource::T3,
+                native_key: "t3_thread",
+            }))
+        };
+        let mk_orca = |_: &Config| -> Option<Arc<dyn InteractiveHost>> {
+            Some(Arc::new(StubHost {
+                kind: "orca",
+                source: AgentSource::Orca,
+                native_key: "orca_session_id",
+            }))
+        };
+        let primary_orca = StubHost {
+            kind: "orca",
+            source: AgentSource::Orca,
+            native_key: "orca_session_id",
+        };
+        let primary_t3 = StubHost {
+            kind: "t3",
+            source: AgentSource::T3,
+            native_key: "t3_thread",
+        };
+
+        // Primary = Orca -> secondary includes local T3 only (no duplicate Orca).
+        let orca_cfg = Config {
+            interactive_host: Some(InteractiveHostConfig {
+                kind: InteractiveHostKind::Orca,
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let sec = resolve_secondary_hosts_with(&orca_cfg, Some(&primary_orca), mk_t3, mk_orca);
+        assert_eq!(sec.len(), 1);
+        assert_eq!(sec[0].agent_source(), AgentSource::T3);
+
+        // Primary = T3 -> secondary includes local Orca only (no duplicate T3).
+        let t3_cfg = Config {
+            interactive_host: Some(InteractiveHostConfig {
+                kind: InteractiveHostKind::T3,
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let sec = resolve_secondary_hosts_with(&t3_cfg, Some(&primary_t3), mk_t3, mk_orca);
+        assert_eq!(sec.len(), 1);
+        assert_eq!(sec[0].agent_source(), AgentSource::Orca);
+
+        // Primary = None under `auto` -> any locally installed host is attached for reconciliation.
+        let auto_cfg = Config::default();
+        let sec = resolve_secondary_hosts_with(&auto_cfg, None, mk_t3, mk_orca);
+        let sources: Vec<AgentSource> = sec.iter().map(|h| h.agent_source()).collect();
+        assert_eq!(sources, vec![AgentSource::T3, AgentSource::Orca]);
+
+        // Explicit `kind = "none"` disables secondary reconciliation hosts too.
+        let none_cfg = Config {
+            interactive_host: Some(InteractiveHostConfig {
+                kind: InteractiveHostKind::None,
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let sec = resolve_secondary_hosts_with(&none_cfg, None, mk_t3, mk_orca);
+        assert!(sec.is_empty());
+    }
+}

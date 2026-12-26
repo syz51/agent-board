@@ -729,7 +729,7 @@ impl Daemon {
             tracing::warn!("flushing telemetry outbox: {err:#}");
         }
         self.cleanup_ended_worktrees(now).await;
-        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
+        self.reconcile_local_interactive_agents_budgeted(now, reconcile_deadline, true)
             .await;
         self.reconcile_local_antigravity_agents(now).await;
         if let Err(err) = self.poll_pr_watches(now).await {

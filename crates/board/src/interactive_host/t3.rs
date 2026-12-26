@@ -542,7 +542,7 @@ fn bin_on_path(path_env: Option<&OsStr>, name: &str) -> bool {
     std::env::split_paths(paths).any(|dir| dir.join(name).is_file())
 }
 
-pub(crate) fn should_attach_t3_with(
+pub(crate) fn is_t3_locally_available_with(
     config: &Config,
     t3_cli_env: Option<&OsStr>,
     t3_thread_env: Option<&OsStr>,
@@ -551,13 +551,6 @@ pub(crate) fn should_attach_t3_with(
     path_env: Option<&OsStr>,
     pid_alive: &(dyn Fn(u32) -> bool + Send + Sync),
 ) -> bool {
-    match config.interactive_host_kind() {
-        InteractiveHostKind::None | InteractiveHostKind::Orca | InteractiveHostKind::Herdr => {
-            return false;
-        }
-        InteractiveHostKind::T3 => return true,
-        InteractiveHostKind::Auto => {}
-    }
     if config.t3_bin.is_some() || config.runners.iter().any(|r| r.trim() == "t3") {
         return true;
     }
@@ -575,6 +568,52 @@ pub(crate) fn should_attach_t3_with(
     bin_on_path(path_env, "t3")
 }
 
+/// Returns `true` when T3 Code is locally configured, installed, or running on this machine,
+/// regardless of which primary `[interactive_host].kind` is selected.
+pub fn is_t3_locally_available(config: &Config) -> bool {
+    let cli_env = std::env::var_os("T3CODE_CLI_PATH");
+    let thread_env = std::env::var_os("T3CODE_THREAD_ID");
+    let home_dir = dirs::home_dir();
+    let base_dir = t3_mcp::default_t3_base_dir();
+    let path_env = std::env::var_os("PATH");
+    is_t3_locally_available_with(
+        config,
+        cli_env.as_deref(),
+        thread_env.as_deref(),
+        home_dir.as_deref(),
+        base_dir.as_deref(),
+        path_env.as_deref(),
+        &t3_mcp::is_process_alive,
+    )
+}
+
+pub(crate) fn should_attach_t3_with(
+    config: &Config,
+    t3_cli_env: Option<&OsStr>,
+    t3_thread_env: Option<&OsStr>,
+    home_dir: Option<&Path>,
+    t3_base_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+    pid_alive: &(dyn Fn(u32) -> bool + Send + Sync),
+) -> bool {
+    match config.interactive_host_kind() {
+        InteractiveHostKind::None | InteractiveHostKind::Orca | InteractiveHostKind::Herdr => {
+            return false;
+        }
+        InteractiveHostKind::T3 => return true,
+        InteractiveHostKind::Auto => {}
+    }
+    is_t3_locally_available_with(
+        config,
+        t3_cli_env,
+        t3_thread_env,
+        home_dir,
+        t3_base_dir,
+        path_env,
+        pid_alive,
+    )
+}
+
 /// Builds the optional T3 [`T3Mcp`] client and [`InteractiveHost`] pair for `board watch`
 /// when [`should_attach_t3`] is true, or returns `None` for pure ACP / headless hosts.
 pub fn resolve_t3_for_watch(config: &Config) -> Option<(T3Mcp, Arc<dyn InteractiveHost>)> {
@@ -589,6 +628,26 @@ pub fn resolve_t3_for_watch(config: &Config) -> Option<(T3Mcp, Arc<dyn Interacti
     );
     let host: Arc<dyn InteractiveHost> = Arc::new(T3RpcHost::from_mcp(t3.clone()));
     Some((t3, host))
+}
+
+/// Builds a lazy secondary T3 [`InteractiveHost`] for `board watch` local-agent reconciliation
+/// when T3 is installed or active locally while another host (such as Orca) is primary.
+///
+/// Performs zero subprocesses or network/MCP I/O until a local `t3:` agent actually needs
+/// reconciliation. Returns `None` when `[interactive_host] kind = "none"` or T3 is absent.
+pub fn resolve_t3_reconcile_host(config: &Config) -> Option<Arc<dyn InteractiveHost>> {
+    if config.interactive_host_kind() == InteractiveHostKind::None
+        || !is_t3_locally_available(config)
+    {
+        return None;
+    }
+    let t3_cli = T3Cli::locate(config.t3_bin.as_deref());
+    let bin_display = t3_cli.bin.display().to_string();
+    let t3 = T3Mcp::new(t3_cli);
+    tracing::info!(
+        "attached secondary T3 interactive host for local reconciliation ({bin_display}; lazy local /mcp client with CLI fallback)"
+    );
+    Some(Arc::new(T3RpcHost::from_mcp(t3)))
 }
 
 /// Builds a lightweight one-shot [`T3RpcHost<T3Cli>`] for `board host` CLI commands when
@@ -1209,6 +1268,43 @@ mod tests {
             None,
             Some(&home),
             Some(&base),
+            Some(empty_path.as_os_str()),
+            &dead_pid,
+        ));
+
+        // Even when primary interactive_host is Orca, local T3 detection still sees
+        // installed/running T3 so secondary reconciliation attaches it.
+        let orca_primary = Config {
+            interactive_host: Some(InteractiveHostConfig {
+                kind: InteractiveHostKind::Orca,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!should_attach_t3_with(
+            &orca_primary,
+            None,
+            None,
+            Some(&home),
+            Some(&base),
+            Some(empty_path.as_os_str()),
+            &live_pid,
+        ));
+        assert!(is_t3_locally_available_with(
+            &orca_primary,
+            None,
+            None,
+            Some(&home),
+            Some(&base),
+            Some(empty_path.as_os_str()),
+            &dead_pid,
+        ));
+        assert!(!is_t3_locally_available_with(
+            &orca_primary,
+            None,
+            None,
+            Some(&dir.path().join("no-home")),
+            Some(&dir.path().join("no-base")),
             Some(empty_path.as_os_str()),
             &dead_pid,
         ));

@@ -262,10 +262,10 @@ const LLM_SPAWN_BACKOFF_STREAK_RESET: TimeDelta = TimeDelta::hours(1);
 pub struct Timing {
     /// The boards are reconciled this often.
     pub reconcile_every: Duration,
-    /// Local `t3:` interactive agents marked `running` are synced against T3's live thread
-    /// status this often so interrupted or archived threads flip to `idle`/`ended` within
+    /// Local interactive agents marked `running` are synced against their host's live session
+    /// status this often so interrupted or archived sessions flip to `idle`/`ended` within
     /// seconds instead of waiting for `reconcile_every`.
-    pub local_t3_sync_every: Duration,
+    pub local_interactive_sync_every: Duration,
     /// Queued wake-ups are sent this often.
     pub flush_every: Duration,
     /// Device heartbeats (`PUT /v1/devices/{name}/heartbeat`) are sent this often.
@@ -293,7 +293,7 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             reconcile_every: Duration::from_secs(60),
-            local_t3_sync_every: Duration::from_secs(5),
+            local_interactive_sync_every: Duration::from_secs(5),
             flush_every: Duration::from_secs(3),
             heartbeat_every: HEARTBEAT_EVERY,
             stream_idle: Duration::from_secs(45),
@@ -309,10 +309,14 @@ impl Default for Timing {
 
 pub struct Daemon {
     ctx: Ctx,
-    /// Optional interactive agent host plugin (such as T3 Code, Herder, Pi, or OpenCode).
-    /// When `None`, `board watch` runs in pure ACP / headless mode with zero interactive-host
-    /// subprocesses or state DB reads.
+    /// Optional primary interactive agent host plugin (such as T3 Code, Orca, Herder, Pi, or
+    /// OpenCode). When `None`, `board watch` runs without a primary interactive host plugin.
     interactive_host: Option<Arc<dyn InteractiveHost>>,
+    /// Additional locally installed/reachable interactive host backends (such as local T3 when
+    /// Orca is primary, or local Orca when T3 is primary) used strictly for local interactive
+    /// agent state reconciliation so settled/exited sessions on secondary hosts close promptly
+    /// without requiring them to be the primary `[interactive_host]`.
+    extra_interactive_hosts: Vec<Arc<dyn InteractiveHost>>,
     /// Local SQLite WAL database (`$BOARD_HOME/state/daemon.db`) holding write-ahead intent,
     /// resource ledger, sticky wakes, unsure sends, worktrees, cursor, and outbox.
     db: LocalDb,
@@ -492,10 +496,10 @@ pub struct Daemon {
     /// The threads with a run in progress on this device, read from T3 at most once in a
     /// reconcile, when a board first wants a slot; `None` before that.
     running: Option<device::Running>,
-    /// Last non-owner idle local `t3:` agent checked by [`Self::reconcile_local_t3_agents_budgeted`],
-    /// used to rotate across passes so live interactive idle threads cannot starve older finished
-    /// threads (`agent-board-1023`).
-    local_t3_idle_non_owner_cursor: Option<AgentId>,
+    /// Last non-owner idle local interactive agent checked by
+    /// [`Self::reconcile_local_interactive_agents_budgeted`], used to rotate across passes so
+    /// live interactive idle sessions cannot starve older finished sessions (`agent-board-1023`).
+    local_interactive_idle_non_owner_cursor: Option<AgentId>,
     /// Open ask ids evaluated/dispatched for `[interactive_host] auto_surface_ask_reasons`
     /// in this daemon process: deduplicates replays while allowing bounded retries on transient
     /// failures.
@@ -598,6 +602,7 @@ impl Daemon {
         Self {
             ctx,
             interactive_host,
+            extra_interactive_hosts: Vec::new(),
             db,
             db_open_error,
             runner: default_runner,
@@ -666,7 +671,7 @@ impl Daemon {
             reachability: Arc::new(ServerReachability::new()),
             last_pass: None,
             running: None,
-            local_t3_idle_non_owner_cursor: None,
+            local_interactive_idle_non_owner_cursor: None,
             auto_surfaced_asks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
     }
@@ -750,7 +755,7 @@ impl Daemon {
         self
     }
 
-    /// Replaces the daemon's optional [`InteractiveHost`] plugin (`None` for pure ACP /
+    /// Replaces the daemon's optional primary [`InteractiveHost`] plugin (`None` for pure ACP /
     /// headless mode).
     #[must_use]
     pub fn with_interactive_host(mut self, host: Option<Arc<dyn InteractiveHost>>) -> Self {
@@ -758,9 +763,59 @@ impl Daemon {
         self
     }
 
-    /// The daemon's optional [`InteractiveHost`] plugin, when attached.
+    /// The daemon's optional primary [`InteractiveHost`] plugin, when attached.
     pub fn interactive_host(&self) -> Option<&Arc<dyn InteractiveHost>> {
         self.interactive_host.as_ref()
+    }
+
+    /// Sets additional locally installed/reachable [`InteractiveHost`] backends used for local
+    /// interactive agent reconciliation alongside the primary [`Self::interactive_host`].
+    #[must_use]
+    pub fn with_extra_interactive_hosts(mut self, hosts: Vec<Arc<dyn InteractiveHost>>) -> Self {
+        self.extra_interactive_hosts = hosts;
+        self
+    }
+
+    /// Additional locally installed/reachable [`InteractiveHost`] backends attached for local
+    /// interactive agent reconciliation.
+    pub fn extra_interactive_hosts(&self) -> &[Arc<dyn InteractiveHost>] {
+        &self.extra_interactive_hosts
+    }
+
+    /// All attached interactive hosts eligible for local session reconciliation, keyed by
+    /// [`AgentSource::as_str`]. The primary host takes precedence when both lists include the
+    /// same source; no-op `"none"` hosts are excluded.
+    pub(super) fn reconcile_interactive_hosts_map(
+        &self,
+    ) -> BTreeMap<&'static str, Arc<dyn InteractiveHost>> {
+        let mut by_source = BTreeMap::new();
+        if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| h.kind() != "none")
+        {
+            by_source.insert(host.agent_source().as_str(), Arc::clone(host));
+        }
+        for host in &self.extra_interactive_hosts {
+            if host.kind() != "none" {
+                by_source
+                    .entry(host.agent_source().as_str())
+                    .or_insert_with(|| Arc::clone(host));
+            }
+        }
+        by_source
+    }
+
+    /// True when at least one non-noop interactive host (primary or secondary) is attached for
+    /// local interactive session reconciliation.
+    pub(super) fn has_reconcile_interactive_hosts(&self) -> bool {
+        self.interactive_host
+            .as_ref()
+            .is_some_and(|h| h.kind() != "none")
+            || self
+                .extra_interactive_hosts
+                .iter()
+                .any(|h| h.kind() != "none")
     }
 
     /// Overrides the local read-only state DB path on the attached [`InteractiveHost`] (for tests).
@@ -1793,7 +1848,7 @@ impl Daemon {
             .retain(|slug, _| boards.contains_key(slug));
         self.retain_board_warnings();
         self.reconcile_stale_local_runs(now).await;
-        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
+        self.reconcile_local_interactive_agents_budgeted(now, reconcile_deadline, true)
             .await;
         self.reconcile_local_antigravity_agents(now).await;
         if let Err(err) = self.poll_pr_watches(now).await {
@@ -2573,6 +2628,10 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
         .as_ref()
         .map(|(_, host)| Arc::clone(host))
         .or_else(|| crate::interactive_host::orca::resolve_orca_for_watch(&ctx.config));
+    let secondary_interactive_hosts = crate::interactive_host::resolve_secondary_hosts_for_watch(
+        &ctx.config,
+        interactive_host.as_deref(),
+    );
     let interactive_runner: Option<Arc<dyn Runner>> = attached_t3.as_ref().map(|(t3, _)| {
         Arc::new(T3Runner::new(Arc::new(t3.clone()), ctx.home.clone())) as Arc<dyn Runner>
     });
@@ -2586,6 +2645,17 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
         tracing::info!(
             "watching as device {} without interactive host (pure ACP / headless mode)",
             ctx.device
+        );
+    }
+    if !secondary_interactive_hosts.is_empty() {
+        let kinds: Vec<&str> = secondary_interactive_hosts
+            .iter()
+            .map(|h| h.kind())
+            .collect();
+        tracing::info!(
+            "reconciling secondary local interactive host(s) on {}: {}",
+            ctx.device,
+            kinds.join(", ")
         );
     }
     // Hooks of this home reach the server through the relay while the daemon runs; without
@@ -2640,6 +2710,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     }
     let mut daemon =
         Daemon::new_with_interactive_host(ctx, interactive_host.clone(), interactive_runner)
+            .with_extra_interactive_hosts(secondary_interactive_hosts.clone())
             .with_default_run_limit(device::default_run_limit(host_memory))
             .with_host_memory(host_memory)
             .with_drain_control(drain)
@@ -2657,9 +2728,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             }
         }
         Err(err) if daemon.state.last_seq.is_none() => {
-            if let Some(host) = &interactive_host {
-                host.shutdown().await;
-            }
+            shutdown_interactive_hosts(&interactive_host, &secondary_interactive_hosts).await;
             return Err(err);
         }
         Err(err) => {
@@ -2681,9 +2750,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             daemon.save()
         }
         .await;
-        if let Some(host) = &interactive_host {
-            host.shutdown().await;
-        }
+        shutdown_interactive_hosts(&interactive_host, &secondary_interactive_hosts).await;
         return once_res;
     }
     let result = daemon.follow(&mut shutdown).await;
@@ -2693,10 +2760,20 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     if let Some(report_task) = report_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), report_task).await;
     }
-    if let Some(host) = &interactive_host {
+    shutdown_interactive_hosts(&interactive_host, &secondary_interactive_hosts).await;
+    result
+}
+
+async fn shutdown_interactive_hosts(
+    primary: &Option<Arc<dyn InteractiveHost>>,
+    secondary: &[Arc<dyn InteractiveHost>],
+) {
+    if let Some(host) = primary {
         host.shutdown().await;
     }
-    result
+    for host in secondary {
+        host.shutdown().await;
+    }
 }
 
 /// Starts the hook relay for `ctx`'s home with the server and token `ctx` loaded, or says
@@ -2779,7 +2856,7 @@ impl Shutdown {
 enum Step {
     Event(String),
     Flush,
-    LocalT3Sync,
+    LocalInteractiveSync,
     Reconcile,
     Heartbeat,
     DrainCheck,
@@ -2813,8 +2890,9 @@ impl Daemon {
         let first = self.timing.reconnect_first;
         let mut delay = first;
         let mut reconcile_tick = tokio::time::interval(self.timing.reconcile_every);
-        let mut local_t3_sync_tick = tokio::time::interval(self.timing.local_t3_sync_every);
-        local_t3_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut local_interactive_sync_tick =
+            tokio::time::interval(self.timing.local_interactive_sync_every);
+        local_interactive_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut flush_tick = tokio::time::interval(self.timing.flush_every);
         let mut heartbeat_tick = tokio::time::interval(self.timing.heartbeat_every);
         let mut drain_poll_tick = tokio::time::interval(self.timing.drain_poll_every);
@@ -2834,7 +2912,7 @@ impl Daemon {
             return self.stop().await;
         }
         reconcile_tick.reset();
-        local_t3_sync_tick.reset();
+        local_interactive_sync_tick.reset();
         heartbeat_tick.reset();
         drain_poll_tick.reset();
         loop {
@@ -2875,7 +2953,7 @@ impl Daemon {
                             drain_poll_tick.reset();
                         }
                         was_draining = draining;
-                        let has_interactive_host = self.interactive_host.is_some();
+                        let has_interactive_hosts = self.has_reconcile_interactive_hosts();
                         let step = tokio::select! {
                             item = stream.next() => match item {
                                 // The delay resets only after a stable connection (below),
@@ -2896,7 +2974,7 @@ impl Daemon {
                             () = drain_notify.notified() => Step::DrainCheck,
                             _ = drain_poll_tick.tick(), if draining => Step::DrainPoll,
                             _ = flush_tick.tick() => Step::Flush,
-                            _ = local_t3_sync_tick.tick(), if has_interactive_host => Step::LocalT3Sync,
+                            _ = local_interactive_sync_tick.tick(), if has_interactive_hosts => Step::LocalInteractiveSync,
                             _ = reconcile_tick.tick() => Step::Reconcile,
                             _ = heartbeat_tick.tick() => Step::Heartbeat,
                             () = shutdown.wait() => return self.stop().await,
@@ -2951,7 +3029,7 @@ impl Daemon {
                     drain_poll_tick.reset();
                 }
                 was_draining = draining;
-                let has_interactive_host = self.interactive_host.is_some();
+                let has_interactive_hosts = self.has_reconcile_interactive_hosts();
                 let step = tokio::select! {
                     () = &mut reopen => break,
                     () = &mut recovery_wait => {
@@ -2961,7 +3039,7 @@ impl Daemon {
                     () = drain_notify.notified() => Step::DrainCheck,
                     _ = drain_poll_tick.tick(), if draining => Step::DrainPoll,
                     _ = flush_tick.tick() => Step::Flush,
-                    _ = local_t3_sync_tick.tick(), if has_interactive_host => Step::LocalT3Sync,
+                    _ = local_interactive_sync_tick.tick(), if has_interactive_hosts => Step::LocalInteractiveSync,
                     _ = reconcile_tick.tick() => Step::Reconcile,
                     _ = heartbeat_tick.tick() => Step::Heartbeat,
                     () = shutdown.wait() => return self.stop().await,
@@ -3001,8 +3079,8 @@ impl Daemon {
                 self.flush((self.clock)()).await;
                 self.save()?;
             }
-            Step::LocalT3Sync => {
-                self.reconcile_local_t3_running_agents(now).await;
+            Step::LocalInteractiveSync => {
+                self.reconcile_local_interactive_running_agents(now).await;
             }
             Step::Reconcile => {
                 *reconcile_needed |= self.retry_failed(now).await;

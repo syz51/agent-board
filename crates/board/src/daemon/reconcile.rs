@@ -1308,55 +1308,57 @@ impl Daemon {
         }
     }
 
-    /// Reconciles local `t3:` interactive agents registered on this device against T3's live
-    /// thread status so interrupted, settled, archived, deleted, or worktree-removed T3 threads
+    /// Reconciles local interactive agents registered on this device across all locally
+    /// reachable interactive host backends (both the configured primary `interactive_host` and
+    /// any secondary installed hosts, such as local T3 alongside Orca or vice versa) so
+    /// interrupted, settled, archived, deleted, or worktree-removed interactive sessions
     /// transition to `ended` or `idle` promptly instead of waiting `owner_left_secs` (1 hour)
     /// for server-side `end_unseen`.
     ///
     /// Covers:
-    /// - Local `t3:` agents currently marked `running` on the server (excluding active managed
-    ///   runs tracked by this daemon).
-    /// - Local `t3:` agents currently marked `idle` that still own an active task
+    /// - Local interactive agents currently marked `running` on the server (excluding active
+    ///   managed runs tracked by this daemon).
+    /// - Local interactive agents currently marked `idle` that still own an active task
     ///   (`doing`/`review`/`blocked`), prioritized ahead of non-owner idle agents.
-    /// - Remaining non-paused, non-managed local `t3:` agents currently marked `idle` without an
-    ///   active task (e.g. finished workers whose tasks are `done`/`dropped` or interactive
-    ///   threads), rotated across passes within `LOCAL_T3_SYNC_LIMIT` and `LOCAL_T3_SYNC_BUDGET`
-    ///   so live interactive threads cannot starve older finished threads.
-    pub async fn reconcile_local_t3_agents(&mut self, now: Timestamp) -> usize {
-        const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
-        let deadline = tokio::time::Instant::now() + LOCAL_T3_SYNC_BUDGET;
-        self.reconcile_local_t3_agents_budgeted(now, deadline, true)
+    /// - Remaining non-paused, non-managed local interactive agents currently marked `idle`
+    ///   without an active task (e.g. finished workers whose tasks are `done`/`dropped` or
+    ///   interactive sessions), rotated across passes within `LOCAL_INTERACTIVE_SYNC_LIMIT` and
+    ///   `LOCAL_INTERACTIVE_SYNC_BUDGET` so live interactive sessions cannot starve older
+    ///   finished sessions.
+    pub async fn reconcile_local_interactive_agents(&mut self, now: Timestamp) -> usize {
+        const LOCAL_INTERACTIVE_SYNC_BUDGET: Duration = Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + LOCAL_INTERACTIVE_SYNC_BUDGET;
+        self.reconcile_local_interactive_agents_budgeted(now, deadline, true)
             .await
     }
 
-    /// Fast-cadence local T3 sync for `running` local `t3:` interactive agents only (a single
+    /// Fast-cadence local interactive sync for `running` local interactive agents only (a single
     /// `GET /v1/agents?state=running` probe when none are running), called on
-    /// [`Timing::local_t3_sync_every`] so interrupted or archived threads flip to `idle`/`ended`
-    /// within seconds.
-    pub async fn reconcile_local_t3_running_agents(&mut self, now: Timestamp) -> usize {
+    /// [`Timing::local_interactive_sync_every`] so interrupted or archived sessions flip to
+    /// `idle`/`ended` within seconds across all locally reachable interactive hosts.
+    pub async fn reconcile_local_interactive_running_agents(&mut self, now: Timestamp) -> usize {
         const FAST_SYNC_BUDGET: Duration = Duration::from_secs(5);
         let deadline = tokio::time::Instant::now() + FAST_SYNC_BUDGET;
-        self.reconcile_local_t3_agents_budgeted(now, deadline, false)
+        self.reconcile_local_interactive_agents_budgeted(now, deadline, false)
             .await
     }
 
-    pub(super) async fn reconcile_local_t3_agents_budgeted(
+    pub(super) async fn reconcile_local_interactive_agents_budgeted(
         &mut self,
         now: Timestamp,
         reconcile_deadline: tokio::time::Instant,
         include_idle_owners: bool,
     ) -> usize {
-        const LOCAL_T3_IDLE_GRACE: TimeDelta = TimeDelta::seconds(5);
-        const LOCAL_T3_SYNC_LIMIT: usize = 32;
-        const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
-        const LOCAL_T3_TOKEN_READ_TIMEOUT: Duration = Duration::from_secs(2);
+        const LOCAL_INTERACTIVE_IDLE_GRACE: TimeDelta = TimeDelta::seconds(5);
+        const LOCAL_INTERACTIVE_SYNC_LIMIT: usize = 32;
+        const LOCAL_INTERACTIVE_SYNC_BUDGET: Duration = Duration::from_secs(10);
+        const LOCAL_INTERACTIVE_TOKEN_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-        let Some(host) = self.interactive_host.clone() else {
+        let hosts_by_source = self.reconcile_interactive_hosts_map();
+        if hosts_by_source.is_empty() {
             return 0;
-        };
-        let host_kind = host.kind();
-        let host_source = host.agent_source();
-        let host_native_key = host.native_id_key();
+        }
+        let primary_source = self.interactive_source();
 
         /// Whether any currently `running` agent on the board is delegated (directly or
         /// transitively up to 8 hops via `parent_agent` / legacy `t3_parent`) by `agent_id`.
@@ -1390,7 +1392,7 @@ impl Daemon {
             false
         }
         let sync_deadline =
-            (tokio::time::Instant::now() + LOCAL_T3_SYNC_BUDGET).min(reconcile_deadline);
+            (tokio::time::Instant::now() + LOCAL_INTERACTIVE_SYNC_BUDGET).min(reconcile_deadline);
         if tokio::time::Instant::now() >= sync_deadline {
             return 0;
         }
@@ -1402,7 +1404,7 @@ impl Daemon {
         {
             Ok(list) => list,
             Err(err) => {
-                tracing::debug!("listing running agents for local T3 sync: {err:#}");
+                tracing::debug!("listing running agents for local interactive sync: {err:#}");
                 return 0;
             }
         };
@@ -1416,24 +1418,29 @@ impl Daemon {
             .filter(|a| {
                 a.device == self.ctx.device
                     && a.state == AgentState::Running
-                    && a.id.source() == host_source
+                    && hosts_by_source.contains_key(a.id.source().as_str())
                     && !self.is_tracked_managed_agent(&a.id)
             })
             .map(|a| (a, false))
             .collect();
+        // Check primary-host running sessions before secondary-host running sessions so a slow
+        // secondary backend cannot consume the pass budget ahead of the configured primary host.
+        if let Some(primary) = primary_source {
+            candidates.sort_by_key(|(a, _)| a.id.source() != primary);
+        }
         let mut seen_ids: BTreeSet<AgentId> =
             candidates.iter().map(|(a, _)| a.id.clone()).collect();
 
-        // On full reconcile passes, also check `idle` local T3 agents: prioritize those owning
-        // an active task (`doing`, `review`, or `blocked`) first, then fill remaining slots
-        // (rotating across passes by agent id) with non-paused, non-managed local idle `t3:`
-        // agents that own no active task so finished workers and settled/archived/deleted/
-        // worktree-removed interactive threads transition to `ended` promptly without live
-        // interactive threads starving older finished threads. Fetch `GET /v1/agents?state=idle`
-        // first and filter before issuing owner-filtered task probes, so devices without local
-        // idle T3 agents issue zero task queries and global 200-task status listings cannot
-        // truncate active owners.
-        if include_idle_owners && candidates.len() < LOCAL_T3_SYNC_LIMIT {
+        // On full reconcile passes, also check `idle` local interactive agents: prioritize those
+        // owning an active task (`doing`, `review`, or `blocked`) first, then fill remaining slots
+        // (rotating across passes by agent id) with non-paused, non-managed local idle agents
+        // across all attached hosts that own no active task so finished workers and
+        // settled/archived/deleted/worktree-removed interactive sessions transition to `ended`
+        // promptly without live interactive sessions starving older finished sessions. Fetch
+        // `GET /v1/agents?state=idle` first and filter before issuing owner-filtered task probes,
+        // so devices without local idle interactive agents issue zero task queries and global
+        // 200-task status listings cannot truncate active owners.
+        if include_idle_owners && candidates.len() < LOCAL_INTERACTIVE_SYNC_LIMIT {
             let idle_remaining =
                 sync_deadline.saturating_duration_since(tokio::time::Instant::now());
             if !idle_remaining.is_zero() {
@@ -1457,7 +1464,7 @@ impl Daemon {
                             .filter(|info| {
                                 info.device == self.ctx.device
                                     && info.state == AgentState::Idle
-                                    && info.id.source() == host_source
+                                    && hosts_by_source.contains_key(info.id.source().as_str())
                                     && info.paused_until.is_none_or(|until| until <= now)
                                     && !seen_ids.contains(&info.id)
                                     && !self.is_tracked_managed_agent(&info.id)
@@ -1467,15 +1474,15 @@ impl Daemon {
                             b.last_seen.cmp(&a.last_seen).then_with(|| a.id.cmp(&b.id))
                         });
                         let mut non_owner_idle: Vec<Agent> = Vec::new();
-                        // Reserve at least half of the remaining sync budget for T3 thread
+                        // Reserve at least half of the remaining sync budget for host session
                         // checks and state updates so a large idle backlog cannot spend the
-                        // whole budget on owner-task probes and sync zero threads.
+                        // whole budget on owner-task probes and sync zero sessions.
                         let probe_remaining =
                             sync_deadline.saturating_duration_since(tokio::time::Instant::now());
                         let probe_deadline = tokio::time::Instant::now() + probe_remaining / 2;
                         let mut local_idle_iter = local_idle.into_iter();
                         while let Some(info) = local_idle_iter.next() {
-                            if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
+                            if candidates.len() >= LOCAL_INTERACTIVE_SYNC_LIMIT {
                                 break;
                             }
                             if !seen_ids.insert(info.id.clone()) {
@@ -1485,8 +1492,8 @@ impl Daemon {
                                 .saturating_duration_since(tokio::time::Instant::now());
                             if remaining.is_zero() {
                                 tracing::debug!(
-                                    "local T3 idle-owner probe reached its half-budget ({}s total); deferring remaining probes to rotated idle checks",
-                                    LOCAL_T3_SYNC_BUDGET.as_secs()
+                                    "local interactive idle-owner probe reached its half-budget ({}s total); deferring remaining probes to rotated idle checks",
+                                    LOCAL_INTERACTIVE_SYNC_BUDGET.as_secs()
                                 );
                                 non_owner_idle.push(info);
                                 for rest in local_idle_iter {
@@ -1521,15 +1528,15 @@ impl Daemon {
                                 }
                                 Ok(Err(err)) => {
                                     tracing::debug!(
-                                        "checking active tasks for idle local T3 agent {}: {err:#}",
+                                        "checking active tasks for idle local interactive agent {}: {err:#}",
                                         info.id
                                     );
                                     non_owner_idle.push(info);
                                 }
                                 Err(_) => {
                                     tracing::debug!(
-                                        "local T3 idle-owner probe reached its half-budget ({}s total); deferring remaining probes to rotated idle checks",
-                                        LOCAL_T3_SYNC_BUDGET.as_secs()
+                                        "local interactive idle-owner probe reached its half-budget ({}s total); deferring remaining probes to rotated idle checks",
+                                        LOCAL_INTERACTIVE_SYNC_BUDGET.as_secs()
                                     );
                                     non_owner_idle.push(info);
                                     for rest in local_idle_iter {
@@ -1541,21 +1548,22 @@ impl Daemon {
                                 }
                             }
                         }
-                        if candidates.len() < LOCAL_T3_SYNC_LIMIT {
+                        if candidates.len() < LOCAL_INTERACTIVE_SYNC_LIMIT {
                             if non_owner_idle.is_empty() {
-                                self.local_t3_idle_non_owner_cursor = None;
+                                self.local_interactive_idle_non_owner_cursor = None;
                             } else {
                                 non_owner_idle.sort_by(|a, b| a.id.cmp(&b.id));
-                                let start = self.local_t3_idle_non_owner_cursor.as_ref().map_or(
-                                    0,
-                                    |cursor| {
+                                let start = self
+                                    .local_interactive_idle_non_owner_cursor
+                                    .as_ref()
+                                    .map_or(0, |cursor| {
                                         let idx =
                                             non_owner_idle.partition_point(|a| &a.id <= cursor);
                                         if idx >= non_owner_idle.len() { 0 } else { idx }
-                                    },
-                                );
+                                    });
                                 non_owner_idle.rotate_left(start);
-                                let remaining_slots = LOCAL_T3_SYNC_LIMIT - candidates.len();
+                                let remaining_slots =
+                                    LOCAL_INTERACTIVE_SYNC_LIMIT - candidates.len();
                                 candidates.extend(
                                     non_owner_idle
                                         .into_iter()
@@ -1566,12 +1574,12 @@ impl Daemon {
                         }
                     }
                     Ok(Err(err)) => {
-                        tracing::debug!("listing idle agents for local T3 sync: {err:#}");
+                        tracing::debug!("listing idle agents for local interactive sync: {err:#}");
                     }
                     Err(_) => {
                         tracing::debug!(
-                            "local T3 idle agent listing reached its {}s budget; deferring idle-owner checks",
-                            LOCAL_T3_SYNC_BUDGET.as_secs()
+                            "local interactive idle agent listing reached its {}s budget; deferring idle-owner checks",
+                            LOCAL_INTERACTIVE_SYNC_BUDGET.as_secs()
                         );
                     }
                 }
@@ -1579,12 +1587,23 @@ impl Daemon {
         }
 
         let mut synced = 0usize;
-        for (agent, is_non_owner_idle) in candidates.into_iter().take(LOCAL_T3_SYNC_LIMIT) {
+        let mut failed_sources: BTreeSet<&'static str> = BTreeSet::new();
+        for (agent, is_non_owner_idle) in candidates.into_iter().take(LOCAL_INTERACTIVE_SYNC_LIMIT)
+        {
+            let source = agent.id.source().as_str();
+            if failed_sources.contains(source) {
+                continue;
+            }
+            let Some(host) = hosts_by_source.get(source) else {
+                continue;
+            };
+            let host_kind = host.kind();
+            let host_native_key = host.native_id_key();
             let remaining = sync_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 tracing::debug!(
-                    "local T3 agent sync reached its {}s budget; deferring remaining checks",
-                    LOCAL_T3_SYNC_BUDGET.as_secs()
+                    "local interactive agent sync reached its {}s budget; deferring remaining checks",
+                    LOCAL_INTERACTIVE_SYNC_BUDGET.as_secs()
                 );
                 break;
             }
@@ -1595,7 +1614,7 @@ impl Daemon {
             {
                 Ok(Ok(info)) => {
                     if is_non_owner_idle {
-                        self.local_t3_idle_non_owner_cursor = Some(agent.id.clone());
+                        self.local_interactive_idle_non_owner_cursor = Some(agent.id.clone());
                     }
                     info
                 }
@@ -1603,13 +1622,21 @@ impl Daemon {
                     tracing::debug!(
                         "checking local {host_kind} session {session_id}: {err:#}; stopping {host_kind} sync for this pass"
                     );
-                    break;
+                    failed_sources.insert(source);
+                    if failed_sources.len() == hosts_by_source.len() {
+                        break;
+                    }
+                    continue;
                 }
                 Err(_) => {
                     tracing::debug!(
                         "timed out checking local {host_kind} session {session_id}; stopping {host_kind} sync for this pass"
                     );
-                    break;
+                    failed_sources.insert(source);
+                    if failed_sources.len() == hosts_by_source.len() {
+                        break;
+                    }
+                    continue;
                 }
             };
             let unseen = now - agent.last_seen;
@@ -1626,7 +1653,7 @@ impl Daemon {
                         && !t.busy
                         && t.pending_requests == 0
                         && !t.has_watched_pr
-                        && unseen >= LOCAL_T3_IDLE_GRACE =>
+                        && unseen >= LOCAL_INTERACTIVE_IDLE_GRACE =>
                 {
                     Some((AgentState::Ended, "interactive session is settled"))
                 }
@@ -1634,7 +1661,7 @@ impl Daemon {
                     if may_end
                         && !t.busy
                         && t.worktree.as_deref().is_some_and(crate::t3::folder_gone)
-                        && unseen >= LOCAL_T3_IDLE_GRACE =>
+                        && unseen >= LOCAL_INTERACTIVE_IDLE_GRACE =>
                 {
                     Some((AgentState::Ended, "interactive session worktree is gone"))
                 }
@@ -1642,14 +1669,14 @@ impl Daemon {
                     if agent.state == AgentState::Running
                         && !t.busy
                         && t.runs.unwrap_or(0) > 0
-                        && unseen >= LOCAL_T3_IDLE_GRACE
+                        && unseen >= LOCAL_INTERACTIVE_IDLE_GRACE
                         && !paused_future =>
                 {
                     Some((AgentState::Idle, "interactive session is no longer busy"))
                 }
                 None if may_end
                     && agent.native_ids.contains_key(host_native_key)
-                    && unseen >= LOCAL_T3_IDLE_GRACE =>
+                    && unseen >= LOCAL_INTERACTIVE_IDLE_GRACE =>
                 {
                     Some((AgentState::Ended, "interactive session no longer exists"))
                 }
@@ -1659,7 +1686,7 @@ impl Daemon {
                 continue;
             };
             let token_usage = {
-                let token_timeout = LOCAL_T3_TOKEN_READ_TIMEOUT
+                let token_timeout = LOCAL_INTERACTIVE_TOKEN_READ_TIMEOUT
                     .min(sync_deadline.saturating_duration_since(tokio::time::Instant::now()));
                 if token_timeout.is_zero() {
                     None
@@ -1844,7 +1871,7 @@ impl Daemon {
                         .db
                         .remove_resource(&format!("interactive:{}", agent.id));
                     tracing::info!(
-                        "synced local T3 agent {} ({:?} -> {:?}): {reason}",
+                        "synced local {host_kind} agent {} ({:?} -> {:?}): {reason}",
                         agent.id,
                         agent.state,
                         target_state
@@ -1853,7 +1880,7 @@ impl Daemon {
                 }
                 Err(err) => {
                     tracing::debug!(
-                        "updating local T3 agent {} to {:?}: {err:#}",
+                        "updating local {host_kind} agent {} to {:?}: {err:#}",
                         agent.id,
                         target_state
                     );

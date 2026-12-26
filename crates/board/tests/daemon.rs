@@ -2295,7 +2295,7 @@ fn following_env(request: Duration) -> Env {
     daemon.state.last_seq = Some(5);
     daemon.timing = board::daemon::Timing {
         reconcile_every: Duration::from_secs(60),
-        local_t3_sync_every: Duration::from_secs(60),
+        local_interactive_sync_every: Duration::from_secs(60),
         flush_every: Duration::from_millis(100),
         heartbeat_every: Duration::from_secs(60),
         stream_idle: Duration::from_secs(60),
@@ -10724,7 +10724,7 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
         );
     }
 
-    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    let synced = e.daemon.reconcile_local_interactive_agents(now).await;
     assert_eq!(
         synced, 3,
         "expected archived, interrupted, and idle-archived agents to sync"
@@ -10859,7 +10859,7 @@ async fn reconcile_local_t3_agents_windows_tokens_for_resumed_interactive_sessio
         agent_fixture(agent_id.as_str(), DEVICE, AgentState::Idle),
     );
 
-    assert_eq!(e.daemon.reconcile_local_t3_agents(s1_now).await, 1);
+    assert_eq!(e.daemon.reconcile_local_interactive_agents(s1_now).await, 1);
 
     // Session 2 resumes the same T3 thread at 10:20Z, runs a turn at 10:21Z..10:23Z,
     // and is archived at 10:25Z (a later turn at 10:30Z is also outside the [10:20Z, 10:25Z] window).
@@ -10932,7 +10932,7 @@ async fn reconcile_local_t3_agents_windows_tokens_for_resumed_interactive_sessio
         agent_fixture(agent_id.as_str(), DEVICE, AgentState::Ended),
     );
 
-    assert_eq!(e.daemon.reconcile_local_t3_agents(s2_now).await, 1);
+    assert_eq!(e.daemon.reconcile_local_interactive_agents(s2_now).await, 1);
 
     let state_bodies: Vec<serde_json::Value> = e
         .stub
@@ -10969,9 +10969,9 @@ async fn reconcile_local_t3_agents_windows_tokens_for_resumed_interactive_sessio
 #[tokio::test]
 async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() {
     assert_eq!(
-        board::daemon::Timing::default().local_t3_sync_every,
+        board::daemon::Timing::default().local_interactive_sync_every,
         Duration::from_secs(5),
-        "default local T3 sync cadence must run every 5s"
+        "default local interactive sync cadence must run every 5s"
     );
 
     let interrupted_tid = "mcp:fast-sync:interrupted-1";
@@ -10980,9 +10980,9 @@ async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() 
     let busy_id: board_proto::AgentId = format!("t3:{busy_tid}").parse().unwrap();
 
     let mut e = following_env(Duration::from_secs(2));
-    // Reconcile is 60s, while local_t3_sync_every fires quickly (50ms).
+    // Reconcile is 60s, while local_interactive_sync_every fires quickly (50ms).
     e.daemon.timing.reconcile_every = Duration::from_secs(60);
-    e.daemon.timing.local_t3_sync_every = Duration::from_millis(50);
+    e.daemon.timing.local_interactive_sync_every = Duration::from_millis(50);
 
     // Start both threads busy during the initial reconcile on follow() start.
     for tid in [interrupted_tid, busy_tid] {
@@ -11046,7 +11046,7 @@ async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() 
 
     assert!(
         elapsed < Duration::from_secs(2),
-        "interrupted thread must sync via fast local_t3_sync_every tick, not 60s reconcile (took {elapsed:?})"
+        "interrupted thread must sync via fast local_interactive_sync_every tick, not 60s reconcile (took {elapsed:?})"
     );
     assert!(
         e.stub
@@ -11061,6 +11061,75 @@ async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() 
             .iter()
             .any(|r| r.method == "POST" && r.path == busy_path),
         "genuinely busy local T3 thread must remain untouched"
+    );
+}
+
+#[tokio::test]
+async fn follow_fast_syncs_secondary_interactive_host_when_primary_is_none() {
+    let settled_tid = "mcp:fast-sync:secondary-1";
+    let settled_id: board_proto::AgentId = format!("t3:{settled_tid}").parse().unwrap();
+
+    let mut e = following_env(Duration::from_secs(2));
+    // Move the T3 host from primary to secondary (`interactive_host = None`) so we exercise
+    // `has_reconcile_interactive_hosts()` in `Daemon::follow()`.
+    let t3_host = Arc::new(board::interactive_host::t3::T3Host::new(Arc::new(
+        e.t3.clone(),
+    )));
+    e.daemon = e
+        .daemon
+        .with_interactive_host(None)
+        .with_extra_interactive_hosts(vec![t3_host]);
+    e.daemon.timing.reconcile_every = Duration::from_secs(60);
+    e.daemon.timing.local_interactive_sync_every = Duration::from_millis(50);
+
+    e.t3.threads.lock().unwrap().insert(
+        settled_tid.to_owned(),
+        ThreadInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: true,
+        },
+    );
+    e.t3.runs.lock().unwrap().insert(settled_tid.to_owned(), 1);
+
+    let now = chrono::Utc::now();
+    let mut running = agent_fixture(settled_id.as_str(), DEVICE, AgentState::Running);
+    running.last_seen = now - chrono::Duration::seconds(10);
+    running
+        .native_ids
+        .insert("t3_thread".to_owned(), settled_tid.to_owned());
+    e.stub.on("GET /v1/agents", vec![running]);
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(settled_id.as_str())),
+        agent_fixture(settled_id.as_str(), DEVICE, AgentState::Ended),
+    );
+
+    let t3_flip = e.t3.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Some(info) = t3_flip.threads.lock().unwrap().get_mut(settled_tid) {
+            info.busy = false;
+            info.settled = true;
+        }
+    });
+
+    let settled_path = format!("/v1/agents/{}/state", enc(settled_id.as_str()));
+    let (elapsed, _) = follow_until(&mut e, Duration::from_secs(3), |stub, _| {
+        stub.requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == settled_path && r.body["state"] == "ended")
+    })
+    .await;
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "secondary interactive host must fast-sync via local_interactive_sync_every even when primary is None (took {elapsed:?})"
     );
 }
 
@@ -12422,7 +12491,7 @@ async fn reconcile_local_t3_agents_skips_task_queries_without_local_idle_t3_agen
     e.stub.on("GET /v1/agents", agents);
     e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
 
-    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    let synced = e.daemon.reconcile_local_interactive_agents(now).await;
     assert_eq!(synced, 0);
 
     let agent_queries: Vec<Option<String>> = e
@@ -12480,7 +12549,7 @@ async fn reconcile_local_t3_agents_skips_idle_queries_when_running_fills_sync_li
     e.stub.on("GET /v1/agents", agents);
     e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
 
-    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    let synced = e.daemon.reconcile_local_interactive_agents(now).await;
     assert_eq!(synced, 0);
 
     let agent_queries: Vec<Option<String>> = e
@@ -12567,7 +12636,7 @@ async fn reconcile_local_t3_agents_probes_idle_owners_by_owner_most_recently_see
         );
     }
 
-    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    let synced = e.daemon.reconcile_local_interactive_agents(now).await;
     assert_eq!(
         synced, 3,
         "active-task idle owner and remaining archived non-owner idle agents should all sync to ended"
@@ -12784,7 +12853,7 @@ async fn reconcile_local_t3_agents_ends_settled_threads_unless_waiting_on_user_c
         );
     }
 
-    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    let synced = e.daemon.reconcile_local_interactive_agents(now).await;
     assert_eq!(
         synced, 2,
         "only the clean settled thread and the unwatched stale-PR thread must transition idle -> ended"
@@ -12963,7 +13032,7 @@ async fn reconcile_local_t3_agents_ends_idle_non_owners_when_settled_archived_de
         );
     }
 
-    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    let synced = e.daemon.reconcile_local_interactive_agents(now).await;
     assert_eq!(
         synced, 4,
         "settled, archived, deleted, and worktree-removed idle non-owners must transition to ended"
@@ -13121,7 +13190,7 @@ async fn reconcile_local_t3_agents_prioritizes_active_owners_and_rotates_idle_no
 
     // Pass 1: active-task idle owners take priority (2 slots), remaining 30 slots go to
     // non-owner idle agents a-live-00..29 (staying within LOCAL_T3_SYNC_LIMIT == 32).
-    let synced_pass1 = e.daemon.reconcile_local_t3_agents(now).await;
+    let synced_pass1 = e.daemon.reconcile_local_interactive_agents(now).await;
     assert_eq!(
         synced_pass1, 2,
         "pass 1 must prioritize and end both active-task idle owners ahead of non-owners"
@@ -13156,7 +13225,7 @@ async fn reconcile_local_t3_agents_prioritizes_active_owners_and_rotates_idle_no
     e.stub.on("GET /v1/agents", pass2_agents);
     e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
 
-    let synced_pass2 = e.daemon.reconcile_local_t3_agents(now).await;
+    let synced_pass2 = e.daemon.reconcile_local_interactive_agents(now).await;
     assert_eq!(
         synced_pass2, 3,
         "pass 2 must rotate past live interactive threads and end all 3 older settled non-owners"
