@@ -1867,3 +1867,136 @@ async fn finalize_and_merged_and_done_resolve_multi_repo_and_uncached_board_base
         "MergedAndDone for repo B must leave repo A's _baseline untouched"
     );
 }
+
+#[tokio::test]
+async fn cleanup_evicts_closed_task_build_caches_across_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+    let board_slug: BoardSlug = "ab".parse().unwrap();
+    let slug = "github.com-owner-ab";
+
+    let t0: Timestamp = "2026-12-26T10:00:00Z".parse().unwrap();
+    let t1 = t0 + TimeDelta::minutes(5);
+    let t2 = t0 + TimeDelta::minutes(10);
+    let t3 = t0 + TimeDelta::minutes(15);
+
+    let done_task: TaskId = "ab-1".parse().unwrap();
+    let dropped_task: TaskId = "ab-2".parse().unwrap();
+    let review_task: TaskId = "ab-3".parse().unwrap();
+
+    let stub_task = |tid: &TaskId, status: &str| {
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), format!("/v1/tasks/{tid}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "task": {
+                        "id": tid,
+                        "board": board_slug,
+                        "parent": null,
+                        "title": format!("Task {tid}"),
+                        "body": "",
+                        "acceptance": "",
+                        "priority": "p2",
+                        "status": status,
+                        "blocked_reason": null,
+                        "owner": null,
+                        "owner_stale": false,
+                        "blockers": [],
+                        "ready": false,
+                        "auto": true,
+                        "repo": "github.com/owner/ab",
+                        "version": 1,
+                        "created_by": "t3:user",
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t0.to_rfc3339(),
+                    },
+                    "notes": [],
+                    "evidence": [],
+                    "blocks": [],
+                    "children": [],
+                    "history": [],
+                }),
+            ),
+        );
+    };
+    stub_task(&done_task, "done");
+    stub_task(&dropped_task, "dropped");
+    stub_task(&review_task, "review");
+
+    let cfg = Config {
+        build_cache: Some(crate::config::BuildCacheConfig {
+            max_per_repo: Some(4),
+            ttl_hours: Some(4),
+        }),
+        ..Config::default()
+    };
+    let mut daemon = srv
+        .make_daemon(&home, cfg, UsageSource::Server)
+        .with_clock(Arc::new(move || t3));
+    daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
+
+    let make_src = |name: &str, bytes: &[u8]| {
+        let wt = dir.path().join(name);
+        std::fs::create_dir_all(wt.join("target/debug/deps")).unwrap();
+        std::fs::write(wt.join("target/debug/deps/libab.rlib"), bytes).unwrap();
+        wt
+    };
+    let wt_done = make_src("wt-done", b"done-task-build");
+    let wt_dropped = make_src("wt-dropped", b"dropped-task-build");
+    let wt_review = make_src("wt-review", b"review-task-build");
+
+    daemon
+        .worktrees
+        .stash_build_cache(slug, &done_task, &wt_done, "worker", "run-1", t0)
+        .await
+        .unwrap();
+    daemon
+        .worktrees
+        .stash_build_cache(slug, &dropped_task, &wt_dropped, "worker", "run-2", t1)
+        .await
+        .unwrap();
+    daemon
+        .worktrees
+        .stash_build_cache(slug, &review_task, &wt_review, "worker", "run-3", t2)
+        .await
+        .unwrap();
+
+    daemon.cleanup_ended_worktrees(t3).await;
+
+    // `done` and `dropped` task slots must be evicted; `review` task slot stays.
+    assert!(
+        daemon
+            .worktrees
+            .task_build_cache_candidate(slug, &done_task)
+            .is_none(),
+        "done task slot must be evicted during cleanup"
+    );
+    assert!(
+        daemon
+            .worktrees
+            .task_build_cache_candidate(slug, &dropped_task)
+            .is_none(),
+        "dropped task slot must be evicted during cleanup"
+    );
+    assert!(
+        daemon
+            .worktrees
+            .task_build_cache_candidate(slug, &review_task)
+            .is_some(),
+        "in-flight review task slot must be preserved"
+    );
+
+    // `_baseline` must be promoted from the `done` task, NOT overwritten by the `dropped` task.
+    assert_eq!(
+        std::fs::read(
+            daemon
+                .worktrees
+                .baseline_build_cache_slot(slug)
+                .join("target/debug/deps/libab.rlib")
+        )
+        .unwrap(),
+        b"done-task-build"
+    );
+}

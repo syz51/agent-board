@@ -591,7 +591,8 @@ impl Daemon {
         let worktrees = WorktreeManager::with_store(
             ctx.home.clone(),
             Arc::new(SqliteWorktreeStore::new(db.clone())),
-        );
+        )
+        .with_build_cache_policy(ctx.config.build_cache_policy());
         Self {
             ctx,
             interactive_host,
@@ -1199,6 +1200,12 @@ impl Daemon {
             current.archive = new.archive;
             self.orphaned_transcripts_checked = false;
             tracing::info!("re-read {}: archive settings updated", path.display());
+        }
+        if new.build_cache != current.build_cache {
+            current.build_cache = new.build_cache;
+            self.worktrees
+                .set_build_cache_policy(current.build_cache_policy());
+            tracing::info!("re-read {}: build_cache settings updated", path.display());
         }
         if (
             &new.projects,
