@@ -1148,6 +1148,11 @@ pub fn parse_github_webhook(
 
 /// Evaluates a parsed [`PrWebhookEvent`] directly against a [`PrWatch`] (with all three
 /// guardrails: cycle cap, review-bot filtering, and human push takeover).
+///
+/// [`PrWebhookEvent::CheckCompleted`] requires aggregated PR check state and is reconciled via
+/// `Gh::watch_snapshot` + [`evaluate_snapshot`] inside [`process_webhook`]; passing it directly
+/// here is a no-op so single-event webhook handling can never write an incompatible check
+/// signature, wake prematurely on partial check runs, or bypass billing-refusal detection.
 pub fn evaluate_webhook_event(
     current: &PrWatch,
     event: &PrWebhookEvent,
@@ -1352,81 +1357,10 @@ pub fn evaluate_webhook_event(
                 },
             )
         }
-        PrWebhookEvent::CheckCompleted {
-            check_name,
-            conclusion,
-            head_oid,
-            ..
-        } => {
-            let lower = conclusion.to_ascii_lowercase();
-            let sig = format!(
-                "webhook:{}:{}:{}",
-                head_oid.as_deref().unwrap_or(""),
-                check_name,
-                lower
-            );
-            if current.last_checks_sig.as_deref() == Some(sig.as_str()) {
-                return (next, PrWatchOutcome::NoChange { filtered_bots: 0 });
-            }
-            next.last_checks_sig = Some(sig);
-            let is_failure = matches!(
-                lower.as_str(),
-                "failure" | "timed_out" | "cancelled" | "action_required" | "stale"
-            );
-            if is_failure {
-                if current.cycle_count >= current.max_cycles {
-                    let reason = format!(
-                        "cycle_cap_reached: {}/{} CI/conflict cycles already used; pausing on CI {check_name} ({lower})",
-                        current.cycle_count, current.max_cycles
-                    );
-                    next.status = PrWatchStatus::Paused;
-                    next.pause_reason = Some(reason.clone());
-                    next.next_poll_at = None;
-                    return (
-                        next,
-                        PrWatchOutcome::Paused {
-                            reason,
-                            kind: "pr_watch_cycle_cap",
-                            filtered_bots: 0,
-                        },
-                    );
-                }
-                next.cycle_count = next.cycle_count.saturating_add(1);
-                next.awaiting_agent_push = true;
-                next.wake_count = next.wake_count.saturating_add(1);
-                let message = format!(
-                    "Update on {pr_label}: CI check {check_name} ended with {lower} [cycle {}/{}]. Investigate and push a fix.",
-                    next.cycle_count, next.max_cycles
-                );
-                return (
-                    next,
-                    PrWatchOutcome::Wake {
-                        message,
-                        urgent: false,
-                        consumed_cycle: true,
-                        terminal_reason: None,
-                        filtered_bots: 0,
-                        event_kind: "ci_failed".to_owned(),
-                    },
-                );
-            }
-            if lower == "success" {
-                next.wake_count = next.wake_count.saturating_add(1);
-                let message = format!(
-                    "Update on {pr_label}: CI check {check_name} passed. Review and continue."
-                );
-                return (
-                    next,
-                    PrWatchOutcome::Wake {
-                        message,
-                        urgent: false,
-                        consumed_cycle: false,
-                        terminal_reason: None,
-                        filtered_bots: 0,
-                        event_kind: "ci_passed".to_owned(),
-                    },
-                );
-            }
+        PrWebhookEvent::CheckCompleted { .. } => {
+            // Reconciled through `gh.watch_snapshot` + `evaluate_snapshot` in `process_webhook`
+            // so aggregated check signatures, partial check runs, billing-refusal exemptions, and
+            // cycle accounting stay consistent with `poll_due_watches`.
             (next, PrWatchOutcome::NoChange { filtered_bots: 0 })
         }
     }
@@ -1612,11 +1546,18 @@ pub async fn poll_due_watches(
 
 /// Processes one `sai` GitHub webhook JSON payload against all matching active watches in `db`,
 /// delivering wakes immediately via `host.wake(...)`.
+///
+/// Non-check events (`Merged`, `Closed`, `Synchronize`, `ReviewSubmitted`, `CommentCreated`) stay
+/// on the zero-`gh` fast path through [`evaluate_webhook_event`]. `CheckCompleted` events fetch
+/// the aggregated PR state via `gh.watch_snapshot` and reconcile through [`evaluate_snapshot`] so
+/// webhook delivery and [`poll_due_watches`] share one source of truth.
+#[allow(clippy::too_many_arguments)]
 pub async fn process_webhook(
     home: &Home,
     db: &LocalDb,
     config: &Config,
     host: &dyn InteractiveHost,
+    gh: &dyn Gh,
     raw_payload: &Value,
     event_hint: Option<&str>,
     now: Timestamp,
@@ -1636,9 +1577,56 @@ pub async fn process_webhook(
 
     for watch in matching {
         report.checked += 1;
-        let session_info = host.session_info(&watch.session_id).await.ok().flatten();
-        let (mut next, outcome) =
-            evaluate_webhook_event(&watch, &event, session_info.as_ref(), &extra_bots, now);
+        let (mut next, outcome) = match &event {
+            PrWebhookEvent::CheckCompleted {
+                check_name,
+                conclusion,
+                head_oid,
+                ..
+            } => {
+                let project = resolve_project_dir(&watch, config);
+                let snap = match gh.watch_snapshot(&project, &watch.pr_url).await {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        report.errors += 1;
+                        let mut errored = watch.clone();
+                        errored.updated_at = now;
+                        errored.next_poll_at = Some(watch.next_poll_at.map_or(now, |t| t.min(now)));
+                        let err_msg = format!("{err:#}");
+                        append_trail(
+                            home,
+                            now,
+                            "pr_watch_webhook_snapshot_error",
+                            &errored,
+                            &err_msg,
+                            json!({
+                                "check_name": check_name,
+                                "conclusion": conclusion,
+                                "head_oid": head_oid,
+                                "error": err_msg,
+                            }),
+                        );
+                        let _ = db.upsert_pr_watch(&errored);
+                        continue;
+                    }
+                };
+                let session_info = match host.session_info(&watch.session_id).await {
+                    Ok(info) => info,
+                    Err(err) => {
+                        tracing::debug!(
+                            session_id = %watch.session_id,
+                            "pr_watch: session_info failed ({err:#}); proceeding without session metadata"
+                        );
+                        None
+                    }
+                };
+                evaluate_snapshot(&watch, &snap, session_info.as_ref(), &extra_bots, now)
+            }
+            _ => {
+                let session_info = host.session_info(&watch.session_id).await.ok().flatten();
+                evaluate_webhook_event(&watch, &event, session_info.as_ref(), &extra_bots, now)
+            }
+        };
         if next.status == PrWatchStatus::Active {
             next.next_poll_at = Some(now + poll_interval);
         }

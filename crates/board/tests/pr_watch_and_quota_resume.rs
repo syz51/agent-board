@@ -292,6 +292,7 @@ impl T3 for FakeT3 {
 #[derive(Default)]
 struct FakeGh {
     snapshots: Mutex<BTreeMap<String, PrWatchSnapshot>>,
+    snapshot_calls: Mutex<usize>,
 }
 
 impl FakeGh {
@@ -300,6 +301,10 @@ impl FakeGh {
             .lock()
             .unwrap()
             .insert(snap.pr.url.clone(), snap);
+    }
+
+    fn snapshot_calls(&self) -> usize {
+        *self.snapshot_calls.lock().unwrap()
     }
 }
 
@@ -320,6 +325,7 @@ impl Gh for FakeGh {
         _: &'a Path,
         pr: &'a str,
     ) -> BoxFuture<'a, Result<PrWatchSnapshot>> {
+        *self.snapshot_calls.lock().unwrap() += 1;
         let res = self
             .snapshots
             .lock()
@@ -824,7 +830,9 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
     watch.last_pr_state = Some("open".into());
     db.upsert_pr_watch(&watch).unwrap();
 
-    // 1. sai webhook: bot issue_comment -> filtered (0 wakes).
+    let gh = FakeGh::default();
+
+    // 1. sai webhook: bot issue_comment -> filtered (0 wakes) on zero-gh fast path.
     let bot_hook = json!({
         "event": "issue_comment",
         "payload": {
@@ -846,6 +854,7 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
         &db,
         &cfg,
         &t3_host,
+        &gh,
         &bot_hook,
         None,
         t0 + TimeDelta::minutes(1),
@@ -854,9 +863,15 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
     .unwrap();
     assert_eq!(r_bot.filtered_bots, 1);
     assert_eq!(r_bot.woken, 0);
+    assert_eq!(gh.snapshot_calls(), 0);
     assert!(fake_t3.take_sent().is_empty());
 
-    // 2. sai webhook: check_suite completed with success -> wakes T3Host via InteractiveHost::wake!
+    // 2. sai webhook: check_suite completed with success -> reconciles through gh.watch_snapshot
+    //    + evaluate_snapshot and wakes T3Host via InteractiveHost::wake!
+    let mut pr = sample_pr(pr_url, "aaaa000011112222333344445555666677778888");
+    pr.checks = Checks::Passed;
+    pr.passed_checks = vec!["rust".into(), "web".into()];
+    gh.set(PrWatchSnapshot::from_pull_request(pr));
     let ci_hook = json!({
         "event": "check_suite",
         "payload": {
@@ -875,6 +890,7 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
         &db,
         &cfg,
         &t3_host,
+        &gh,
         &ci_hook,
         None,
         t0 + TimeDelta::minutes(2),
@@ -882,11 +898,12 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
     .await
     .unwrap();
     assert_eq!(r_ci.woken, 1);
+    assert_eq!(gh.snapshot_calls(), 1);
     let sent = fake_t3.take_sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, tid);
     assert_eq!(sent[0].2, SendMode::Queue);
-    assert!(sent[0].1.contains("CI check GitHub Actions passed"));
+    assert!(sent[0].1.contains("CI checks passed (rust, web)"));
     assert_eq!(*fake_t3.cache_invalidations.lock().unwrap(), 1);
 
     // 3. sai webhook over device_rpc (`pr.webhook`): PR closed without merging -> wakes & stops!
@@ -918,7 +935,6 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
     );
 
     // 4. NoopHost refuses `board pr poll` with actionable `no_interactive_host` error.
-    let gh = FakeGh::default();
     let err = execute_local(
         &home,
         &db,
@@ -932,6 +948,240 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
     .unwrap_err();
     assert_eq!(err.code, "no_interactive_host");
     assert!(err.next.is_some());
+}
+
+#[tokio::test]
+async fn pr_watch_check_completed_webhook_reconciles_via_evaluate_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let db = LocalDb::open_for_home(&home).unwrap();
+    let cfg = Config::default();
+
+    let host = MockHost::new(true);
+    let sid = "orca-ci-reconcile";
+    host.set_session(sid, idle_session(Some(1)));
+
+    let pr_url = "https://github.com/syz51/agent-board/pull/404";
+    let sha1 = "1111aaaa00000000000000000000000000000001";
+    let t0 = ts("2026-12-26T03:00:00Z");
+
+    let gh = FakeGh::default();
+    let mut pr = sample_pr(pr_url, sha1);
+    gh.set(PrWatchSnapshot::from_pull_request(pr.clone()));
+
+    execute_local(
+        &home,
+        &db,
+        Some(&host),
+        &gh,
+        &cfg,
+        PrCommand::Watch {
+            pr_url: pr_url.into(),
+            session: Some(sid.into()),
+            project: None,
+            task: None,
+            max_cycles: Some(3),
+            ignore_bots: Vec::new(),
+            resume: false,
+            no_initial_fetch: false,
+        },
+        t0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.get_pr_watch(pr_url, sid)
+            .unwrap()
+            .unwrap()
+            .last_checks_sig
+            .as_deref(),
+        Some("pending")
+    );
+
+    let check_run_hook = |name: &str, conclusion: &str, head_sha: &str| {
+        json!({
+            "event": "check_run",
+            "payload": {
+                "action": "completed",
+                "repository": { "html_url": "https://github.com/syz51/agent-board" },
+                "check_run": {
+                    "name": name,
+                    "conclusion": conclusion,
+                    "head_sha": head_sha,
+                    "pull_requests": [{ "number": 404 }]
+                }
+            }
+        })
+    };
+
+    // (a) Partial check_run success while sibling PR checks remain pending must NOT wake.
+    pr.checks = Checks::Pending;
+    gh.set(PrWatchSnapshot::from_pull_request(pr.clone()));
+    let t1 = t0 + TimeDelta::seconds(30);
+    let r_partial = process_webhook(
+        &home,
+        &db,
+        &cfg,
+        &host,
+        &gh,
+        &check_run_hook("web", "success", sha1),
+        None,
+        t1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_partial.checked, 1);
+    assert_eq!(r_partial.woken, 0);
+    assert_eq!(r_partial.errors, 0);
+    assert!(host.take_sent().is_empty());
+    let w_partial = db.get_pr_watch(pr_url, sid).unwrap().unwrap();
+    assert_eq!(w_partial.cycle_count, 0);
+    assert_eq!(w_partial.wake_count, 0);
+    assert_eq!(w_partial.last_checks_sig.as_deref(), Some("pending"));
+
+    // (b) CheckCompleted failure webhook followed by poll_due_watches wakes ONCE and increments
+    //     cycle_count by 1 (not 2).
+    pr.checks = Checks::Failed(vec!["rust".into()]);
+    gh.set(PrWatchSnapshot::from_pull_request(pr.clone()));
+    let t2 = t1 + TimeDelta::seconds(30);
+    let r_fail = process_webhook(
+        &home,
+        &db,
+        &cfg,
+        &host,
+        &gh,
+        &check_run_hook("rust", "failure", sha1),
+        None,
+        t2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_fail.checked, 1);
+    assert_eq!(r_fail.woken, 1);
+    assert_eq!(r_fail.errors, 0);
+    let sent = host.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.contains("CI checks failed (rust) [cycle 1/3]"));
+    let w_after_hook = db.get_pr_watch(pr_url, sid).unwrap().unwrap();
+    assert_eq!(w_after_hook.cycle_count, 1);
+    assert_eq!(w_after_hook.wake_count, 1);
+    assert_eq!(w_after_hook.last_checks_sig.as_deref(), Some("failed:rust"));
+
+    // Next poller tick sees identical failed:rust signature -> 0 wakes, cycle_count stays 1.
+    let t3 = t2 + TimeDelta::minutes(2);
+    let r_poll = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t3)
+        .await
+        .unwrap();
+    assert_eq!(r_poll.checked, 1);
+    assert_eq!(r_poll.woken, 0);
+    assert_eq!(r_poll.paused, 0);
+    assert!(host.take_sent().is_empty());
+    let w_after_poll = db.get_pr_watch(pr_url, sid).unwrap().unwrap();
+    assert_eq!(w_after_poll.cycle_count, 1);
+    assert_eq!(w_after_poll.wake_count, 1);
+    assert_eq!(w_after_poll.last_checks_sig.as_deref(), Some("failed:rust"));
+
+    // (c) Agent pushes a new commit; billing-refused check failure webhook consumes 0 cycles and
+    //     does not double-wake on the next poll.
+    let sha2 = "2222bbbb00000000000000000000000000000002";
+    host.set_session(sid, idle_session(Some(2)));
+    pr.head_oid = sha2.into();
+    pr.checks = Checks::Failed(vec!["rust".into()]);
+    pr.billing_refused_checks = vec!["rust".into()];
+    gh.set(PrWatchSnapshot::from_pull_request(pr.clone()));
+
+    let t4 = t3 + TimeDelta::seconds(30);
+    let r_bill = process_webhook(
+        &home,
+        &db,
+        &cfg,
+        &host,
+        &gh,
+        &check_run_hook("rust", "failure", sha2),
+        None,
+        t4,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_bill.woken, 1);
+    assert_eq!(r_bill.paused, 0);
+    let sent = host.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.contains("billing/budget"));
+    assert!(sent[0].1.contains("no fix cycle consumed"));
+    let w_bill = db.get_pr_watch(pr_url, sid).unwrap().unwrap();
+    assert_eq!(
+        w_bill.cycle_count, 1,
+        "billing refusal must consume 0 cycles"
+    );
+    assert_eq!(w_bill.last_checks_sig.as_deref(), Some("billing:rust"));
+
+    let t5 = t4 + TimeDelta::minutes(2);
+    let r_bill_poll = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t5)
+        .await
+        .unwrap();
+    assert_eq!(r_bill_poll.checked, 1);
+    assert_eq!(r_bill_poll.woken, 0);
+    assert!(host.take_sent().is_empty());
+    assert_eq!(
+        db.get_pr_watch(pr_url, sid).unwrap().unwrap().cycle_count,
+        1
+    );
+
+    // (d) gh.watch_snapshot failure during CheckCompleted records a Trail Rule error, leaves
+    //     last_checks_sig intact, and leaves next_poll_at due for the poller to recover.
+    let failing_gh = FakeGh::default();
+    let t6 = t5 + TimeDelta::seconds(10); // earlier than w_bill.next_poll_at (t5 + 60s)
+    let r_err = process_webhook(
+        &home,
+        &db,
+        &cfg,
+        &host,
+        &failing_gh,
+        &check_run_hook("rust", "success", sha2),
+        None,
+        t6,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_err.checked, 1);
+    assert_eq!(r_err.woken, 0);
+    assert_eq!(r_err.errors, 1);
+    assert!(host.take_sent().is_empty());
+    let w_err = db.get_pr_watch(pr_url, sid).unwrap().unwrap();
+    assert_eq!(w_err.status, PrWatchStatus::Active);
+    assert_eq!(
+        w_err.last_checks_sig.as_deref(),
+        Some("billing:rust"),
+        "snapshot error must not corrupt last_checks_sig"
+    );
+    assert_eq!(w_err.next_poll_at, Some(t6));
+    assert_eq!(db.list_due_pr_watches(t6).unwrap().len(), 1);
+
+    let trail = std::fs::read_to_string(home.state_dir().join(PR_WATCH_TRAIL_FILE)).unwrap();
+    assert!(trail.contains("pr_watch_webhook_snapshot_error"), "{trail}");
+
+    // Once gh recovers, the immediately-due poll delivers the settled CI pass once.
+    pr.checks = Checks::Passed;
+    pr.passed_checks = vec!["rust".into(), "web".into()];
+    pr.billing_refused_checks.clear();
+    gh.set(PrWatchSnapshot::from_pull_request(pr));
+    let r_recover = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t6)
+        .await
+        .unwrap();
+    assert_eq!(r_recover.checked, 1);
+    assert_eq!(r_recover.woken, 1);
+    let sent = host.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.contains("CI checks passed (rust, web)"));
+    assert_eq!(
+        db.get_pr_watch(pr_url, sid)
+            .unwrap()
+            .unwrap()
+            .last_checks_sig
+            .as_deref(),
+        Some("passed:rust,web")
+    );
 }
 
 #[tokio::test]
