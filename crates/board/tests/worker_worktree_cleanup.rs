@@ -292,6 +292,7 @@ struct TestHarness {
     slug: BoardSlug,
     repo: PathBuf,
     home: Home,
+    task_gets: Arc<Mutex<Vec<String>>>,
     server_task: tokio::task::JoinHandle<()>,
 }
 
@@ -320,7 +321,21 @@ impl TestHarness {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}");
-        let app = board_server::app(state.clone());
+        let task_gets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let task_gets_mw = Arc::clone(&task_gets);
+        let app = board_server::app(state.clone()).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let task_gets = Arc::clone(&task_gets_mw);
+                async move {
+                    if req.method() == axum::http::Method::GET
+                        && req.uri().path().starts_with("/v1/tasks/")
+                    {
+                        task_gets.lock().unwrap().push(req.uri().path().to_owned());
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
         let server_task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -384,8 +399,23 @@ impl TestHarness {
             slug,
             repo,
             home,
+            task_gets,
             server_task,
         }
+    }
+
+    fn clear_task_gets(&self) {
+        self.task_gets.lock().unwrap().clear();
+    }
+
+    fn task_get_count(&self, task: &TaskId) -> usize {
+        let expected = format!("/v1/tasks/{task}");
+        self.task_gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.as_str() == expected)
+            .count()
     }
 
     fn user_client(&self) -> Client {
@@ -1635,4 +1665,609 @@ async fn pull_dispatch_acp_worker_cleanup_handles_unavailable_orca_by_task_owner
         "unowned empty ACP worktree must still be cleaned up when Orca is closed"
     );
     assert!(!has_local_branch(&h.repo, &branch_unowned));
+}
+
+struct MockCleanupHost {
+    kind: &'static str,
+    source: board_proto::AgentSource,
+    native_id_key: &'static str,
+    available: AtomicBool,
+    running: Mutex<Vec<String>>,
+    sessions: Mutex<BTreeMap<String, board::interactive_host::SessionInfo>>,
+}
+
+impl MockCleanupHost {
+    fn orca(available: bool) -> Self {
+        Self {
+            kind: "orca",
+            source: board_proto::AgentSource::Orca,
+            native_id_key: "orca_session_id",
+            available: AtomicBool::new(available),
+            running: Mutex::new(Vec::new()),
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn t3(available: bool) -> Self {
+        Self {
+            kind: "t3",
+            source: board_proto::AgentSource::T3,
+            native_id_key: "t3_thread",
+            available: AtomicBool::new(available),
+            running: Mutex::new(Vec::new()),
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl board::interactive_host::InteractiveHost for MockCleanupHost {
+    fn kind(&self) -> &'static str {
+        self.kind
+    }
+    fn agent_source(&self) -> board_proto::AgentSource {
+        self.source
+    }
+    fn native_id_key(&self) -> &'static str {
+        self.native_id_key
+    }
+    fn is_available(&self) -> BoxFuture<'_, bool> {
+        let avail = self.available.load(Ordering::SeqCst);
+        Box::pin(async move { avail })
+    }
+    fn session_info<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<board::interactive_host::SessionInfo>>> {
+        let found = self.sessions.lock().unwrap().get(session_id).cloned();
+        Box::pin(async move { Ok(found) })
+    }
+    fn send<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: board::t3::SendMode,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn recent_messages<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Option<board::interactive_host::RecentMessages>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn running_sessions<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<Vec<String>>> {
+        let avail = self.available.load(Ordering::SeqCst);
+        let ids = self.running.lock().unwrap().clone();
+        let kind = self.kind;
+        Box::pin(async move {
+            if !avail {
+                bail!("{kind} host unreachable");
+            }
+            Ok(ids)
+        })
+    }
+}
+
+#[tokio::test]
+async fn pull_dispatch_primary_orca_secondary_t3_protects_live_and_idle_secondary_sessions() {
+    let h = TestHarness::start().await;
+    let task_live = h
+        .create_task("Primary Orca + secondary T3 live session protection")
+        .await;
+    let task_idle = h
+        .create_task("Primary Orca + secondary T3 idle owner protection")
+        .await;
+
+    let orca = Arc::new(MockCleanupHost::orca(true));
+    let t3 = Arc::new(MockCleanupHost::t3(true));
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = h
+        .make_pull_daemon(
+            WorktreeFakeT3::new(h._dir.path().join("unused-t3")),
+            Arc::clone(&fake_acp) as Arc<dyn Runner>,
+            "acp",
+        )
+        .with_interactive_host(Some(
+            Arc::clone(&orca) as Arc<dyn board::interactive_host::InteractiveHost>
+        ))
+        .with_extra_interactive_hosts(vec![
+            Arc::clone(&t3) as Arc<dyn board::interactive_host::InteractiveHost>
+        ]);
+
+    daemon.reconcile(h.clock.now()).await.unwrap();
+    let spawns = fake_acp.spawns();
+    assert_eq!(spawns.len(), 2);
+    let spawn_live = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_live.as_str()))
+        .expect("live task spawn")
+        .clone();
+    let spawn_idle = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_idle.as_str()))
+        .expect("idle task spawn")
+        .clone();
+
+    // 1. Live secondary T3 session on `task_live`'s worktree (task still `open`).
+    let t3_live_sid = "thread:sec:live-1";
+    t3.running.lock().unwrap().push(t3_live_sid.to_owned());
+    t3.sessions.lock().unwrap().insert(
+        t3_live_sid.to_owned(),
+        board::interactive_host::SessionInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Claude,
+            worktree: Some(spawn_live.workdir.clone()),
+            runs: Some(1),
+            busy: true,
+        },
+    );
+
+    // 2. Idle (not running, non-archived) secondary T3 session owns `task_idle` on its worktree.
+    let idle_run_id: board_proto::RunId = spawn_idle.spec.run_id.parse().unwrap();
+    h.user_client()
+        .update_run(
+            &idle_run_id,
+            &board_proto::UpdateRun {
+                state: Some(board_proto::RunState::Cancelled),
+                ..board_proto::UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    let t3_idle_sid = "thread:sec:idle-2";
+    let _t3_idle_owner = h
+        .register_and_claim(&format!("t3:{t3_idle_sid}"), &task_idle)
+        .await;
+    t3.sessions.lock().unwrap().insert(
+        t3_idle_sid.to_owned(),
+        board::interactive_host::SessionInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Claude,
+            worktree: Some(spawn_idle.workdir.clone()),
+            runs: Some(1),
+            busy: false,
+        },
+    );
+
+    fake_acp.set_status(
+        &spawn_live.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Succeeded,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_live.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+    fake_acp.set_status(
+        &spawn_idle.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Failed,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_idle.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    let branch_live = format!("task/{task_live}");
+    assert!(
+        spawn_live.workdir.exists(),
+        "worktree used by live secondary T3 session must be preserved"
+    );
+    assert!(has_local_branch(&h.repo, &branch_live));
+    let live_detail = h.user_client().task(&task_live).await.unwrap();
+    assert!(
+        live_detail.notes.iter().any(|n| {
+            n.text.contains("kept worker worktree")
+                && n.text.contains(&branch_live)
+                && n.text.contains("T3 thread")
+                && n.text.contains(t3_live_sid)
+        }),
+        "expected board note naming live secondary T3 thread: {:?}",
+        live_detail.notes
+    );
+
+    let branch_idle = format!("task/{task_idle}");
+    assert!(
+        spawn_idle.workdir.exists(),
+        "worktree owned by idle secondary T3 session must be preserved"
+    );
+    assert!(has_local_branch(&h.repo, &branch_idle));
+    let idle_detail = h.user_client().task(&task_idle).await.unwrap();
+    assert!(
+        idle_detail.notes.iter().any(|n| {
+            n.text.contains("kept worker worktree")
+                && n.text.contains(&branch_idle)
+                && n.text.contains("T3 thread")
+                && n.text.contains(t3_idle_sid)
+        }),
+        "expected board note naming idle secondary T3 session: {:?}",
+        idle_detail.notes
+    );
+}
+
+#[tokio::test]
+async fn pull_dispatch_primary_orca_secondary_t3_unavailable_fails_closed_for_owner_and_fetches_once()
+ {
+    let h = TestHarness::start().await;
+    let task_owned = h
+        .create_task("Primary Orca + unavailable secondary T3 owned by T3")
+        .await;
+    let task_unowned = h
+        .create_task("Primary Orca + unavailable secondary T3 unowned")
+        .await;
+
+    let orca = Arc::new(MockCleanupHost::orca(false));
+    let t3 = Arc::new(MockCleanupHost::t3(false));
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = h
+        .make_pull_daemon(
+            WorktreeFakeT3::new(h._dir.path().join("unused-t3")),
+            Arc::clone(&fake_acp) as Arc<dyn Runner>,
+            "acp",
+        )
+        .with_interactive_host(Some(
+            Arc::clone(&orca) as Arc<dyn board::interactive_host::InteractiveHost>
+        ))
+        .with_extra_interactive_hosts(vec![
+            Arc::clone(&t3) as Arc<dyn board::interactive_host::InteractiveHost>
+        ]);
+
+    daemon.reconcile(h.clock.now()).await.unwrap();
+    let spawns = fake_acp.spawns();
+    assert_eq!(spawns.len(), 2);
+    let spawn_owned = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_owned.as_str()))
+        .expect("owned task spawn")
+        .clone();
+    let spawn_unowned = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_unowned.as_str()))
+        .expect("unowned task spawn")
+        .clone();
+
+    let owned_run_id: board_proto::RunId = spawn_owned.spec.run_id.parse().unwrap();
+    h.user_client()
+        .update_run(
+            &owned_run_id,
+            &board_proto::UpdateRun {
+                state: Some(board_proto::RunState::Cancelled),
+                ..board_proto::UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    let t3_owner = h
+        .register_and_claim("t3:secondary-owner-3", &task_owned)
+        .await;
+
+    fake_acp.set_status(
+        &spawn_owned.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Failed,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_owned.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+    fake_acp.set_status(
+        &spawn_unowned.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Succeeded,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_unowned.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+
+    h.clear_task_gets();
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    // Task detail must be fetched at most once inside `cleanup_or_defer_empty_worker_worktree`
+    // across both unavailable hosts (+1 in `finalize_ended_managed_run_worktree` = 2 total,
+    // never 3).
+    assert_eq!(
+        h.task_get_count(&task_unowned),
+        2,
+        "cleanup pass across 2 unavailable hosts must cache task detail (1 finalize + 1 sweep)"
+    );
+    assert_eq!(
+        h.task_get_count(&task_owned),
+        2,
+        "cleanup pass failing closed on 2nd host must reuse cached task detail (1 finalize + 1 sweep)"
+    );
+
+    let branch_owned = format!("task/{task_owned}");
+    assert!(
+        spawn_owned.workdir.exists(),
+        "worktree owned by secondary T3 session must be preserved when secondary T3 is unavailable"
+    );
+    assert!(has_local_branch(&h.repo, &branch_owned));
+    let owned_detail = h.user_client().task(&task_owned).await.unwrap();
+    assert!(
+        owned_detail.notes.iter().any(|n| {
+            n.text.contains("kept worker worktree")
+                && n.text.contains(t3_owner.as_str())
+                && n.text.contains("unavailable")
+        }),
+        "expected fail-closed board note naming secondary T3 owner: {:?}",
+        owned_detail.notes
+    );
+
+    let branch_unowned = format!("task/{task_unowned}");
+    assert!(
+        !spawn_unowned.workdir.exists(),
+        "unowned empty ACP worktree must still be cleaned up when both hosts are unavailable"
+    );
+    assert!(!has_local_branch(&h.repo, &branch_unowned));
+}
+
+#[tokio::test]
+async fn pull_dispatch_primary_t3_secondary_orca_guards_live_unavailable_and_unowned() {
+    let h = TestHarness::start().await;
+    let task_live = h
+        .create_task("Primary T3 + secondary Orca live session")
+        .await;
+    let task_owned = h
+        .create_task("Primary T3 + unavailable secondary Orca owned")
+        .await;
+    let task_unowned = h
+        .create_task("Primary T3 + unavailable secondary Orca unowned")
+        .await;
+
+    // Raise parallel_tasks so all 3 spawn in one reconcile if needed, or run in two phases.
+    let t3 = Arc::new(MockCleanupHost::t3(true));
+    let orca = Arc::new(MockCleanupHost::orca(true));
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = h
+        .make_pull_daemon(
+            WorktreeFakeT3::new(h._dir.path().join("unused-t3")),
+            Arc::clone(&fake_acp) as Arc<dyn Runner>,
+            "acp",
+        )
+        .with_interactive_host(Some(
+            Arc::clone(&t3) as Arc<dyn board::interactive_host::InteractiveHost>
+        ))
+        .with_extra_interactive_hosts(vec![
+            Arc::clone(&orca) as Arc<dyn board::interactive_host::InteractiveHost>
+        ]);
+
+    // Phase 1: Secondary Orca is available with a live session on `task_live`'s worktree.
+    h.user_client()
+        .update_board(
+            &h.slug,
+            &UpdateBoard {
+                parallel_tasks: Some(3),
+                ..UpdateBoard::default()
+            },
+        )
+        .await
+        .unwrap();
+    daemon.reconcile(h.clock.now()).await.unwrap();
+    let spawns = fake_acp.spawns();
+    assert_eq!(spawns.len(), 3);
+    let spawn_live = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_live.as_str()))
+        .expect("live task spawn")
+        .clone();
+    let spawn_owned = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_owned.as_str()))
+        .expect("owned task spawn")
+        .clone();
+    let spawn_unowned = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_unowned.as_str()))
+        .expect("unowned task spawn")
+        .clone();
+
+    let orca_live_sid = "orca-sec-live-4";
+    orca.running.lock().unwrap().push(orca_live_sid.to_owned());
+    orca.sessions.lock().unwrap().insert(
+        orca_live_sid.to_owned(),
+        board::interactive_host::SessionInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: Some(spawn_live.workdir.clone()),
+            runs: Some(1),
+            busy: true,
+        },
+    );
+    fake_acp.set_status(
+        &spawn_live.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Succeeded,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_live.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    let branch_live = format!("task/{task_live}");
+    assert!(
+        spawn_live.workdir.exists(),
+        "worktree used by live secondary Orca session must be preserved"
+    );
+    assert!(has_local_branch(&h.repo, &branch_live));
+    let live_detail = h.user_client().task(&task_live).await.unwrap();
+    assert!(
+        live_detail.notes.iter().any(|n| {
+            n.text.contains("kept worker worktree")
+                && n.text.contains(&branch_live)
+                && n.text.contains("orca session")
+                && n.text.contains(orca_live_sid)
+        }),
+        "expected board note naming live secondary Orca session: {:?}",
+        live_detail.notes
+    );
+
+    // Phase 2: Secondary Orca becomes unavailable. `task_owned` is owned by `orca:*`, while
+    // `task_unowned` stays `open`.
+    orca.available.store(false, Ordering::SeqCst);
+    let owned_run_id: board_proto::RunId = spawn_owned.spec.run_id.parse().unwrap();
+    h.user_client()
+        .update_run(
+            &owned_run_id,
+            &board_proto::UpdateRun {
+                state: Some(board_proto::RunState::Cancelled),
+                ..board_proto::UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    let orca_owner = h.register_and_claim("orca:sec-owner-9", &task_owned).await;
+
+    fake_acp.set_status(
+        &spawn_owned.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Failed,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_owned.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+    fake_acp.set_status(
+        &spawn_unowned.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Succeeded,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_unowned.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    let branch_owned = format!("task/{task_owned}");
+    assert!(
+        spawn_owned.workdir.exists(),
+        "worktree owned by unavailable secondary Orca session must be preserved"
+    );
+    assert!(has_local_branch(&h.repo, &branch_owned));
+    let owned_detail = h.user_client().task(&task_owned).await.unwrap();
+    assert!(
+        owned_detail.notes.iter().any(|n| {
+            n.text.contains("kept worker worktree")
+                && n.text.contains(orca_owner.as_str())
+                && n.text.contains("unavailable")
+        }),
+        "expected fail-closed board note naming secondary Orca owner: {:?}",
+        owned_detail.notes
+    );
+
+    let branch_unowned = format!("task/{task_unowned}");
+    assert!(
+        !spawn_unowned.workdir.exists(),
+        "unowned empty ACP worktree must still be cleaned up when secondary Orca is unavailable"
+    );
+    assert!(!has_local_branch(&h.repo, &branch_unowned));
+}
+
+#[tokio::test]
+async fn pull_dispatch_secondary_t3_worker_resolves_session_info_for_deferral_and_cleanup() {
+    let h = TestHarness::start().await;
+    let task = h
+        .create_task("Primary Orca + secondary T3 runner worker cleanup")
+        .await;
+
+    let orca = Arc::new(MockCleanupHost::orca(false));
+    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
+    let t3_runner = Arc::new(T3Runner::new(Arc::new(t3.clone()), h.home.clone()));
+    let t3_host: Arc<dyn board::interactive_host::InteractiveHost> = Arc::new(
+        board::interactive_host::t3::T3Host::new(Arc::new(t3.clone())),
+    );
+    let mut daemon = h
+        .make_pull_daemon(
+            WorktreeFakeT3::new(h._dir.path().join("unused-t3")),
+            t3_runner as Arc<dyn Runner>,
+            "t3",
+        )
+        .with_interactive_host(Some(
+            Arc::clone(&orca) as Arc<dyn board::interactive_host::InteractiveHost>
+        ))
+        .with_extra_interactive_hosts(vec![t3_host]);
+
+    daemon.reconcile(h.clock.now()).await.unwrap();
+    let started = t3.started();
+    assert_eq!(started.len(), 1);
+    let (thread1, wt1_spec, wt1_path) = started[0].clone();
+    let branch = wt1_spec.unwrap().branch;
+    let wt1_path = wt1_path.unwrap();
+    assert!(wt1_path.exists());
+    assert!(has_local_branch(&h.repo, &branch));
+
+    // Mark the thread still present in `running_threads` while `busy = false` so `renew_runs`
+    // observes the T3 run ended and invokes `cleanup_or_defer_empty_worker_worktree`, which
+    // must match the secondary T3 host as the worker's host and defer cleanup rather than
+    // deleting the worktree or misclassifying it as another live thread.
+    t3.set_thread_busy(&thread1, false);
+    t3.set_running(vec![&thread1]);
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    assert!(
+        wt1_path.exists(),
+        "secondary T3 worker worktree must be deferred while own thread is still listed running"
+    );
+    assert_eq!(daemon.state.pending_empty_worktrees.len(), 1);
+
+    // Once the secondary T3 thread stops, `renew_runs` drains `pending_empty_worktrees` and
+    // cleans up both the empty worktree and local branch without needing a new dispatch.
+    t3.set_running(vec![]);
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    assert!(
+        !wt1_path.exists(),
+        "empty secondary T3 worker worktree must be removed once thread stops"
+    );
+    assert!(!has_local_branch(&h.repo, &branch));
+    assert!(daemon.state.pending_empty_worktrees.is_empty());
+    let detail = h.user_client().task(&task).await.unwrap();
+    assert!(
+        detail
+            .notes
+            .iter()
+            .any(|n| n.text.contains("removed empty worker worktree") && n.text.contains(&branch)),
+        "expected removal note after secondary T3 thread stopped: {:?}",
+        detail.notes
+    );
 }
