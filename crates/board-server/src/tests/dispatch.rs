@@ -19844,6 +19844,599 @@ async fn lease_yield_suppression_prevents_spawn_and_yield_loop_until_lease_clear
 }
 
 #[tokio::test]
+async fn cross_repo_lease_yield_suppression_and_zero_commit_worker_cooldown() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-cross-yield").await;
+    let primary_repo = "github.com/example/primary";
+    let secondary_repo = "github.com/example/secondary";
+    t.register(WORKER, Some(primary_repo), None).await;
+    t.register(DISPATCH_MAC, Some(primary_repo), None).await;
+    t.register("t3:peer-secondary", Some(secondary_repo), None)
+        .await;
+    autopilot_board(&t, "xrepo", &[primary_repo, secondary_repo], 4).await;
+
+    let claim_body = || {
+        json!({
+            "device": "mac-cross-yield",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [primary_repo, secondary_repo],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        })
+    };
+
+    // --- Case 1: Cross-repo lease yield via lease-yield note.
+    //     Board primary repo is `primary`, peer holds a lease on `secondary/src/main.rs`,
+    //     and yielding task inherits `cand.repo = primary` (derived conflict_keys on
+    //     primary repo cannot see `secondary` lease). ---
+    let peer_secondary = t
+        .task_with(
+            "t3:peer-secondary",
+            json!({
+                "board": "xrepo",
+                "repo": secondary_repo,
+                "title": "Peer editing secondary/src/main.rs"
+            }),
+        )
+        .await;
+    assert_eq!(t.claim("t3:peer-secondary", &peer_secondary).await.0, 200);
+    let peer_lease = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some("t3:peer-secondary"),
+            Some(json!({
+                "agent": "t3:peer-secondary",
+                "task": peer_secondary,
+                "repo": secondary_repo,
+                "globs": ["src/main.rs"],
+                "ttl_secs": 3600
+            })),
+        )
+        .await;
+    let peer_lease_id = peer_lease["leases"][0]["id"].as_i64().unwrap();
+
+    let yielder_note = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "xrepo",
+                "title": "Edit src/main.rs in secondary",
+                "body": "Update CLI in src/main.rs",
+                "priority": "p1",
+                "rank": 1
+            }),
+        )
+        .await;
+
+    // Initial dispatch succeeds because derived conflict_keys are on primary_repo.
+    let (s0, r0) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s0, 200, "{r0}");
+    assert_eq!(r0["claimed"][0]["task_id"], yielder_note);
+    let run0_id = r0["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    let (sr, rv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run0_id}"),
+        None,
+        Some(json!({ "state": "running", "agent_id": WORKER })),
+    )
+    .await;
+    assert_eq!(sr, 200, "{rv}");
+
+    // Worker claims task, sees cross-repo lease on `secondary`, writes yield note naming peer_secondary,
+    // returns task to open, and managed run finishes cleanly with zero commits.
+    assert_eq!(t.claim(WORKER, &yielder_note).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{yielder_note}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": format!("Returning to open: earlier lease #{peer_lease_id} held by {peer_secondary} on {secondary_repo} src/main.rs.")
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &yielder_note, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+    let (su, sv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run0_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(su, 200, "{sv}");
+
+    // 14 seconds later (tight-loop window): MUST be suppressed across repos!
+    t.advance(TimeDelta::seconds(14));
+    let (s1, r1) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s1, 200, "{r1}");
+    assert!(
+        r1["claimed"].as_array().unwrap().is_empty(),
+        "cross-repo lease yield must suppress re-dispatch while peer lease is active: {r1}"
+    );
+    assert_eq!(r1["holds_summary"][0]["reason"], "lease_overlap", "{r1}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds \
+             WHERE task_id = '{yielder_note}' AND reason = 'lease_overlap' \
+               AND detail LIKE '%suppressed after lease-overlap yield%' \
+               AND detail LIKE '%on {secondary_repo}%'"
+        )),
+        1,
+        "cross-repo yield suppression must record a Trail Rule scheduler_holds row naming the lease repo"
+    );
+
+    // Even 35 minutes later, while peer_secondary's lease remains live, must NOT age out.
+    t.advance(TimeDelta::minutes(35));
+    t.ok(
+        "POST",
+        "/v1/agents/t3:peer-secondary/state",
+        Some("t3:peer-secondary"),
+        Some(json!({ "state": "running" })),
+    )
+    .await;
+    let (s2, r2) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s2, 200, "{r2}");
+    assert!(
+        r2["claimed"].as_array().unwrap().is_empty(),
+        "cross-repo post-yield suppression must not age out while peer lease is active: {r2}"
+    );
+
+    // Releasing peer_secondary's cross-repo lease immediately unblocks yielder_note!
+    t.ok(
+        "DELETE",
+        &format!("/v1/leases/{peer_lease_id}"),
+        Some("t3:peer-secondary"),
+        None,
+    )
+    .await;
+    let (s3, r3) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s3, 200, "{r3}");
+    assert_eq!(r3["claimed"][0]["task_id"], yielder_note);
+    // Complete yielder_note so it stays out of subsequent cases.
+    let run1_id = r3["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(t.claim(WORKER, &yielder_note).await.0, 200);
+    assert_eq!(t.done(WORKER, &yielder_note, check(0)).await.0, 200);
+    let (su, sv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run1_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(su, 200, "{sv}");
+
+    // --- Case 2: Cross-repo conflict via `lease_created.conflict_lease_ids` (no yield note). ---
+    let peer_lease2 = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some("t3:peer-secondary"),
+            Some(json!({
+                "agent": "t3:peer-secondary",
+                "task": peer_secondary,
+                "repo": secondary_repo,
+                "globs": ["src/lib.rs"],
+                "ttl_secs": 300
+            })),
+        )
+        .await;
+    let _peer_lease2_id = peer_lease2["leases"][0]["id"].as_i64().unwrap();
+
+    let yielder_conflict_id = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "xrepo",
+                "title": "Opaque cross-repo task",
+                "body": "Work on secondary repo without naming paths"
+            }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &yielder_conflict_id).await.0, 200);
+    let own_lease = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(WORKER),
+            Some(json!({
+                "agent": WORKER,
+                "task": yielder_conflict_id,
+                "repo": secondary_repo,
+                "globs": ["src/lib.rs"]
+            })),
+        )
+        .await;
+    assert_eq!(own_lease["conflicts"].as_array().unwrap().len(), 1);
+    let own_lease_id = own_lease["leases"][0]["id"].as_i64().unwrap();
+    t.ok(
+        "DELETE",
+        &format!("/v1/leases/{own_lease_id}"),
+        Some(WORKER),
+        None,
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &yielder_conflict_id, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    let (s4, r4) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s4, 200, "{r4}");
+    assert!(
+        r4["claimed"].as_array().unwrap().is_empty(),
+        "cross-repo conflict_lease_ids must suppress re-dispatch without a yield note: {r4}"
+    );
+    assert_eq!(r4["holds_summary"][0]["reason"], "lease_overlap", "{r4}");
+
+    // Expire peer_lease2 (300s TTL) -> unblocks immediately!
+    t.advance(TimeDelta::seconds(305));
+    let (s5, r5) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s5, 200, "{r5}");
+    assert_eq!(r5["claimed"][0]["task_id"], yielder_conflict_id);
+    let run2_id = r5["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run2_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(t.claim(WORKER, &yielder_conflict_id).await.0, 200);
+    assert_eq!(t.done(WORKER, &yielder_conflict_id, check(0)).await.0, 200);
+    let (su, sv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run2_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(su, 200, "{sv}");
+
+    // --- Case 3: Fallback short cooldown when a managed worker returns to `open` cleanly with
+    //     zero commits WITHOUT naming any lease ID or peer task ID. ---
+    let yielder_unstructured = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "xrepo",
+                "title": "Unstructured zero-commit yield",
+                "body": "Task yielded without naming a lease"
+            }),
+        )
+        .await;
+    let (s6, r6) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s6, 200, "{r6}");
+    assert_eq!(r6["claimed"][0]["task_id"], yielder_unstructured);
+    let run3_id = r6["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run3_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    assert_eq!(t.claim(WORKER, &yielder_unstructured).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{yielder_unstructured}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Stopping for now: another worker is already editing the target file."
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &yielder_unstructured, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+    let (su, sv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run3_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(su, 200, "{sv}");
+
+    // 14 seconds later: MUST be held in zero-commit cooldown with Trail Rule record!
+    t.advance(TimeDelta::seconds(14));
+    let (s7, r7) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s7, 200, "{r7}");
+    assert!(
+        r7["claimed"].as_array().unwrap().is_empty(),
+        "zero-commit clean yield must not re-dispatch within seconds: {r7}"
+    );
+    assert_eq!(r7["holds_summary"][0]["reason"], "lease_overlap", "{r7}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds \
+             WHERE task_id = '{yielder_unstructured}' AND reason = 'lease_overlap' \
+               AND detail LIKE '%cooling down after zero-commit worker yield%'"
+        )),
+        1,
+        "zero-commit yield cooldown must record a Trail Rule scheduler_holds row"
+    );
+
+    // Advance past the 180s cooldown (14s + 170s = 184s): dispatches cleanly!
+    t.advance(TimeDelta::seconds(170));
+    let (s8, r8) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s8, 200, "{r8}");
+    assert_eq!(r8["claimed"][0]["task_id"], yielder_unstructured);
+    let run4_id = r8["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run4_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // --- Case 4: Negative controls — PR rework and orphaned runs do NOT engage cooldown. ---
+    // 4a: Worker opens a draft PR and returns `doing -> open` with `state = succeeded` -> no cooldown.
+    assert_eq!(t.claim(WORKER, &yielder_unstructured).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{yielder_unstructured}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Opened draft PR https://github.com/example/primary/pull/777"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &yielder_unstructured, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+    let (su, sv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run4_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(su, 200, "{sv}");
+
+    let (s9, r9) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s9, 200, "{r9}");
+    assert_eq!(
+        r9["claimed"][0]["task_id"], yielder_unstructured,
+        "worker that opened a PR before reopening must not be delayed by zero-commit cooldown: {r9}"
+    );
+    let run5_id = r9["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run5_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(t.claim(WORKER, &yielder_unstructured).await.0, 200);
+    assert_eq!(t.done(WORKER, &yielder_unstructured, check(0)).await.0, 200);
+    let (su, sv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run5_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(su, 200, "{sv}");
+
+    // 4b: Orphaned managed worker run after `doing -> open` does NOT engage cooldown.
+    let yielder_orphaned = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "xrepo",
+                "title": "Orphaned worker task",
+                "body": "Interrupted by daemon restart"
+            }),
+        )
+        .await;
+    let (s10, r10) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s10, 200, "{r10}");
+    assert_eq!(r10["claimed"][0]["task_id"], yielder_orphaned);
+    let run6_id = r10["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run6_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(t.claim(WORKER, &yielder_orphaned).await.0, 200);
+    assert_eq!(
+        t.patch(WORKER, &yielder_orphaned, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+    let (su, sv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run6_id}"),
+        None,
+        Some(json!({ "state": "orphaned" })),
+    )
+    .await;
+    assert_eq!(su, 200, "{sv}");
+
+    let (s11, r11) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s11, 200, "{r11}");
+    assert_eq!(
+        r11["claimed"][0]["task_id"], yielder_orphaned,
+        "orphaned run must recover immediately without zero-commit yield cooldown: {r11}"
+    );
+    let run7_id = r11["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run7_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(t.claim(WORKER, &yielder_orphaned).await.0, 200);
+    assert_eq!(t.done(WORKER, &yielder_orphaned, check(0)).await.0, 200);
+    let (su, sv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run7_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(su, 200, "{sv}");
+
+    // 4c: Managed worker exits cleanly without claiming `doing`, and daemon writes the
+    //     empty-worktree `worker stopped without commits` note -> engages cooldown!
+    let yielder_unclaimed = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "xrepo",
+                "title": "Unclaimed zero-commit worker exit",
+                "body": "Worker exits cleanly without claiming"
+            }),
+        )
+        .await;
+    let (s12, r12) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s12, 200, "{r12}");
+    assert_eq!(r12["claimed"][0]["task_id"], yielder_unclaimed);
+    let run8_id = r12["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run8_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (su, sv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run8_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(su, 200, "{sv}");
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{yielder_unclaimed}/notes"),
+        Some(DISPATCH_MAC),
+        Some(json!({
+            "agent": DISPATCH_MAC,
+            "kind": "note",
+            "text": format!("removed empty worker worktree and deleted local branch task/{yielder_unclaimed} (worker stopped without commits)")
+        })),
+    )
+    .await;
+
+    t.advance(TimeDelta::seconds(10));
+    let (s13, r13) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s13, 200, "{r13}");
+    assert!(
+        r13["claimed"].as_array().unwrap().is_empty(),
+        "unclaimed worker with empty-worktree zero-commit note must cool down: {r13}"
+    );
+    assert_eq!(r13["holds_summary"][0]["reason"], "lease_overlap", "{r13}");
+
+    t.advance(TimeDelta::seconds(175));
+    let (s14, r14) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s14, 200, "{r14}");
+    assert_eq!(r14["claimed"][0]["task_id"], yielder_unclaimed);
+}
+
+#[tokio::test]
 async fn non_t3_llm_runners_dispatch_replay_and_pathology_use_capability_classification() {
     let t = T::new();
     let pi_tok = create_device(&t, "mac-pi").await;
