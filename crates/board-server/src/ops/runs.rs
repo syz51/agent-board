@@ -3427,6 +3427,7 @@ pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
     if !run.state.is_terminal() {
         return Ok(());
     }
+    let is_interactive = run.origin == RunOrigin::Interactive || run.kind == RunKind::Interactive;
     let created_ms = run.created_at.timestamp_millis();
     let started_ms = run.started_at.map(|t| t.timestamp_millis());
     let ended_ms = run
@@ -3434,15 +3435,33 @@ pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
         .map(|t| t.timestamp_millis())
         .unwrap_or_else(|| cx.now_ms());
 
-    let ready_ms = match &run.task_id {
-        Some(tid) => last_ready_ms_for_run(cx, tid, run.kind, created_ms, Some(&run.id))?,
-        None => None,
+    // Interactive sessions stay open in `waiting_external` for days/weeks until closed;
+    // omit scheduler timing and weight-unit-minute metrics so idle wall-clock span never
+    // skews scheduler latency or fair-share rollups (token telemetry is still recorded).
+    let ready_ms = if is_interactive {
+        None
+    } else {
+        match &run.task_id {
+            Some(tid) => last_ready_ms_for_run(cx, tid, run.kind, created_ms, Some(&run.id))?,
+            None => None,
+        }
     };
-    let ready_to_leased_secs = ready_ms.map(|r| (created_ms - r).max(0) / 1000);
-    let leased_to_running_secs = started_ms.map(|s| (s - created_ms).max(0) / 1000);
-    let running_secs = started_ms.map(|s| (ended_ms - s).max(0) / 1000);
-    let weight_unit_minutes =
-        running_secs.map(|secs| f64::from(run.cost_units) * (secs as f64) / 60.0);
+    let (ready_to_leased_secs, leased_to_running_secs, running_secs, weight_unit_minutes) =
+        if is_interactive {
+            (None, None, None, None)
+        } else {
+            let ready_to_leased_secs = ready_ms.map(|r| (created_ms - r).max(0) / 1000);
+            let leased_to_running_secs = started_ms.map(|s| (s - created_ms).max(0) / 1000);
+            let running_secs = started_ms.map(|s| (ended_ms - s).max(0) / 1000);
+            let weight_unit_minutes =
+                running_secs.map(|secs| f64::from(run.cost_units) * (secs as f64) / 60.0);
+            (
+                ready_to_leased_secs,
+                leased_to_running_secs,
+                running_secs,
+                weight_unit_minutes,
+            )
+        };
 
     let (orphan_count, retry_count): (i64, i64) = if let Some(ref tid) = run.task_id {
         cx.db.query_row(
@@ -3572,8 +3591,13 @@ pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
             first_pass_merge = Some(i64::from(!has_fail_note && computed_rounds <= 1));
         }
     }
-    let mut conflict_wait_secs = opt_nonneg_i64("conflict_wait_secs");
-    if conflict_wait_secs.is_none()
+    let mut conflict_wait_secs = if is_interactive {
+        None
+    } else {
+        opt_nonneg_i64("conflict_wait_secs")
+    };
+    if !is_interactive
+        && conflict_wait_secs.is_none()
         && let Some(ref tid) = run.task_id
     {
         let window_start = ready_ms.unwrap_or_else(|| created_ms.saturating_sub(24 * 3_600_000));

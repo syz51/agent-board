@@ -559,6 +559,7 @@ pub(crate) fn scheduler_stats(
 
     for row in rows {
         runs_total += 1;
+        let is_interactive = row.kind == "interactive";
         let kind_key = row.kind.clone();
         *runs_by_kind.entry(row.kind).or_insert(0) += 1;
         *runs_by_terminal_state
@@ -642,20 +643,29 @@ pub(crate) fn scheduler_stats(
             rr_sum += v as f64;
             rr_n += 1;
         }
-        let wum = row.weight_unit_minutes.unwrap_or(0.0);
+        // Skip latency and weight-unit-minute aggregation for interactive runs (including
+        // legacy historical `run_outcomes` rows with non-null multi-day wall-clock spans),
+        // while keeping `runs_by_kind["interactive"]` and `tokens_by_kind["interactive"]`.
+        let wum = if is_interactive {
+            0.0
+        } else {
+            row.weight_unit_minutes.unwrap_or(0.0)
+        };
         total_wum += wum;
 
-        if let Some(v) = row.ready_to_leased_secs {
-            ready_waits.push(v as f64);
-        }
-        if let Some(v) = row.leased_to_running_secs {
-            lease_waits.push(v as f64);
-        }
-        if let Some(v) = row.running_secs {
-            run_durations.push(v as f64);
-        }
-        if let Some(v) = row.conflict_wait_secs {
-            conflict_waits.push(v as f64);
+        if !is_interactive {
+            if let Some(v) = row.ready_to_leased_secs {
+                ready_waits.push(v as f64);
+            }
+            if let Some(v) = row.leased_to_running_secs {
+                lease_waits.push(v as f64);
+            }
+            if let Some(v) = row.running_secs {
+                run_durations.push(v as f64);
+            }
+            if let Some(v) = row.conflict_wait_secs {
+                conflict_waits.push(v as f64);
+            }
         }
 
         if let Some(dev) = row.device {
@@ -682,7 +692,7 @@ pub(crate) fn scheduler_stats(
             if is_orph {
                 agg.orphaned += 1;
             }
-            if let Some(v) = row.ready_to_leased_secs {
+            if !is_interactive && let Some(v) = row.ready_to_leased_secs {
                 agg.waits.push(v as f64);
             }
             agg.wum += wum;
@@ -702,11 +712,13 @@ pub(crate) fn scheduler_stats(
         if is_orph {
             pagg.orphaned += 1;
         }
-        if let Some(v) = row.ready_to_leased_secs {
-            pagg.waits.push(v as f64);
-        }
-        if let Some(v) = row.running_secs {
-            pagg.running.push(v as f64);
+        if !is_interactive {
+            if let Some(v) = row.ready_to_leased_secs {
+                pagg.waits.push(v as f64);
+            }
+            if let Some(v) = row.running_secs {
+                pagg.running.push(v as f64);
+            }
         }
         if let Some(v) = row.first_pass_merge {
             pagg.fpm_n += 1;
