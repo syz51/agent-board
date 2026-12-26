@@ -105,6 +105,10 @@ struct PromptEntry {
     file_expires_at: Option<Timestamp>,
     delivered_by_daemon: bool,
     woken: bool,
+    /// True while a detached decline is awaiting `device_rpc("secret.cancel")` so `/wait`
+    /// callers do not observe `status: Declined, woken: false` before the daemon's `woken`
+    /// result is recorded.
+    wake_pending: bool,
     /// One-shot fallback values held ONLY while a live `/wait` caller is connected and the
     /// target host's `board watch` daemon was unreachable. Cleared + zeroized on read or drop.
     direct_values: Option<BTreeMap<String, String>>,
@@ -183,6 +187,18 @@ impl PromptEntry {
             delivered_by_daemon: self.delivered_by_daemon,
             woken: self.woken,
             values,
+        }
+    }
+
+    fn pending_wait_response(&self) -> SecretWaitResponse {
+        SecretWaitResponse {
+            request_id: self.request_id.clone(),
+            status: SecretPromptStatus::Pending,
+            file: None,
+            expires_at: None,
+            delivered_by_daemon: false,
+            woken: false,
+            values: None,
         }
     }
 }
@@ -449,6 +465,39 @@ impl Drop for WaiterGuard {
     }
 }
 
+/// Releases `/wait` callers once a detached decline finishes its `device_rpc("secret.cancel")`
+/// call (or if the handler future is dropped early), recording `woken` atomically before
+/// waiters unblock so a still-alive `board mcp` waiter does not fire a duplicate wake.
+pub(crate) struct DeclineGuard {
+    inner: Arc<Mutex<BrokerInner>>,
+    request_id: String,
+    finished: bool,
+}
+
+impl DeclineGuard {
+    pub(crate) fn finish(mut self, woken: bool) {
+        self.finished = true;
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.prompts.get_mut(&self.request_id) {
+            entry.woken = woken;
+            entry.wake_pending = false;
+            entry.notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for DeclineGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.prompts.get_mut(&self.request_id) {
+                entry.wake_pending = false;
+                entry.notify.notify_waiters();
+            }
+        }
+    }
+}
+
 impl SecretBroker {
     pub(crate) fn new() -> Self {
         let (notices, _) = broadcast::channel(128);
@@ -568,6 +617,7 @@ impl SecretBroker {
                 file_expires_at: None,
                 delivered_by_daemon: false,
                 woken: false,
+                wake_pending: false,
                 direct_values: None,
                 direct_values_deadline: None,
                 waiters: 0,
@@ -772,14 +822,15 @@ impl SecretBroker {
         Ok(view)
     }
 
-    /// Marks `id` as `Declined` and returns `(view, delivery_meta)` so the handler can notify
-    /// the target host daemon (to cancel any local UDS card and wake if detached).
-    pub(crate) fn decline(
+    /// Marks `id` as `Declined` and returns `(view, delivery_meta, guard)` so the handler can
+    /// notify the target host daemon (to cancel any local UDS card and wake if detached) before
+    /// unblocking `/wait` callers via [`DeclineGuard::finish`].
+    pub(crate) fn begin_decline(
         &self,
         id: &str,
         now: Timestamp,
         public_url: Option<&str>,
-    ) -> Result<(SecretPromptView, SecretDeliveryMeta)> {
+    ) -> Result<(SecretPromptView, SecretDeliveryMeta, DeclineGuard)> {
         let mut resolved = Vec::new();
         let out = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -798,8 +849,13 @@ impl SecretBroker {
             }
             entry.status = SecretPromptStatus::Declined;
             entry.terminal_at = Some(now);
-            entry.notify.notify_waiters();
-            (entry.view(public_url), entry.delivery_meta())
+            entry.wake_pending = true;
+            let decline_guard = DeclineGuard {
+                inner: Arc::clone(&self.inner),
+                request_id: entry.request_id.clone(),
+                finished: false,
+            };
+            (entry.view(public_url), entry.delivery_meta(), decline_guard)
         };
         for r in resolved {
             let _ = self.notices.send(r);
@@ -916,7 +972,7 @@ impl SecretBroker {
                     "the request may have expired",
                 ));
             };
-            if entry.status != SecretPromptStatus::Pending {
+            if entry.status != SecretPromptStatus::Pending && !entry.wake_pending {
                 let resp = entry.take_wait_response();
                 drop(guard);
                 for r in resolved {
@@ -953,11 +1009,17 @@ impl SecretBroker {
                         format!("no secret request {id}"),
                         "the request may have expired",
                     )),
-                    Some(entry) if entry.status != SecretPromptStatus::Pending => {
+                    Some(entry)
+                        if entry.status != SecretPromptStatus::Pending && !entry.wake_pending =>
+                    {
                         Ok(Some(entry.take_wait_response()))
                     }
                     Some(entry) if wait_secs == 0 || tokio::time::Instant::now() >= deadline => {
-                        Ok(Some(entry.take_wait_response()))
+                        if entry.wake_pending {
+                            Ok(Some(entry.pending_wait_response()))
+                        } else {
+                            Ok(Some(entry.take_wait_response()))
+                        }
                     }
                     Some(_) => Ok(None),
                 };
@@ -979,6 +1041,9 @@ impl SecretBroker {
                 () = &mut sleep => {
                     let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(entry) = guard.prompts.get_mut(id) {
+                        if entry.wake_pending {
+                            return Ok(entry.pending_wait_response());
+                        }
                         return Ok(entry.take_wait_response());
                     }
                     return Err(not_found(
@@ -1177,5 +1242,77 @@ mod tests {
             .get("sec-1", t0 + TimeDelta::seconds(65), None)
             .unwrap();
         assert_eq!(expired_view.status, SecretPromptStatus::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn begin_decline_holds_waiters_until_finish_or_drop() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+
+        broker
+            .create(sample_create("sec-dec-1", None), t0, None)
+            .unwrap();
+        broker.detach("sec-dec-1", t0).unwrap();
+
+        let (view, meta, guard) = broker.begin_decline("sec-dec-1", t0, None).unwrap();
+        assert_eq!(view.status, SecretPromptStatus::Declined);
+        assert!(meta.detached);
+        assert!(broker.list_pending(t0, None).is_empty());
+
+        // Duplicate decline is rejected, and a racing local cancel does not overwrite Declined.
+        assert!(broker.begin_decline("sec-dec-1", t0, None).is_err());
+        let (cancel_view, _, _) = broker.cancel("sec-dec-1", false, t0, None).unwrap();
+        assert_eq!(cancel_view.status, SecretPromptStatus::Declined);
+
+        // Zero-timeout wait while `wake_pending` must not leak `Declined, woken: false`.
+        let poll = broker
+            .wait("sec-dec-1", 0, || t0, std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!(poll.status, SecretPromptStatus::Pending);
+        assert!(!poll.woken);
+
+        // Long-polling waiter stays parked until `guard.finish(true)` publishes `woken = true`.
+        let broker_bg = broker.clone();
+        let wait_task = tokio::spawn(async move {
+            broker_bg
+                .wait("sec-dec-1", 5, || t0, std::future::pending())
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!wait_task.is_finished());
+
+        guard.finish(true);
+        let resp = tokio::time::timeout(Duration::from_secs(1), wait_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status, SecretPromptStatus::Declined);
+        assert!(resp.woken);
+
+        // Dropping the guard without calling `finish` still unblocks waiters with `woken = false`.
+        broker
+            .create(sample_create("sec-dec-2", None), t0, None)
+            .unwrap();
+        broker.detach("sec-dec-2", t0).unwrap();
+        let (_, _, drop_guard) = broker.begin_decline("sec-dec-2", t0, None).unwrap();
+        let broker_bg2 = broker.clone();
+        let wait_task2 = tokio::spawn(async move {
+            broker_bg2
+                .wait("sec-dec-2", 5, || t0, std::future::pending())
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!wait_task2.is_finished());
+
+        drop(drop_guard);
+        let resp2 = tokio::time::timeout(Duration::from_secs(1), wait_task2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp2.status, SecretPromptStatus::Declined);
+        assert!(!resp2.woken);
     }
 }
