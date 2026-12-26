@@ -197,6 +197,9 @@ pub struct SessionSummary {
     pub deep_link: Option<String>,
 }
 
+/// Per-project session summaries returned by [`InteractiveHost::list_all_project_sessions`].
+pub type ProjectSessionsBatch = Vec<(String, PathBuf, Vec<SessionSummary>)>;
+
 /// One unwrapped, display-ready message returned by [`InteractiveHost::read_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMessage {
@@ -383,6 +386,15 @@ pub trait InteractiveHost: Send + Sync {
         Box::pin(async move {
             anyhow::bail!("interactive host `{kind}` does not support listing project sessions")
         })
+    }
+
+    /// Lists active sessions across `projects` in one O(1) batch when supported.
+    /// Returns `None` when only per-project [`Self::list_project_sessions`] is available.
+    fn list_all_project_sessions<'a>(
+        &'a self,
+        _projects: &'a [(String, PathBuf)],
+    ) -> BoxFuture<'a, Option<Result<ProjectSessionsBatch>>> {
+        Box::pin(async { None })
     }
 
     /// Reads normalized state and latest `messages` for `session_id`, or `None` when unknown

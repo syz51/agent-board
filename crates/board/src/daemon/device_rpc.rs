@@ -1035,14 +1035,34 @@ pub(crate) async fn handle_sessions_list(
             .collect(),
     };
 
-    let results: Vec<_> = stream::iter(targets)
-        .map(|(label, path)| async move {
-            let res = host.list_project_sessions(&path).await;
-            (label, path, res)
-        })
-        .buffer_unordered(LIST_CONCURRENCY)
-        .collect()
-        .await;
+    let batch_results = if p.project.is_none() && !targets.is_empty() {
+        match host.list_all_project_sessions(&targets).await {
+            Some(Ok(batch)) => Some(
+                batch
+                    .into_iter()
+                    .map(|(label, path, sessions)| (label, path, Ok(Some(sessions))))
+                    .collect::<Vec<_>>(),
+            ),
+            Some(Err(err)) => return Err(err),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let results = match batch_results {
+        Some(results) => results,
+        None => {
+            stream::iter(targets)
+                .map(|(label, path)| async move {
+                    let res = host.list_project_sessions(&path).await;
+                    (label, path, res)
+                })
+                .buffer_unordered(LIST_CONCURRENCY)
+                .collect()
+                .await
+        }
+    };
 
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut rows: Vec<(String, Value)> = Vec::new();
@@ -2707,6 +2727,212 @@ fi
         assert!(
             resolve_project(&cwd_cfg, ".").is_err(),
             "relative '.' must not resolve to CWD project"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handle_sessions_list_batches_across_projects_on_orca_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("alpha");
+        let wt_a = dir.path().join("alpha-wt");
+        let repo_b = dir.path().join("beta");
+        let repo_c = dir.path().join("gamma");
+        for p in [&repo_a, &wt_a, &repo_b, &repo_c] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let log = dir.path().join("orca-rpc-sessions.log");
+        let bin = dir.path().join("mock-orca-rpc");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> '{log}'
+case "$1 $2" in
+  "repo list")
+    printf '%s\n' '{{"id":"r1","ok":true,"result":{{"repos":[{{"id":"ra","path":"{ra}","displayName":"alpha","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/alpha"}}}},{{"id":"rb","path":"{rb}","displayName":"beta","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/beta"}}}},{{"id":"rc","path":"{rc}","displayName":"gamma","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/gamma"}}}}]}}}}'
+    ;;
+  "agent list")
+    printf '%s\n' '{{"id":"a1","ok":true,"result":{{"agents":[{{"orcaSessionId":"orca_session_id:aaaa1111-1111-1111-1111-111111111111","kind":"chat","agent":"antigravity","state":"working","worktreeId":"ra::{wta}","workspace":"feat","title":"Alpha active","updatedAt":1798235331000}},{{"orcaSessionId":"bbbb2222-2222-2222-2222-222222222222","kind":"chat","agent":"claude","state":"done","worktreeId":"rb::{rb}","workspace":"main","title":"Beta done","updatedAt":1798235200000}}],"truncated":false}}}}'
+    ;;
+  *)
+    echo "unexpected orca invocation: $@" >&2
+    exit 1
+    ;;
+esac
+"#,
+            log = log.display(),
+            ra = repo_a.display(),
+            wta = wt_a.display(),
+            rb = repo_b.display(),
+            rc = repo_c.display(),
+        );
+        crate::test_script::write_script(&bin, &script);
+
+        let host = crate::interactive_host::orca::OrcaHost::new(&bin);
+        let cfg = Config::default();
+
+        // `project=None`: `effective_projects` (1x `repo list`) + `list_all_project_sessions`
+        // (1x `repo list` + 1x `agent list`) = 3 calls instead of 1 + 2*3 = 7.
+        let reply = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "orca-batch-all".into(),
+                method: "host.sessions.list".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(reply.ok, "{reply:?}");
+        let res = reply.result.unwrap();
+        assert_eq!(res["total"], 2);
+        let sessions = res["sessions"].as_array().unwrap();
+        assert_eq!(
+            sessions[0]["session_id"],
+            "aaaa1111-1111-1111-1111-111111111111"
+        );
+        assert_eq!(sessions[0]["project"], "alpha");
+        assert_eq!(sessions[0]["status"], "running");
+        assert_eq!(
+            sessions[1]["session_id"],
+            "bbbb2222-2222-2222-2222-222222222222"
+        );
+        assert_eq!(sessions[1]["project"], "beta");
+        assert_eq!(sessions[1]["status"], "idle");
+
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["repo list --json", "repo list --json", "agent list --json"],
+            "expected 3 orca CLI calls across 3 repos instead of 1+2N=7, got: {calls:?}"
+        );
+
+        // `project=Some("beta")` filters to beta only.
+        let filtered = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "orca-batch-one".into(),
+                method: "host.sessions.list".into(),
+                params: json!({ "project": "beta" }),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(filtered.ok, "{filtered:?}");
+        let f_res = filtered.result.unwrap();
+        assert_eq!(f_res["total"], 1);
+        assert_eq!(
+            f_res["sessions"][0]["session_id"],
+            "bbbb2222-2222-2222-2222-222222222222"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_sessions_list_propagates_batch_error_without_per_project_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailingBatchHost {
+            per_project_calls: AtomicUsize,
+        }
+
+        impl InteractiveHost for FailingBatchHost {
+            fn kind(&self) -> &'static str {
+                "orca"
+            }
+            fn agent_source(&self) -> board_proto::AgentSource {
+                board_proto::AgentSource::Orca
+            }
+            fn native_id_key(&self) -> &'static str {
+                "orca_session_id"
+            }
+            fn session_info<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<Option<crate::interactive_host::SessionInfo>>,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+            fn send<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: SendMode,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn interrupt<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn recent_messages<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<Option<crate::interactive_host::RecentMessages>>,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+            fn list_project_sessions<'a>(
+                &'a self,
+                _: &'a Path,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<Option<Vec<crate::interactive_host::SessionSummary>>>,
+            > {
+                self.per_project_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(Some(Vec::new())) })
+            }
+            fn list_all_project_sessions<'a>(
+                &'a self,
+                _: &'a [(String, PathBuf)],
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Option<Result<crate::interactive_host::ProjectSessionsBatch>>,
+            > {
+                Box::pin(async { Some(Err(anyhow::anyhow!("batch list failed"))) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.projects
+            .insert("github.com/acme/demo".into(), dir.path().to_path_buf());
+        let host = FailingBatchHost {
+            per_project_calls: AtomicUsize::new(0),
+        };
+        let reply = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "batch-err".into(),
+                method: "host.sessions.list".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(!reply.ok, "{reply:?}");
+        assert!(
+            reply
+                .error
+                .unwrap_or_default()
+                .contains("batch list failed"),
+            "expected batch error to propagate"
+        );
+        assert_eq!(
+            host.per_project_calls.load(Ordering::SeqCst),
+            0,
+            "batch error must not fall back to per-project fanout"
         );
     }
 }
