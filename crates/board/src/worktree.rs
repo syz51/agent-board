@@ -145,6 +145,16 @@ const COW_CLONE_TIMEOUT: Duration = Duration::from_secs(60);
 /// inside a freshly created daemon worktree.
 const BUN_INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Maximum time allowed for running a repository's `orca.yaml` `scripts.setup` hook inside a
+/// freshly created daemon worktree.
+const ORCA_SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum size in bytes accepted when reading a worktree's `orca.yaml`.
+const ORCA_YAML_MAX_BYTES: u64 = 256 * 1024;
+
+/// Maximum bytes retained from stdout/stderr of `orca.yaml` `scripts.setup` for diagnostics.
+const ORCA_SETUP_OUTPUT_LIMIT: usize = 4096;
+
 /// Maximum number of dirty `git status --porcelain` lines recorded per Trail Rule entry.
 const DIRTY_ENTRIES_MAX: usize = 50;
 
@@ -224,6 +234,23 @@ pub enum BunDepsSeedOutcome {
     SkippedNotIgnored { package_dir: PathBuf },
     SkippedNoBun { package_dir: PathBuf },
     Failed { package_dir: PathBuf, error: String },
+}
+
+/// Outcome of running a repository's `orca.yaml` `scripts.setup` hook inside a freshly
+/// created daemon worktree via [`WorktreeManager::run_orca_setup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrcaSetupOutcome {
+    /// `orca.yaml` was absent or defined no non-empty `scripts.setup` hook.
+    Absent,
+    /// `scripts.setup` exited with status 0.
+    Succeeded { script: String },
+    /// Reading/parsing `orca.yaml` failed, or `scripts.setup` failed to spawn or exited non-zero.
+    Failed {
+        script: Option<String>,
+        error: String,
+    },
+    /// `scripts.setup` exceeded the bounded timeout and its process group was terminated.
+    TimedOut { script: String, timeout: Duration },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -676,6 +703,8 @@ pub struct WorktreeManager {
     #[cfg(test)]
     bun_bin: Option<Option<PathBuf>>,
     #[cfg(test)]
+    orca_setup_timeout: Option<Duration>,
+    #[cfg(test)]
     clone_pause: Option<Arc<TestClonePause>>,
 }
 
@@ -714,6 +743,8 @@ impl WorktreeManager {
             #[cfg(test)]
             bun_bin: None,
             #[cfg(test)]
+            orca_setup_timeout: None,
+            #[cfg(test)]
             clone_pause: None,
         }
     }
@@ -734,6 +765,14 @@ impl WorktreeManager {
     #[must_use]
     pub fn with_bun_bin(mut self, bin: Option<PathBuf>) -> Self {
         self.bun_bin = Some(bin);
+        self
+    }
+
+    /// Test-only helper overriding the bounded timeout used by [`Self::run_orca_setup`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_orca_setup_timeout(mut self, timeout: Duration) -> Self {
+        self.orca_setup_timeout = Some(timeout);
         self
     }
 
@@ -835,6 +874,9 @@ impl WorktreeManager {
         .await;
         match out {
             Ok(out) if out.ok => {
+                // Best-effort: run repo worktree setup hook from `orca.yaml` (`scripts.setup`)
+                // so daemon worktrees match Orca worktrees (e.g., symlinking git-ignored data).
+                self.run_orca_setup(project, &path, now).await;
                 // Best-effort: pre-install git-ignored Bun dependencies so direct
                 // `bun --bun vp ...` calls work on turn 1 without dirtying the worktree.
                 self.seed_bun_deps(&path, now).await;
@@ -3057,6 +3099,239 @@ impl WorktreeManager {
         locate_bun()
     }
 
+    fn resolve_orca_setup_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.orca_setup_timeout {
+            return timeout;
+        }
+        ORCA_SETUP_TIMEOUT
+    }
+
+    /// Best-effort execution of a repository's `orca.yaml` `scripts.setup` hook inside a
+    /// freshly created daemon worktree, so daemon worktrees match Orca worktrees.
+    ///
+    /// Guarantees:
+    /// - Skips silently when `orca.yaml` is absent or defines no non-empty `scripts.setup`.
+    /// - Runs in `worktree` with `ORCA_ROOT_PATH` (`repo_root`) and `ORCA_WORKTREE_PATH`
+    ///   (`worktree`) set, `CI=1`, and ambient `GIT_*` overrides cleared.
+    /// - Enforces a bounded timeout (`ORCA_SETUP_TIMEOUT`) and terminates the entire process
+    ///   group on timeout so child processes cannot leak.
+    /// - Never fails worktree creation on parse error, non-zero exit, or timeout; logs a
+    ///   warning and records a Trail Rule entry in `$BOARD_HOME/state/worktree-events.jsonl`.
+    pub async fn run_orca_setup(
+        &self,
+        repo_root: &Path,
+        worktree: &Path,
+        now: Timestamp,
+    ) -> OrcaSetupOutcome {
+        let config_path = worktree.join("orca.yaml");
+        let meta = match tokio::fs::symlink_metadata(&config_path).await {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return OrcaSetupOutcome::Absent;
+            }
+            Err(err) => {
+                let error = format!("inspecting {}: {err}", config_path.display());
+                self.record_orca_setup_failure(worktree, None, &error, now);
+                return OrcaSetupOutcome::Failed {
+                    script: None,
+                    error,
+                };
+            }
+        };
+        if !meta.file_type().is_file() {
+            let error = format!("{} is not a regular file", config_path.display());
+            self.record_orca_setup_failure(worktree, None, &error, now);
+            return OrcaSetupOutcome::Failed {
+                script: None,
+                error,
+            };
+        }
+        if meta.len() > ORCA_YAML_MAX_BYTES {
+            let error = format!(
+                "{} exceeds {} bytes ({} bytes)",
+                config_path.display(),
+                ORCA_YAML_MAX_BYTES,
+                meta.len()
+            );
+            self.record_orca_setup_failure(worktree, None, &error, now);
+            return OrcaSetupOutcome::Failed {
+                script: None,
+                error,
+            };
+        }
+
+        let raw = match tokio::fs::read_to_string(&config_path).await {
+            Ok(raw) => raw,
+            Err(err) => {
+                let error = format!("reading {}: {err}", config_path.display());
+                self.record_orca_setup_failure(worktree, None, &error, now);
+                return OrcaSetupOutcome::Failed {
+                    script: None,
+                    error,
+                };
+            }
+        };
+
+        let script = match parse_orca_setup_script(&raw) {
+            Ok(Some(script)) => script,
+            Ok(None) => return OrcaSetupOutcome::Absent,
+            Err(err) => {
+                let error = format!("parsing {}: {err}", config_path.display());
+                self.record_orca_setup_failure(worktree, None, &error, now);
+                return OrcaSetupOutcome::Failed {
+                    script: None,
+                    error,
+                };
+            }
+        };
+
+        let timeout = self.resolve_orca_setup_timeout();
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", &script]);
+            cmd.process_group(0);
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.args(["/C", &script]);
+            cmd
+        };
+        cmd.current_dir(worktree)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("CI", "1")
+            .env("ORCA_ROOT_PATH", repo_root)
+            .env("ORCA_WORKTREE_PATH", worktree)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .kill_on_drop(true);
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let error = format!("spawning orca.yaml scripts.setup: {err}");
+                self.record_orca_setup_failure(worktree, Some(&script), &error, now);
+                return OrcaSetupOutcome::Failed {
+                    script: Some(script),
+                    error,
+                };
+            }
+        };
+
+        let pgid = child.id();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let waited = tokio::time::timeout(timeout, async {
+            let (status, stdout, stderr) = tokio::join!(
+                child.wait(),
+                read_pipe_bounded(stdout_pipe, ORCA_SETUP_OUTPUT_LIMIT),
+                read_pipe_bounded(stderr_pipe, ORCA_SETUP_OUTPUT_LIMIT),
+            );
+            status.map(|status| (status, stdout, stderr))
+        })
+        .await;
+
+        match waited {
+            Ok(Ok((status, _, _))) if status.success() => {
+                tracing::info!(
+                    "worktree {}: ran orca.yaml scripts.setup",
+                    worktree.display()
+                );
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "orca_setup_succeeded",
+                        "worktree": worktree,
+                        "script": script,
+                    }),
+                );
+                OrcaSetupOutcome::Succeeded { script }
+            }
+            Ok(Ok((status, stdout, stderr))) => {
+                let detail = {
+                    let err_text = String::from_utf8_lossy(&stderr).trim().to_owned();
+                    if !err_text.is_empty() {
+                        err_text
+                    } else {
+                        String::from_utf8_lossy(&stdout).trim().to_owned()
+                    }
+                };
+                let error = if detail.is_empty() {
+                    format!("orca.yaml scripts.setup exited with status {status}")
+                } else {
+                    format!("orca.yaml scripts.setup failed ({status}): {detail}")
+                };
+                self.record_orca_setup_failure(worktree, Some(&script), &error, now);
+                OrcaSetupOutcome::Failed {
+                    script: Some(script),
+                    error,
+                }
+            }
+            Ok(Err(err)) => {
+                let error = format!("waiting for orca.yaml scripts.setup: {err}");
+                self.record_orca_setup_failure(worktree, Some(&script), &error, now);
+                OrcaSetupOutcome::Failed {
+                    script: Some(script),
+                    error,
+                }
+            }
+            Err(_) => {
+                terminate_process_group_and_reap(&mut child, pgid).await;
+                let timeout_label = if timeout.subsec_millis() == 0 {
+                    format!("{}s", timeout.as_secs())
+                } else {
+                    format!("{}ms", timeout.as_millis())
+                };
+                let error = format!("orca.yaml scripts.setup timed out after {timeout_label}");
+                tracing::warn!("worktree {}: {error}", worktree.display());
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "orca_setup_timed_out",
+                        "worktree": worktree,
+                        "script": script,
+                        "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                        "error": error,
+                    }),
+                );
+                OrcaSetupOutcome::TimedOut { script, timeout }
+            }
+        }
+    }
+
+    fn record_orca_setup_failure(
+        &self,
+        worktree: &Path,
+        script: Option<&str>,
+        error: &str,
+        now: Timestamp,
+    ) {
+        tracing::warn!(
+            "worktree {}: orca.yaml scripts.setup failed: {error}",
+            worktree.display()
+        );
+        let _ = state::append_worktree_event(
+            &self.home,
+            &serde_json::json!({
+                "at": now,
+                "action": "orca_setup_failed",
+                "worktree": worktree,
+                "script": script,
+                "error": error,
+            }),
+        );
+    }
+
     /// Best-effort pre-install of locked Bun dependencies (`bun install --frozen-lockfile
     /// --ignore-scripts --no-progress`) for Bun package directories (worktree root and
     /// immediate subdirectories containing real `package.json` + `bun.lock`/`bun.lockb`
@@ -3259,6 +3534,624 @@ impl WorktreeManager {
 
         outcomes
     }
+}
+
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    limit: usize,
+) -> Vec<u8> {
+    let Some(mut reader) = pipe else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < limit {
+                    let take = (limit - kept.len()).min(n);
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    kept
+}
+
+async fn terminate_process_group_and_reap(child: &mut tokio::process::Child, pgid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(raw) = pgid.and_then(|g| i32::try_from(g).ok()).filter(|&p| p > 0)
+        && let Some(pid) = rustix::process::Pid::from_raw(raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Extracts `scripts.setup` from `orca.yaml` contents.
+///
+/// Returns:
+/// - `Ok(Some(script))` when `scripts.setup` is a non-empty string scalar (plain, single- or
+///   double-quoted, block `|`/`>`, or inside a `scripts: { ... }` flow mapping).
+/// - `Ok(None)` when `scripts` or `scripts.setup` is absent, empty, whitespace-only, or null.
+/// - `Err(reason)` when `orca.yaml` has invalid syntax around `scripts`/`scripts.setup` or
+///   uses a non-string value (such as a sequence or mapping) for `scripts.setup`.
+fn parse_orca_setup_script(raw: &str) -> std::result::Result<Option<String>, String> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut in_scripts = false;
+    let mut scripts_child_indent: Option<usize> = None;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let rest = &line[indent..];
+
+        if !in_scripts && indent > 0 {
+            i += 1;
+            continue;
+        }
+        if in_scripts
+            && let Some(expected) = scripts_child_indent
+            && indent > expected
+        {
+            i += 1;
+            continue;
+        }
+
+        if rest.trim().is_empty() || rest.trim_start().starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if rest.starts_with('\t') {
+            return Err("tabs are not allowed for YAML indentation".to_owned());
+        }
+
+        if !in_scripts {
+            if rest == "---" || rest.starts_with("--- ") || rest.starts_with("---\t") {
+                i += 1;
+                continue;
+            }
+            if rest == "..." || rest.starts_with("... ") || rest.starts_with("...\t") {
+                break;
+            }
+            if let Some((key, after_colon)) = parse_yaml_mapping_line(rest)?
+                && key == "scripts"
+            {
+                let val = after_colon.trim();
+                if val.is_empty() || val.starts_with('#') {
+                    in_scripts = true;
+                    scripts_child_indent = None;
+                } else if val.starts_with('{') {
+                    return parse_yaml_flow_scripts_setup(val);
+                } else if is_yaml_null(strip_plain_comment(val)) {
+                    return Ok(None);
+                } else {
+                    return Err("orca.yaml scripts must be a mapping".to_owned());
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Inside top-level `scripts:` block.
+        if indent == 0 {
+            break;
+        }
+        let expected = match scripts_child_indent {
+            Some(expected) => expected,
+            None => {
+                if rest == "-" || rest.starts_with("- ") || rest.starts_with("-\t") {
+                    return Err("orca.yaml scripts must be a mapping".to_owned());
+                }
+                scripts_child_indent = Some(indent);
+                indent
+            }
+        };
+        if indent < expected {
+            return Err("inconsistent indentation under scripts in orca.yaml".to_owned());
+        }
+
+        let Some((key, after_colon)) = parse_yaml_mapping_line(rest)? else {
+            return Err("expected mapping key under scripts in orca.yaml".to_owned());
+        };
+        if key != "setup" {
+            i += 1;
+            continue;
+        }
+
+        let val = after_colon.trim();
+        if val.is_empty() || val.starts_with('#') {
+            // Look ahead for a nested value on the next non-blank, non-comment line.
+            let mut j = i + 1;
+            while j < lines.len() {
+                let next_line = lines[j];
+                let next_indent = next_line.bytes().take_while(|&b| b == b' ').count();
+                let next_rest = &next_line[next_indent..];
+                if next_rest.trim().is_empty() || next_rest.trim_start().starts_with('#') {
+                    j += 1;
+                    continue;
+                }
+                if next_indent <= expected {
+                    return Ok(None);
+                }
+                if next_rest.starts_with('\t') {
+                    return Err("tabs are not allowed for YAML indentation".to_owned());
+                }
+                if next_rest == "-"
+                    || next_rest.starts_with("- ")
+                    || next_rest.starts_with("-\t")
+                    || next_rest.starts_with('[')
+                    || next_rest.starts_with('{')
+                    || parse_yaml_mapping_line(next_rest)?.is_some()
+                {
+                    return Err("orca.yaml scripts.setup must be a string".to_owned());
+                }
+                return parse_yaml_inline_scalar(next_rest);
+            }
+            return Ok(None);
+        }
+
+        if val.starts_with('|') || val.starts_with('>') {
+            let block = parse_yaml_block_scalar(val, &lines, i + 1, expected)?;
+            return Ok((!block.trim().is_empty()).then_some(block));
+        }
+
+        return parse_yaml_inline_scalar(val);
+    }
+
+    Ok(None)
+}
+
+fn parse_yaml_inline_scalar(val: &str) -> std::result::Result<Option<String>, String> {
+    let val = val.trim();
+    if val.is_empty() || val.starts_with('#') {
+        return Ok(None);
+    }
+    if val.starts_with('"') {
+        let parsed = parse_yaml_double_quoted(val)?;
+        return Ok((!parsed.trim().is_empty()).then_some(parsed));
+    }
+    if val.starts_with('\'') {
+        let parsed = parse_yaml_single_quoted(val)?;
+        return Ok((!parsed.trim().is_empty()).then_some(parsed));
+    }
+    if val.starts_with('[') || val.starts_with('{') {
+        return Err("orca.yaml scripts.setup must be a string".to_owned());
+    }
+    let plain = strip_plain_comment(val);
+    if plain.is_empty() || is_yaml_null(plain) {
+        return Ok(None);
+    }
+    Ok(Some(plain.to_owned()))
+}
+
+fn is_yaml_null(s: &str) -> bool {
+    matches!(s, "~" | "null" | "Null" | "NULL")
+}
+
+/// Strips an inline `# ...` comment from a plain YAML scalar, only when `#` is preceded by
+/// ASCII whitespace (so unquoted `#` inside tokens like `foo#bar` is preserved).
+fn strip_plain_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (idx == 0 || matches!(bytes[idx - 1], b' ' | b'\t')) {
+            return s[..idx].trim_end();
+        }
+    }
+    s.trim_end()
+}
+
+/// Splits a YAML mapping line (`key: value`, `"key": value`, or `'key': value`) into
+/// `(key, rest_after_colon)`. Returns `Ok(None)` when no key separator `:` is present.
+fn parse_yaml_mapping_line(line: &str) -> std::result::Result<Option<(String, &str)>, String> {
+    if line.starts_with('"') {
+        let (key, tail) = split_yaml_double_quoted(line)?;
+        let tail = tail.trim_start();
+        let Some(after) = tail.strip_prefix(':') else {
+            return Ok(None);
+        };
+        if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+            return Ok(Some((key, after)));
+        }
+        return Ok(None);
+    }
+    if line.starts_with('\'') {
+        let (key, tail) = split_yaml_single_quoted(line)?;
+        let tail = tail.trim_start();
+        let Some(after) = tail.strip_prefix(':') else {
+            return Ok(None);
+        };
+        if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+            return Ok(Some((key, after)));
+        }
+        return Ok(None);
+    }
+
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let next_is_sep = idx + 1 == bytes.len() || matches!(bytes[idx + 1], b' ' | b'\t');
+            if next_is_sep {
+                let key = line[..idx].trim();
+                if key.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some((key.to_owned(), &line[idx + 1..])));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn split_yaml_double_quoted(s: &str) -> std::result::Result<(String, &str), String> {
+    let inner = s
+        .strip_prefix('"')
+        .ok_or_else(|| "expected '\"' to start double-quoted string".to_owned())?;
+    let mut out = String::new();
+    let mut chars = inner.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Ok((out, &inner[idx + 1..])),
+            '\\' => {
+                let Some((_, esc)) = chars.next() else {
+                    return Err("unterminated escape sequence in double-quoted string".to_owned());
+                };
+                match esc {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    'a' => out.push('\x07'),
+                    'b' => out.push('\x08'),
+                    'e' => out.push('\x1b'),
+                    'f' => out.push('\x0c'),
+                    'v' => out.push('\x0b'),
+                    ' ' => out.push(' '),
+                    'x' | 'u' => {
+                        let digits = if esc == 'x' { 2 } else { 4 };
+                        let mut hex = String::with_capacity(digits);
+                        for _ in 0..digits {
+                            let Some((_, h)) = chars.next() else {
+                                return Err(
+                                    "incomplete hex escape in double-quoted string".to_owned()
+                                );
+                            };
+                            hex.push(h);
+                        }
+                        let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                            format!("invalid hex escape \\{esc}{hex} in double-quoted string")
+                        })?;
+                        let decoded = char::from_u32(code).ok_or_else(|| {
+                            format!("invalid unicode scalar \\{esc}{hex} in double-quoted string")
+                        })?;
+                        out.push(decoded);
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported escape sequence \\{other} in double-quoted string"
+                        ));
+                    }
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    Err("unterminated double-quoted string".to_owned())
+}
+
+fn parse_yaml_double_quoted(s: &str) -> std::result::Result<String, String> {
+    let (out, tail) = split_yaml_double_quoted(s)?;
+    let tail = tail.trim();
+    if tail.is_empty() || tail.starts_with('#') {
+        Ok(out)
+    } else {
+        Err(format!(
+            "unexpected trailing content after double-quoted string: {tail:?}"
+        ))
+    }
+}
+
+fn split_yaml_single_quoted(s: &str) -> std::result::Result<(String, &str), String> {
+    let inner = s
+        .strip_prefix('\'')
+        .ok_or_else(|| "expected '\'' to start single-quoted string".to_owned())?;
+    let mut out = String::new();
+    let mut chars = inner.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if let Some(&(_, '\'')) = chars.peek() {
+                chars.next();
+                out.push('\'');
+            } else {
+                return Ok((out, &inner[idx + 1..]));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Err("unterminated single-quoted string".to_owned())
+}
+
+fn parse_yaml_single_quoted(s: &str) -> std::result::Result<String, String> {
+    let (out, tail) = split_yaml_single_quoted(s)?;
+    let tail = tail.trim();
+    if tail.is_empty() || tail.starts_with('#') {
+        Ok(out)
+    } else {
+        Err(format!(
+            "unexpected trailing content after single-quoted string: {tail:?}"
+        ))
+    }
+}
+
+fn parse_yaml_flow_scripts_setup(val: &str) -> std::result::Result<Option<String>, String> {
+    let inner_start = val
+        .strip_prefix('{')
+        .ok_or_else(|| "expected '{' for flow mapping".to_owned())?;
+    // Find matching closing `}` outside quotes and nested brackets.
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (idx, ch) in inner_start.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    if ch != '}' {
+                        return Err("mismatched closing bracket in scripts flow mapping".to_owned());
+                    }
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close_idx) = close_idx else {
+        return Err("unterminated scripts flow mapping in orca.yaml".to_owned());
+    };
+    let tail = inner_start[close_idx + 1..].trim();
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return Err(format!(
+            "unexpected trailing content after scripts flow mapping: {tail:?}"
+        ));
+    }
+
+    let body = &inner_start[..close_idx];
+    // Split top-level comma-separated entries inside `{ ... }`.
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut nested = 0usize;
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut esc = false;
+    for (idx, ch) in body.char_indices() {
+        if in_d {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_d = false;
+            }
+            continue;
+        }
+        if in_s {
+            if ch == '\'' {
+                in_s = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_d = true,
+            '\'' => in_s = true,
+            '{' | '[' => nested += 1,
+            '}' | ']' => nested = nested.saturating_sub(1),
+            ',' if nested == 0 => {
+                entries.push(&body[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&body[start..]);
+
+    for entry in entries {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((key, after_colon)) = parse_yaml_mapping_line(entry)? else {
+            return Err("invalid entry in scripts flow mapping in orca.yaml".to_owned());
+        };
+        if key == "setup" {
+            return parse_yaml_inline_scalar(after_colon);
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+enum YamlChomp {
+    Clip,
+    Strip,
+    Keep,
+}
+
+fn parse_yaml_block_scalar(
+    header: &str,
+    lines: &[&str],
+    start_idx: usize,
+    parent_indent: usize,
+) -> std::result::Result<String, String> {
+    let folded = header.starts_with('>');
+    let mut chomp = YamlChomp::Clip;
+    let mut seen_chomp = false;
+    let mut explicit_indent: Option<usize> = None;
+
+    let indicator_tail = &header[1..];
+    let mut rest_after_indicators = indicator_tail;
+    for (idx, ch) in indicator_tail.char_indices() {
+        match ch {
+            '-' | '+' => {
+                if seen_chomp {
+                    return Err("duplicate chomp indicator in YAML block scalar header".to_owned());
+                }
+                seen_chomp = true;
+                chomp = if ch == '-' {
+                    YamlChomp::Strip
+                } else {
+                    YamlChomp::Keep
+                };
+                rest_after_indicators = &indicator_tail[idx + ch.len_utf8()..];
+            }
+            '1'..='9' => {
+                if explicit_indent.is_some() {
+                    return Err(
+                        "duplicate indentation indicator in YAML block scalar header".to_owned(),
+                    );
+                }
+                explicit_indent = Some((ch as u8 - b'0') as usize);
+                rest_after_indicators = &indicator_tail[idx + ch.len_utf8()..];
+            }
+            ' ' | '\t' | '#' => {
+                rest_after_indicators = &indicator_tail[idx..];
+                break;
+            }
+            _ => {
+                return Err(format!("invalid YAML block scalar header: {header:?}"));
+            }
+        }
+    }
+    let trailing = rest_after_indicators.trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return Err(format!("invalid YAML block scalar header: {header:?}"));
+    }
+
+    let content_indent = match explicit_indent {
+        Some(m) => parent_indent + m,
+        None => {
+            let mut inferred = None;
+            for line in &lines[start_idx..] {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let spaces = line.bytes().take_while(|&b| b == b' ').count();
+                if spaces <= parent_indent {
+                    break;
+                }
+                inferred = Some(spaces);
+                break;
+            }
+            let Some(indent) = inferred else {
+                return Ok(String::new());
+            };
+            indent
+        }
+    };
+
+    let mut collected: Vec<&str> = Vec::new();
+    for line in &lines[start_idx..] {
+        let spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if line.trim().is_empty() {
+            if spaces > content_indent {
+                collected.push(&line[content_indent..]);
+            } else {
+                collected.push("");
+            }
+            continue;
+        }
+        if spaces < content_indent {
+            break;
+        }
+        collected.push(&line[content_indent..]);
+    }
+
+    let mut trailing_empty = 0usize;
+    while collected.last().is_some_and(|l| l.is_empty()) {
+        collected.pop();
+        trailing_empty += 1;
+    }
+    if collected.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut out = if !folded {
+        collected.join("\n")
+    } else {
+        let mut folded_out = String::new();
+        let mut prev_more_indented = false;
+        let mut pending_blanks = 0usize;
+        for line in collected {
+            if line.is_empty() {
+                pending_blanks += 1;
+                continue;
+            }
+            let more_indented = line.starts_with(' ') || line.starts_with('\t');
+            if !folded_out.is_empty() {
+                if pending_blanks > 0 {
+                    let newlines = if prev_more_indented || more_indented {
+                        pending_blanks + 1
+                    } else {
+                        pending_blanks
+                    };
+                    for _ in 0..newlines {
+                        folded_out.push('\n');
+                    }
+                } else if prev_more_indented || more_indented {
+                    folded_out.push('\n');
+                } else {
+                    folded_out.push(' ');
+                }
+            }
+            folded_out.push_str(line);
+            prev_more_indented = more_indented;
+            pending_blanks = 0;
+        }
+        folded_out
+    };
+
+    match chomp {
+        YamlChomp::Strip => {}
+        YamlChomp::Clip => out.push('\n'),
+        YamlChomp::Keep => {
+            out.push('\n');
+            for _ in 0..trailing_empty {
+                out.push('\n');
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn is_real_file(path: &Path) -> bool {
@@ -8564,5 +9457,369 @@ mod tests {
             .unwrap();
         assert!(matches!(base, BuildCacheStashOutcome::Stashed { .. }));
         assert!(manager.baseline_build_cache_candidate(slug).is_some());
+    }
+
+    #[test]
+    fn parse_orca_setup_script_handles_yaml_variants_and_rejects_invalid_shapes() {
+        // Plain scalar (e.g. investment/orca.yaml).
+        assert_eq!(
+            parse_orca_setup_script("scripts:\n  setup: bash scripts/init_worktree.sh\n"),
+            Ok(Some("bash scripts/init_worktree.sh".to_owned()))
+        );
+
+        // Quoted scalars, escapes, `#` inside quotes, inline comments, BOM, CRLF, `---`/`...`.
+        assert_eq!(
+            parse_orca_setup_script(
+                "\u{feff}---\r\n\"scripts\":\r\n  'setup': \"echo \\\"a # b\\\"\" # trailing comment\r\n...\r\n"
+            ),
+            Ok(Some("echo \"a # b\"".to_owned()))
+        );
+        assert_eq!(
+            parse_orca_setup_script("scripts:\n  setup: 'echo ''hi''' # comment\n"),
+            Ok(Some("echo 'hi'".to_owned()))
+        );
+        assert_eq!(
+            parse_orca_setup_script("scripts:\n  setup: echo foo#bar # trailing\n"),
+            Ok(Some("echo foo#bar".to_owned()))
+        );
+
+        // Block scalars (`|`, `|-`, `|+`, `>`, `>-`, explicit indent `|2`).
+        assert_eq!(
+            parse_orca_setup_script(
+                "scripts:\n  setup: |\n    echo one\n    bash scripts/init_worktree.sh\n  archive: echo done\n"
+            ),
+            Ok(Some("echo one\nbash scripts/init_worktree.sh\n".to_owned()))
+        );
+        assert_eq!(
+            parse_orca_setup_script("scripts:\n  setup: |-\n    echo one\n    echo two\n\n"),
+            Ok(Some("echo one\necho two".to_owned()))
+        );
+        assert_eq!(
+            parse_orca_setup_script("scripts:\n  setup: |+\n    echo one\n\n"),
+            Ok(Some("echo one\n\n".to_owned()))
+        );
+        assert_eq!(
+            parse_orca_setup_script(
+                "scripts:\n  setup: >-\n    bash\n    scripts/init_worktree.sh\n"
+            ),
+            Ok(Some("bash scripts/init_worktree.sh".to_owned()))
+        );
+        assert_eq!(
+            parse_orca_setup_script("scripts:\n  setup: |2-\n      indented\n    plain\n"),
+            Ok(Some("  indented\nplain".to_owned()))
+        );
+
+        // Flow mapping on `scripts:` line.
+        assert_eq!(
+            parse_orca_setup_script(
+                "scripts: { archive: \"echo bye\", setup: \"bash scripts/init_worktree.sh\" }\n"
+            ),
+            Ok(Some("bash scripts/init_worktree.sh".to_owned()))
+        );
+        assert_eq!(parse_orca_setup_script("scripts: {}\n"), Ok(None));
+
+        // Absent, empty, whitespace-only, or null -> Ok(None).
+        assert_eq!(parse_orca_setup_script("name: demo\n"), Ok(None));
+        assert_eq!(
+            parse_orca_setup_script("scripts:\n  archive: echo bye\n"),
+            Ok(None)
+        );
+        assert_eq!(parse_orca_setup_script("scripts:\n  setup:\n"), Ok(None));
+        assert_eq!(
+            parse_orca_setup_script("scripts:\n  setup: null\n"),
+            Ok(None)
+        );
+        assert_eq!(parse_orca_setup_script("scripts:\n  setup: ~\n"), Ok(None));
+        assert_eq!(
+            parse_orca_setup_script("scripts:\n  setup: \"   \"\n"),
+            Ok(None)
+        );
+        assert_eq!(parse_orca_setup_script("scripts: null\n"), Ok(None));
+
+        // Strict scoping: ignore `setup:` in other top-level sections, nested sibling maps,
+        // or sibling block scalars (including indented tabs inside sibling block scalars).
+        let scoped = "\
+other:
+  setup: echo wrong-section
+scripts:
+  nested:
+    setup: echo wrong-nested
+  archive: |
+    setup: echo wrong-block
+    \techo tabbed-in-sibling
+  setup: echo right
+";
+        assert_eq!(
+            parse_orca_setup_script(scoped),
+            Ok(Some("echo right".to_owned()))
+        );
+
+        // Non-string or malformed shapes return Err (never panic).
+        assert!(parse_orca_setup_script("scripts: nope\n").is_err());
+        assert!(parse_orca_setup_script("scripts:\n  setup:\n    - echo a\n").is_err());
+        assert!(parse_orca_setup_script("scripts:\n  setup: [echo a]\n").is_err());
+        assert!(parse_orca_setup_script("scripts:\n  setup:\n    cmd: echo a\n").is_err());
+        assert!(parse_orca_setup_script("scripts:\n  setup: \"unclosed\n").is_err());
+        assert!(parse_orca_setup_script("scripts:\n\tsetup: echo tab\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_manager_create_runs_orca_setup_best_effort_for_success_absent_failure_and_timeout()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = clone(dir.path(), "main");
+        let origin = dir.path().join("origin");
+
+        // Case 1: Absent `orca.yaml` -> creates worktree cleanly with no `orca_setup_*` event.
+        let home_absent = Home::at(dir.path().join("home-absent"));
+        let mgr_absent = WorktreeManager::for_home(home_absent.clone());
+        let wt_absent = mgr_absent
+            .prepare_worker(
+                &repo,
+                Some("github.com/org/no-orca"),
+                &first_task(),
+                "run-no-orca",
+                at(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            mgr_absent
+                .run_orca_setup(&repo, &wt_absent.path, at())
+                .await,
+            OrcaSetupOutcome::Absent
+        );
+        let absent_events =
+            std::fs::read_to_string(home_absent.state_dir().join("worktree-events.jsonl"))
+                .unwrap_or_default();
+        assert!(
+            !absent_events.contains("orca_setup_"),
+            "unexpected orca_setup event when orca.yaml is absent: {absent_events}"
+        );
+
+        // Case 2: Valid `orca.yaml` `scripts.setup` runs automatically right after
+        // `git worktree add`, symlinking git-ignored data from main checkout and receiving
+        // `ORCA_ROOT_PATH`, `ORCA_WORKTREE_PATH`, and `PWD == worktree`.
+        std::fs::create_dir_all(repo.join("sources/text")).unwrap();
+        std::fs::write(repo.join("sources/text/paper.txt"), "primary text\n").unwrap();
+
+        std::fs::create_dir_all(origin.join("scripts")).unwrap();
+        std::fs::write(origin.join(".gitignore"), "sources/text\n.setup-env\n").unwrap();
+        std::fs::write(
+            origin.join("orca.yaml"),
+            "scripts:\n  setup: bash scripts/init_worktree.sh\n",
+        )
+        .unwrap();
+        write_executable_script(
+            &origin.join("scripts/init_worktree.sh"),
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             WORKTREE_ROOT=\"$(git -C \"$PWD\" rev-parse --show-toplevel)\"\n\
+             COMMON_GIT_DIR=\"$(git -C \"$PWD\" rev-parse --path-format=absolute --git-common-dir)\"\n\
+             MAIN_ROOT=\"$(dirname \"$COMMON_GIT_DIR\")\"\n\
+             mkdir -p \"$WORKTREE_ROOT/sources\"\n\
+             ln -sfn \"$MAIN_ROOT/sources/text\" \"$WORKTREE_ROOT/sources/text\"\n\
+             printf 'root=%s\\nworktree=%s\\npwd=%s\\n' \"$ORCA_ROOT_PATH\" \"$ORCA_WORKTREE_PATH\" \"$PWD\" > \"$WORKTREE_ROOT/.setup-env\"\n",
+        );
+        run(
+            &origin,
+            &["add", ".gitignore", "orca.yaml", "scripts/init_worktree.sh"],
+        );
+        run(&origin, &["commit", "-m", "add orca.yaml setup hook"]);
+        run(&repo, &["fetch", "origin"]);
+
+        let home_ok = Home::at(dir.path().join("home-ok"));
+        let mgr_ok = WorktreeManager::for_home(home_ok.clone());
+        let wt_ok = mgr_ok
+            .prepare_worker(
+                &repo,
+                Some("github.com/org/investment"),
+                &first_task(),
+                "run-orca-ok",
+                at(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt_ok.path.join("sources/text/paper.txt")).unwrap(),
+            "primary text\n"
+        );
+        let env_dump = std::fs::read_to_string(wt_ok.path.join(".setup-env")).unwrap();
+        let expected_root = repo.canonicalize().unwrap();
+        let expected_wt = wt_ok.path.canonicalize().unwrap();
+        assert!(
+            env_dump.contains(&format!("root={}", repo.display()))
+                || env_dump.contains(&format!("root={}", expected_root.display())),
+            "missing ORCA_ROOT_PATH in {env_dump:?}"
+        );
+        assert!(
+            env_dump.contains(&format!("worktree={}", wt_ok.path.display()))
+                || env_dump.contains(&format!("worktree={}", expected_wt.display())),
+            "missing ORCA_WORKTREE_PATH in {env_dump:?}"
+        );
+        assert!(
+            env_dump.contains(&format!("pwd={}", expected_wt.display())),
+            "unexpected PWD in {env_dump:?}"
+        );
+
+        let ok_events =
+            std::fs::read_to_string(home_ok.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            ok_events.contains("\"action\":\"orca_setup_succeeded\""),
+            "expected orca_setup_succeeded trail event, got: {ok_events}"
+        );
+        // Symlinked git-ignored directory keeps the worktree clean for normal cleanup.
+        assert!(mgr_ok.worktree_is_git_clean(&wt_ok.path).await);
+        let cleanup_ok = mgr_ok.cleanup(&wt_ok.id, at()).await.unwrap().unwrap();
+        assert!(
+            matches!(cleanup_ok, CleanupOutcome::Removed { .. }),
+            "expected clean removal after orca setup, got {cleanup_ok:?}"
+        );
+
+        // Review worktrees also run `orca.yaml` `scripts.setup` on creation.
+        let prepared_review = mgr_ok
+            .prepare_review(
+                &repo,
+                Some("github.com/org/investment"),
+                &first_task(),
+                "run-orca-review",
+                ReviewTarget::None,
+                at(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(prepared_review.handle.path.join("sources/text/paper.txt"))
+                .unwrap(),
+            "primary text\n"
+        );
+
+        // Case 3: Non-zero exit from `scripts.setup` logs warning + Trail Rule event and
+        // does NOT fail worktree creation.
+        std::fs::write(
+            origin.join("orca.yaml"),
+            "scripts:\n  setup: echo 'simulated setup boom' >&2; exit 42\n",
+        )
+        .unwrap();
+        run(&origin, &["add", "orca.yaml"]);
+        run(&origin, &["commit", "-m", "failing orca setup"]);
+        run(&repo, &["fetch", "origin"]);
+
+        let home_fail = Home::at(dir.path().join("home-fail"));
+        let mgr_fail = WorktreeManager::for_home(home_fail.clone());
+        let wt_fail = mgr_fail
+            .prepare_worker(
+                &repo,
+                Some("github.com/org/investment"),
+                &first_task(),
+                "run-orca-fail",
+                at(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wt_fail.path.is_dir());
+        let fail_events =
+            std::fs::read_to_string(home_fail.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            fail_events.contains("\"action\":\"orca_setup_failed\"")
+                && fail_events.contains("simulated setup boom"),
+            "expected orca_setup_failed trail event with stderr, got: {fail_events}"
+        );
+
+        // Case 4: Malformed `orca.yaml` (non-string `scripts.setup`) does NOT fail creation.
+        std::fs::write(
+            origin.join("orca.yaml"),
+            "scripts:\n  setup:\n    - echo bad-list\n",
+        )
+        .unwrap();
+        run(&origin, &["add", "orca.yaml"]);
+        run(&origin, &["commit", "-m", "malformed orca.yaml"]);
+        run(&repo, &["fetch", "origin"]);
+
+        let home_bad = Home::at(dir.path().join("home-bad-yaml"));
+        let mgr_bad = WorktreeManager::for_home(home_bad.clone());
+        let wt_bad = mgr_bad
+            .prepare_worker(
+                &repo,
+                Some("github.com/org/investment"),
+                &first_task(),
+                "run-orca-bad",
+                at(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wt_bad.path.is_dir());
+        let bad_events =
+            std::fs::read_to_string(home_bad.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            bad_events.contains("\"action\":\"orca_setup_failed\"")
+                && bad_events.contains("must be a string"),
+            "expected parse failure trail event, got: {bad_events}"
+        );
+
+        // Case 5: Bounded timeout terminates the setup process group without failing worktree
+        // creation, and records `orca_setup_timed_out`.
+        let child_pid_file = dir.path().join("hung-child.pid");
+        std::fs::write(
+            origin.join("orca.yaml"),
+            format!(
+                "scripts:\n  setup: |\n    sleep 30 &\n    echo $! > '{}'\n    wait\n",
+                child_pid_file.display()
+            ),
+        )
+        .unwrap();
+        run(&origin, &["add", "orca.yaml"]);
+        run(&origin, &["commit", "-m", "hanging orca setup"]);
+        run(&repo, &["fetch", "origin"]);
+
+        let home_timeout = Home::at(dir.path().join("home-timeout"));
+        let mgr_timeout = WorktreeManager::for_home(home_timeout.clone())
+            .with_orca_setup_timeout(Duration::from_millis(250));
+        let started = std::time::Instant::now();
+        let wt_timeout = mgr_timeout
+            .prepare_worker(
+                &repo,
+                Some("github.com/org/investment"),
+                &first_task(),
+                "run-orca-timeout",
+                at(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wt_timeout.path.is_dir());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed-out orca setup blocked worktree creation for {:?}",
+            started.elapsed()
+        );
+        let timeout_events =
+            std::fs::read_to_string(home_timeout.state_dir().join("worktree-events.jsonl"))
+                .unwrap();
+        assert!(
+            timeout_events.contains("\"action\":\"orca_setup_timed_out\""),
+            "expected orca_setup_timed_out trail event, got: {timeout_events}"
+        );
+        // Confirm any spawned grandchild in the process group was killed too.
+        if let Ok(raw_pid) = std::fs::read_to_string(&child_pid_file)
+            && let Ok(pid_num) = raw_pid.trim().parse::<i32>()
+            && let Some(pid) = rustix::process::Pid::from_raw(pid_num)
+        {
+            let mut alive = true;
+            for _ in 0..20 {
+                if rustix::process::test_kill_process(pid).is_err() {
+                    alive = false;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(!alive, "timed-out grandchild pid {pid_num} was not killed");
+        }
     }
 }
