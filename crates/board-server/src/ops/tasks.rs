@@ -5773,10 +5773,22 @@ pub(crate) fn commit_surface(
     let now = cx.now_ms();
     cx.db.execute(
         "UPDATE tasks SET owner = ?2, status = 'doing', blocked_reason = NULL, \
-         cooled_at = NULL, doing_since = ?3, version = version + 1, updated_at = ?3 \
-         WHERE id = ?1",
+         wait_for_device = NULL, wait_resume_status = NULL, \
+         cooled_at = NULL, ready_at = NULL, doing_since = ?3, version = version + 1, \
+         updated_at = ?3 WHERE id = ?1",
         params![id.as_str(), launch.agent_id.as_str(), now],
     )?;
+    if let Some(ref prev) = previous_owner
+        && prev != &launch.agent_id
+    {
+        crate::ops::leases::release_for_task_owner(
+            cx,
+            id,
+            &task.board,
+            prev,
+            launch.agent_id.as_str(),
+        )?;
+    }
     join_board(cx, &task.board, &launch.agent_id)?;
     crate::ops::runs::sync_agent_doing_task(cx, &launch.agent_id)?;
     if let Some(ref prev) = previous_owner

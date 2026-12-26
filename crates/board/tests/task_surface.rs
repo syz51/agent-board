@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use board::cli::{Cli, Command as CliCommand, try_parse_from};
-use board::client::Client;
+use board::client::{Client, LeaseQuery};
 use board::config::{Config, Home, InteractiveHostConfig, InteractiveHostKind};
 use board::daemon::{Daemon, Shutdown, device_rpc};
 use board::identity::RepoInfo;
@@ -33,10 +33,10 @@ use board::ops::Ctx;
 use board::t3::{SendMode, T3Cli};
 use board::task_surface::{TaskCommand, format_surface_output};
 use board_proto::{
-    AgentId, AgentRole, AgentSource, AskKind, BoardSlug, CreateAsk, CreateBoard, CreateRun,
-    CreateTask, DeviceHeartbeat, DeviceName, DispatchClaimRequest, Priority, PutHandoff,
-    RegisterAgent, RunKind, RunOrigin, RunState, Runtime, SurfaceTaskRequest, TaskStatus,
-    UpdateRun, UpdateTask,
+    AgentId, AgentRole, AgentSource, AskKind, BoardSlug, CreateAsk, CreateBoard, CreateLeases,
+    CreateRun, CreateTask, DeviceHeartbeat, DeviceName, DispatchClaimRequest, EventType, Priority,
+    PutHandoff, RegisterAgent, RunKind, RunOrigin, RunState, Runtime, SurfaceTaskRequest,
+    TaskStatus, UpdateRun, UpdateTask,
 };
 use board_server::{AppState, Clock as _, Db, ManualClock, ServerConfig};
 use chrono::Utc;
@@ -1768,6 +1768,415 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
     let agents = user_client.agents(None).await.unwrap();
     let orphan = agents.iter().find(|a| a.id == orphan_agent).unwrap();
     assert_eq!(orphan.state, board_proto::AgentState::Ended);
+
+    stopper.stop();
+    let _ = rpc_handle.await;
+}
+
+#[tokio::test]
+async fn surface_task_clears_wait_for_device_and_releases_previous_owner_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let db_path = dir.path().join("board.db");
+    let user_token =
+        board_server::create_device(&db_path, &"cli-user".parse::<DeviceName>().unwrap(), true)
+            .unwrap();
+    let device: DeviceName = "mac-box".parse().unwrap();
+    let sleep_device: DeviceName = "sleep-box".parse().unwrap();
+    let device_token = board_server::create_device(&db_path, &device, false).unwrap();
+    let sleep_token = board_server::create_device(&db_path, &sleep_device, false).unwrap();
+
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let db = Db::open(&db_path).unwrap();
+    let server_cfg: ServerConfig = toml::from_str(&format!(
+        "db = {:?}\nlisten = \"127.0.0.1:0\"\nusers = [\"tester@example.com\"]\n",
+        db_path.to_str().unwrap()
+    ))
+    .unwrap();
+    let state = AppState::new(db, &server_cfg, Arc::clone(&clock) as Arc<_>);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let _server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    let user_client = Client::new(&base_url, user_token, None, None).unwrap();
+    let dev_client = Client::new(&base_url, device_token, None, None).unwrap();
+    let sleep_client = Client::new(&base_url, sleep_token, None, None).unwrap();
+
+    let board_slug: BoardSlug = "surface-invariants".parse().unwrap();
+    let repo = "github.com/syz51/agent-board".to_owned();
+    user_client
+        .create_board(&CreateBoard {
+            slug: board_slug.clone(),
+            title: "Surface Invariants".into(),
+            goal: "Verify commit_surface clears wait_for_device/ready_at and releases old leases"
+                .into(),
+            repos: vec![repo.clone()],
+            autopilot: true,
+            home_devices: vec![device.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let acp_agent: AgentId = "acp:worker-leased".parse().unwrap();
+    let acp_client = dev_client.with_agent(Some(acp_agent.clone()));
+    acp_client
+        .register(&RegisterAgent {
+            id: acp_agent.clone(),
+            runtime: Runtime::Acp,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: Some(repo.clone()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+
+    // Task 1: claimed by ACP worker with path leases, then parked blocked on `wait_for_device`.
+    let task = acp_client
+        .create_task(&CreateTask {
+            board: board_slug.clone(),
+            title: "Waiting task with leases".into(),
+            body: "Task body".into(),
+            acceptance: "Passes invariants".into(),
+            priority: Priority::P1,
+            parent: None,
+            blockers: vec![],
+            auto: Some(true),
+            agent: acp_agent.clone(),
+            claim: false,
+            not_before: None,
+            rank: None,
+            repo: Some(repo.clone()),
+            weight: None,
+            resource_units: None,
+            requires: vec![],
+            tolerations: vec![],
+            conflict_keys: vec![],
+            affinity: None,
+            preferred_runner: None,
+            origin: None,
+            size: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap();
+    let claimed = acp_client
+        .claim_task(&task.id, false, None, false)
+        .await
+        .unwrap();
+
+    // Acquire a task-scoped lease and an unrelated (unscoped) lease for the same worker.
+    let task_lease = acp_client
+        .lease(&CreateLeases {
+            agent: acp_agent.clone(),
+            repo: repo.clone(),
+            globs: vec!["crates/board-server/src/ops/tasks.rs".into()],
+            task: Some(task.id.clone()),
+            ttl_secs: Some(600),
+        })
+        .await
+        .unwrap();
+    assert_eq!(task_lease.leases.len(), 1);
+    let unrelated_lease = acp_client
+        .lease(&CreateLeases {
+            agent: acp_agent.clone(),
+            repo: repo.clone(),
+            globs: vec!["docs/README.md".into()],
+            task: None,
+            ttl_secs: Some(600),
+        })
+        .await
+        .unwrap();
+    assert_eq!(unrelated_lease.leases.len(), 1);
+
+    // Park task blocked waiting on `sleep-box` (sets wait_for_device + wait_resume_status).
+    let parked = acp_client
+        .update_task(
+            &task.id,
+            &UpdateTask {
+                agent: Some(acp_agent.clone().into()),
+                version: claimed.version,
+                status: Some(TaskStatus::Blocked),
+                title: None,
+                body: None,
+                acceptance: None,
+                priority: None,
+                blockers: None,
+                blocked_reason: Some("waiting for sleep-box".into()),
+                auto: None,
+                not_before: None,
+                rank: None,
+                owner: None,
+                reason: None,
+                repo: None,
+                weight: None,
+                resource_units: None,
+                requires: None,
+                tolerations: None,
+                conflict_keys: None,
+                affinity: None,
+                preferred_runner: None,
+                size: None,
+                cooled: None,
+                before: None,
+                after: None,
+                expedited: None,
+                wait_for_device: Some(Some(sleep_device.clone())),
+                proposal: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(parked.wait_for_device.as_ref(), Some(&sleep_device));
+
+    // Task 2: open task with `ready_at` set, to verify `commit_surface` also clears `ready_at`.
+    let open_task = acp_client
+        .create_task(&CreateTask {
+            board: board_slug.clone(),
+            title: "Open ready task".into(),
+            body: "Body".into(),
+            acceptance: "Acceptance".into(),
+            priority: Priority::P2,
+            parent: None,
+            blockers: vec![],
+            auto: Some(true),
+            agent: acp_agent.clone(),
+            claim: false,
+            not_before: None,
+            rank: None,
+            repo: Some(repo.clone()),
+            weight: None,
+            resource_units: None,
+            requires: vec![],
+            tolerations: vec![],
+            conflict_keys: vec![],
+            affinity: None,
+            preferred_runner: None,
+            origin: None,
+            size: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap();
+    assert!(open_task.ready_at.is_some());
+
+    dev_client
+        .device_heartbeat(
+            &device,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(4),
+                capabilities: vec![],
+                runners: vec!["acp".into()],
+                repos: vec![repo.clone()],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = Config {
+        server: Some(base_url.clone()),
+        device: Some(device.clone()),
+        interactive_host: Some(InteractiveHostConfig {
+            kind: InteractiveHostKind::Orca,
+            auto_surface_ask_reasons: vec![],
+        }),
+        ..Config::default()
+    };
+    cfg.projects.insert(repo.clone(), project_dir);
+
+    let host: Arc<dyn InteractiveHost> = Arc::new(ControllableHost::new());
+    let (_cfg_tx, cfg_rx) = watch::channel(cfg);
+    let (stopper, shutdown) = Shutdown::manual();
+    let rpc_handle = device_rpc::spawn_with_home(
+        dev_client.clone(),
+        device.clone(),
+        cfg_rx,
+        Some(Arc::clone(&host)),
+        home,
+        shutdown,
+    );
+
+    // Surface Task 1: must clear `wait_for_device` / `wait_resume_status` / `ready_at` and release
+    // the previous owner's leases on `task.id` with a `lease_released` trail event.
+    let resp = user_client
+        .surface_task(&task.id, &SurfaceTaskRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(resp.task.status, TaskStatus::Doing);
+    assert_eq!(resp.task.owner.as_ref(), Some(&resp.agent_id));
+    assert_eq!(resp.task.wait_for_device, None);
+    assert_eq!(resp.task.ready_at, None);
+    assert_eq!(resp.task.blocked_reason, None);
+
+    // Subsequent update on the surfaced `doing` task succeeds cleanly (invariant holds).
+    let updated = dev_client
+        .with_agent(Some(resp.agent_id.clone()))
+        .update_task(
+            &task.id,
+            &UpdateTask {
+                agent: Some(resp.agent_id.clone().into()),
+                version: resp.task.version,
+                status: None,
+                title: None,
+                body: None,
+                acceptance: None,
+                priority: Some(Priority::P2),
+                blockers: None,
+                blocked_reason: None,
+                auto: None,
+                not_before: None,
+                rank: None,
+                owner: None,
+                reason: None,
+                repo: None,
+                weight: None,
+                resource_units: None,
+                requires: None,
+                tolerations: None,
+                conflict_keys: None,
+                affinity: None,
+                preferred_runner: None,
+                size: None,
+                cooled: None,
+                before: None,
+                after: None,
+                expedited: None,
+                wait_for_device: None,
+                proposal: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.status, TaskStatus::Doing);
+    assert_eq!(updated.priority, Priority::P2);
+    assert_eq!(updated.wait_for_device, None);
+
+    // Heartbeating `sleep-box` does not disturb the surfaced task.
+    sleep_client
+        .device_heartbeat(
+            &sleep_device,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(2),
+                capabilities: vec![],
+                runners: vec!["acp".into()],
+                repos: vec![repo.clone()],
+                protocol_features: vec!["v1-json".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+    let after_hb = user_client.task(&task.id).await.unwrap();
+    assert_eq!(after_hb.task.status, TaskStatus::Doing);
+    assert_eq!(after_hb.task.owner.as_ref(), Some(&resp.agent_id));
+    assert_eq!(after_hb.task.wait_for_device, None);
+
+    // Previous owner's task-scoped lease is released; its unrelated lease stays intact.
+    let remaining_task_leases = user_client
+        .leases(&LeaseQuery {
+            task: Some(task.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        remaining_task_leases.is_empty(),
+        "expected previous owner's task leases to be released, got {remaining_task_leases:?}"
+    );
+    let remaining_acp_leases = user_client
+        .leases(&LeaseQuery {
+            agent: Some(acp_agent.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining_acp_leases.len(), 1);
+    assert_eq!(remaining_acp_leases[0].glob, "docs/README.md");
+
+    // Newly surfaced interactive session can lease the exact same file with zero conflicts.
+    let new_lease = dev_client
+        .with_agent(Some(resp.agent_id.clone()))
+        .lease(&CreateLeases {
+            agent: resp.agent_id.clone(),
+            repo: repo.clone(),
+            globs: vec!["crates/board-server/src/ops/tasks.rs".into()],
+            task: Some(task.id.clone()),
+            ttl_secs: Some(600),
+        })
+        .await
+        .unwrap();
+    assert!(
+        new_lease.conflicts.is_empty(),
+        "expected zero lease conflicts after surface released previous owner's leases, got {:?}",
+        new_lease.conflicts
+    );
+
+    // Verify `lease_released` trail event was emitted on the board for the released lease.
+    let release_events = user_client
+        .events_filtered(
+            None,
+            Some(&board_slug),
+            &[EventType::LeaseReleased],
+            Some(50),
+        )
+        .await
+        .unwrap();
+    assert!(
+        release_events.events.iter().any(|ev| {
+            ev.task.as_ref() == Some(&task.id)
+                && ev.actor == resp.agent_id.as_str()
+                && ev.payload.get("agent").and_then(|v| v.as_str()) == Some(acp_agent.as_str())
+                && ev.payload.get("glob").and_then(|v| v.as_str())
+                    == Some("crates/board-server/src/ops/tasks.rs")
+        }),
+        "expected lease_released trail event for {} on {}, got {:?}",
+        acp_agent,
+        task.id,
+        release_events.events
+    );
+
+    // Surface Task 2 (open with `ready_at` set): must clear `ready_at`.
+    let resp_open = user_client
+        .surface_task(&open_task.id, &SurfaceTaskRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(resp_open.task.status, TaskStatus::Doing);
+    assert_eq!(resp_open.task.ready_at, None);
+    assert_eq!(resp_open.task.wait_for_device, None);
 
     stopper.stop();
     let _ = rpc_handle.await;
