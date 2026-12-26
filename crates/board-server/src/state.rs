@@ -1,17 +1,18 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::http::{HeaderName, HeaderValue};
-use board_proto::Timestamp;
+use board_proto::{DeviceName, TaskId, Timestamp};
 use tokio::sync::{Semaphore, watch};
 
 use crate::clock::{Clock, now_ms};
 use crate::config::{ServerConfig, Settings};
 use crate::db::{Ctx, Db};
 use crate::device_rpc::DeviceRpcBroker;
-use crate::error::{Error, Result, overloaded};
+use crate::error::{Error, Result, conflict, overloaded};
 use crate::secret_broker::SecretBroker;
 
 /// `Retry-After` hint (in seconds) returned when write load shedding triggers HTTP 503.
@@ -29,6 +30,31 @@ impl Drop for CancelBeforeStart {
         if !self.started.load(Ordering::Acquire) {
             self.cancelled.store(true, Ordering::Release);
         }
+    }
+}
+
+/// Metadata for an in-flight `POST /v1/tasks/{id}/surface` request so a concurrent caller
+/// receives an actionable `409 version_conflict` before any duplicate device RPC is issued.
+#[derive(Debug, Clone)]
+struct SurfaceInFlight {
+    actor: String,
+    device: Option<DeviceName>,
+}
+
+/// RAII guard holding the exclusive per-task in-flight surface slot on [`AppState`].
+/// Automatically clears the slot on completion, error, panic, or request cancellation.
+pub(crate) struct SurfaceGuard {
+    in_flight: Arc<std::sync::Mutex<HashMap<TaskId, SurfaceInFlight>>>,
+    task_id: TaskId,
+}
+
+impl Drop for SurfaceGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&self.task_id);
     }
 }
 
@@ -54,6 +80,9 @@ struct Inner {
     build: [(HeaderName, HeaderValue); 4],
     rpc: DeviceRpcBroker,
     secrets: SecretBroker,
+    /// Per-task in-flight guard for `POST /v1/tasks/{id}/surface` so concurrent callers or
+    /// multi-device auto-surface races fail fast before issuing duplicate `task.surface` RPCs.
+    surface_in_flight: Arc<std::sync::Mutex<HashMap<TaskId, SurfaceInFlight>>>,
     shutdown: watch::Sender<bool>,
     /// Bounds total concurrent writes (1 active + `settings.max_write_waiters` queued).
     /// Excess callers fail fast with `503 Service Unavailable` + `Retry-After` without
@@ -114,6 +143,7 @@ impl AppState {
                 ],
                 rpc: DeviceRpcBroker::new(),
                 secrets: SecretBroker::new(),
+                surface_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 shutdown,
                 write_queue: Arc::new(Semaphore::new(
                     config.defaults.max_write_waiters.saturating_add(1),
@@ -221,6 +251,43 @@ impl AppState {
 
     pub(crate) fn secret_broker(&self) -> &SecretBroker {
         &self.inner.secrets
+    }
+
+    /// Acquires the exclusive per-task in-flight slot for `POST /v1/tasks/{id}/surface`.
+    /// Returns `409 version_conflict` with an actionable `next` hint if another surface
+    /// request for `task_id` is already running.
+    pub(crate) fn try_begin_surface(
+        &self,
+        task_id: &TaskId,
+        actor: String,
+        device: Option<DeviceName>,
+    ) -> Result<SurfaceGuard> {
+        let mut map = self
+            .inner
+            .surface_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = map.get(task_id) {
+            let target = existing
+                .device
+                .as_ref()
+                .map(|d| format!(" on {d}"))
+                .unwrap_or_default();
+            return Err(conflict(
+                format!(
+                    "{task_id} is already being surfaced{target} (initiated by {})",
+                    existing.actor
+                ),
+                format!(
+                    "wait for the in-flight surface of {task_id} to complete, then run `board show {task_id}` to inspect the active interactive session"
+                ),
+            ));
+        }
+        map.insert(task_id.clone(), SurfaceInFlight { actor, device });
+        Ok(SurfaceGuard {
+            in_flight: Arc::clone(&self.inner.surface_in_flight),
+            task_id: task_id.clone(),
+        })
     }
 
     /// Runs a write transaction on a blocking thread, bounding queued waiters asynchronously
@@ -358,5 +425,73 @@ impl AppState {
             let _ = tx.send(());
         }
         self.write(move |cx| write(cx, found)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ManualClock;
+    use board_proto::ErrorCode;
+
+    fn test_state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("board.db");
+        let db = Db::open(&db_path).unwrap();
+        let cfg: ServerConfig = toml::from_str(&format!(
+            "db = {:?}\nlisten = \"127.0.0.1:0\"\n",
+            db_path.to_str().unwrap()
+        ))
+        .unwrap();
+        let clock = Arc::new(ManualClock::new(chrono::DateTime::UNIX_EPOCH));
+        (dir, AppState::new(db, &cfg, clock))
+    }
+
+    #[test]
+    fn surface_guard_blocks_same_task_allows_other_task_and_releases_on_drop() {
+        let (_dir, state) = test_state();
+        let task_a: TaskId = "demo-1".parse().unwrap();
+        let task_b: TaskId = "demo-2".parse().unwrap();
+        let dev_pro: DeviceName = "mac-pro".parse().unwrap();
+        let dev_air: DeviceName = "mac-air".parse().unwrap();
+
+        let guard_a = state
+            .try_begin_surface(&task_a, "dispatch:mac-pro".into(), Some(dev_pro.clone()))
+            .expect("first caller acquires slot");
+
+        // Second concurrent caller for the same task fails fast with 409 version_conflict.
+        let err = match state.try_begin_surface(&task_a, "dispatch:mac-air".into(), Some(dev_air)) {
+            Ok(_) => panic!("expected conflict for duplicate in-flight surface"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), Some(ErrorCode::VersionConflict));
+        match err {
+            Error::Api(api) => {
+                assert!(
+                    api.message.contains("demo-1") && api.message.contains("mac-pro"),
+                    "unexpected message: {}",
+                    api.message
+                );
+                let next = api.next.as_deref().unwrap_or("");
+                assert!(
+                    next.contains("board show demo-1"),
+                    "expected actionable next hint, got: {next}"
+                );
+            }
+            other => panic!("expected Error::Api, got: {other:?}"),
+        }
+
+        // Different task is unaffected and acquires its own slot concurrently.
+        let guard_b = state
+            .try_begin_surface(&task_b, "user".into(), None)
+            .expect("different task acquires independent slot");
+
+        // Dropping guard_a frees task_a immediately for a new caller.
+        drop(guard_a);
+        let guard_a2 = state
+            .try_begin_surface(&task_a, "user".into(), Some(dev_pro))
+            .expect("slot released on drop");
+        drop(guard_a2);
+        drop(guard_b);
     }
 }

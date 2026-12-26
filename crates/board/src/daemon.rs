@@ -494,9 +494,10 @@ pub struct Daemon {
     /// used to rotate across passes so live interactive idle threads cannot starve older finished
     /// threads (`agent-board-1023`).
     local_t3_idle_non_owner_cursor: Option<AgentId>,
-    /// Open ask ids already evaluated/dispatched for `[interactive_host] auto_surface_ask_reasons`
-    /// in this daemon process so event replays never double-surface the same ask.
-    auto_surfaced_asks: BTreeSet<i64>,
+    /// Open ask ids evaluated/dispatched for `[interactive_host] auto_surface_ask_reasons`
+    /// in this daemon process: deduplicates replays while allowing bounded retries on transient
+    /// failures.
+    auto_surfaced_asks: Arc<std::sync::Mutex<BTreeMap<i64, AutoSurfaceAskState>>>,
 }
 
 impl Daemon {
@@ -662,7 +663,7 @@ impl Daemon {
             last_pass: None,
             running: None,
             local_t3_idle_non_owner_cursor: None,
-            auto_surfaced_asks: BTreeSet::new(),
+            auto_surfaced_asks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -2024,20 +2025,28 @@ impl Daemon {
             && !self.ctx.config.auto_surface_ask_reasons().is_empty()
             && let Some(ask_id) = event.payload["id"].as_i64()
             && let Some(task_id) = event.task.clone()
-            && self.auto_surfaced_asks.insert(ask_id)
+            && let Some((attempt, guard)) =
+                begin_auto_surface_attempt(&self.auto_surfaced_asks, ask_id)
         {
-            let client = self.client().with_agent(Some(self.dispatch_agent()));
+            let dispatch_agent = self.dispatch_agent();
+            let dispatch_runtime = self.dispatch_runtime();
+            let client = self.client().with_agent(Some(dispatch_agent.clone()));
             let device = self.ctx.device.clone();
             let config = self.ctx.config.clone();
             let host_source = host.agent_source();
             tokio::spawn(async move {
-                match auto_surface_ask_if_eligible(
+                match run_auto_surface_ask(
                     &client,
+                    &dispatch_agent,
+                    dispatch_runtime,
                     &device,
                     &config,
                     host_source,
                     ask_id,
                     &task_id,
+                    attempt,
+                    guard,
+                    Some(now),
                 )
                 .await
                 {
@@ -2049,7 +2058,7 @@ impl Daemon {
                     Ok(false) => {}
                     Err(err) => {
                         tracing::warn!(
-                            "auto-surfacing {task_id} (ask #{ask_id}) on {device} failed: {err:#}"
+                            "auto-surfacing {task_id} (ask #{ask_id}) on {device} failed (attempt {attempt}/{AUTO_SURFACE_MAX_ATTEMPTS}): {err:#}"
                         );
                     }
                 }
@@ -2061,7 +2070,8 @@ impl Daemon {
 
     /// Evaluates `[interactive_host] auto_surface_ask_reasons` for one newly created ask and,
     /// when eligible on this device, surfaces `task_id` into the local interactive host via
-    /// `POST /v1/tasks/{id}/surface`. Returns `Ok(true)` when surfacing was triggered.
+    /// `POST /v1/tasks/{id}/surface`. Returns `Ok(true)` when surfacing was triggered, or
+    /// `Ok(false)` when ineligible, already handled, or another device already surfaced the task.
     pub async fn try_auto_surface_ask(&mut self, ask_id: i64, task_id: &TaskId) -> Result<bool> {
         let Some(host) = self.interactive_host.as_ref() else {
             return Ok(false);
@@ -2069,17 +2079,25 @@ impl Daemon {
         if self.ctx.config.auto_surface_ask_reasons().is_empty() {
             return Ok(false);
         }
-        if !self.auto_surfaced_asks.insert(ask_id) {
+        let Some((attempt, guard)) = begin_auto_surface_attempt(&self.auto_surfaced_asks, ask_id)
+        else {
             return Ok(false);
-        }
-        let client = self.client().with_agent(Some(self.dispatch_agent()));
-        auto_surface_ask_if_eligible(
+        };
+        let dispatch_agent = self.dispatch_agent();
+        let dispatch_runtime = self.dispatch_runtime();
+        let client = self.client().with_agent(Some(dispatch_agent.clone()));
+        run_auto_surface_ask(
             &client,
+            &dispatch_agent,
+            dispatch_runtime,
             &self.ctx.device,
             &self.ctx.config,
             host.agent_source(),
             ask_id,
             task_id,
+            attempt,
+            guard,
+            None,
         )
         .await
     }
@@ -3065,6 +3083,247 @@ fn idle_limited(
     })
 }
 
+/// Maximum automatic surfacing attempts per ask id on retryable failures before giving up.
+const AUTO_SURFACE_MAX_ATTEMPTS: u8 = 3;
+/// Cap on completed ask ids retained in memory for replay deduplication.
+const AUTO_SURFACE_TRACKER_LIMIT: usize = 4096;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AutoSurfaceAskState {
+    in_flight: bool,
+    done: bool,
+    attempts: u8,
+}
+
+struct AutoSurfaceGuard {
+    tracker: Arc<std::sync::Mutex<BTreeMap<i64, AutoSurfaceAskState>>>,
+    ask_id: i64,
+    finished: bool,
+}
+
+impl AutoSurfaceGuard {
+    fn finish(mut self, done: bool) {
+        self.finished = true;
+        let mut map = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&self.ask_id) {
+            entry.in_flight = false;
+            if done {
+                entry.done = true;
+            }
+        }
+    }
+}
+
+impl Drop for AutoSurfaceGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut map = self
+                .tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = map.get_mut(&self.ask_id) {
+                entry.in_flight = false;
+            }
+        }
+    }
+}
+
+fn begin_auto_surface_attempt(
+    tracker: &Arc<std::sync::Mutex<BTreeMap<i64, AutoSurfaceAskState>>>,
+    ask_id: i64,
+) -> Option<(u8, AutoSurfaceGuard)> {
+    let mut map = tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() > AUTO_SURFACE_TRACKER_LIMIT {
+        let excess = map.len().saturating_sub(AUTO_SURFACE_TRACKER_LIMIT / 2);
+        let stale_keys: Vec<i64> = map
+            .iter()
+            .filter(|(k, v)| **k != ask_id && v.done && !v.in_flight)
+            .take(excess)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in stale_keys {
+            map.remove(&key);
+        }
+    }
+    let entry = map.entry(ask_id).or_default();
+    if entry.in_flight || entry.done || entry.attempts >= AUTO_SURFACE_MAX_ATTEMPTS {
+        return None;
+    }
+    entry.in_flight = true;
+    entry.attempts = entry.attempts.saturating_add(1);
+    let attempt = entry.attempts;
+    Some((
+        attempt,
+        AutoSurfaceGuard {
+            tracker: Arc::clone(tracker),
+            ask_id,
+            finished: false,
+        },
+    ))
+}
+
+/// Returns true when `POST /v1/tasks/{id}/surface` returned `409 version_conflict`, indicating
+/// another device/caller already has an in-flight or active surfaced interactive session for the
+/// task (not a failure). Distinguishes this from `409 claim_refused` (real RPC/host failure).
+fn is_surface_already_active_conflict(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<crate::client::ServerError>())
+        .is_some_and(|s| {
+            s.status == reqwest::StatusCode::CONFLICT && s.code() == ErrorCode::VersionConflict
+        })
+}
+
+fn is_retryable_auto_surface_error(err: &anyhow::Error) -> bool {
+    match err
+        .chain()
+        .find_map(|c| c.downcast_ref::<crate::client::ServerError>())
+    {
+        Some(server) => {
+            server.status.is_server_error()
+                || matches!(
+                    server.status,
+                    reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+                )
+                || server.code() == ErrorCode::ClaimRefused
+        }
+        // Network/transport/timeout error without a structured 4xx rejection: retryable.
+        None => true,
+    }
+}
+
+enum AutoSurfaceOutcome {
+    Surfaced,
+    Skipped,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_auto_surface_ask(
+    client: &Client,
+    dispatch_agent: &AgentId,
+    dispatch_runtime: Runtime,
+    device: &DeviceName,
+    config: &Config,
+    host_source: AgentSource,
+    ask_id: i64,
+    task_id: &TaskId,
+    attempt: u8,
+    guard: AutoSurfaceGuard,
+    at: Option<Timestamp>,
+) -> Result<bool> {
+    match auto_surface_ask_if_eligible(client, device, config, host_source, ask_id, task_id).await {
+        Ok(AutoSurfaceOutcome::Surfaced) => {
+            guard.finish(true);
+            Ok(true)
+        }
+        Ok(AutoSurfaceOutcome::Skipped) => {
+            guard.finish(true);
+            Ok(false)
+        }
+        Err((surface_attempted, err)) => {
+            let retryable = is_retryable_auto_surface_error(&err);
+            let will_retry = retryable && attempt < AUTO_SURFACE_MAX_ATTEMPTS;
+            guard.finish(!will_retry);
+            if surface_attempted {
+                record_auto_surface_failure_note(
+                    client,
+                    dispatch_agent,
+                    dispatch_runtime,
+                    device,
+                    task_id,
+                    ask_id,
+                    attempt,
+                    will_retry,
+                    &err,
+                    at,
+                )
+                .await;
+            }
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_auto_surface_failure_note(
+    client: &Client,
+    dispatch_agent: &AgentId,
+    dispatch_runtime: Runtime,
+    device: &DeviceName,
+    task_id: &TaskId,
+    ask_id: i64,
+    attempt: u8,
+    will_retry: bool,
+    err: &anyhow::Error,
+    at: Option<Timestamp>,
+) {
+    let retry_clause = if will_retry {
+        format!("retryable; attempt {attempt}/{AUTO_SURFACE_MAX_ATTEMPTS}, eligible to retry")
+    } else {
+        format!("non-retryable or max attempts reached ({attempt}/{AUTO_SURFACE_MAX_ATTEMPTS})")
+    };
+    let when = at
+        .map(|t| format!(" at {}", t.to_rfc3339()))
+        .unwrap_or_default();
+    let text = clip_note(format!(
+        "Auto-surface failed{when} for {task_id} (ask #{ask_id}) on {device} by {dispatch_agent} ({retry_clause}): {err:#}"
+    ));
+
+    let first = add_note(
+        client,
+        task_id,
+        dispatch_agent,
+        NoteKind::Note,
+        text.clone(),
+    )
+    .await;
+    let Err(note_err) = first else {
+        return;
+    };
+    // Fresh daemons that have not yet dispatched a board may not have registered `dispatch:<device>`.
+    let unregistered_agent = note_err
+        .chain()
+        .find_map(|c| c.downcast_ref::<crate::client::ServerError>())
+        .is_some_and(|s| s.code() == ErrorCode::NotFound);
+    if unregistered_agent {
+        let reg = RegisterAgent {
+            id: dispatch_agent.clone(),
+            runtime: dispatch_runtime,
+            device: device.clone(),
+            role: AgentRole::Coordinator,
+            title: Some(format!("dispatcher on {device}")),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        };
+        if let Err(reg_err) = client.register(&reg).await {
+            tracing::warn!(
+                "registering {dispatch_agent} before recording auto-surface failure note on {task_id}: {reg_err:#}"
+            );
+            return;
+        }
+        if let Err(retry_err) =
+            add_note(client, task_id, dispatch_agent, NoteKind::Note, text).await
+        {
+            tracing::warn!(
+                "recording Trail Rule note for failed auto-surface of {task_id} (ask #{ask_id}) on {device}: {retry_err:#}"
+            );
+        }
+    } else {
+        tracing::warn!(
+            "recording Trail Rule note for failed auto-surface of {task_id} (ask #{ask_id}) on {device}: {note_err:#}"
+        );
+    }
+}
+
 async fn auto_surface_ask_if_eligible(
     client: &Client,
     device: &DeviceName,
@@ -3072,18 +3331,18 @@ async fn auto_surface_ask_if_eligible(
     host_source: AgentSource,
     ask_id: i64,
     task_id: &TaskId,
-) -> Result<bool> {
+) -> std::result::Result<AutoSurfaceOutcome, (bool, anyhow::Error)> {
     let reasons = config.auto_surface_ask_reasons();
     if reasons.is_empty() {
-        return Ok(false);
+        return Ok(AutoSurfaceOutcome::Skipped);
     }
-    let ask = client.ask(ask_id).await?;
+    let ask = client.ask(ask_id).await.map_err(|e| (false, e))?;
     if crate::task_surface::should_auto_surface_ask(&ask, host_source, reasons).is_none() {
-        return Ok(false);
+        return Ok(AutoSurfaceOutcome::Skipped);
     }
-    let detail = client.task(task_id).await?;
+    let detail = client.task(task_id).await.map_err(|e| (false, e))?;
     if detail.task.status.is_closed() {
-        return Ok(false);
+        return Ok(AutoSurfaceOutcome::Skipped);
     }
     if detail
         .task
@@ -3091,9 +3350,12 @@ async fn auto_surface_ask_if_eligible(
         .as_ref()
         .is_some_and(|owner| owner.source() == host_source)
     {
-        return Ok(false);
+        return Ok(AutoSurfaceOutcome::Skipped);
     }
-    let board = client.board(&detail.task.board).await?;
+    let board = client
+        .board(&detail.task.board)
+        .await
+        .map_err(|e| (false, e))?;
     let has_local_project = detail
         .task
         .repo
@@ -3109,9 +3371,9 @@ async fn auto_surface_ask_if_eligible(
             .get(&detail.task.board)
             .is_some_and(|p| p.is_dir());
     if !has_local_project {
-        return Ok(false);
+        return Ok(AutoSurfaceOutcome::Skipped);
     }
-    client
+    match client
         .surface_task(
             task_id,
             &board_proto::SurfaceTaskRequest {
@@ -3119,8 +3381,23 @@ async fn auto_surface_ask_if_eligible(
                 ask_id: Some(ask_id),
             },
         )
-        .await?;
-    Ok(true)
+        .await
+    {
+        Ok(_) => Ok(AutoSurfaceOutcome::Surfaced),
+        Err(err) if is_surface_already_active_conflict(&err) => {
+            tracing::debug!(
+                "auto-surface skipped for {task_id} (ask #{ask_id}) on {device}: already surfaced or in flight ({err:#})"
+            );
+            Ok(AutoSurfaceOutcome::Skipped)
+        }
+        Err(err) if crate::client::error_code(&err) == Some(ErrorCode::InvalidTransition) => {
+            tracing::debug!(
+                "auto-surface skipped for {task_id} (ask #{ask_id}) on {device}: task or ask closed before surfacing ({err:#})"
+            );
+            Ok(AutoSurfaceOutcome::Skipped)
+        }
+        Err(err) => Err((true, err)),
+    }
 }
 
 #[cfg(test)]

@@ -5431,6 +5431,7 @@ pub(crate) struct PreparedSurface {
     pub rpc_params: serde_json::Value,
     pub focused_ask_id: Option<i64>,
     pub repo: Option<String>,
+    pub expected_owner: Option<AgentId>,
 }
 
 /// Parsed device-RPC result from `task.surface` ready to be committed atomically on the server.
@@ -5448,6 +5449,90 @@ pub(crate) struct SurfaceLaunchOutcome {
     pub title: Option<String>,
     pub repo: Option<String>,
     pub ask_id: Option<i64>,
+    pub expected_owner: Option<AgentId>,
+}
+
+fn is_actively_surfaced_owner(
+    id: &TaskId,
+    task: &Task,
+    owner: &board_proto::Agent,
+    ask_id: Option<i64>,
+) -> bool {
+    if owner.state == AgentState::Ended {
+        return false;
+    }
+    let same_task = owner
+        .native_ids
+        .get("surfaced_task")
+        .is_some_and(|t| t == id.as_str());
+    if !same_task {
+        return false;
+    }
+    if task.status == TaskStatus::Doing {
+        return true;
+    }
+    ask_id.is_some_and(|aid| {
+        owner
+            .native_ids
+            .get("surfaced_ask")
+            .is_some_and(|recorded| recorded == &aid.to_string())
+    })
+}
+
+fn is_live_interactive_owner(cx: &Ctx<'_>, owner: &board_proto::Agent) -> Result<bool> {
+    if owner.state == AgentState::Ended {
+        return Ok(false);
+    }
+    if !owner.id.source().tracks_interactive_run()
+        || owner.id.source() == board_proto::AgentSource::Acp
+    {
+        return Ok(false);
+    }
+    Ok(!is_managed_agent(cx, &owner.id)?)
+}
+
+fn active_surface_conflict(
+    id: &TaskId,
+    owner: &board_proto::Agent,
+    ask_id: Option<i64>,
+    taken_during_rpc: bool,
+) -> Error {
+    let host_kind = owner
+        .native_ids
+        .get("host_kind")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let link = owner
+        .native_ids
+        .get("session_link")
+        .or_else(|| owner.native_ids.get("t3_link"))
+        .or_else(|| owner.native_ids.get("cockpit_link"))
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let kind_label = host_kind.map_or_else(String::new, |k| format!(" ({k})"));
+    let msg = if taken_during_rpc {
+        format!(
+            "{id} ownership transitioned during surfacing to interactive session {}{kind_label} on {}",
+            owner.id, owner.device
+        )
+    } else {
+        let ask_label = ask_id.map_or_else(String::new, |aid| format!(" for ask #{aid}"));
+        format!(
+            "{id} is already actively surfaced{ask_label} in interactive session {}{kind_label} on {}",
+            owner.id, owner.device
+        )
+    };
+    let next = match link {
+        Some(url) => format!(
+            "open the existing session for {id} ({} on {}, {url}), or release {id} (`board release {id}`) before surfacing again",
+            owner.id, owner.device
+        ),
+        None => format!(
+            "open the existing session for {id} ({} on {}), or release {id} (`board release {id}`) before surfacing again",
+            owner.id, owner.device
+        ),
+    };
+    conflict(msg, next)
 }
 
 fn clip_surface_text(text: &str, max_chars: usize) -> String {
@@ -5507,6 +5592,11 @@ pub(crate) fn prepare_surface(
         Some(owner) => find_agent(cx, owner)?,
         None => None,
     };
+    if let Some(ref owner) = owner_agent
+        && is_actively_surfaced_owner(id, task, owner, focused_ask_id)
+    {
+        return Err(active_surface_conflict(id, owner, focused_ask_id, false));
+    }
 
     let mut handoff = None;
     if let Some(owner) = task.owner.as_ref() {
@@ -5672,6 +5762,7 @@ pub(crate) fn prepare_surface(
         rpc_params,
         focused_ask_id,
         repo,
+        expected_owner: task.owner.clone(),
     })
 }
 
@@ -5702,6 +5793,22 @@ pub(crate) fn commit_surface(
         ));
     }
     let previous_owner = task.owner.clone();
+    if let Some(ref current_owner) = previous_owner
+        && current_owner != &launch.agent_id
+        && let Some(owner_agent) = find_agent(cx, current_owner)?
+    {
+        if is_actively_surfaced_owner(id, &task, &owner_agent, launch.ask_id) {
+            return Err(active_surface_conflict(
+                id,
+                &owner_agent,
+                launch.ask_id,
+                false,
+            ));
+        }
+        if previous_owner != launch.expected_owner && is_live_interactive_owner(cx, &owner_agent)? {
+            return Err(active_surface_conflict(id, &owner_agent, None, true));
+        }
+    }
 
     let mut native_ids = std::collections::BTreeMap::new();
     let native_key = launch.native_id_key.trim();
@@ -5709,6 +5816,9 @@ pub(crate) fn commit_surface(
         native_ids.insert(native_key.to_owned(), launch.session_id.clone());
     }
     native_ids.insert("surfaced_task".to_owned(), id.to_string());
+    if let Some(aid) = launch.ask_id {
+        native_ids.insert("surfaced_ask".to_owned(), aid.to_string());
+    }
     if !launch.host_kind.trim().is_empty() {
         native_ids.insert("host_kind".to_owned(), launch.host_kind.trim().to_owned());
     }
