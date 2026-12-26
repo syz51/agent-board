@@ -54,20 +54,55 @@ const TRIAGE_NOOP_BACKOFF_MS: [i64; 3] = [5 * 60 * 1000, 15 * 60 * 1000, 60 * 60
 const TRIAGE_NOOP_MAX_CONSECUTIVE: usize = TRIAGE_NOOP_BACKOFF_MS.len() + 1;
 /// Grace period after the server's repeat `idle_doing` notice before housekeeping releases.
 const RELEASE_GRACE_MS: i64 = 5 * 60 * 1000;
-/// Per-task merge cooldown after a deferred merge run whose checks failed (5 minutes).
+/// Per-task merge cooldown floor after a deferred merge run whose checks failed (5 minutes).
 const MERGE_COOLDOWN_CHECKS_FAILED_MS: i64 = 300 * 1000;
 /// Exponential per-task merge backoff for consecutive generic `deferred`/`noop` polls:
-/// 60s -> 180s -> 300s.
-const MERGE_COOLDOWN_DEFERRED_BACKOFF_MS: [i64; 3] = [60 * 1000, 180 * 1000, 300 * 1000];
-/// Fast poll interval (60s) for a repo's active serialized pre-merge head while sibling PRs
-/// are queued behind it waiting for their turn to update-branch and merge.
-const MERGE_COOLDOWN_ACTIVE_HEAD_MS: i64 = 60 * 1000;
-/// Bounded exponential backoff (15s -> 30s -> 60s -> 300s) when GitHub transiently returns
-/// `UNKNOWN` mergeability right after a push or sibling base-branch merge: fast enough on the
-/// first 1-2 polls to avoid backoff inversion behind lower-priority PRs, while backing off to
-/// 5 minutes if `UNKNOWN` persists.
-const MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS: [i64; 4] =
-    [15 * 1000, 30 * 1000, 60 * 1000, 300 * 1000];
+/// 1m -> 3m -> 5m -> 10m -> 15m -> 15m -> 30m -> 30m -> 60m -> 120m (caps at 2h).
+/// Polls 1-3 preserve fast 1m/3m/5m checks; polls 4-8 cover 20-90m CI/deploy windows;
+/// polls 9-10 back off to 1h-2h so even a 24h stall stays strictly below 20 polls
+/// (real task activity or a new PR head SHA clears/resets cooldown immediately).
+const MERGE_COOLDOWN_DEFERRED_BACKOFF_MS: [i64; 10] = [
+    60 * 1000,
+    180 * 1000,
+    300 * 1000,
+    600 * 1000,
+    900 * 1000,
+    900 * 1000,
+    1800 * 1000,
+    1800 * 1000,
+    3600 * 1000,
+    7200 * 1000,
+];
+/// Adaptive backoff for a repo's active serialized pre-merge head while sibling PRs are
+/// queued behind it (up to [`ACTIVE_MERGE_HEAD_MAX_WAIT_MS`], 25m): keeps 60s polling for
+/// the first 3 polls (catching fast CI repos promptly), then backs off 2m -> 3m -> 5m -> 10m
+/// so 16-31m CI waits stay around 8-9 polls instead of 25+.
+const MERGE_COOLDOWN_ACTIVE_HEAD_BACKOFF_MS: [i64; 7] = [
+    60 * 1000,
+    60 * 1000,
+    60 * 1000,
+    120 * 1000,
+    180 * 1000,
+    300 * 1000,
+    600 * 1000,
+];
+/// Bounded exponential backoff (15s -> 30s -> 60s -> 300s -> 600s -> 1800s -> 3600s) when
+/// GitHub transiently returns `UNKNOWN` mergeability right after a push or sibling
+/// base-branch merge: fast enough on the first 1-3 polls to avoid backoff inversion behind
+/// lower-priority PRs, while backing off cleanly if `UNKNOWN` persists.
+const MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS: [i64; 7] = [
+    15 * 1000,
+    30 * 1000,
+    60 * 1000,
+    300 * 1000,
+    600 * 1000,
+    1800 * 1000,
+    3600 * 1000,
+];
+/// Extra grace headroom (15 minutes) added on top of a `waiting_external` merge run's
+/// backoff cooldown when sizing its wait lease so `sweep_expired` never orphans a healthy
+/// long-backoff run before its next scheduled poll.
+const MERGE_WAIT_LEASE_GRACE_MS: i64 = 15 * 60 * 1000;
 /// Deferred outcome reason emitted by `advance_pr` when `MergeState::Unknown` persists.
 const MERGE_REASON_COMPUTING_MERGEABILITY: &str = "waiting for GitHub to compute PR mergeability";
 /// Maximum time (25 minutes) a `branch_updated` pre-merge run in `waiting_external` may hold
@@ -8024,13 +8059,72 @@ fn is_serializing_merge_head_run(run: &Run, now_ms: i64) -> bool {
         && now_ms.saturating_sub(waiting_merge_active_since_ms(run)) < ACTIVE_MERGE_HEAD_MAX_WAIT_MS
 }
 
+/// Computes the server-side re-poll cooldown (ms) for a coalesced `RunKind::Merge` run
+/// parked in `waiting_external` from its structured `outcome` JSON and whether it is
+/// actively holding a repo's single-file pre-merge queue with queued siblings.
+pub(crate) fn waiting_merge_cooldown_ms(
+    outcome: Option<&serde_json::Value>,
+    fast_active_head: bool,
+) -> i64 {
+    let outcome_reason = outcome
+        .and_then(|v| v.get("reason"))
+        .and_then(serde_json::Value::as_str);
+    let poll_count = outcome
+        .and_then(|v| v.get("poll_count"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(1);
+    let unknown_polls = outcome
+        .and_then(|v| v.get("unknown_polls"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(1);
+
+    if outcome_reason == Some(MERGE_REASON_COMPUTING_MERGEABILITY) {
+        let idx = unknown_polls
+            .saturating_sub(1)
+            .min(MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS.len() - 1);
+        MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS[idx]
+    } else if outcome_reason.is_some_and(|r| r.starts_with("checks failed")) {
+        let idx = poll_count
+            .saturating_sub(1)
+            .min(MERGE_COOLDOWN_DEFERRED_BACKOFF_MS.len() - 1);
+        MERGE_COOLDOWN_DEFERRED_BACKOFF_MS[idx].max(MERGE_COOLDOWN_CHECKS_FAILED_MS)
+    } else if fast_active_head {
+        let idx = poll_count
+            .saturating_sub(1)
+            .min(MERGE_COOLDOWN_ACTIVE_HEAD_BACKOFF_MS.len() - 1);
+        MERGE_COOLDOWN_ACTIVE_HEAD_BACKOFF_MS[idx]
+    } else {
+        let idx = poll_count
+            .saturating_sub(1)
+            .min(MERGE_COOLDOWN_DEFERRED_BACKOFF_MS.len() - 1);
+        MERGE_COOLDOWN_DEFERRED_BACKOFF_MS[idx]
+    }
+}
+
+/// Computes the default wait lease duration (ms) for a managed `RunKind::Merge` run parked
+/// in `waiting_external`: at least [`crate::ops::runs::MERGE_WAIT_LEASE_SECS`] (30m), and
+/// always at least [`MERGE_WAIT_LEASE_GRACE_MS`] (15m) longer than the run's non-active-head
+/// backoff cooldown (clamped to [`crate::ops::runs::MAX_RUN_LEASE_SECS`]).
+pub(crate) fn waiting_merge_lease_ms(outcome: Option<&serde_json::Value>) -> i64 {
+    let base_ms = i64::try_from(crate::ops::runs::MERGE_WAIT_LEASE_SECS * 1000).unwrap_or(i64::MAX);
+    let max_ms = i64::try_from(crate::ops::runs::MAX_RUN_LEASE_SECS * 1000).unwrap_or(i64::MAX);
+    let cooldown_ms = waiting_merge_cooldown_ms(outcome, false);
+    cooldown_ms
+        .saturating_add(MERGE_WAIT_LEASE_GRACE_MS)
+        .max(base_ms)
+        .min(max_ms)
+}
+
 /// Returns `true` when `waiting_merge` (a managed `RunKind::Merge` run parked in
 /// `waiting_external`) is still within its per-task backoff window for the current
 /// standing `pass_note`.
 ///
 /// When `fast_active_head` is `true` (this run is holding its repo's single-file pre-merge
-/// queue with sibling PRs waiting behind it), generic pending polls cap at
-/// [`MERGE_COOLDOWN_ACTIVE_HEAD_MS`] (60s) instead of backing off to 300s.
+/// queue with sibling PRs waiting behind it), generic pending polls use
+/// [`MERGE_COOLDOWN_ACTIVE_HEAD_BACKOFF_MS`] (`60s` for polls 1-3, then `2m -> 3m -> 5m -> 10m`)
+/// instead of the steeper long-wait backoff schedule.
 fn is_waiting_merge_in_cooldown(
     cx: &Ctx<'_>,
     task_id: &TaskId,
@@ -8060,42 +8154,7 @@ fn is_waiting_merge_in_cooldown(
         }
     }
 
-    let outcome_reason = waiting_merge
-        .outcome
-        .as_ref()
-        .and_then(|v| v.get("reason"))
-        .and_then(serde_json::Value::as_str);
-    let poll_count = waiting_merge
-        .outcome
-        .as_ref()
-        .and_then(|v| v.get("poll_count"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(1);
-
-    let unknown_polls = waiting_merge
-        .outcome
-        .as_ref()
-        .and_then(|v| v.get("unknown_polls"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(1);
-
-    let cooldown_ms = if outcome_reason == Some(MERGE_REASON_COMPUTING_MERGEABILITY) {
-        let idx = unknown_polls
-            .saturating_sub(1)
-            .min(MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS.len() - 1);
-        MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS[idx]
-    } else if outcome_reason.is_some_and(|r| r.starts_with("checks failed")) {
-        MERGE_COOLDOWN_CHECKS_FAILED_MS
-    } else if fast_active_head {
-        MERGE_COOLDOWN_ACTIVE_HEAD_MS
-    } else {
-        let idx = poll_count
-            .saturating_sub(1)
-            .min(MERGE_COOLDOWN_DEFERRED_BACKOFF_MS.len() - 1);
-        MERGE_COOLDOWN_DEFERRED_BACKOFF_MS[idx]
-    };
+    let cooldown_ms = waiting_merge_cooldown_ms(waiting_merge.outcome.as_ref(), fast_active_head);
 
     if cx.now_ms() >= last_polled_ms.saturating_add(cooldown_ms) {
         return Ok(false);
@@ -8154,81 +8213,83 @@ fn is_merge_in_cooldown(
         return Ok(true);
     }
 
-    // 2 & 3. Timed cooldown for `deferred`/`noop` (60s -> 180s -> 300s exponential backoff on
-    //    consecutive generic polls, or 300s when checks failed) and `failed` (120s), cleared
-    //    early by a newer `note_added` or `task_updated` event on this task after the merge ended.
+    // 2 & 3. Timed cooldown for `deferred`/`noop` (exponential backoff up to 2h on
+    //    consecutive generic polls, floored at 300s when checks failed) and `failed` (120s),
+    //    cleared early by a newer `note_added` or `task_updated` event on this task after
+    //    the merge ended.
     let cooldown_ms = match latest_merge.state {
         RunState::Succeeded if matches!(outcome_status, Some("deferred" | "noop")) => {
-            if outcome_reason.is_some_and(|r| r.starts_with("checks failed")) {
-                MERGE_COOLDOWN_CHECKS_FAILED_MS
-            } else {
-                let computing = outcome_reason == Some(MERGE_REASON_COMPUTING_MERGEABILITY);
-                let mut floor_ms = pass_note.at.timestamp_millis();
-                if let Some((_, review_at_ms)) = anchors.latest_review {
-                    floor_ms = floor_ms.max(review_at_ms);
-                }
-                let prev_sql = format!(
-                    "SELECT MAX(at) FROM events \
-                     WHERE task = ?1 AND {REAL_MERGE_ACTIVITY_SQL} AND at < ?2"
-                );
-                let prev_activity_ms: Option<i64> = cx
-                    .db
-                    .prepare_cached(&prev_sql)?
-                    .query_row(params![task_id.as_str(), latest_merge.created_at_ms], |r| {
-                        r.get(0)
-                    })?;
-                if let Some(act_ms) = prev_activity_ms {
-                    floor_ms = floor_ms.max(act_ms);
-                }
-                let mut streak: usize = 0;
-                let mut stmt = cx.db.prepare_cached(
-                    "SELECT state, outcome_json FROM runs \
-                     WHERE task_id = ?1 AND kind = 'merge' \
-                       AND state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
-                       AND created_at >= ?2 \
-                     ORDER BY created_at DESC, COALESCE(ended_at, updated_at) DESC, rowid DESC \
-                     LIMIT 5",
-                )?;
-                let mut rows = stmt.query(params![task_id.as_str(), floor_ms])?;
-                while let Some(r) = rows.next()? {
-                    let st: String = r.get(0)?;
-                    let oj: Option<String> = r.get(1)?;
-                    let parsed: Option<serde_json::Value> =
-                        oj.as_deref().and_then(|s| serde_json::from_str(s).ok());
-                    let ost = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("status"))
-                        .and_then(serde_json::Value::as_str);
-                    let oreason = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("reason"))
-                        .and_then(serde_json::Value::as_str);
-                    let matches_streak = if computing {
-                        oreason == Some(MERGE_REASON_COMPUTING_MERGEABILITY)
-                    } else {
-                        oreason != Some(MERGE_REASON_COMPUTING_MERGEABILITY)
-                            && !oreason.is_some_and(|r| r.starts_with("checks failed"))
-                    };
-                    if st == "succeeded"
-                        && matches!(ost, Some("deferred" | "noop"))
-                        && matches_streak
-                    {
-                        streak += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if computing {
-                    let idx = streak
-                        .saturating_sub(1)
-                        .min(MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS.len() - 1);
-                    MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS[idx]
+            let checks_failed = outcome_reason.is_some_and(|r| r.starts_with("checks failed"));
+            let computing = outcome_reason == Some(MERGE_REASON_COMPUTING_MERGEABILITY);
+            let mut floor_ms = pass_note.at.timestamp_millis();
+            if let Some((_, review_at_ms)) = anchors.latest_review {
+                floor_ms = floor_ms.max(review_at_ms);
+            }
+            let prev_sql = format!(
+                "SELECT MAX(at) FROM events \
+                 WHERE task = ?1 AND {REAL_MERGE_ACTIVITY_SQL} AND at < ?2"
+            );
+            let prev_activity_ms: Option<i64> = cx
+                .db
+                .prepare_cached(&prev_sql)?
+                .query_row(params![task_id.as_str(), latest_merge.created_at_ms], |r| {
+                    r.get(0)
+                })?;
+            if let Some(act_ms) = prev_activity_ms {
+                floor_ms = floor_ms.max(act_ms);
+            }
+            let mut streak: usize = 0;
+            let mut stmt = cx.db.prepare_cached(
+                "SELECT state, outcome_json FROM runs \
+                 WHERE task_id = ?1 AND kind = 'merge' \
+                   AND state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
+                   AND created_at >= ?2 \
+                 ORDER BY created_at DESC, COALESCE(ended_at, updated_at) DESC, rowid DESC \
+                 LIMIT 16",
+            )?;
+            let mut rows = stmt.query(params![task_id.as_str(), floor_ms])?;
+            while let Some(r) = rows.next()? {
+                let st: String = r.get(0)?;
+                let oj: Option<String> = r.get(1)?;
+                let parsed: Option<serde_json::Value> =
+                    oj.as_deref().and_then(|s| serde_json::from_str(s).ok());
+                let ost = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("status"))
+                    .and_then(serde_json::Value::as_str);
+                let oreason = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("reason"))
+                    .and_then(serde_json::Value::as_str);
+                let matches_streak = if computing {
+                    oreason == Some(MERGE_REASON_COMPUTING_MERGEABILITY)
+                } else if checks_failed {
+                    oreason.is_some_and(|r| r.starts_with("checks failed"))
                 } else {
-                    let idx = streak
-                        .saturating_sub(1)
-                        .min(MERGE_COOLDOWN_DEFERRED_BACKOFF_MS.len() - 1);
-                    MERGE_COOLDOWN_DEFERRED_BACKOFF_MS[idx]
+                    oreason != Some(MERGE_REASON_COMPUTING_MERGEABILITY)
+                        && !oreason.is_some_and(|r| r.starts_with("checks failed"))
+                };
+                if st == "succeeded" && matches!(ost, Some("deferred" | "noop")) && matches_streak {
+                    streak += 1;
+                } else {
+                    break;
                 }
+            }
+            if computing {
+                let idx = streak
+                    .saturating_sub(1)
+                    .min(MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS.len() - 1);
+                MERGE_COOLDOWN_COMPUTING_MERGEABLE_MS[idx]
+            } else if checks_failed {
+                let idx = streak
+                    .saturating_sub(1)
+                    .min(MERGE_COOLDOWN_DEFERRED_BACKOFF_MS.len() - 1);
+                MERGE_COOLDOWN_DEFERRED_BACKOFF_MS[idx].max(MERGE_COOLDOWN_CHECKS_FAILED_MS)
+            } else {
+                let idx = streak
+                    .saturating_sub(1)
+                    .min(MERGE_COOLDOWN_DEFERRED_BACKOFF_MS.len() - 1);
+                MERGE_COOLDOWN_DEFERRED_BACKOFF_MS[idx]
             }
         }
         RunState::Failed => MERGE_COOLDOWN_FAILED_MS,
