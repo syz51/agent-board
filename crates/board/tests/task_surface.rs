@@ -370,8 +370,14 @@ async fn surface_task_end_to_end_with_t3_host_worktree_ask_handoff_transcript_an
         .unwrap();
 
     // Fake `t3` CLI wrapped in real `T3RpcHost<T3Cli>`.
+    // Use a distinct newly-created T3 worktree and branch (not the prior ACP worker's `worker_wt`)
+    // to verify `handle_task_surface_rpc_at` reads and records the new session's real worktree.
+    let t3_wt = dir.path().join("t3-surface-wt");
+    std::fs::create_dir_all(&t3_wt).unwrap();
+    let t3_branch = format!("{task_branch}-surfaced");
     let args_log = dir.path().join("t3-start-args.txt");
     let prompt_log = dir.path().join("t3-start-prompt.txt");
+    let show_log = dir.path().join("t3-show-calls.txt");
     let settled_flag = dir.path().join("t3-settled.flag");
     let fake_t3 = dir.path().join("t3");
     common::script::write_script(
@@ -387,6 +393,7 @@ case "$cmd" in
     echo '{{"threadId":"thr-surface-1"}}'
     ;;
   "thread show")
+    echo "show" >> '{}'
     if [ -f '{}' ]; then
       settled="true"
       status="idle"
@@ -394,7 +401,7 @@ case "$cmd" in
       settled="false"
       status="running"
     fi
-    echo "{{\"thread\":{{\"threadId\":\"thr-surface-1\",\"title\":\"Surfaced\",\"status\":\"$status\",\"activeRunId\":null,\"runCount\":1,\"archived\":false,\"settled\":$settled,\"worktreePath\":\"{}\",\"branch\":\"task/demo-1\",\"link\":\"https://app.t3.codes/threads/env-1/thr-surface-1\"}},\"messages\":[]}}"
+    echo "{{\"thread\":{{\"threadId\":\"thr-surface-1\",\"title\":\"Surfaced\",\"status\":\"$status\",\"activeRunId\":null,\"runCount\":1,\"archived\":false,\"settled\":$settled,\"worktreePath\":\"{}\",\"branch\":\"{}\",\"link\":\"https://app.t3.codes/threads/env-1/thr-surface-1\"}},\"messages\":[]}}"
     ;;
   *)
     echo "unexpected t3 cmd: $cmd" >&2
@@ -404,8 +411,10 @@ esac
 "#,
             args_log.display(),
             prompt_log.display(),
+            show_log.display(),
             settled_flag.display(),
-            worker_wt.display()
+            t3_wt.display(),
+            t3_branch
         ),
     );
 
@@ -449,6 +458,31 @@ esac
     assert_eq!(
         resp.deep_link.as_deref(),
         Some("https://app.t3.codes/threads/env-1/thr-surface-1")
+    );
+    // Must record the newly created T3 session worktree & branch (not the stale ACP `worker_wt`),
+    // and invoke `t3 thread show` only once via `read_session`.
+    assert_eq!(resp.worktree.as_deref(), Some(t3_wt.to_str().unwrap()));
+    assert_ne!(resp.worktree.as_deref(), Some(worker_wt.to_str().unwrap()));
+    assert_eq!(resp.branch.as_deref(), Some(t3_branch.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(&show_log).unwrap().lines().count(),
+        1,
+        "surface should invoke `t3 thread show` once via read_session"
+    );
+    let agents = user_client.agents(None).await.unwrap();
+    let surfaced_agent = agents
+        .iter()
+        .find(|a| a.id == resp.agent_id)
+        .expect("registered surfaced T3 agent");
+    assert_eq!(
+        surfaced_agent.cwd.as_deref(),
+        Some(t3_wt.to_str().unwrap()),
+        "registered interactive agent cwd must match the newly created T3 worktree"
+    );
+    assert_eq!(
+        surfaced_agent.branch.as_deref(),
+        Some(t3_branch.as_str()),
+        "registered interactive agent branch must match the newly created T3 branch"
     );
     assert_eq!(
         resp.transcript_path.as_deref(),
@@ -498,6 +532,16 @@ esac
     assert!(
         note.text
             .contains("https://app.t3.codes/threads/env-1/thr-surface-1")
+    );
+    assert!(
+        note.text.contains(t3_wt.to_str().unwrap()),
+        "Trail Rule note must record the newly created T3 worktree, got:\n{}",
+        note.text
+    );
+    assert!(
+        !note.text.contains(worker_wt.to_str().unwrap()),
+        "Trail Rule note must not record the stale ACP worker worktree, got:\n{}",
+        note.text
     );
     assert!(note.text.contains(transcript_file.to_str().unwrap()));
 
@@ -586,7 +630,7 @@ esac
         after_resolved_settle
             .notes
             .iter()
-            .any(|n| n.text.contains("releasing") && n.text.contains("back to open for autopilot")),
+            .any(|n| n.text.contains("released") && n.text.contains("back to open for autopilot")),
         "expected durable Trail Rule release note"
     );
 
@@ -1231,6 +1275,499 @@ auto_surface_ask_reasons = ["design", "intent"]
     });
     assert!(sample_out.text.contains("surfaced"));
     assert!(sample_out.text.contains("orca://session/orca-99"));
+
+    stopper.stop();
+    let _ = rpc_handle.await;
+}
+
+type FaultRule = Option<(axum::http::Method, String, axum::http::StatusCode)>;
+
+struct FaultyTestServer {
+    base_url: String,
+    user_token: String,
+    device_token: String,
+    clock: Arc<ManualClock>,
+    fault: Arc<Mutex<FaultRule>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+async fn start_faulty_server(dir: &Path, device_name: &str) -> FaultyTestServer {
+    let db_path = dir.join("board.db");
+    let user_token =
+        board_server::create_device(&db_path, &"cli-user".parse::<DeviceName>().unwrap(), true)
+            .unwrap();
+    let device_token =
+        board_server::create_device(&db_path, &device_name.parse::<DeviceName>().unwrap(), false)
+            .unwrap();
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let db = Db::open(&db_path).unwrap();
+    let server_cfg: ServerConfig = toml::from_str(&format!(
+        "db = {:?}\nlisten = \"127.0.0.1:0\"\nusers = [\"tester@example.com\"]\n",
+        db_path.to_str().unwrap()
+    ))
+    .unwrap();
+    let state = AppState::new(db, &server_cfg, Arc::clone(&clock) as Arc<_>);
+    let fault: Arc<Mutex<FaultRule>> = Arc::new(Mutex::new(None));
+    let fault_layer = Arc::clone(&fault);
+    let router = board_server::app(state).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let fault = Arc::clone(&fault_layer);
+            async move {
+                let matched = {
+                    let guard = fault.lock().unwrap();
+                    guard.as_ref().and_then(|(method, path, status)| {
+                        if req.method() == method && req.uri().path() == path {
+                            Some(*status)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(status) = matched {
+                    let code = if status == axum::http::StatusCode::CONFLICT {
+                        "version_conflict"
+                    } else {
+                        "internal"
+                    };
+                    return axum::response::Response::builder()
+                        .status(status)
+                        .header(axum::http::header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(format!(
+                            r#"{{"code":"{code}","message":"injected test failure"}}"#
+                        )))
+                        .unwrap();
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    FaultyTestServer {
+        base_url: format!("http://{addr}"),
+        user_token,
+        device_token,
+        clock,
+        fault,
+        _task: task,
+    }
+}
+
+struct ControllableHost {
+    next_id: Mutex<usize>,
+    settled: Mutex<bool>,
+}
+
+impl ControllableHost {
+    fn new() -> Self {
+        Self {
+            next_id: Mutex::new(0),
+            settled: Mutex::new(false),
+        }
+    }
+
+    fn set_settled(&self, value: bool) {
+        *self.settled.lock().unwrap() = value;
+    }
+}
+
+impl InteractiveHost for ControllableHost {
+    fn kind(&self) -> &'static str {
+        "orca"
+    }
+
+    fn agent_source(&self) -> AgentSource {
+        AgentSource::Herder
+    }
+
+    fn native_id_key(&self) -> &'static str {
+        "orca_session"
+    }
+
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities::default()
+    }
+
+    fn session_info<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+        let settled = *self.settled.lock().unwrap();
+        Box::pin(async move {
+            Ok(Some(SessionInfo {
+                archived: false,
+                settled,
+                pending_requests: 0,
+                has_open_pr: false,
+                has_watched_pr: false,
+                runtime: Runtime::Acp,
+                worktree: None,
+                runs: Some(1),
+                busy: !settled,
+            }))
+        })
+    }
+
+    fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recent_messages<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn session_link<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+        let link = format!("orca://session/{session_id}");
+        Box::pin(async move { Ok(Some(link)) })
+    }
+
+    fn read_session<'a>(
+        &'a self,
+        _: &'a str,
+        _: usize,
+    ) -> BoxFuture<'a, Result<Option<SessionDetail>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn launch_session<'a>(
+        &'a self,
+        _: &'a Path,
+        _: &'a str,
+        _: &'a LaunchOptions<'a>,
+    ) -> BoxFuture<'a, Result<String>> {
+        let mut n = self.next_id.lock().unwrap();
+        *n += 1;
+        let id = format!("sess-{}", *n);
+        Box::pin(async move { Ok(id) })
+    }
+}
+
+#[tokio::test]
+async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_and_retries_cleanly()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let server = start_faulty_server(dir.path(), "mac-box").await;
+    let user_client = Client::new(&server.base_url, server.user_token.clone(), None, None).unwrap();
+    let dev_client =
+        Client::new(&server.base_url, server.device_token.clone(), None, None).unwrap();
+    let device: DeviceName = "mac-box".parse().unwrap();
+
+    let board_slug: BoardSlug = "reconcile-demo".parse().unwrap();
+    user_client
+        .create_board(&CreateBoard {
+            slug: board_slug.clone(),
+            title: "Reconcile Demo".into(),
+            goal: "Verify surfaced reconcile retries on failure".into(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![device.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let acp_agent: AgentId = "acp:worker-retry".parse().unwrap();
+    let acp_client = dev_client.with_agent(Some(acp_agent.clone()));
+    acp_client
+        .register(&RegisterAgent {
+            id: acp_agent.clone(),
+            runtime: Runtime::Acp,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+
+    let task = acp_client
+        .create_task(&CreateTask {
+            board: board_slug.clone(),
+            title: "Retry surfaced reconcile".into(),
+            body: "Task body".into(),
+            acceptance: "Clean retry".into(),
+            priority: Priority::P1,
+            parent: None,
+            blockers: vec![],
+            auto: Some(true),
+            agent: acp_agent.clone(),
+            claim: false,
+            not_before: None,
+            rank: None,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: vec![],
+            tolerations: vec![],
+            conflict_keys: vec![],
+            affinity: None,
+            preferred_runner: None,
+            origin: None,
+            size: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap();
+
+    let ask = acp_client
+        .create_ask(&CreateAsk {
+            board: board_slug.clone(),
+            task: Some(task.id.clone()),
+            agent: acp_agent.clone(),
+            kind: AskKind::Decision,
+            question: "Pick direction?\nReason: design".into(),
+            options: vec!["A".into(), "B".into()],
+            change: None,
+        })
+        .await
+        .unwrap()
+        .ask;
+
+    dev_client
+        .device_heartbeat(
+            &device,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(4),
+                capabilities: vec![],
+                runners: vec!["acp".into()],
+                repos: vec![],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = Config {
+        server: Some(server.base_url.clone()),
+        device: Some(device.clone()),
+        interactive_host: Some(InteractiveHostConfig {
+            kind: InteractiveHostKind::Orca,
+            auto_surface_ask_reasons: vec![],
+        }),
+        ..Config::default()
+    };
+    cfg.board_projects.insert(board_slug.clone(), project_dir);
+
+    let host_impl = Arc::new(ControllableHost::new());
+    let host: Arc<dyn InteractiveHost> = host_impl.clone();
+    let (_cfg_tx, cfg_rx) = watch::channel(cfg.clone());
+    let (stopper, shutdown) = Shutdown::manual();
+    let rpc_handle = device_rpc::spawn_with_home(
+        dev_client.clone(),
+        device.clone(),
+        cfg_rx,
+        Some(Arc::clone(&host)),
+        home.clone(),
+        shutdown,
+    );
+
+    let mut daemon = Daemon::new_with_interactive_host(
+        Ctx {
+            home: home.clone(),
+            config: cfg.clone(),
+            client: dev_client.clone(),
+            device: device.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        Some(Arc::clone(&host)),
+        None,
+    );
+
+    // Surface the task into sess-1 while ask is still open.
+    let resp1 = user_client
+        .surface_task(&task.id, &SurfaceTaskRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(resp1.task.status, TaskStatus::Doing);
+    assert_eq!(resp1.task.owner.as_ref(), Some(&resp1.agent_id));
+
+    host_impl.set_settled(true);
+    server.clock.advance(chrono::TimeDelta::seconds(30));
+
+    // 1. Fetch failure (GET /v1/tasks/{id} -> 503): must NOT mark agent Ended and must NOT write a note.
+    *server.fault.lock().unwrap() = Some((
+        axum::http::Method::GET,
+        format!("/v1/tasks/{}", task.id),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+    ));
+    assert_eq!(
+        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        0
+    );
+    *server.fault.lock().unwrap() = None;
+
+    let agents = user_client.agents(None).await.unwrap();
+    let a1 = agents.iter().find(|a| a.id == resp1.agent_id).unwrap();
+    assert_eq!(a1.state, board_proto::AgentState::Running);
+    let detail = user_client.task(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Doing);
+    assert_eq!(detail.task.owner.as_ref(), Some(&resp1.agent_id));
+    assert!(
+        detail
+            .notes
+            .iter()
+            .all(|n| !n.text.contains("parked") && !n.text.contains("released")),
+        "no Trail Rule note should be written when task fetch fails"
+    );
+
+    // 2. Transition failure (PATCH /v1/tasks/{id} -> 409 Conflict): must defer Ended and write zero false notes.
+    *server.fault.lock().unwrap() = Some((
+        axum::http::Method::PATCH,
+        format!("/v1/tasks/{}", task.id),
+        axum::http::StatusCode::CONFLICT,
+    ));
+    assert_eq!(
+        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        0
+    );
+    *server.fault.lock().unwrap() = None;
+
+    let agents = user_client.agents(None).await.unwrap();
+    let a1 = agents.iter().find(|a| a.id == resp1.agent_id).unwrap();
+    assert_eq!(a1.state, board_proto::AgentState::Running);
+    let detail = user_client.task(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Doing);
+    assert_eq!(detail.task.owner.as_ref(), Some(&resp1.agent_id));
+    assert!(
+        detail
+            .notes
+            .iter()
+            .all(|n| !n.text.contains("parked") && !n.text.contains("released")),
+        "no Trail Rule note should be written when update_task fails"
+    );
+
+    // 3. Retry once PATCH succeeds: parks blocked, writes exactly one note, marks agent Ended.
+    assert_eq!(
+        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        1
+    );
+    let agents = user_client.agents(None).await.unwrap();
+    let a1 = agents.iter().find(|a| a.id == resp1.agent_id).unwrap();
+    assert_eq!(a1.state, board_proto::AgentState::Ended);
+    let detail = user_client.task(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Blocked);
+    assert_eq!(
+        detail
+            .notes
+            .iter()
+            .filter(|n| n.text.contains("parked") && n.text.contains("as blocked"))
+            .count(),
+        1
+    );
+
+    // 4. Answer ask, surface again into sess-2, fail POST /v1/tasks/{id}/release with 500:
+    //    must defer Ended and write zero release notes.
+    host_impl.set_settled(false);
+    let resp2 = user_client
+        .surface_task(&task.id, &SurfaceTaskRequest::default())
+        .await
+        .unwrap();
+    user_client.answer(ask.id, "A").await.unwrap();
+    host_impl.set_settled(true);
+    server.clock.advance(chrono::TimeDelta::seconds(30));
+
+    *server.fault.lock().unwrap() = Some((
+        axum::http::Method::POST,
+        format!("/v1/tasks/{}/release", task.id),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    ));
+    assert_eq!(
+        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        0
+    );
+    *server.fault.lock().unwrap() = None;
+
+    let agents = user_client.agents(None).await.unwrap();
+    let a2 = agents.iter().find(|a| a.id == resp2.agent_id).unwrap();
+    assert_eq!(a2.state, board_proto::AgentState::Running);
+    let detail = user_client.task(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Doing);
+    assert_eq!(detail.task.owner.as_ref(), Some(&resp2.agent_id));
+    assert!(
+        detail
+            .notes
+            .iter()
+            .all(|n| !n.text.contains("released") && !n.text.contains("back to open")),
+        "no Trail Rule release note should be written when release fails"
+    );
+
+    // 5. Retry once release succeeds: releases to open, writes exactly one release note, marks agent Ended.
+    assert_eq!(
+        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        1
+    );
+    let agents = user_client.agents(None).await.unwrap();
+    let a2 = agents.iter().find(|a| a.id == resp2.agent_id).unwrap();
+    assert_eq!(a2.state, board_proto::AgentState::Ended);
+    let detail = user_client.task(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Open);
+    assert_eq!(detail.task.owner, None);
+    assert_eq!(
+        detail
+            .notes
+            .iter()
+            .filter(|n| n.text.contains("released") && n.text.contains("back to open for autopilot"))
+            .count(),
+        1
+    );
+
+    // 6. Nonexistent surfaced_task (404 NotFound): does NOT block marking agent Ended.
+    let orphan_agent: AgentId = "herder:sess-missing".parse().unwrap();
+    let mut native_ids = BTreeMap::new();
+    native_ids.insert("orca_session".into(), "sess-missing".into());
+    native_ids.insert("surfaced_task".into(), "reconcile-demo-9999".into());
+    dev_client
+        .with_agent(Some(orphan_agent.clone()))
+        .register(&RegisterAgent {
+            id: orphan_agent.clone(),
+            runtime: Runtime::Acp,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids,
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+    server.clock.advance(chrono::TimeDelta::seconds(30));
+    assert_eq!(
+        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        1
+    );
+    let agents = user_client.agents(None).await.unwrap();
+    let orphan = agents.iter().find(|a| a.id == orphan_agent).unwrap();
+    assert_eq!(orphan.state, board_proto::AgentState::Ended);
 
     stopper.stop();
     let _ = rpc_handle.await;

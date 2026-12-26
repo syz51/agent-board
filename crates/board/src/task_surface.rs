@@ -282,26 +282,30 @@ pub(crate) async fn handle_task_surface_rpc_at(
         .launch_session(&ws.project_path, &brief, &options)
         .await?;
 
-    let mut deep_link = host.session_link(&session_id).await.ok().flatten();
-    let mut launched_worktree = ws
-        .existing_worktree
-        .as_ref()
-        .map(|p| p.display().to_string());
-    let mut launched_branch = ws.branch.clone().or_else(|| ws.existing_branch.clone());
-
-    if (deep_link.is_none() || launched_worktree.is_none())
-        && let Ok(Some(detail)) = host.read_session(&session_id, 0).await
-    {
-        if deep_link.is_none() {
-            deep_link = detail.deep_link;
-        }
-        if let Some(wt) = detail.worktree {
-            launched_worktree = Some(wt);
-        }
-        if let Some(br) = detail.branch {
-            launched_branch = Some(br);
-        }
+    let detail = host.read_session(&session_id, 0).await.ok().flatten();
+    let non_empty = |opt: Option<&str>| {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let mut deep_link = non_empty(detail.as_ref().and_then(|d| d.deep_link.as_deref()));
+    if deep_link.is_none() {
+        deep_link = host
+            .session_link(&session_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| non_empty(Some(&s)));
     }
+    let launched_worktree =
+        non_empty(detail.as_ref().and_then(|d| d.worktree.as_deref())).or_else(|| {
+            ws.existing_worktree
+                .as_ref()
+                .map(|p| p.display().to_string())
+        });
+    let launched_branch = non_empty(detail.as_ref().and_then(|d| d.branch.as_deref()))
+        .or_else(|| ws.branch.clone())
+        .or_else(|| ws.existing_branch.clone());
 
     let agent_id = format_agent_id(host, &session_id);
     let mut out = json!({

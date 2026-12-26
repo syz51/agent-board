@@ -1683,7 +1683,34 @@ impl Daemon {
                 && let Ok(surfaced_task_id) = surfaced_raw.parse::<TaskId>()
             {
                 let as_agent = self.client().with_agent(Some(agent.id.clone()));
-                if let Ok(detail) = as_agent.task(&surfaced_task_id).await
+                let detail = match as_agent.task(&surfaced_task_id).await {
+                    Ok(detail) => Some(detail),
+                    Err(err)
+                        if crate::client::error_code(&err)
+                            == Some(board_proto::ErrorCode::NotFound)
+                            || err
+                                .chain()
+                                .find_map(|c| c.downcast_ref::<crate::client::ServerError>())
+                                .is_some_and(|s| {
+                                    s.code() == board_proto::ErrorCode::NotFound
+                                        || s.status == reqwest::StatusCode::NOT_FOUND
+                                }) =>
+                    {
+                        tracing::debug!(
+                            "surfaced task {surfaced_task_id} for ended session {} no longer exists (404); marking agent ended",
+                            agent.id
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "fetching surfaced task {surfaced_task_id} for ended session {} failed: {err:#}; deferring Ended state to retry",
+                            agent.id
+                        );
+                        continue;
+                    }
+                };
+                if let Some(detail) = detail
                     && detail.task.status == TaskStatus::Doing
                     && detail.task.owner.as_ref() == Some(&agent.id)
                 {
@@ -1697,22 +1724,7 @@ impl Daemon {
                             "surfaced interactive session {} ended ({reason}) while ask #{ask_id} is still open",
                             agent.id
                         );
-                        let note_text = format!(
-                            "Surfaced interactive session {} ended at {} ({reason}) while ask #{ask_id} remains open; parking {surfaced_task_id} as blocked.",
-                            agent.id,
-                            now.to_rfc3339()
-                        );
-                        let _ = as_agent
-                            .add_note(
-                                &surfaced_task_id,
-                                &AddNote {
-                                    agent: agent.id.clone(),
-                                    kind: NoteKind::Note,
-                                    text: note_text,
-                                },
-                            )
-                            .await;
-                        let _ = as_agent
+                        if let Err(err) = as_agent
                             .update_task(
                                 &surfaced_task_id,
                                 &UpdateTask {
@@ -1747,14 +1759,20 @@ impl Daemon {
                                     proposal: None,
                                 },
                             )
-                            .await;
-                    } else {
+                            .await
+                        {
+                            tracing::warn!(
+                                "parking surfaced task {surfaced_task_id} as blocked for ended session {} failed: {err:#}; deferring Ended state to retry",
+                                agent.id
+                            );
+                            continue;
+                        }
                         let note_text = format!(
-                            "Surfaced interactive session {} ended at {} ({reason}); releasing {surfaced_task_id} back to open for autopilot.",
+                            "Surfaced interactive session {} ended at {} ({reason}) while ask #{ask_id} remains open; parked {surfaced_task_id} as blocked.",
                             agent.id,
                             now.to_rfc3339()
                         );
-                        let _ = as_agent
+                        if let Err(err) = as_agent
                             .add_note(
                                 &surfaced_task_id,
                                 &AddNote {
@@ -1763,10 +1781,39 @@ impl Daemon {
                                     text: note_text,
                                 },
                             )
-                            .await;
+                            .await
+                        {
+                            tracing::warn!(
+                                "recording Trail Rule note for blocked surfaced task {surfaced_task_id} (session {}): {err:#}",
+                                agent.id
+                            );
+                        }
+                    } else {
                         if let Err(err) = as_agent.task_action(&surfaced_task_id, "release").await {
                             tracing::warn!(
-                                "releasing surfaced task {surfaced_task_id} for ended session {}: {err:#}",
+                                "releasing surfaced task {surfaced_task_id} for ended session {} failed: {err:#}; deferring Ended state to retry",
+                                agent.id
+                            );
+                            continue;
+                        }
+                        let note_text = format!(
+                            "Surfaced interactive session {} ended at {} ({reason}); released {surfaced_task_id} back to open for autopilot.",
+                            agent.id,
+                            now.to_rfc3339()
+                        );
+                        if let Err(err) = as_agent
+                            .add_note(
+                                &surfaced_task_id,
+                                &AddNote {
+                                    agent: agent.id.clone(),
+                                    kind: NoteKind::Note,
+                                    text: note_text,
+                                },
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                "recording Trail Rule note for released surfaced task {surfaced_task_id} (session {}): {err:#}",
                                 agent.id
                             );
                         }
