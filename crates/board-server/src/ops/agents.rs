@@ -327,6 +327,7 @@ pub(crate) fn list(
     cx: &Ctx<'_>,
     board: Option<&board_proto::BoardSlug>,
     state: Option<AgentState>,
+    has_paused_until: Option<bool>,
 ) -> Result<Vec<Agent>> {
     let board = board.map(|b| b.as_str().to_owned());
     let now = cx.now_ms();
@@ -352,6 +353,13 @@ pub(crate) fn list(
     if let Some(state) = &state {
         filter.push("state = :state");
         params.push((":state", state));
+    }
+    if let Some(has_paused_until) = has_paused_until {
+        filter.push(if has_paused_until {
+            "paused_until IS NOT NULL"
+        } else {
+            "paused_until IS NULL"
+        });
     }
     load_agents(cx, &filter.join(" AND "), &params)
 }

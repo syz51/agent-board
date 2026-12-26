@@ -1090,6 +1090,15 @@ impl Client {
         board: Option<&BoardSlug>,
         state: Option<board_proto::AgentState>,
     ) -> Result<Vec<Agent>> {
+        self.agents_filtered(board, state, None).await
+    }
+
+    pub async fn agents_filtered(
+        &self,
+        board: Option<&BoardSlug>,
+        state: Option<board_proto::AgentState>,
+        has_paused_until: Option<bool>,
+    ) -> Result<Vec<Agent>> {
         let mut q: Vec<(&str, &str)> = Vec::new();
         if let Some(b) = board {
             q.push(("board", b.as_str()));
@@ -1102,6 +1111,12 @@ impl Client {
                 board_proto::AgentState::Ended => "ended",
             };
             q.push(("state", state_str));
+        }
+        if let Some(has_paused_until) = has_paused_until {
+            q.push((
+                "has_paused_until",
+                if has_paused_until { "true" } else { "false" },
+            ));
         }
         self.get_query("/v1/agents", &q).await
     }

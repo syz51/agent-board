@@ -389,7 +389,10 @@ impl Daemon {
         if host.kind() == "none" {
             return Ok(crate::quota_resume::QuotaResumeReport::default());
         }
-        // Only query the server for paused agents (and ended agents when a refresh event fired).
+        let quota_still_full = self.usage.as_ref().and_then(|u| u.over(100, now)).is_some();
+        // Query paused agents, plus ended agents that still hold a preserved `paused_until`
+        // whenever quota is not currently 100% full (so daemon restarts, clock skew, or
+        // transient wake errors never permanently skip ended rate-limited sessions).
         let mut candidates = match self
             .client()
             .agents_with_state(None, Some(AgentState::Paused))
@@ -401,13 +404,21 @@ impl Daemon {
                 return Ok(crate::quota_resume::QuotaResumeReport::default());
             }
         };
-        if refresh_event.is_some()
-            && let Ok(ended) = self
+        if !quota_still_full {
+            match self
                 .client()
-                .agents_with_state(None, Some(AgentState::Ended))
+                .agents_filtered(None, Some(AgentState::Ended), Some(true))
                 .await
-        {
-            candidates.extend(ended.into_iter().filter(|a| a.paused_until.is_some()));
+            {
+                Ok(ended) => {
+                    // Keep the client-side `paused_until.is_some()` filter for compatibility
+                    // with older servers that ignore the additive `has_paused_until` parameter.
+                    candidates.extend(ended.into_iter().filter(|a| a.paused_until.is_some()));
+                }
+                Err(err) => {
+                    tracing::debug!("listing paused-ended agents for quota auto-resume: {err:#}");
+                }
+            }
         }
         if candidates.is_empty() {
             return Ok(crate::quota_resume::QuotaResumeReport::default());

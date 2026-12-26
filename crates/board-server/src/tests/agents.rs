@@ -1842,3 +1842,151 @@ fn migration_0059_backfills_parent_agent_wakeable_and_telegram_harness_holds() {
     })
     .unwrap();
 }
+
+#[tokio::test]
+async fn list_agents_has_paused_until_filters_and_uses_partial_index() {
+    let t = T::new();
+    let ended_limited = "t3:ended-limited";
+    let ended_plain = "t3:ended-plain";
+    let paused_limited = "t3:paused-limited";
+    let paused_plain = "t3:paused-plain";
+    let running = "t3:running-active";
+
+    for id in [
+        ended_limited,
+        ended_plain,
+        paused_limited,
+        paused_plain,
+        running,
+    ] {
+        t.register(id, Some(REPO), None).await;
+    }
+
+    let reset = (t.state.now() + TimeDelta::hours(2)).to_rfc3339();
+    // Pause then end `ended_limited` so board-server preserves `paused_until` on the ended row.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{ended_limited}/state"),
+        Some(ended_limited),
+        Some(json!({ "state": "paused", "paused_until": reset })),
+    )
+    .await;
+    let ended_row = t
+        .ok(
+            "POST",
+            &format!("/v1/agents/{ended_limited}/state"),
+            Some(ended_limited),
+            Some(json!({ "state": "ended" })),
+        )
+        .await;
+    assert_eq!(ended_row["state"], "ended");
+    assert!(
+        !ended_row["paused_until"].is_null(),
+        "expected preserved paused_until: {ended_row}"
+    );
+
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{ended_plain}/state"),
+        Some(ended_plain),
+        Some(json!({ "state": "ended" })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{paused_limited}/state"),
+        Some(paused_limited),
+        Some(json!({ "state": "paused", "paused_until": reset })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{paused_plain}/state"),
+        Some(paused_plain),
+        Some(json!({ "state": "paused" })),
+    )
+    .await;
+
+    let listed = |path: &'static str| {
+        let t = &t;
+        async move {
+            let agents = t.ok("GET", path, None, None).await;
+            let mut ids = agents
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        }
+    };
+
+    assert_eq!(
+        listed("/v1/agents?state=ended&has_paused_until=true").await,
+        [ended_limited]
+    );
+    assert_eq!(
+        listed("/v1/agents?state=ended&has_paused_until=false").await,
+        [ended_plain]
+    );
+    assert_eq!(
+        listed("/v1/agents?state=ended").await,
+        [ended_limited, ended_plain]
+    );
+    assert_eq!(
+        listed("/v1/agents?has_paused_until=true").await,
+        [ended_limited, paused_limited]
+    );
+    assert_eq!(
+        listed("/v1/agents?state=paused&has_paused_until=false").await,
+        [paused_plain]
+    );
+
+    // Even after `paused_until` elapses, `state=ended&has_paused_until=true` still returns the
+    // row so `board watch` can resume it across daemon restarts or clock skew.
+    t.advance(TimeDelta::hours(3));
+    assert_eq!(
+        listed("/v1/agents?state=ended&has_paused_until=true").await,
+        [ended_limited]
+    );
+
+    // Invalid boolean query values are rejected with 400 invalid.
+    let (status, err) = t
+        .call(
+            "GET",
+            "/v1/agents?state=ended&has_paused_until=notabool",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status.as_u16(), 400, "{err}");
+    assert_eq!(err["code"], "invalid", "{err}");
+
+    // Verify SQLite uses the partial index `agents_state_paused_until` (no full table scan).
+    let plan: Vec<String> = t
+        .state
+        .read(|cx| {
+            let mut stmt = cx.db.prepare(
+                "EXPLAIN QUERY PLAN \
+                 SELECT id FROM agents \
+                 WHERE 1 = 1 AND state = 'ended' AND paused_until IS NOT NULL \
+                 ORDER BY handle",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    let plan_text = plan.join("\n");
+    assert!(
+        plan_text.contains("USING INDEX agents_state_paused_until"),
+        "expected partial index scan, got:\n{plan_text}"
+    );
+    assert!(
+        !plan_text.contains("SCAN agents"),
+        "must not full-scan agents table, got:\n{plan_text}"
+    );
+}
