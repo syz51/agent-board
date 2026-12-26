@@ -4125,6 +4125,10 @@ impl Hook<'_> {
             HookEvent::Stop => self.stop().await,
             HookEvent::StopFailure => self.stop_failure().await,
             HookEvent::SessionEnd => {
+                if let Ok(vault) = crate::secret::SecretVault::from_env() {
+                    let session = board_proto::sanitize_secret_session(self.agent.as_str());
+                    vault.clear_session(&session);
+                }
                 let token_usage = self.extract_hook_token_usage().await;
                 self.local.session_started_at = None;
                 self.set_state_update(AgentStateUpdate {
@@ -4203,6 +4207,13 @@ impl Hook<'_> {
                 self.prompt_context(cached.unwrap_or_default())
             }
             HookEvent::PreCompact => self.compact_instructions(None),
+            HookEvent::SessionEnd => {
+                if let Ok(vault) = crate::secret::SecretVault::from_env() {
+                    let session = board_proto::sanitize_secret_session(self.agent.as_str());
+                    vault.clear_session(&session);
+                }
+                Reply::Nothing
+            }
             _ => Reply::Nothing,
         }
     }

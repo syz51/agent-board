@@ -1,0 +1,1181 @@
+//! Strictly in-memory ephemeral secret prompt broker for Tailscale Web UI fallback.
+//!
+//! ZERO secret bytes are ever written to SQLite, event logs, or application logs.
+//! Active prompts live only in memory, expire on the server's injectable clock, and
+//! zeroize any transient secret values immediately on delivery, timeout, cancellation, or
+//! drop.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use board_proto::{
+    AgentId, CreateSecretPrompt, DeviceName, SECRET_IDEMPOTENCY_KEY_CHARS_MAX,
+    SECRET_LABEL_CHARS_MAX, SECRET_PROMPT_TTL_SECS_DEFAULT, SECRET_PROMPT_TTL_SECS_MIN,
+    SECRET_REASON_CHARS_MAX, SECRET_SUDO_TTL_SECS_DEFAULT, SECRET_TELEGRAM_DELAY_SECS_MAX,
+    SECRET_TTL_SECS_DEFAULT, SECRET_TTL_SECS_MAX, SECRET_VALUE_BYTES_MAX, SECRET_WAIT_SECS_DEFAULT,
+    SECRET_WAIT_SECS_MAX, SecretFieldSpec, SecretPromptStatus, SecretPromptView,
+    SecretWaitResponse, SubmitSecretPrompt, Timestamp, validate_secret_fields,
+    validate_secret_request_id, validate_secret_session, validate_secret_url, validate_sudo_scope,
+};
+use chrono::TimeDelta;
+use tokio::sync::{Notify, broadcast};
+use zeroize::Zeroize as _;
+
+use crate::auth::random_hex;
+use crate::error::{Error, Result, conflict, invalid, not_found, refused};
+
+/// Maximum concurrent active secret prompts in memory.
+const MAX_ACTIVE_PROMPTS: usize = 64;
+/// How long terminal metadata tombstones (zero secret bytes) remain readable for Web UI /
+/// late waiters before eviction.
+const TOMBSTONE_KEEP_SECS: i64 = 300;
+/// Maximum time a direct waiter handoff value can sit in memory before eviction if the
+/// waiter drops unexpectedly.
+const DIRECT_HANDOFF_GRACE_SECS: i64 = 30;
+
+/// In-memory notification sent to the Telegram notifier when a secret prompt is created or
+/// reaches a terminal state. Never carries secret bytes.
+#[derive(Debug, Clone)]
+pub(crate) enum SecretNotice {
+    Created {
+        request_id: String,
+        notify_at: Timestamp,
+    },
+    Resolved {
+        request_id: String,
+    },
+}
+
+/// Metadata required by the submit handler to deliver secrets to the target host daemon.
+#[derive(Debug, Clone)]
+pub(crate) struct SecretDeliveryMeta {
+    pub request_id: String,
+    pub device: DeviceName,
+    pub agent: Option<AgentId>,
+    pub session: String,
+    pub label: String,
+    pub fields: Vec<SecretFieldSpec>,
+    pub sudo_scope: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub ttl_secs: u64,
+    pub detached: bool,
+}
+
+/// Metadata used by Telegram to render or update a secret prompt notification.
+#[derive(Debug, Clone)]
+pub(crate) struct SecretTelegramMeta {
+    pub request_id: String,
+    pub device: DeviceName,
+    pub agent: Option<AgentId>,
+    pub label: String,
+    pub reason: String,
+    pub status: SecretPromptStatus,
+    pub expires_at: Timestamp,
+    pub telegram_message: Option<(i64, i64)>,
+}
+
+/// Zeroizes all values in a secret map and clears it.
+pub(crate) fn zeroize_values(values: &mut BTreeMap<String, String>) {
+    for val in values.values_mut() {
+        val.zeroize();
+    }
+    values.clear();
+}
+
+struct PromptEntry {
+    request_id: String,
+    device: DeviceName,
+    agent: Option<AgentId>,
+    session: String,
+    label: String,
+    reason: String,
+    fields: Vec<SecretFieldSpec>,
+    url: Option<String>,
+    sudo_scope: Option<String>,
+    idempotency_key: Option<String>,
+    ttl_secs: u64,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+    status: SecretPromptStatus,
+    terminal_at: Option<Timestamp>,
+    detached: bool,
+    file: Option<String>,
+    file_expires_at: Option<Timestamp>,
+    delivered_by_daemon: bool,
+    woken: bool,
+    /// One-shot fallback values held ONLY while a live `/wait` caller is connected and the
+    /// target host's `board watch` daemon was unreachable. Cleared + zeroized on read or drop.
+    direct_values: Option<BTreeMap<String, String>>,
+    direct_values_deadline: Option<Timestamp>,
+    waiters: usize,
+    notify: Arc<Notify>,
+    telegram_notify_at: Timestamp,
+    telegram_notified: bool,
+    telegram_message: Option<(i64, i64)>,
+}
+
+impl Drop for PromptEntry {
+    fn drop(&mut self) {
+        if let Some(ref mut values) = self.direct_values {
+            zeroize_values(values);
+        }
+    }
+}
+
+impl PromptEntry {
+    fn view(&self, public_url: Option<&str>) -> SecretPromptView {
+        let web_url = public_url.map(|base| format!("{base}/secrets/{}", self.request_id));
+        SecretPromptView {
+            request_id: self.request_id.clone(),
+            device: self.device.clone(),
+            agent: self.agent.clone(),
+            label: self.label.clone(),
+            reason: self.reason.clone(),
+            fields: self.fields.clone(),
+            url: self.url.clone(),
+            sudo_scope: self.sudo_scope.clone(),
+            ttl_secs: self.ttl_secs,
+            status: self.status,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            web_url,
+        }
+    }
+
+    fn delivery_meta(&self) -> SecretDeliveryMeta {
+        SecretDeliveryMeta {
+            request_id: self.request_id.clone(),
+            device: self.device.clone(),
+            agent: self.agent.clone(),
+            session: self.session.clone(),
+            label: self.label.clone(),
+            fields: self.fields.clone(),
+            sudo_scope: self.sudo_scope.clone(),
+            idempotency_key: self.idempotency_key.clone(),
+            ttl_secs: self.ttl_secs,
+            detached: self.detached,
+        }
+    }
+
+    fn telegram_meta(&self) -> SecretTelegramMeta {
+        SecretTelegramMeta {
+            request_id: self.request_id.clone(),
+            device: self.device.clone(),
+            agent: self.agent.clone(),
+            label: self.label.clone(),
+            reason: self.reason.clone(),
+            status: self.status,
+            expires_at: self.expires_at,
+            telegram_message: self.telegram_message,
+        }
+    }
+
+    fn take_wait_response(&mut self) -> SecretWaitResponse {
+        let values = self.direct_values.take();
+        self.direct_values_deadline = None;
+        SecretWaitResponse {
+            request_id: self.request_id.clone(),
+            status: self.status,
+            file: self.file.clone(),
+            expires_at: self.file_expires_at,
+            delivered_by_daemon: self.delivered_by_daemon,
+            woken: self.woken,
+            values,
+        }
+    }
+}
+
+/// Validated parameters for [`SecretBroker::create`].
+pub(crate) struct ValidatedCreateSecret {
+    pub request_id: String,
+    pub device: DeviceName,
+    pub agent: Option<AgentId>,
+    pub session: String,
+    pub label: String,
+    pub reason: String,
+    pub fields: Vec<SecretFieldSpec>,
+    pub url: Option<String>,
+    pub sudo_scope: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub ttl_secs: u64,
+    pub prompt_ttl_secs: u64,
+    pub notify_telegram_after_secs: u64,
+}
+
+/// Validates a `POST /v1/secrets` request at the API boundary.
+pub(crate) fn validate_create(req: CreateSecretPrompt) -> Result<ValidatedCreateSecret> {
+    let request_id = match req.request_id.as_deref() {
+        Some(raw) => validate_secret_request_id(raw)
+            .map_err(|msg| invalid(msg, "send a path-safe request_id or omit it"))?,
+        None => format!("sec-{}", random_hex::<12>()),
+    };
+    let session = validate_secret_session(&req.session)
+        .map_err(|msg| invalid(msg, "send a sanitized path-safe session identifier"))?;
+    let label = req.label.trim();
+    if label.is_empty() {
+        return Err(invalid("label must not be empty", "provide a short label"));
+    }
+    if label.chars().count() > SECRET_LABEL_CHARS_MAX {
+        return Err(invalid(
+            format!("label exceeds {SECRET_LABEL_CHARS_MAX} characters"),
+            format!("shorten label to at most {SECRET_LABEL_CHARS_MAX} characters"),
+        ));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(invalid(
+            "label must not contain control characters",
+            "remove control characters from label",
+        ));
+    }
+    let reason = req.reason.trim();
+    if reason.is_empty() {
+        return Err(invalid(
+            "reason must not be empty",
+            "explain why the secret is needed",
+        ));
+    }
+    if reason.chars().count() > SECRET_REASON_CHARS_MAX {
+        return Err(invalid(
+            format!("reason exceeds {SECRET_REASON_CHARS_MAX} characters"),
+            format!("shorten reason to at most {SECRET_REASON_CHARS_MAX} characters"),
+        ));
+    }
+    let fields = validate_secret_fields(&req.fields)
+        .map_err(|msg| invalid(msg, "send 0-8 unique fields with non-empty labels"))?;
+    let url = req
+        .url
+        .as_deref()
+        .map(|raw| {
+            validate_secret_url(raw)
+                .map_err(|msg| invalid(msg, "send an http:// or https:// URL with a host"))
+        })
+        .transpose()?;
+    let sudo_scope = req
+        .sudo_scope
+        .as_deref()
+        .map(|raw| {
+            validate_sudo_scope(raw)
+                .map_err(|msg| invalid(msg, "send sudo_scope as user@host without spaces"))
+        })
+        .transpose()?;
+    let idempotency_key = req
+        .idempotency_key
+        .as_deref()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > SECRET_IDEMPOTENCY_KEY_CHARS_MAX {
+                return Err(invalid(
+                    format!(
+                        "idempotency_key must be 1-{SECRET_IDEMPOTENCY_KEY_CHARS_MAX} characters"
+                    ),
+                    "send a non-empty idempotency_key or omit it",
+                ));
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err(invalid(
+                    "idempotency_key must not contain control characters",
+                    "remove control characters from idempotency_key",
+                ));
+            }
+            Ok(trimmed.to_owned())
+        })
+        .transpose()?;
+    let default_ttl = if sudo_scope.is_some() {
+        SECRET_SUDO_TTL_SECS_DEFAULT
+    } else {
+        SECRET_TTL_SECS_DEFAULT
+    };
+    let ttl_secs = req.ttl_secs.unwrap_or(default_ttl);
+    if !(1..=SECRET_TTL_SECS_MAX).contains(&ttl_secs) {
+        return Err(invalid(
+            format!("ttl_secs={ttl_secs} is out of range"),
+            format!("send ttl_secs between 1 and {SECRET_TTL_SECS_MAX}"),
+        ));
+    }
+    let prompt_ttl_secs = req
+        .prompt_ttl_secs
+        .unwrap_or(SECRET_PROMPT_TTL_SECS_DEFAULT)
+        .clamp(SECRET_PROMPT_TTL_SECS_MIN, SECRET_TTL_SECS_MAX);
+    let notify_telegram_after_secs = req.notify_telegram_after_secs.unwrap_or(0);
+    if notify_telegram_after_secs > SECRET_TELEGRAM_DELAY_SECS_MAX {
+        return Err(invalid(
+            format!("notify_telegram_after_secs={notify_telegram_after_secs} is out of range"),
+            format!(
+                "send notify_telegram_after_secs between 0 and {SECRET_TELEGRAM_DELAY_SECS_MAX}"
+            ),
+        ));
+    }
+    Ok(ValidatedCreateSecret {
+        request_id,
+        device: req.device,
+        agent: req.agent,
+        session,
+        label: label.to_owned(),
+        reason: reason.to_owned(),
+        fields,
+        url,
+        sudo_scope,
+        idempotency_key,
+        ttl_secs,
+        prompt_ttl_secs,
+        notify_telegram_after_secs,
+    })
+}
+
+/// Validates `GET /v1/secrets/{id}/wait?wait_secs=N`.
+pub(crate) fn validate_wait_secs(wait_secs: Option<u64>) -> Result<u64> {
+    let secs = wait_secs.unwrap_or(SECRET_WAIT_SECS_DEFAULT);
+    if secs > SECRET_WAIT_SECS_MAX {
+        return Err(invalid(
+            format!("wait_secs={secs} is out of range"),
+            format!("send wait_secs between 0 and {SECRET_WAIT_SECS_MAX}"),
+        ));
+    }
+    Ok(secs)
+}
+
+/// Validates submitted secret field values against `fields` (omitting blank optional fields,
+/// rejecting missing required fields, unknown fields, or oversized values).
+pub(crate) fn validate_submission(
+    fields: &[SecretFieldSpec],
+    mut req: SubmitSecretPrompt,
+) -> Result<BTreeMap<String, String>> {
+    let effective_fields: Vec<SecretFieldSpec> = if fields.is_empty() {
+        vec![SecretFieldSpec {
+            name: "value".to_owned(),
+            label: "Secret".to_owned(),
+            optional: false,
+        }]
+    } else {
+        fields.to_vec()
+    };
+
+    let allowed: HashMap<&str, bool> = effective_fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.optional))
+        .collect();
+
+    if let Some(unknown_key) = req
+        .values
+        .keys()
+        .find(|key| !allowed.contains_key(key.as_str()))
+        .cloned()
+    {
+        zeroize_values(&mut req.values);
+        return Err(invalid(
+            format!("unknown secret field {unknown_key:?}"),
+            "submit only the fields declared by this secret request",
+        ));
+    }
+
+    let mut out = BTreeMap::new();
+    for field in &effective_fields {
+        match req.values.remove(&field.name) {
+            Some(mut val) => {
+                if val.len() > SECRET_VALUE_BYTES_MAX {
+                    val.zeroize();
+                    zeroize_values(&mut req.values);
+                    zeroize_values(&mut out);
+                    return Err(invalid(
+                        format!(
+                            "field {:?} exceeds {SECRET_VALUE_BYTES_MAX} bytes",
+                            field.name
+                        ),
+                        format!("keep each secret field under {SECRET_VALUE_BYTES_MAX} bytes"),
+                    ));
+                }
+                if val.is_empty() {
+                    if !field.optional {
+                        val.zeroize();
+                        zeroize_values(&mut req.values);
+                        zeroize_values(&mut out);
+                        return Err(invalid(
+                            format!("field {:?} is required", field.name),
+                            format!("enter a value for {}", field.label),
+                        ));
+                    }
+                    val.zeroize();
+                } else {
+                    out.insert(field.name.clone(), val);
+                }
+            }
+            None => {
+                if !field.optional {
+                    zeroize_values(&mut req.values);
+                    zeroize_values(&mut out);
+                    return Err(invalid(
+                        format!("field {:?} is required", field.name),
+                        format!("enter a value for {}", field.label),
+                    ));
+                }
+            }
+        }
+    }
+    zeroize_values(&mut req.values);
+    Ok(out)
+}
+
+#[derive(Default)]
+struct BrokerInner {
+    prompts: HashMap<String, PromptEntry>,
+}
+
+/// In-memory broker shared across handlers on [`crate::state::AppState`].
+#[derive(Clone)]
+pub(crate) struct SecretBroker {
+    inner: Arc<Mutex<BrokerInner>>,
+    notices: broadcast::Sender<SecretNotice>,
+}
+
+impl Default for SecretBroker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct WaiterGuard {
+    inner: Arc<Mutex<BrokerInner>>,
+    request_id: String,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.prompts.get_mut(&self.request_id) {
+            entry.waiters = entry.waiters.saturating_sub(1);
+        }
+    }
+}
+
+impl SecretBroker {
+    pub(crate) fn new() -> Self {
+        let (notices, _) = broadcast::channel(128);
+        Self {
+            inner: Arc::new(Mutex::new(BrokerInner::default())),
+            notices,
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<SecretNotice> {
+        self.notices.subscribe()
+    }
+
+    /// Expires past-due pending prompts, clears stale one-shot values, and prunes old tombstones.
+    pub(crate) fn sweep(&self, now: Timestamp) {
+        let mut resolved = Vec::new();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::sweep_locked(&mut guard, now, &mut resolved);
+        }
+        for notice in resolved {
+            let _ = self.notices.send(notice);
+        }
+    }
+
+    fn sweep_locked(guard: &mut BrokerInner, now: Timestamp, resolved: &mut Vec<SecretNotice>) {
+        for entry in guard.prompts.values_mut() {
+            if entry.status == SecretPromptStatus::Pending && now >= entry.expires_at {
+                entry.status = SecretPromptStatus::TimedOut;
+                entry.terminal_at = Some(now);
+                entry.notify.notify_waiters();
+                resolved.push(SecretNotice::Resolved {
+                    request_id: entry.request_id.clone(),
+                });
+            }
+            if let Some(deadline) = entry.direct_values_deadline
+                && now >= deadline
+                && let Some(ref mut vals) = entry.direct_values
+            {
+                zeroize_values(vals);
+                entry.direct_values = None;
+                entry.direct_values_deadline = None;
+            }
+        }
+        let keep = TimeDelta::seconds(TOMBSTONE_KEEP_SECS);
+        guard.prompts.retain(|_, entry| {
+            if entry.status == SecretPromptStatus::Pending {
+                return true;
+            }
+            let ended = entry.terminal_at.unwrap_or(entry.expires_at);
+            now - ended < keep
+        });
+    }
+
+    /// Creates a new in-memory secret prompt (or returns an existing pending prompt with the
+    /// same `(device, session, idempotency_key)`).
+    pub(crate) fn create(
+        &self,
+        req: ValidatedCreateSecret,
+        now: Timestamp,
+        public_url: Option<&str>,
+    ) -> Result<SecretPromptView> {
+        let mut resolved = Vec::new();
+        let (view, notice) = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::sweep_locked(&mut guard, now, &mut resolved);
+
+            if let Some(idem) = req.idempotency_key.as_deref()
+                && let Some(existing) = guard.prompts.values().find(|e| {
+                    e.status == SecretPromptStatus::Pending
+                        && e.device == req.device
+                        && e.session == req.session
+                        && e.idempotency_key.as_deref() == Some(idem)
+                })
+            {
+                return Ok(existing.view(public_url));
+            }
+
+            if guard.prompts.contains_key(&req.request_id) {
+                return Err(conflict(
+                    format!("secret request {} already exists", req.request_id),
+                    "use a fresh request_id or omit it to let the server generate one",
+                ));
+            }
+            let active_count = guard
+                .prompts
+                .values()
+                .filter(|e| e.status == SecretPromptStatus::Pending)
+                .count();
+            if active_count >= MAX_ACTIVE_PROMPTS {
+                return Err(refused(
+                    "too many active secret prompts",
+                    "complete or cancel existing secret prompts and retry",
+                ));
+            }
+            let expires_at = now + TimeDelta::seconds(req.prompt_ttl_secs as i64);
+            let telegram_notify_at =
+                now + TimeDelta::seconds(req.notify_telegram_after_secs as i64);
+            let entry = PromptEntry {
+                request_id: req.request_id.clone(),
+                device: req.device,
+                agent: req.agent,
+                session: req.session,
+                label: req.label,
+                reason: req.reason,
+                fields: req.fields,
+                url: req.url,
+                sudo_scope: req.sudo_scope,
+                idempotency_key: req.idempotency_key,
+                ttl_secs: req.ttl_secs,
+                created_at: now,
+                expires_at,
+                status: SecretPromptStatus::Pending,
+                terminal_at: None,
+                detached: false,
+                file: None,
+                file_expires_at: None,
+                delivered_by_daemon: false,
+                woken: false,
+                direct_values: None,
+                direct_values_deadline: None,
+                waiters: 0,
+                notify: Arc::new(Notify::new()),
+                telegram_notify_at,
+                telegram_notified: false,
+                telegram_message: None,
+            };
+            let view = entry.view(public_url);
+            let notice = SecretNotice::Created {
+                request_id: entry.request_id.clone(),
+                notify_at: telegram_notify_at,
+            };
+            guard.prompts.insert(req.request_id, entry);
+            (view, notice)
+        };
+        for r in resolved {
+            let _ = self.notices.send(r);
+        }
+        let _ = self.notices.send(notice);
+        Ok(view)
+    }
+
+    /// Lists all active (`Pending`) secret prompts, newest first. Never returns secret bytes.
+    pub(crate) fn list_pending(
+        &self,
+        now: Timestamp,
+        public_url: Option<&str>,
+    ) -> Vec<SecretPromptView> {
+        let mut resolved = Vec::new();
+        let mut views = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::sweep_locked(&mut guard, now, &mut resolved);
+            guard
+                .prompts
+                .values()
+                .filter(|e| e.status == SecretPromptStatus::Pending)
+                .map(|e| e.view(public_url))
+                .collect::<Vec<_>>()
+        };
+        for r in resolved {
+            let _ = self.notices.send(r);
+        }
+        views.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
+        views
+    }
+
+    /// Returns one secret prompt's metadata view and owner `(device, agent)`.
+    pub(crate) fn get(
+        &self,
+        id: &str,
+        now: Timestamp,
+        public_url: Option<&str>,
+    ) -> Result<(SecretPromptView, DeviceName, Option<AgentId>)> {
+        let mut resolved = Vec::new();
+        let res = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::sweep_locked(&mut guard, now, &mut resolved);
+            guard
+                .prompts
+                .get(id)
+                .map(|e| (e.view(public_url), e.device.clone(), e.agent.clone()))
+        };
+        for r in resolved {
+            let _ = self.notices.send(r);
+        }
+        res.ok_or_else(|| {
+            not_found(
+                format!("no secret request {id}"),
+                "the request may have expired or been cleared on server restart",
+            )
+        })
+    }
+
+    /// Returns delivery metadata for a pending prompt before forwarding secrets to the target
+    /// host. Rejects non-pending or expired prompts.
+    pub(crate) fn prepare_submit(&self, id: &str, now: Timestamp) -> Result<SecretDeliveryMeta> {
+        let mut resolved = Vec::new();
+        let res = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::sweep_locked(&mut guard, now, &mut resolved);
+            match guard.prompts.get(id) {
+                None => Err(not_found(
+                    format!("no secret request {id}"),
+                    "the request may have expired or been cancelled",
+                )),
+                Some(entry) if entry.status != SecretPromptStatus::Pending => Err(conflict(
+                    format!("secret request {id} is already {:?}", entry.status),
+                    "no further submission is needed",
+                )),
+                Some(entry) => Ok(entry.delivery_meta()),
+            }
+        };
+        for r in resolved {
+            let _ = self.notices.send(r);
+        }
+        res
+    }
+
+    /// Whether a live `/wait` long-poll connection is currently waiting on `id`.
+    pub(crate) fn has_waiter(&self, id: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.prompts.get(id).is_some_and(|e| e.waiters > 0)
+    }
+
+    /// Marks `id` as `Saved` after the target host daemon wrote the `0600` file via
+    /// `device_rpc("secret.deliver")`. Stores zero secret bytes.
+    pub(crate) fn complete_daemon_delivery(
+        &self,
+        id: &str,
+        file: String,
+        file_expires_at: Timestamp,
+        woken: bool,
+        now: Timestamp,
+        public_url: Option<&str>,
+    ) -> Result<SecretPromptView> {
+        let view = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = guard.prompts.get_mut(id) else {
+                return Err(not_found(
+                    format!("no secret request {id}"),
+                    "the request may have expired",
+                ));
+            };
+            if entry.status != SecretPromptStatus::Pending {
+                return Err(conflict(
+                    format!("secret request {id} is already {:?}", entry.status),
+                    "no further submission is needed",
+                ));
+            }
+            entry.status = SecretPromptStatus::Saved;
+            entry.terminal_at = Some(now);
+            entry.file = Some(file);
+            entry.file_expires_at = Some(file_expires_at);
+            entry.delivered_by_daemon = true;
+            entry.woken = woken;
+            entry.notify.notify_waiters();
+            entry.view(public_url)
+        };
+        let _ = self.notices.send(SecretNotice::Resolved {
+            request_id: id.to_owned(),
+        });
+        Ok(view)
+    }
+
+    /// Fallback when `board watch` is offline on the target host: hands off secret values
+    /// strictly in memory to an actively connected `/wait` caller for one-shot consumption.
+    pub(crate) fn complete_direct_waiter_delivery(
+        &self,
+        id: &str,
+        mut values: BTreeMap<String, String>,
+        now: Timestamp,
+        public_url: Option<&str>,
+    ) -> Result<SecretPromptView> {
+        let view = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = guard.prompts.get_mut(id) else {
+                zeroize_values(&mut values);
+                return Err(not_found(
+                    format!("no secret request {id}"),
+                    "the request may have expired",
+                ));
+            };
+            if entry.status != SecretPromptStatus::Pending {
+                zeroize_values(&mut values);
+                return Err(conflict(
+                    format!("secret request {id} is already {:?}", entry.status),
+                    "no further submission is needed",
+                ));
+            }
+            if entry.waiters == 0 {
+                zeroize_values(&mut values);
+                return Err(refused(
+                    format!(
+                        "device {} is offline and no local secret waiter is connected",
+                        entry.device
+                    ),
+                    format!(
+                        "ensure `board watch` is running on {} or retry while `request_secret` is waiting",
+                        entry.device
+                    ),
+                ));
+            }
+            entry.status = SecretPromptStatus::Saved;
+            entry.terminal_at = Some(now);
+            entry.delivered_by_daemon = false;
+            entry.woken = false;
+            entry.file_expires_at = Some(now + TimeDelta::seconds(entry.ttl_secs as i64));
+            entry.direct_values = Some(values);
+            entry.direct_values_deadline =
+                Some(now + TimeDelta::seconds(DIRECT_HANDOFF_GRACE_SECS));
+            entry.notify.notify_waiters();
+            entry.view(public_url)
+        };
+        let _ = self.notices.send(SecretNotice::Resolved {
+            request_id: id.to_owned(),
+        });
+        Ok(view)
+    }
+
+    /// Marks `id` as `Declined` and returns `(view, delivery_meta)` so the handler can notify
+    /// the target host daemon (to cancel any local UDS card and wake if detached).
+    pub(crate) fn decline(
+        &self,
+        id: &str,
+        now: Timestamp,
+        public_url: Option<&str>,
+    ) -> Result<(SecretPromptView, SecretDeliveryMeta)> {
+        let mut resolved = Vec::new();
+        let out = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::sweep_locked(&mut guard, now, &mut resolved);
+            let Some(entry) = guard.prompts.get_mut(id) else {
+                return Err(not_found(
+                    format!("no secret request {id}"),
+                    "the request may have expired or been cancelled",
+                ));
+            };
+            if entry.status != SecretPromptStatus::Pending {
+                return Err(conflict(
+                    format!("secret request {id} is already {:?}", entry.status),
+                    "no further action is needed",
+                ));
+            }
+            entry.status = SecretPromptStatus::Declined;
+            entry.terminal_at = Some(now);
+            entry.notify.notify_waiters();
+            (entry.view(public_url), entry.delivery_meta())
+        };
+        for r in resolved {
+            let _ = self.notices.send(r);
+        }
+        let _ = self.notices.send(SecretNotice::Resolved {
+            request_id: id.to_owned(),
+        });
+        Ok(out)
+    }
+
+    /// Cancels `id` (or marks it `Saved` without values when `answered_locally = true`).
+    pub(crate) fn cancel(
+        &self,
+        id: &str,
+        answered_locally: bool,
+        now: Timestamp,
+        public_url: Option<&str>,
+    ) -> Result<(SecretPromptView, DeviceName, Option<AgentId>)> {
+        let mut resolved = Vec::new();
+        let (out, changed_status) = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::sweep_locked(&mut guard, now, &mut resolved);
+            let Some(entry) = guard.prompts.get_mut(id) else {
+                return Err(not_found(
+                    format!("no secret request {id}"),
+                    "the request may have expired",
+                ));
+            };
+            let new_status = if answered_locally {
+                SecretPromptStatus::Saved
+            } else {
+                SecretPromptStatus::Cancelled
+            };
+            let changed = if entry.status == SecretPromptStatus::Pending {
+                entry.status = new_status;
+                entry.terminal_at = Some(now);
+                entry.notify.notify_waiters();
+                Some(new_status)
+            } else {
+                None
+            };
+            (
+                (
+                    entry.view(public_url),
+                    entry.device.clone(),
+                    entry.agent.clone(),
+                ),
+                changed,
+            )
+        };
+        for r in resolved {
+            let _ = self.notices.send(r);
+        }
+        if changed_status.is_some() {
+            let _ = self.notices.send(SecretNotice::Resolved {
+                request_id: id.to_owned(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Atomically marks `id` as `detached = true` and returns its current wait response (if
+    /// it already transitioned to a terminal state right before detach, the caller receives
+    /// that terminal response immediately instead of detaching).
+    pub(crate) fn detach(
+        &self,
+        id: &str,
+        now: Timestamp,
+    ) -> Result<(SecretWaitResponse, DeviceName, Option<AgentId>)> {
+        let mut resolved = Vec::new();
+        let out = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::sweep_locked(&mut guard, now, &mut resolved);
+            let Some(entry) = guard.prompts.get_mut(id) else {
+                return Err(not_found(
+                    format!("no secret request {id}"),
+                    "the request may have expired",
+                ));
+            };
+            entry.detached = true;
+            let resp = entry.take_wait_response();
+            (resp, entry.device.clone(), entry.agent.clone())
+        };
+        for r in resolved {
+            let _ = self.notices.send(r);
+        }
+        Ok(out)
+    }
+
+    /// Long-polls for `id` to reach a terminal state, waiting up to `wait_secs` or until
+    /// `stopped` resolves. Tracks active waiters via RAII so `submit` knows whether a direct
+    /// local waiter is listening.
+    pub(crate) async fn wait(
+        &self,
+        id: &str,
+        wait_secs: u64,
+        now_fn: impl Fn() -> Timestamp,
+        stopped: impl Future<Output = ()>,
+    ) -> Result<SecretWaitResponse> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+        tokio::pin!(stopped);
+
+        let (notify, _guard) = {
+            let mut resolved = Vec::new();
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::sweep_locked(&mut guard, now_fn(), &mut resolved);
+            let Some(entry) = guard.prompts.get_mut(id) else {
+                drop(guard);
+                for r in resolved {
+                    let _ = self.notices.send(r);
+                }
+                return Err(not_found(
+                    format!("no secret request {id}"),
+                    "the request may have expired",
+                ));
+            };
+            if entry.status != SecretPromptStatus::Pending {
+                let resp = entry.take_wait_response();
+                drop(guard);
+                for r in resolved {
+                    let _ = self.notices.send(r);
+                }
+                return Ok(resp);
+            }
+            entry.waiters += 1;
+            let notify = Arc::clone(&entry.notify);
+            drop(guard);
+            for r in resolved {
+                let _ = self.notices.send(r);
+            }
+            (
+                notify,
+                WaiterGuard {
+                    inner: Arc::clone(&self.inner),
+                    request_id: id.to_owned(),
+                },
+            )
+        };
+
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut resolved = Vec::new();
+                let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                Self::sweep_locked(&mut guard, now_fn(), &mut resolved);
+                let res = match guard.prompts.get_mut(id) {
+                    None => Err(not_found(
+                        format!("no secret request {id}"),
+                        "the request may have expired",
+                    )),
+                    Some(entry) if entry.status != SecretPromptStatus::Pending => {
+                        Ok(Some(entry.take_wait_response()))
+                    }
+                    Some(entry) if wait_secs == 0 || tokio::time::Instant::now() >= deadline => {
+                        Ok(Some(entry.take_wait_response()))
+                    }
+                    Some(_) => Ok(None),
+                };
+                drop(guard);
+                for r in resolved {
+                    let _ = self.notices.send(r);
+                }
+                match res {
+                    Ok(Some(resp)) => return Ok(resp),
+                    Ok(None) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+            tokio::select! {
+                () = &mut notified => {}
+                () = &mut sleep => {
+                    let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = guard.prompts.get_mut(id) {
+                        return Ok(entry.take_wait_response());
+                    }
+                    return Err(not_found(
+                        format!("no secret request {id}"),
+                        "the request may have expired",
+                    ));
+                }
+                () = &mut stopped => {
+                    return Err(Error::Internal("board server is shutting down".into()));
+                }
+            }
+        }
+    }
+
+    /// Claims one-time Telegram notification rights for `id` if it is still `Pending`, due,
+    /// and not yet notified.
+    pub(crate) fn claim_telegram_notify(
+        &self,
+        id: &str,
+        now: Timestamp,
+    ) -> Option<SecretTelegramMeta> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.prompts.get_mut(id)?;
+        if entry.status != SecretPromptStatus::Pending
+            || entry.telegram_notified
+            || now >= entry.expires_at
+            || now < entry.telegram_notify_at
+        {
+            return None;
+        }
+        entry.telegram_notified = true;
+        Some(entry.telegram_meta())
+    }
+
+    /// Records the sent Telegram `(chat_id, message_id)` and returns the current metadata
+    /// (so if the prompt resolved mid-send, Telegram can edit the message immediately).
+    pub(crate) fn set_telegram_message(
+        &self,
+        id: &str,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Option<SecretTelegramMeta> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.prompts.get_mut(id)?;
+        entry.telegram_message = Some((chat_id, message_id));
+        Some(entry.telegram_meta())
+    }
+
+    /// Returns Telegram metadata for `id` (used when editing a resolved prompt's message).
+    pub(crate) fn telegram_meta(&self, id: &str) -> Option<SecretTelegramMeta> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.prompts.get(id).map(PromptEntry::telegram_meta)
+    }
+
+    /// Returns `true` if `(chat_id, message_id)` is a Telegram notification message sent for
+    /// a secret prompt (so replies in Telegram chat text are refused and never stored).
+    pub(crate) fn is_telegram_message(&self, chat_id: i64, message_id: i64) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .prompts
+            .values()
+            .any(|e| e.telegram_message == Some((chat_id, message_id)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_create(request_id: &str, idem: Option<&str>) -> ValidatedCreateSecret {
+        validate_create(CreateSecretPrompt {
+            request_id: Some(request_id.to_owned()),
+            device: "laptop-a".parse().unwrap(),
+            agent: Some("t3:thread-1".parse().unwrap()),
+            session: "t3_thread-1".to_owned(),
+            label: "Sudo password".to_owned(),
+            reason: "Install service".to_owned(),
+            fields: vec![
+                SecretFieldSpec {
+                    name: "password".to_owned(),
+                    label: "Password".to_owned(),
+                    optional: false,
+                },
+                SecretFieldSpec {
+                    name: "otp".to_owned(),
+                    label: "OTP".to_owned(),
+                    optional: true,
+                },
+            ],
+            url: Some("https://example.com/auth".to_owned()),
+            sudo_scope: Some("alice@laptop-a".to_owned()),
+            idempotency_key: idem.map(str::to_owned),
+            ttl_secs: None,
+            prompt_ttl_secs: Some(60),
+            notify_telegram_after_secs: Some(15),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn broker_expiry_idempotency_telegram_delay_and_field_validation() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+
+        let view = broker
+            .create(
+                sample_create("sec-1", Some("idem-1")),
+                t0,
+                Some("https://board.example.ts.net"),
+            )
+            .unwrap();
+        assert_eq!(view.ttl_secs, SECRET_SUDO_TTL_SECS_DEFAULT);
+        assert_eq!(
+            view.web_url.as_deref(),
+            Some("https://board.example.ts.net/secrets/sec-1")
+        );
+
+        // Idempotent duplicate returns the existing pending prompt.
+        let dup = broker
+            .create(
+                sample_create("sec-2", Some("idem-1")),
+                t0 + TimeDelta::seconds(1),
+                Some("https://board.example.ts.net"),
+            )
+            .unwrap();
+        assert_eq!(dup.request_id, "sec-1");
+
+        // Telegram notification respects delay (15s) and claims once.
+        assert!(
+            broker
+                .claim_telegram_notify("sec-1", t0 + TimeDelta::seconds(5))
+                .is_none()
+        );
+        assert!(
+            broker
+                .claim_telegram_notify("sec-1", t0 + TimeDelta::seconds(15))
+                .is_some()
+        );
+        assert!(
+            broker
+                .claim_telegram_notify("sec-1", t0 + TimeDelta::seconds(16))
+                .is_none()
+        );
+        broker.set_telegram_message("sec-1", 1001, 42);
+        assert!(broker.is_telegram_message(1001, 42));
+        assert!(!broker.is_telegram_message(1001, 43));
+
+        // Optional blank field is omitted; unknown field and missing required field are rejected.
+        let meta = broker
+            .prepare_submit("sec-1", t0 + TimeDelta::seconds(20))
+            .unwrap();
+        let ok = validate_submission(
+            &meta.fields,
+            SubmitSecretPrompt {
+                values: BTreeMap::from([
+                    ("password".to_owned(), "pw".to_owned()),
+                    ("otp".to_owned(), String::new()),
+                ]),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            BTreeMap::from([("password".to_owned(), "pw".to_owned())])
+        );
+        assert!(
+            validate_submission(
+                &meta.fields,
+                SubmitSecretPrompt {
+                    values: BTreeMap::from([("password".to_owned(), String::new())]),
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            validate_submission(
+                &meta.fields,
+                SubmitSecretPrompt {
+                    values: BTreeMap::from([
+                        ("password".to_owned(), "pw".to_owned()),
+                        ("extra".to_owned(), "nope".to_owned()),
+                    ]),
+                },
+            )
+            .is_err()
+        );
+
+        // Sweeping past prompt expiry marks it TimedOut and removes it from list_pending.
+        broker.sweep(t0 + TimeDelta::seconds(65));
+        assert!(
+            broker
+                .list_pending(t0 + TimeDelta::seconds(65), None)
+                .is_empty()
+        );
+        let (expired_view, _, _) = broker
+            .get("sec-1", t0 + TimeDelta::seconds(65), None)
+            .unwrap();
+        assert_eq!(expired_view.status, SecretPromptStatus::TimedOut);
+    }
+}

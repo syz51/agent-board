@@ -135,6 +135,28 @@ struct DeviceQueue {
     pending: VecDeque<DeviceRpcCall>,
     waiters: HashMap<String, oneshot::Sender<DeviceRpcReply>>,
     notify: Arc<Notify>,
+    active_pollers: usize,
+}
+
+struct PollerGuard {
+    queues: Arc<Mutex<HashMap<DeviceName, DeviceQueue>>>,
+    device: DeviceName,
+}
+
+impl Drop for PollerGuard {
+    fn drop(&mut self) {
+        let mut map = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(q) = map.get_mut(&self.device) {
+            q.active_pollers = q.active_pollers.saturating_sub(1);
+            if q.pending.is_empty()
+                && q.waiters.is_empty()
+                && q.active_pollers == 0
+                && Arc::strong_count(&q.notify) == 1
+            {
+                map.remove(&self.device);
+            }
+        }
+    }
 }
 
 /// In-memory RPC broker shared by all handlers on [`crate::state::AppState`].
@@ -165,7 +187,11 @@ impl Drop for CallCleanup {
         if let Some(q) = map.get_mut(&self.device) {
             q.pending.retain(|c| c.id != self.id);
             q.waiters.remove(&self.id);
-            if q.pending.is_empty() && q.waiters.is_empty() && Arc::strong_count(&q.notify) == 1 {
+            if q.pending.is_empty()
+                && q.waiters.is_empty()
+                && q.active_pollers == 0
+                && Arc::strong_count(&q.notify) == 1
+            {
                 map.remove(&self.device);
             }
         }
@@ -175,6 +201,12 @@ impl Drop for CallCleanup {
 impl DeviceRpcBroker {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether `device` currently has an active `GET /v1/devices/{name}/rpc/poll` loop.
+    pub(crate) fn has_active_poller(&self, device: &DeviceName) -> bool {
+        let map = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(device).is_some_and(|q| q.active_pollers > 0)
     }
 
     /// Enqueues an RPC call for `device` and waits for its reply up to `req.timeout_secs`,
@@ -261,6 +293,14 @@ impl DeviceRpcBroker {
         wait_secs: u64,
         stopped: impl Future<Output = ()>,
     ) -> Vec<DeviceRpcCall> {
+        {
+            let mut map = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+            map.entry(device.clone()).or_default().active_pollers += 1;
+        }
+        let _poller = PollerGuard {
+            queues: Arc::clone(&self.queues),
+            device: device.clone(),
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
         tokio::pin!(stopped);
 
@@ -273,9 +313,6 @@ impl DeviceRpcBroker {
                     return batch;
                 }
                 if wait_secs == 0 || tokio::time::Instant::now() >= deadline {
-                    if queue.waiters.is_empty() && Arc::strong_count(&queue.notify) == 1 {
-                        map.remove(device);
-                    }
                     return Vec::new();
                 }
                 Arc::clone(&queue.notify)
@@ -320,6 +357,7 @@ impl DeviceRpcBroker {
             let tx = queue.waiters.remove(id);
             if queue.pending.is_empty()
                 && queue.waiters.is_empty()
+                && queue.active_pollers == 0
                 && Arc::strong_count(&queue.notify) == 1
             {
                 map.remove(device);

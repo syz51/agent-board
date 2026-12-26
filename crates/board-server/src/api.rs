@@ -16,34 +16,35 @@ use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentState, AgentStateUpdate,
     AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept,
     ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug,
-    CancelRunRequest, CancelRunResponse, ClaimCoordinator, ClaimTask, ClientError, CreateAsk,
-    CreateBoard, CreateDevice, CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk,
-    DeviceEntry, DeviceHeartbeat, DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply,
-    DeviceRpcRequest, DeviceRpcResponse, DeviceToken, DispatchClaimRequest, DispatchClaimResponse,
-    DoneTask, ErrorCode, ErrorLog, EventType, FeedbackResult, Handoff, HealthOverview,
-    HealthRefreshFailure, HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck,
-    Judge, Lease, LeaseResult, MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff,
-    PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT,
-    RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks, RegisterAgent, RegisterJudge, ReportUsage,
-    ResolveFeedback, Run, RunEventRecord, RunFilter, RunId, Said, ScheduleCategory,
-    ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource, ScheduleState,
-    SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerHoldsResponse, SchedulerPolicy,
-    SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
-    Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId,
-    Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage,
-    UsageBucket, UsageReserve,
+    CancelRunRequest, CancelRunResponse, CancelSecretPrompt, ClaimCoordinator, ClaimTask,
+    ClientError, CreateAsk, CreateBoard, CreateDevice, CreateFeedback, CreateLeases, CreateRun,
+    CreateSecretPrompt, CreateTask, CreatedAsk, DeviceEntry, DeviceHeartbeat, DeviceInfo,
+    DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DeviceToken,
+    DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType,
+    FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse,
+    HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, Lease, LeaseResult, MarkSeen, Note,
+    PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket,
+    PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks,
+    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
+    RunId, Said, ScheduleCategory, ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource,
+    ScheduleState, SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerHoldsResponse,
+    SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SecretPromptView, SecretWaitResponse,
+    SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
+    StickyWake, SubmitSecretPrompt, Task, TaskAction, TaskDetail, TaskId, Timestamp, TouchResult,
+    Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::auth::{ApprovedCaller, Caller, DeviceTokenKind, authenticate_parts};
 use crate::device_rpc;
-use crate::error::{Error, Result, forbidden, invalid, not_found};
+use crate::error::{Error, Result, forbidden, invalid, not_found, refused};
 use crate::ops::tasks::{TaskFilter, parse_task_id};
 use crate::ops::{
     agents, asks, autotune, boards, devices, dispatch, feedback, health, judges, leases, policy,
     runs, stats, tasks, updates, usage,
 };
+use crate::secret_broker;
 use crate::state::AppState;
 use crate::store::{find_handoff, get_agent, get_ask, get_board, list_boards, task_detail};
 use crate::{events, snapshot, web};
@@ -166,6 +167,13 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/asks/{id}/answer", post(answer_ask))
         .route("/asks/{id}/approved", post(approved_ask_answer))
         .route("/asks/{id}/withdraw", post(withdraw_ask))
+        .route("/secrets", get(list_secrets).post(create_secret))
+        .route("/secrets/{id}", get(show_secret))
+        .route("/secrets/{id}/wait", get(wait_secret))
+        .route("/secrets/{id}/detach", post(detach_secret))
+        .route("/secrets/{id}/submit", post(submit_secret))
+        .route("/secrets/{id}/decline", post(decline_secret))
+        .route("/secrets/{id}/cancel", post(cancel_secret))
         .route("/snapshot", get(show_snapshot))
         .route("/events", get(show_events))
         .route("/hosts/{host}/health", post(post_host_health))
@@ -2332,4 +2340,300 @@ async fn revoke_device(
     let name: DeviceName = parse_path(&name)?;
     state.write(move |cx| devices::revoke(cx, &name)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------------------
+// Ephemeral secret prompts (strictly in-memory, zero SQLite persistence)
+
+fn require_secret_owner_or_user(
+    caller: &Caller,
+    owner_device: &DeviceName,
+    owner_agent: Option<&AgentId>,
+) -> Result<()> {
+    if caller.is_user() {
+        return Ok(());
+    }
+    match caller.device() {
+        Some(own) if own == owner_device => {}
+        Some(own) => {
+            return Err(forbidden(
+                format!("this token belongs to device {own}, not {owner_device}"),
+                "access secret requests only from the originating device or a user session",
+            ));
+        }
+        None => {
+            return Err(forbidden(
+                "only the user or originating device may access this secret request",
+                "authenticate as the user or originating device",
+            ));
+        }
+    }
+    if let (Some(expected), Some(actual)) = (owner_agent, caller.agent.as_ref())
+        && actual != expected
+        && actual.dispatch_device().as_ref() != Some(owner_device)
+    {
+        return Err(forbidden(
+            format!("agent {actual} cannot access secret request owned by {expected}"),
+            format!("send X-Board-Agent: {expected} or act from the device daemon"),
+        ));
+    }
+    Ok(())
+}
+
+async fn create_secret(
+    State(state): State<AppState>,
+    caller: Caller,
+    Body(req): Body<CreateSecretPrompt>,
+) -> Result<Json<SecretPromptView>> {
+    caller.act_for_device(&req.device)?;
+    if let Some(agent) = req.agent.as_ref() {
+        caller.act_as(agent)?;
+    }
+    let validated = secret_broker::validate_create(req)?;
+    let view = state
+        .secret_broker()
+        .create(validated, state.now(), state.public_url())?;
+    Ok(Json(view))
+}
+
+async fn list_secrets(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<Vec<SecretPromptView>>> {
+    caller.require_user()?;
+    Ok(Json(
+        state
+            .secret_broker()
+            .list_pending(state.now(), state.public_url()),
+    ))
+}
+
+async fn show_secret(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> Result<Json<SecretPromptView>> {
+    let id = board_proto::validate_secret_request_id(&id)
+        .map_err(|msg| not_found(msg, "check the secret request id in the path"))?;
+    let (view, owner_device, owner_agent) =
+        state
+            .secret_broker()
+            .get(&id, state.now(), state.public_url())?;
+    require_secret_owner_or_user(&caller, &owner_device, owner_agent.as_ref())?;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+struct SecretWaitQuery {
+    wait_secs: Option<u64>,
+}
+
+async fn wait_secret(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Q(q): Q<SecretWaitQuery>,
+) -> Result<Json<SecretWaitResponse>> {
+    let id = board_proto::validate_secret_request_id(&id)
+        .map_err(|msg| not_found(msg, "check the secret request id in the path"))?;
+    let wait_secs = secret_broker::validate_wait_secs(q.wait_secs)?;
+    let (_, owner_device, owner_agent) =
+        state
+            .secret_broker()
+            .get(&id, state.now(), state.public_url())?;
+    require_secret_owner_or_user(&caller, &owner_device, owner_agent.as_ref())?;
+    let resp = state
+        .secret_broker()
+        .wait(&id, wait_secs, || state.now(), state.stopped())
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn detach_secret(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> Result<Json<SecretWaitResponse>> {
+    let id = board_proto::validate_secret_request_id(&id)
+        .map_err(|msg| not_found(msg, "check the secret request id in the path"))?;
+    let (_, owner_device, owner_agent) =
+        state
+            .secret_broker()
+            .get(&id, state.now(), state.public_url())?;
+    require_secret_owner_or_user(&caller, &owner_device, owner_agent.as_ref())?;
+    let (resp, _, _) = state.secret_broker().detach(&id, state.now())?;
+    Ok(Json(resp))
+}
+
+struct ZeroizeOnDrop(std::collections::BTreeMap<String, String>);
+
+impl Drop for ZeroizeOnDrop {
+    fn drop(&mut self) {
+        secret_broker::zeroize_values(&mut self.0);
+    }
+}
+
+async fn submit_secret(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Body(req): Body<SubmitSecretPrompt>,
+) -> Result<Json<SecretPromptView>> {
+    caller.require_user()?;
+    let id = board_proto::validate_secret_request_id(&id)
+        .map_err(|msg| not_found(msg, "check the secret request id in the path"))?;
+    let meta = state.secret_broker().prepare_submit(&id, state.now())?;
+    let mut values = ZeroizeOnDrop(secret_broker::validate_submission(&meta.fields, req)?);
+
+    // Primary path: deliver directly over Tailscale to the target host's `board watch` daemon
+    // via in-memory `device_rpc`, so secrets never touch `sai` SQLite and work even after the
+    // originating MCP call detached past 45s.
+    if state.device_rpc().has_active_poller(&meta.device) {
+        let rpc_params = serde_json::json!({
+            "request_id": meta.request_id,
+            "session": meta.session,
+            "agent": meta.agent,
+            "label": meta.label,
+            "fields_count": meta.fields.len(),
+            "values": &values.0,
+            "ttl_secs": meta.ttl_secs,
+            "sudo_scope": meta.sudo_scope,
+            "idempotency_key": meta.idempotency_key,
+            "wake": meta.detached,
+        });
+        let rpc_req = device_rpc::ValidatedRpcRequest {
+            method: "secret.deliver".to_owned(),
+            params: rpc_params,
+            timeout_secs: 10,
+        };
+        match state
+            .device_rpc()
+            .call(&meta.device, rpc_req, state.stopped())
+            .await
+        {
+            Ok(resp) if resp.ok => {
+                secret_broker::zeroize_values(&mut values.0);
+                let result = resp.result.unwrap_or(serde_json::Value::Null);
+                let file = result["file"].as_str().unwrap_or("").to_owned();
+                let file_expires_at = result["expires_at"]
+                    .as_str()
+                    .and_then(|s| s.parse::<Timestamp>().ok())
+                    .unwrap_or_else(|| {
+                        state.now() + chrono::TimeDelta::seconds(meta.ttl_secs as i64)
+                    });
+                let woken = result["woken"].as_bool().unwrap_or(false);
+                if file.is_empty() {
+                    return Err(Error::Internal(
+                        "target host daemon saved secret without returning file path".into(),
+                    ));
+                }
+                let view = state.secret_broker().complete_daemon_delivery(
+                    &id,
+                    file,
+                    file_expires_at,
+                    woken,
+                    state.now(),
+                    state.public_url(),
+                )?;
+                return Ok(Json(view));
+            }
+            Ok(resp) => {
+                // If daemon failed (e.g. older daemon without secret.deliver), fall through
+                // to a live `/wait` caller when present; otherwise surface the error.
+                if !state.secret_broker().has_waiter(&id) {
+                    secret_broker::zeroize_values(&mut values.0);
+                    return Err(refused(
+                        format!(
+                            "delivering secret to {} failed: {}",
+                            meta.device,
+                            resp.error.unwrap_or_else(|| "unknown daemon error".into())
+                        ),
+                        format!(
+                            "upgrade or restart `board watch` on {} and retry",
+                            meta.device
+                        ),
+                    ));
+                }
+            }
+            Err(err) => {
+                if !state.secret_broker().has_waiter(&id) {
+                    secret_broker::zeroize_values(&mut values.0);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    // Fallback when `board watch` is offline or predates `secret.deliver`: hand off strictly
+    // in memory to an actively connected `GET /v1/secrets/{id}/wait` caller.
+    let handoff = std::mem::take(&mut values.0);
+    let view = state.secret_broker().complete_direct_waiter_delivery(
+        &id,
+        handoff,
+        state.now(),
+        state.public_url(),
+    )?;
+    Ok(Json(view))
+}
+
+async fn decline_secret(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> Result<Json<SecretPromptView>> {
+    caller.require_user()?;
+    let id = board_proto::validate_secret_request_id(&id)
+        .map_err(|msg| not_found(msg, "check the secret request id in the path"))?;
+    let (view, meta) = state
+        .secret_broker()
+        .decline(&id, state.now(), state.public_url())?;
+    if state.device_rpc().has_active_poller(&meta.device) {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let rpc_req = device_rpc::ValidatedRpcRequest {
+                method: "secret.cancel".to_owned(),
+                params: serde_json::json!({
+                    "request_id": meta.request_id,
+                    "agent": meta.agent,
+                    "label": meta.label,
+                    "status": "declined",
+                    "wake": meta.detached,
+                }),
+                timeout_secs: 5,
+            };
+            let _ = st
+                .device_rpc()
+                .call(&meta.device, rpc_req, st.stopped())
+                .await;
+        });
+    }
+    Ok(Json(view))
+}
+
+async fn cancel_secret(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<SecretPromptView>> {
+    let id = board_proto::validate_secret_request_id(&id)
+        .map_err(|msg| not_found(msg, "check the secret request id in the path"))?;
+    let (_, owner_device, owner_agent) =
+        state
+            .secret_broker()
+            .get(&id, state.now(), state.public_url())?;
+    require_secret_owner_or_user(&caller, &owner_device, owner_agent.as_ref())?;
+    let parsed: CancelSecretPrompt = if body.is_empty() {
+        CancelSecretPrompt::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| invalid(format!("invalid cancel body: {e}"), "send valid JSON"))?
+    };
+    let (view, _, _) = state.secret_broker().cancel(
+        &id,
+        parsed.answered_locally,
+        state.now(),
+        state.public_url(),
+    )?;
+    Ok(Json(view))
 }

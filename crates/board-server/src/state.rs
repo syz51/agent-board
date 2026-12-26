@@ -12,6 +12,7 @@ use crate::config::{ServerConfig, Settings};
 use crate::db::{Ctx, Db};
 use crate::device_rpc::DeviceRpcBroker;
 use crate::error::{Error, Result, overloaded};
+use crate::secret_broker::SecretBroker;
 
 /// `Retry-After` hint (in seconds) returned when write load shedding triggers HTTP 503.
 pub(crate) const OVERLOAD_RETRY_AFTER_SECS: u64 = 2;
@@ -52,6 +53,7 @@ struct Inner {
     /// The build's response headers: version, commit, order stamp, and supported features.
     build: [(HeaderName, HeaderValue); 4],
     rpc: DeviceRpcBroker,
+    secrets: SecretBroker,
     shutdown: watch::Sender<bool>,
     /// Bounds total concurrent writes (1 active + `settings.max_write_waiters` queued).
     /// Excess callers fail fast with `503 Service Unavailable` + `Retry-After` without
@@ -111,6 +113,7 @@ impl AppState {
                     ),
                 ],
                 rpc: DeviceRpcBroker::new(),
+                secrets: SecretBroker::new(),
                 shutdown,
                 write_queue: Arc::new(Semaphore::new(
                     config.defaults.max_write_waiters.saturating_add(1),
@@ -214,6 +217,10 @@ impl AppState {
 
     pub(crate) fn device_rpc(&self) -> &DeviceRpcBroker {
         &self.inner.rpc
+    }
+
+    pub(crate) fn secret_broker(&self) -> &SecretBroker {
+        &self.inner.secrets
     }
 
     /// Runs a write transaction on a blocking thread, bounding queued waiters asynchronously

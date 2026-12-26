@@ -8,18 +8,19 @@ use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentStateUpdate, AnswerAsk,
     ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskExpedite,
     ApprovedTaskTake, ApprovedUsageReserve, Ask, Board, BoardSlug, CancelRunRequest,
-    CancelRunResponse, ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard,
-    CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk,
-    DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRpcCall,
-    DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DispatchClaimRequest,
+    CancelRunResponse, CancelSecretPrompt, ClaimCoordinator, ClaimTask, ClientError, CreateAsk,
+    CreateBoard, CreateFeedback, CreateLeases, CreateRun, CreateSecretPrompt, CreateTask,
+    CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry, DeviceHeartbeat, DeviceName,
+    DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DispatchClaimRequest,
     DispatchClaimResponse, DispatchHoldReason, DoneTask, ErrorCode, ErrorLog, EventType,
     EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen, Note,
     PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
     RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
     RunId, SchedulerHoldsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
-    SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
-    StickyWake, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches,
-    UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
+    SecretPromptView, SecretWaitResponse, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
+    Stats, SteerRunRequest, SteerRunResponse, StickyWake, SubmitSecretPrompt, Task, TaskAction,
+    TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun,
+    UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Serialize;
@@ -1341,6 +1342,73 @@ impl Client {
         body: &DeviceRpcReply,
     ) -> Result<()> {
         let path = format!("/v1/devices/{name}/rpc/{}/reply", enc(id));
+        self.with_body(Method::POST, &path, body).await
+    }
+
+    // Ephemeral secret prompts (strictly in-memory on board-server)
+
+    /// Opens an in-memory Tailscale Web fallback secret card (`POST /v1/secrets`).
+    pub async fn create_secret(&self, body: &CreateSecretPrompt) -> Result<SecretPromptView> {
+        self.with_body(Method::POST, "/v1/secrets", body).await
+    }
+
+    /// Lists active pending secret prompts (`GET /v1/secrets`, user only).
+    pub async fn list_secrets(&self) -> Result<Vec<SecretPromptView>> {
+        self.get("/v1/secrets").await
+    }
+
+    /// Reads one secret prompt's metadata (`GET /v1/secrets/{id}`).
+    pub async fn get_secret(&self, id: &str) -> Result<SecretPromptView> {
+        self.get(&format!("/v1/secrets/{}", enc(id))).await
+    }
+
+    /// Long-polls for a secret prompt to reach a terminal state (`GET /v1/secrets/{id}/wait`).
+    pub async fn wait_secret(&self, id: &str, wait_secs: u64) -> Result<SecretWaitResponse> {
+        let client = self
+            .clone()
+            .with_timeout(Duration::from_secs(wait_secs + 15));
+        let path = format!("/v1/secrets/{}/wait", enc(id));
+        client
+            .send(
+                client
+                    .request(Method::GET, &path)
+                    .query(&[("wait_secs", wait_secs)]),
+                Retry::Never,
+            )
+            .await
+    }
+
+    /// Marks an open secret prompt as detached past the 45s sync wait (`POST /v1/secrets/{id}/detach`).
+    pub async fn detach_secret(&self, id: &str) -> Result<SecretWaitResponse> {
+        let path = format!("/v1/secrets/{}/detach", enc(id));
+        self.send(self.request(Method::POST, &path), Retry::Never)
+            .await
+    }
+
+    /// Submits secret field values for a prompt (`POST /v1/secrets/{id}/submit`, user only).
+    pub async fn submit_secret(
+        &self,
+        id: &str,
+        body: &SubmitSecretPrompt,
+    ) -> Result<SecretPromptView> {
+        let path = format!("/v1/secrets/{}/submit", enc(id));
+        self.with_body(Method::POST, &path, body).await
+    }
+
+    /// Declines a secret prompt (`POST /v1/secrets/{id}/decline`, user only).
+    pub async fn decline_secret(&self, id: &str) -> Result<SecretPromptView> {
+        let path = format!("/v1/secrets/{}/decline", enc(id));
+        self.send(self.request(Method::POST, &path), Retry::Never)
+            .await
+    }
+
+    /// Cancels an open secret prompt (`POST /v1/secrets/{id}/cancel`).
+    pub async fn cancel_secret(
+        &self,
+        id: &str,
+        body: &CancelSecretPrompt,
+    ) -> Result<SecretPromptView> {
+        let path = format!("/v1/secrets/{}/cancel", enc(id));
         self.with_body(Method::POST, &path, body).await
     }
 

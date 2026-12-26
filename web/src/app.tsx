@@ -96,7 +96,7 @@ const NAV: {
     to: "/asks",
     label: "Needs you",
     icon: "inbox",
-    match: (path) => (path.startsWith("/asks") ? "page" : undefined),
+    match: (path) => (path.startsWith("/asks") || path.startsWith("/secrets") ? "page" : undefined),
   },
   {
     to: "/runs",

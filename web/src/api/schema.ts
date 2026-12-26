@@ -1015,6 +1015,36 @@ export const scheduleHistoryResponse = object({
   entries: withDefault(array(scheduledJobHistoryEntry), []),
 });
 
+export const SECRET_PROMPT_STATUSES = [
+  "pending",
+  "saved",
+  "declined",
+  "timed_out",
+  "cancelled",
+] as const;
+
+export const secretFieldSpec = object({
+  name: string,
+  label: string,
+  optional: withDefault(boolean, false),
+});
+
+export const secretPrompt = object({
+  request_id: string,
+  device: string,
+  agent: nullable(string),
+  label: string,
+  reason: string,
+  fields: withDefault(array(secretFieldSpec), []),
+  url: nullable(string),
+  sudo_scope: nullable(string),
+  ttl_secs: withDefault(integer, 900),
+  status: oneOfOrUnknown(...SECRET_PROMPT_STATUSES),
+  created_at: timestamp,
+  expires_at: timestamp,
+  web_url: nullable(string),
+});
+
 export type Board = Decoded<typeof board>;
 export type BoardKind = Board["kind"];
 export type StatusCounts = Decoded<typeof statusCounts>;
@@ -1109,3 +1139,6 @@ export type ScheduleSummary = Decoded<typeof scheduleSummary>;
 export type ScheduleListResponse = Decoded<typeof scheduleListResponse>;
 export type ScheduledJobHistoryEntry = Decoded<typeof scheduledJobHistoryEntry>;
 export type ScheduleHistoryResponse = Decoded<typeof scheduleHistoryResponse>;
+export type SecretFieldSpec = Decoded<typeof secretFieldSpec>;
+export type SecretPrompt = Decoded<typeof secretPrompt>;
+export type SecretPromptStatus = SecretPrompt["status"];

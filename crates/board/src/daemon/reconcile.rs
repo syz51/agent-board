@@ -471,6 +471,12 @@ impl Daemon {
         self.maybe_trigger_self_restart(now).await;
         self.sync_resource_ledger(now);
         self.cleanup_ended_worktrees(now).await;
+        if let Ok(vault) = crate::secret::SecretVault::from_env() {
+            let purged = vault.sweep_expired(now);
+            if purged > 0 {
+                tracing::debug!("zeroized and unlinked {purged} expired local secret file(s)");
+            }
+        }
         let _ = self.flush_telemetry_outbox(now).await;
         self.maybe_prune_local_state(now);
         let _ = self.save_at(now);
