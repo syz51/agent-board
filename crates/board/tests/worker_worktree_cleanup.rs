@@ -1383,3 +1383,256 @@ async fn pull_dispatch_done_or_dropped_task_with_failed_or_cancelled_run_skips_e
         );
     }
 }
+
+#[derive(Default)]
+struct MockOrcaCleanupHost {
+    available: AtomicBool,
+    running: Mutex<Vec<String>>,
+    sessions: Mutex<BTreeMap<String, board::interactive_host::SessionInfo>>,
+}
+
+impl MockOrcaCleanupHost {
+    fn new(available: bool) -> Self {
+        Self {
+            available: AtomicBool::new(available),
+            running: Mutex::new(Vec::new()),
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl board::interactive_host::InteractiveHost for MockOrcaCleanupHost {
+    fn kind(&self) -> &'static str {
+        "orca"
+    }
+    fn agent_source(&self) -> board_proto::AgentSource {
+        board_proto::AgentSource::Orca
+    }
+    fn native_id_key(&self) -> &'static str {
+        "orca_session_id"
+    }
+    fn is_available(&self) -> BoxFuture<'_, bool> {
+        let avail = self.available.load(Ordering::SeqCst);
+        Box::pin(async move { avail })
+    }
+    fn session_info<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<board::interactive_host::SessionInfo>>> {
+        let found = self.sessions.lock().unwrap().get(session_id).cloned();
+        Box::pin(async move { Ok(found) })
+    }
+    fn send<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: board::t3::SendMode,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn recent_messages<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Option<board::interactive_host::RecentMessages>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn running_sessions<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<Vec<String>>> {
+        let avail = self.available.load(Ordering::SeqCst);
+        let ids = self.running.lock().unwrap().clone();
+        Box::pin(async move {
+            if !avail {
+                bail!("orca CLI unreachable");
+            }
+            Ok(ids)
+        })
+    }
+}
+
+#[tokio::test]
+async fn pull_dispatch_acp_worker_cleanup_preserves_worktree_with_live_orca_session() {
+    let h = TestHarness::start().await;
+    let task = h
+        .create_task("Pull ACP worker surfaced into live Orca session")
+        .await;
+
+    let orca = Arc::new(MockOrcaCleanupHost::new(true));
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = h
+        .make_pull_daemon(
+            WorktreeFakeT3::new(h._dir.path().join("unused-t3")),
+            Arc::clone(&fake_acp) as Arc<dyn Runner>,
+            "acp",
+        )
+        .with_interactive_host(Some(
+            Arc::clone(&orca) as Arc<dyn board::interactive_host::InteractiveHost>
+        ));
+
+    daemon.reconcile(h.clock.now()).await.unwrap();
+    let spawn = fake_acp.spawns().pop().expect("ACP worker spawn");
+    let branch = format!("task/{task}");
+    assert!(spawn.workdir.exists());
+    assert!(has_local_branch(&h.repo, &branch));
+
+    // A surfaced live Orca session is running in the ACP worker's worktree.
+    let orca_sid = "orca-surf-live-1";
+    orca.running.lock().unwrap().push(orca_sid.to_owned());
+    orca.sessions.lock().unwrap().insert(
+        orca_sid.to_owned(),
+        board::interactive_host::SessionInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: Some(spawn.workdir.clone()),
+            runs: Some(1),
+            busy: true,
+        },
+    );
+
+    // ACP worker stops without claiming/committing, leaving the task `open`.
+    fake_acp.set_status(
+        &spawn.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Succeeded,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    assert!(
+        spawn.workdir.exists(),
+        "worktree used by live surfaced Orca session must be preserved"
+    );
+    assert!(
+        has_local_branch(&h.repo, &branch),
+        "branch used by live surfaced Orca session must be preserved"
+    );
+    let detail = h.user_client().task(&task).await.unwrap();
+    assert!(
+        detail.notes.iter().any(|n| {
+            n.text.contains("kept worker worktree")
+                && n.text.contains(&branch)
+                && n.text.contains(orca_sid)
+        }),
+        "expected board note naming live Orca session: {:?}",
+        detail.notes
+    );
+}
+
+#[tokio::test]
+async fn pull_dispatch_acp_worker_cleanup_handles_unavailable_orca_by_task_owner() {
+    let h = TestHarness::start().await;
+    let task_owned = h
+        .create_task("Pull ACP worker owned by Orca while Orca closed")
+        .await;
+    let task_unowned = h
+        .create_task("Pull ACP worker unowned while Orca closed")
+        .await;
+
+    let orca = Arc::new(MockOrcaCleanupHost::new(false));
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = h
+        .make_pull_daemon(
+            WorktreeFakeT3::new(h._dir.path().join("unused-t3")),
+            Arc::clone(&fake_acp) as Arc<dyn Runner>,
+            "acp",
+        )
+        .with_interactive_host(Some(
+            Arc::clone(&orca) as Arc<dyn board::interactive_host::InteractiveHost>
+        ));
+
+    daemon.reconcile(h.clock.now()).await.unwrap();
+    let spawns = fake_acp.spawns();
+    assert_eq!(spawns.len(), 2, "expected both ACP workers to spawn");
+    let spawn_owned = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_owned.as_str()))
+        .expect("owned task spawn")
+        .clone();
+    let spawn_unowned = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_unowned.as_str()))
+        .expect("unowned task spawn")
+        .clone();
+
+    // Mark the managed ACP run cancelled on the server (e.g. surfaced into Orca) and have the
+    // surfaced Orca session claim `task_owned`, while `task_unowned` remains `open`.
+    let owned_run_id: board_proto::RunId = spawn_owned.spec.run_id.parse().unwrap();
+    h.user_client()
+        .update_run(
+            &owned_run_id,
+            &board_proto::UpdateRun {
+                state: Some(board_proto::RunState::Cancelled),
+                ..board_proto::UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    let orca_owner = h
+        .register_and_claim("orca:surfaced-owner-7", &task_owned)
+        .await;
+
+    // Both ACP workers fail/stop without committing while Orca desktop app is closed.
+    fake_acp.set_status(
+        &spawn_owned.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Failed,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_owned.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+    fake_acp.set_status(
+        &spawn_unowned.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Succeeded,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_unowned.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    // 1. Owned by `orca:*` while Orca is unavailable -> fail closed, keep worktree + branch.
+    let branch_owned = format!("task/{task_owned}");
+    assert!(
+        spawn_owned.workdir.exists(),
+        "worktree owned by Orca session must be preserved when Orca is unavailable"
+    );
+    assert!(has_local_branch(&h.repo, &branch_owned));
+    let owned_detail = h.user_client().task(&task_owned).await.unwrap();
+    assert!(
+        owned_detail.notes.iter().any(|n| {
+            n.text.contains("kept worker worktree")
+                && n.text.contains(orca_owner.as_str())
+                && n.text.contains("unavailable")
+        }),
+        "expected fail-closed board note naming Orca owner: {:?}",
+        owned_detail.notes
+    );
+
+    // 2. Unowned `open` task while Orca is unavailable -> clean up empty worktree + branch.
+    let branch_unowned = format!("task/{task_unowned}");
+    assert!(
+        !spawn_unowned.workdir.exists(),
+        "unowned empty ACP worktree must still be cleaned up when Orca is closed"
+    );
+    assert!(!has_local_branch(&h.repo, &branch_unowned));
+}

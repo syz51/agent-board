@@ -936,9 +936,8 @@ async fn sync_resource_ledger_preserves_passive_hook_rows_for_t3_and_non_t3_daem
         }
     };
 
-    // Case 1: Non-T3 (`acp`) daemon — `reconcile` runs `read_running` (which sets
-    // `self.running = Some(Running::default())`) followed by `sync_resource_ledger`.
-    // Must NEVER wipe passive `hook.sock` rows!
+    // Case 1a: Headless non-T3 (`acp`) daemon with `interactive_host = None` — `reconcile`
+    // must NEVER wipe passive `hook.sock` rows for any runtime (including `t3:`).
     let acp_runner = FakeRunner::new("acp").with_home(home1.clone());
     let mut acp_daemon = make_daemon(
         &srv,
@@ -948,7 +947,8 @@ async fn sync_resource_ledger_preserves_passive_hook_rows_for_t3_and_non_t3_daem
         &token,
         acp_runner,
         None,
-    );
+    )
+    .with_interactive_host(None);
     let db1 = LocalDb::open_for_home(&home1).unwrap();
     seed_passive(&db1, srv.now());
     acp_daemon.reconcile(srv.now()).await.unwrap();
@@ -977,6 +977,40 @@ async fn sync_resource_ledger_preserves_passive_hook_rows_for_t3_and_non_t3_daem
     assert!(
         acp_ids.contains(&"interactive:t3:stale-thread".to_owned()),
         "{acp_ids:?}"
+    );
+
+    // Case 1b: Non-T3 (`acp`) daemon with an attached non-runner `T3Host` (0 live turns) —
+    // clears stale scraped `interactive:t3:*` and legacy unprefixed rows while preserving
+    // ALL passive `hook.sock` rows for other runtimes (`agent-board-1084`).
+    let home_dir1b = tempfile::tempdir().unwrap();
+    let home1b = Home::at(home_dir1b.path().to_path_buf());
+    let acp_runner1b = FakeRunner::new("acp").with_home(home1b.clone());
+    let mut acp_t3_host_daemon = make_daemon(
+        &srv,
+        home_dir1b.path(),
+        project_dir.path(),
+        "mac-pro",
+        &token,
+        acp_runner1b,
+        None,
+    );
+    let db1b = LocalDb::open_for_home(&home1b).unwrap();
+    seed_passive(&db1b, srv.now());
+    acp_t3_host_daemon.reconcile(srv.now()).await.unwrap();
+    let acp_t3_host_ids: Vec<String> = db1b
+        .list_resources()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.entry_id)
+        .collect();
+    assert_eq!(
+        acp_t3_host_ids,
+        vec![
+            "interactive:antigravity:a1",
+            "interactive:claude:c1",
+            "interactive:codex:x1",
+            "interactive:opencode:o1",
+        ]
     );
 
     // Case 2: T3 daemon — reconciles T3-scraped running turns under canonical

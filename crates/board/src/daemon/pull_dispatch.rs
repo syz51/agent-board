@@ -383,15 +383,17 @@ impl Daemon {
         if pull_confirmed && (!self.state.workers.is_empty() || !self.state.judges.is_empty()) {
             self.retire_legacy_runs(now).await;
         }
-        let track_t3_load = pull_confirmed
+        let track_interactive_load = pull_confirmed
             || device::run_limit(&self.ctx.config, self.default_run_limit) < usize::MAX
             || self.ctx.config.weight_units.is_some();
-        if track_t3_load
-            && let Some(host) = self.interactive_host.as_ref()
-            && self.runner.kind() == host.kind()
-            && self.runners.get(host.kind()).is_some()
+        if track_interactive_load
+            && let Some(host) = self
+                .interactive_host
+                .as_ref()
+                .filter(|h| h.kind() != "none")
+                .cloned()
         {
-            let running = device::running_sessions(host.as_ref(), &self.ctx.config).await;
+            let running = self.query_interactive_running(host.as_ref()).await;
             if pull_confirmed && let Some(unknown) = running.unknown() {
                 tracing::warn!(
                     "{unknown}; holding LLM pull claims in this pass to protect device memory"

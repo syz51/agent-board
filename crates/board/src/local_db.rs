@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use board_proto::{AgentId, BoardSlug, TaskId, Timestamp};
+use board_proto::{AgentId, AgentSource, BoardSlug, TaskId, Timestamp};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -1475,24 +1475,44 @@ impl LocalDb {
         Ok(())
     }
 
-    /// Replaces only T3-scraped interactive `resource_ledger` rows (`interactive:t3:*`,
-    /// `agent_id LIKE 't3:%'`, or legacy unprefixed `interactive:<thread>` without a second
-    /// colon) atomically while preserving passive `hook.sock` rows for non-T3 runtimes
+    /// Replaces scraped interactive `resource_ledger` rows for `source`
+    /// (`interactive:<source>:*`, `agent_id` starting with `<source>:`, and for
+    /// [`AgentSource::T3`] legacy unprefixed `interactive:<thread>` without a second colon)
+    /// atomically while preserving passive `hook.sock` rows for all other runtimes
     /// (`interactive:claude:*`, `interactive:codex:*`, `interactive:opencode:*`,
-    /// `interactive:antigravity:*`).
-    pub fn replace_t3_interactive_resources(&self, entries: &[ResourceEntry]) -> Result<()> {
+    /// `interactive:antigravity:*`, etc.) and all `managed` rows.
+    pub fn replace_interactive_host_resources(
+        &self,
+        source: AgentSource,
+        entries: &[ResourceEntry],
+    ) -> Result<()> {
+        let src = source.as_str();
+        let entry_prefix = format!("interactive:{src}:");
+        let agent_prefix = format!("{src}:");
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM resource_ledger \
-             WHERE origin = 'interactive' \
-               AND ( \
-                   entry_id LIKE 'interactive:t3:%' \
-                   OR agent_id LIKE 't3:%' \
-                   OR (entry_id LIKE 'interactive:%' AND instr(substr(entry_id, 13), ':') = 0) \
-               )",
-            [],
-        )?;
+        if source == AgentSource::T3 {
+            tx.execute(
+                "DELETE FROM resource_ledger \
+                 WHERE origin = 'interactive' \
+                   AND ( \
+                       substr(entry_id, 1, length(?1)) = ?1 \
+                       OR substr(agent_id, 1, length(?2)) = ?2 \
+                       OR (substr(entry_id, 1, 12) = 'interactive:' AND instr(substr(entry_id, 13), ':') = 0) \
+                   )",
+                params![entry_prefix, agent_prefix],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM resource_ledger \
+                 WHERE origin = 'interactive' \
+                   AND ( \
+                       substr(entry_id, 1, length(?1)) = ?1 \
+                       OR substr(agent_id, 1, length(?2)) = ?2 \
+                   )",
+                params![entry_prefix, agent_prefix],
+            )?;
+        }
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO resource_ledger \
@@ -1518,6 +1538,15 @@ impl LocalDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Replaces only T3-scraped interactive `resource_ledger` rows (`interactive:t3:*`,
+    /// `agent_id` starting with `t3:`, or legacy unprefixed `interactive:<thread>` without a
+    /// second colon) atomically while preserving passive `hook.sock` rows for non-T3 runtimes
+    /// (`interactive:claude:*`, `interactive:codex:*`, `interactive:opencode:*`,
+    /// `interactive:antigravity:*`).
+    pub fn replace_t3_interactive_resources(&self, entries: &[ResourceEntry]) -> Result<()> {
+        self.replace_interactive_host_resources(AgentSource::T3, entries)
     }
 
     /// Lists all live rows in `resource_ledger`.
@@ -3132,6 +3161,97 @@ mod tests {
                 "interactive:opencode:sess-3",
                 "interactive:t3:live-t3",
                 "run:run-managed-1",
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_interactive_host_resources_scopes_by_host_source_and_clears_stale_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_path(&dir.path().join("daemon.db")).unwrap();
+        let now = at(200);
+        for (entry_id, agent_id) in [
+            ("interactive:claude:sess-1", Some("claude:sess-1")),
+            ("interactive:codex:sess-2", Some("codex:sess-2")),
+            ("interactive:opencode:sess-3", Some("opencode:sess-3")),
+            ("interactive:antigravity:sess-4", Some("antigravity:sess-4")),
+            ("interactive:t3:live-t3", Some("t3:live-t3")),
+            ("interactive:legacy-unprefixed", None),
+            ("interactive:orca:stale-1", Some("orca:stale-1")),
+            ("interactive:orca:stale-2", Some("orca:stale-2")),
+        ] {
+            db.upsert_resource(&ResourceEntry {
+                entry_id: entry_id.to_owned(),
+                origin: ResourceOrigin::Interactive,
+                agent_id: agent_id.map(str::to_owned),
+                run_id: None,
+                cost_units: 2,
+                updated_at: now,
+            })
+            .unwrap();
+        }
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "run:run-managed-acp".to_owned(),
+            origin: ResourceOrigin::Managed,
+            agent_id: Some("antigravity:managed-1".to_owned()),
+            run_id: Some("run-managed-acp".to_owned()),
+            cost_units: 2,
+            updated_at: now,
+        })
+        .unwrap();
+
+        db.replace_interactive_host_resources(
+            AgentSource::Orca,
+            &[ResourceEntry {
+                entry_id: "interactive:orca:live-orca".to_owned(),
+                origin: ResourceOrigin::Interactive,
+                agent_id: Some("orca:live-orca".to_owned()),
+                run_id: None,
+                cost_units: 2,
+                updated_at: at(205),
+            }],
+        )
+        .unwrap();
+
+        let ids: Vec<String> = db
+            .list_resources()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.entry_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "interactive:antigravity:sess-4",
+                "interactive:claude:sess-1",
+                "interactive:codex:sess-2",
+                "interactive:legacy-unprefixed",
+                "interactive:opencode:sess-3",
+                "interactive:orca:live-orca",
+                "interactive:t3:live-t3",
+                "run:run-managed-acp",
+            ]
+        );
+
+        // Clearing Orca rows (e.g. when Orca desktop app closes) removes only `interactive:orca:*`.
+        db.replace_interactive_host_resources(AgentSource::Orca, &[])
+            .unwrap();
+        let ids_after_clear: Vec<String> = db
+            .list_resources()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.entry_id)
+            .collect();
+        assert_eq!(
+            ids_after_clear,
+            vec![
+                "interactive:antigravity:sess-4",
+                "interactive:claude:sess-1",
+                "interactive:codex:sess-2",
+                "interactive:legacy-unprefixed",
+                "interactive:opencode:sess-3",
+                "interactive:t3:live-t3",
+                "run:run-managed-acp",
             ]
         );
     }

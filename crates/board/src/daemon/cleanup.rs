@@ -367,133 +367,294 @@ impl Daemon {
         }
         entry.worktree_path = resolved_wt_path.clone();
 
-        // Check all live interactive sessions in `entry.project` when an interactive host is
-        // attached and either this worker ran on it or its runner is registered on this device
-        // (skipped cleanly when `interactive_host` is `None` or on ACP-only hosts).
-        let check_host_sessions = self
+        // Check live sessions on the attached interactive host (skipped cleanly when
+        // `interactive_host` is `None` or `NoopHost`).
+        // - Runner-backed hosts (`is_host_worker || self.runners.get(h.kind()).is_some()`)
+        //   always query `running_sessions` and fail closed on listing errors.
+        // - Non-runner desktop hosts (e.g. `OrcaHost` or a non-runner `T3Host` on an ACP
+        //   device) inspect live sessions when `host.is_available().await` is true, verify
+        //   idle surfaced owners on that host, and when unavailable or unreadable fail closed
+        //   only if the task's current owner belongs to `host.agent_source()` (so ordinary
+        //   unowned ACP worktrees still clean up when the desktop app is closed, while
+        //   surfaced worktrees are never deleted out from under an interactive session).
+        let mut live_other_thread: Option<(String, String)> = None;
+        let attached_host = self
             .interactive_host
             .as_ref()
-            .filter(|h| is_host_worker || self.runners.get(h.kind()).is_some());
-        let mut live_other_thread: Option<String> = None;
-        if let Some(host) = check_host_sessions {
-            match tokio::time::timeout(
-                self.timing.thread_check,
-                host.running_sessions(&entry.project),
-            )
-            .await
-            {
-                Ok(Ok(running_ids)) => {
-                    for running_id in running_ids {
-                        if is_host_worker && entry.thread.as_deref() == Some(running_id.as_str()) {
-                            own_thread_running = true;
-                            continue;
-                        }
-                        if let Some(wt_path) = resolved_wt_path.as_deref() {
-                            match tokio::time::timeout(
-                                self.timing.thread_check,
-                                host.session_info(&running_id),
-                            )
-                            .await
+            .filter(|h| h.kind() != "none")
+            .cloned();
+        if let Some(host) = attached_host {
+            let host_is_runner = is_host_worker || self.runners.get(host.kind()).is_some();
+            let host_label = if host.kind() == "t3" {
+                "T3 thread".to_owned()
+            } else {
+                format!("{} session", host.kind())
+            };
+            let host_available = if host_is_runner {
+                true
+            } else {
+                tokio::time::timeout(self.timing.thread_check, host.is_available())
+                    .await
+                    .unwrap_or(false)
+            };
+
+            if host_available {
+                match tokio::time::timeout(
+                    self.timing.thread_check,
+                    host.running_sessions(&entry.project),
+                )
+                .await
+                {
+                    Ok(Ok(running_ids)) => {
+                        for running_id in running_ids {
+                            if is_host_worker
+                                && entry.thread.as_deref() == Some(running_id.as_str())
                             {
-                                Ok(Ok(Some(info))) => {
-                                    if info.worktree.as_deref().is_some_and(|p| {
-                                        crate::worktree::same_path_paths(p, wt_path)
-                                    }) {
-                                        live_other_thread = Some(running_id);
-                                        break;
+                                own_thread_running = true;
+                                continue;
+                            }
+                            if let Some(wt_path) = resolved_wt_path.as_deref() {
+                                match tokio::time::timeout(
+                                    self.timing.thread_check,
+                                    host.session_info(&running_id),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(Some(info))) => {
+                                        if info.worktree.as_deref().is_some_and(|p| {
+                                            crate::worktree::same_path_paths(p, wt_path)
+                                        }) {
+                                            live_other_thread =
+                                                Some((host_label.clone(), running_id));
+                                            break;
+                                        }
                                     }
-                                }
-                                Ok(Ok(None)) => {}
-                                Ok(Err(err)) => {
-                                    let reason = format!(
-                                        "kept worker worktree and branch {}: could not inspect live T3 thread {running_id}: {err:#}",
-                                        entry.branch
-                                    );
-                                    self.record_kept_empty_worktree_event(
-                                        &entry,
-                                        Some(wt_path),
-                                        "empty_worker_cleanup_failed",
-                                        &reason,
-                                        now,
-                                    );
-                                    if !entry.kept_noted {
-                                        self.record_empty_worktree_note(
-                                            &entry.task,
-                                            note_agent,
-                                            reason,
-                                        )
-                                        .await;
+                                    Ok(Ok(None)) => {}
+                                    Ok(Err(err)) => {
+                                        let reason = format!(
+                                            "kept worker worktree and branch {}: could not inspect live {host_label} {running_id}: {err:#}",
+                                            entry.branch
+                                        );
+                                        self.record_kept_empty_worktree_event(
+                                            &entry,
+                                            Some(wt_path),
+                                            "empty_worker_cleanup_failed",
+                                            &reason,
+                                            now,
+                                        );
+                                        if !entry.kept_noted {
+                                            self.record_empty_worktree_note(
+                                                &entry.task,
+                                                note_agent,
+                                                reason,
+                                            )
+                                            .await;
+                                        }
+                                        return;
                                     }
-                                    return;
-                                }
-                                Err(_) => {
-                                    let reason = format!(
-                                        "kept worker worktree and branch {}: timed out inspecting live T3 thread {running_id}",
-                                        entry.branch
-                                    );
-                                    self.record_kept_empty_worktree_event(
-                                        &entry,
-                                        Some(wt_path),
-                                        "empty_worker_cleanup_failed",
-                                        &reason,
-                                        now,
-                                    );
-                                    if !entry.kept_noted {
-                                        self.record_empty_worktree_note(
-                                            &entry.task,
-                                            note_agent,
-                                            reason,
-                                        )
-                                        .await;
+                                    Err(_) => {
+                                        let reason = format!(
+                                            "kept worker worktree and branch {}: timed out inspecting live {host_label} {running_id}",
+                                            entry.branch
+                                        );
+                                        self.record_kept_empty_worktree_event(
+                                            &entry,
+                                            Some(wt_path),
+                                            "empty_worker_cleanup_failed",
+                                            &reason,
+                                            now,
+                                        );
+                                        if !entry.kept_noted {
+                                            self.record_empty_worktree_note(
+                                                &entry.task,
+                                                note_agent,
+                                                reason,
+                                            )
+                                            .await;
+                                        }
+                                        return;
                                     }
-                                    return;
                                 }
                             }
                         }
                     }
-                }
-                Ok(Err(err)) => {
-                    let reason = format!(
-                        "kept worker worktree and branch {}: could not list live T3 threads: {err:#}",
-                        entry.branch
-                    );
-                    self.record_kept_empty_worktree_event(
-                        &entry,
-                        resolved_wt_path.as_deref(),
-                        "empty_worker_cleanup_failed",
-                        &reason,
-                        now,
-                    );
-                    if !entry.kept_noted {
-                        self.record_empty_worktree_note(&entry.task, note_agent, reason)
-                            .await;
+                    Ok(Err(err)) => {
+                        if host_is_runner {
+                            let reason = format!(
+                                "kept worker worktree and branch {}: could not list live {host_label}s: {err:#}",
+                                entry.branch
+                            );
+                            self.record_kept_empty_worktree_event(
+                                &entry,
+                                resolved_wt_path.as_deref(),
+                                "empty_worker_cleanup_failed",
+                                &reason,
+                                now,
+                            );
+                            if !entry.kept_noted {
+                                self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                                    .await;
+                            }
+                            return;
+                        }
+                        if let Some(reason) = self
+                            .fail_closed_if_owned_by_interactive_host(
+                                &entry,
+                                host.as_ref(),
+                                &format!("could not list live {host_label}s: {err:#}"),
+                            )
+                            .await
+                        {
+                            self.record_kept_empty_worktree_event(
+                                &entry,
+                                resolved_wt_path.as_deref(),
+                                "empty_worker_cleanup_failed",
+                                &reason,
+                                now,
+                            );
+                            if !entry.kept_noted {
+                                self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                                    .await;
+                            }
+                            return;
+                        }
                     }
-                    return;
-                }
-                Err(_) => {
-                    let reason = format!(
-                        "kept worker worktree and branch {}: timed out listing live T3 threads",
-                        entry.branch
-                    );
-                    self.record_kept_empty_worktree_event(
-                        &entry,
-                        resolved_wt_path.as_deref(),
-                        "empty_worker_cleanup_failed",
-                        &reason,
-                        now,
-                    );
-                    if !entry.kept_noted {
-                        self.record_empty_worktree_note(&entry.task, note_agent, reason)
-                            .await;
+                    Err(_) => {
+                        if host_is_runner {
+                            let reason = format!(
+                                "kept worker worktree and branch {}: timed out listing live {host_label}s",
+                                entry.branch
+                            );
+                            self.record_kept_empty_worktree_event(
+                                &entry,
+                                resolved_wt_path.as_deref(),
+                                "empty_worker_cleanup_failed",
+                                &reason,
+                                now,
+                            );
+                            if !entry.kept_noted {
+                                self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                                    .await;
+                            }
+                            return;
+                        }
+                        if let Some(reason) = self
+                            .fail_closed_if_owned_by_interactive_host(
+                                &entry,
+                                host.as_ref(),
+                                &format!("timed out listing live {host_label}s"),
+                            )
+                            .await
+                        {
+                            self.record_kept_empty_worktree_event(
+                                &entry,
+                                resolved_wt_path.as_deref(),
+                                "empty_worker_cleanup_failed",
+                                &reason,
+                                now,
+                            );
+                            if !entry.kept_noted {
+                                self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                                    .await;
+                            }
+                            return;
+                        }
                     }
-                    return;
+                }
+            } else if let Some(reason) = self
+                .fail_closed_if_owned_by_interactive_host(
+                    &entry,
+                    host.as_ref(),
+                    &format!("interactive host `{}` is unavailable", host.kind()),
+                )
+                .await
+            {
+                self.record_kept_empty_worktree_event(
+                    &entry,
+                    resolved_wt_path.as_deref(),
+                    "empty_worker_cleanup_failed",
+                    &reason,
+                    now,
+                );
+                if !entry.kept_noted {
+                    self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                        .await;
+                }
+                return;
+            }
+
+            // Even when no turn is actively running on an available non-runner host, preserve
+            // the worktree if the task's current owner is a non-archived session on that host
+            // pointing at `resolved_wt_path` (e.g. an idle surfaced Orca session between turns).
+            if live_other_thread.is_none()
+                && !host_is_runner
+                && host_available
+                && let Some(wt_path) = resolved_wt_path.as_deref()
+                && let Ok(detail) = self.client().task(&entry.task).await
+                && let Some(owner) = detail
+                    .task
+                    .owner
+                    .as_ref()
+                    .filter(|o| o.source() == host.agent_source())
+            {
+                let owner_sid = owner.native();
+                match tokio::time::timeout(self.timing.thread_check, host.session_info(owner_sid))
+                    .await
+                {
+                    Ok(Ok(Some(info))) => {
+                        if !info.archived
+                            && info
+                                .worktree
+                                .as_deref()
+                                .is_some_and(|p| crate::worktree::same_path_paths(p, wt_path))
+                        {
+                            live_other_thread = Some((host_label.clone(), owner_sid.to_owned()));
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        let reason = format!(
+                            "kept worker worktree and branch {}: could not inspect owning {host_label} {owner}: {err:#}",
+                            entry.branch
+                        );
+                        self.record_kept_empty_worktree_event(
+                            &entry,
+                            Some(wt_path),
+                            "empty_worker_cleanup_failed",
+                            &reason,
+                            now,
+                        );
+                        if !entry.kept_noted {
+                            self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                                .await;
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        let reason = format!(
+                            "kept worker worktree and branch {}: timed out inspecting owning {host_label} {owner}",
+                            entry.branch
+                        );
+                        self.record_kept_empty_worktree_event(
+                            &entry,
+                            Some(wt_path),
+                            "empty_worker_cleanup_failed",
+                            &reason,
+                            now,
+                        );
+                        if !entry.kept_noted {
+                            self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                                .await;
+                        }
+                        return;
+                    }
                 }
             }
         }
 
-        if let Some(other_id) = live_other_thread {
+        if let Some((host_label, other_id)) = live_other_thread {
             let reason = format!(
-                "kept worker worktree and branch {}: live T3 thread {other_id} still uses it",
+                "kept worker worktree and branch {}: live {host_label} {other_id} still uses it",
                 entry.branch
             );
             self.record_kept_empty_worktree_event(
@@ -681,6 +842,35 @@ impl Daemon {
                     r.branch.as_deref(),
                 )
         })
+    }
+
+    /// Returns a Trail Rule keep reason when a non-runner interactive host is unavailable or
+    /// unreadable and `entry.task` is currently owned by a session on `host` (or when task
+    /// ownership cannot be read), so surfaced worktrees are never deleted out from under a
+    /// live interactive session.
+    async fn fail_closed_if_owned_by_interactive_host(
+        &self,
+        entry: &PendingEmptyWorktreeCleanup,
+        host: &dyn InteractiveHost,
+        cause: &str,
+    ) -> Option<String> {
+        match self.client().task(&entry.task).await {
+            Ok(detail) => {
+                let owner = detail.task.owner.as_ref()?;
+                if owner.source() == host.agent_source() {
+                    Some(format!(
+                        "kept worker worktree and branch {}: task is owned by {owner} while {cause}",
+                        entry.branch
+                    ))
+                } else {
+                    None
+                }
+            }
+            Err(err) => Some(format!(
+                "kept worker worktree and branch {}: could not verify task owner while {cause} ({err:#})",
+                entry.branch
+            )),
+        }
     }
 
     pub(super) fn record_kept_empty_worktree_event(
