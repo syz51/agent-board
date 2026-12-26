@@ -40,6 +40,7 @@ impl Mcp {
             .env("BOARD_HOME", home)
             .env("BOARD_TOKEN", TOKEN)
             .env("BOARD_KEYCHAIN", "0")
+            .env_remove("ORCA_AGENT_SESSION_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("OPENCODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")

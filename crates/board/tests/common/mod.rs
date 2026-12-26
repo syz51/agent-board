@@ -446,6 +446,7 @@ pub fn board_command(home: &Path, cwd: &Path, env: &[(&str, &str)], args: &[&str
         .env("BOARD_KEYCHAIN", "0")
         .env_remove("T3CODE_THREAD_ID")
         .env_remove("T3CODE_CLI_PATH")
+        .env_remove("ORCA_AGENT_SESSION_ID")
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("OPENCODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")

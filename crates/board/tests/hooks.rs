@@ -5224,6 +5224,7 @@ fn nested_hook_command(e: &Env, thread: &str, event: &str) -> std::process::Comm
         .env("BOARD_KEYCHAIN", "0")
         .env("T3CODE_THREAD_ID", thread)
         .env(T3_SHARE.0, T3_SHARE.1)
+        .env_remove("ORCA_AGENT_SESSION_ID")
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("OPENCODE_SESSION_ID")
         .env_remove("AGENT_BOARD_HOOKS")
