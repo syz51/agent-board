@@ -1114,6 +1114,7 @@ mod tests {
         let force_t3 = Config {
             interactive_host: Some(InteractiveHostConfig {
                 kind: InteractiveHostKind::T3,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -1182,6 +1183,7 @@ mod tests {
             runners: vec!["t3".into()],
             interactive_host: Some(InteractiveHostConfig {
                 kind: InteractiveHostKind::None,
+                ..Default::default()
             }),
             ..Default::default()
         };

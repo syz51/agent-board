@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "vite-plus/test";
 import type { QueryClient } from "@tanstack/react-query";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { DevState } from "../../dev/state.ts";
 import { renderRoute } from "../../test/render.tsx";
 import { queries } from "../live/query.ts";
@@ -100,5 +100,67 @@ describe("a single ask's page", () => {
     expect(title()).toBe("Ask #abc");
     expect(screen.getByText("“abc” is not an ask number")).toBeTruthy();
     expect(server.asked).toEqual([]);
+  });
+
+  test("shows Open in Cockpit on an open ask from a headless ACP worker and renders the deep-link", async () => {
+    const acpAsk = {
+      ...decision,
+      id: 901,
+      agent: "acp:run-headless-1",
+    };
+    const calls: { path: string; method: string | undefined; body: string | undefined }[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const path = new URL(rawUrl, "http://localhost").pathname;
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ path, method: init?.method, body });
+      if (path === `/v1/asks/${acpAsk.id}`) return Response.json(acpAsk);
+      if (path === `/v1/tasks/${acpAsk.task}/surface` && init?.method === "POST") {
+        const detail = state.task(acpAsk.task!);
+        return Response.json({
+          task: {
+            ...detail.task,
+            status: "doing",
+            owner: "t3:thr-ask-901",
+            version: detail.task.version + 1,
+          },
+          device: "mac-pro",
+          host_kind: "t3",
+          session_id: "thr-ask-901",
+          agent_id: "t3:thr-ask-901",
+          deep_link: "https://app.t3.codes/threads/env-1/thr-ask-901",
+          project: "agent-board",
+          worktree: "/tmp/wt-901",
+          branch: "task/factory-12",
+          transcript_path: "/tmp/run-headless-1.jsonl",
+          ask_id: acpAsk.id,
+          note_id: 101,
+          previous_owner: "acp:run-headless-1",
+        });
+      }
+      return Response.json(
+        { code: "not_found", message: `No fixture for ${path}.`, next: null },
+        { status: 404 },
+      );
+    }) as typeof fetch;
+
+    await renderRoute(`/asks/${acpAsk.id}`, {
+      seed: (client) => {
+        seed(decision.id)(client);
+        client.setQueryData(queries.ask(acpAsk.id).queryKey, acpAsk);
+        client.setQueryData(queries.devices().queryKey, []);
+      },
+    });
+
+    const button = await screen.findByRole("button", { name: "Open in Cockpit" });
+    fireEvent.click(button);
+
+    const link = await waitFor(() => screen.getByRole("link", { name: "Open cockpit thread" }));
+    expect(link.getAttribute("href")).toBe("https://app.t3.codes/threads/env-1/thr-ask-901");
+    const post = calls.find(
+      (c) => c.method === "POST" && c.path === `/v1/tasks/${acpAsk.task}/surface`,
+    );
+    expect(JSON.parse(post?.body ?? "{}")).toEqual({ ask_id: acpAsk.id });
   });
 });

@@ -38,6 +38,7 @@ import {
   Who,
 } from "@/ui/common.tsx";
 import { Icon, StatusIcon, statusKey } from "@/ui/icons.tsx";
+import { SurfaceCockpitControl } from "@/ui/surface-cockpit.tsx";
 import { StatusTally, taskTally } from "@/ui/tally.tsx";
 import {
   buildPinTopOrder,
@@ -425,6 +426,7 @@ function TaskView({
           {!isClosed && (
             <div className="grid gap-2.5 border-t pt-4" data-slot="task-actions">
               {actionError && <ErrorNotice error={actionError} compact />}
+              <SurfaceCockpitControl taskId={task.id} board={task.board} compact />
               {isOpen && task.proposal && (
                 <div className="flex flex-wrap items-center gap-2">
                   <Button

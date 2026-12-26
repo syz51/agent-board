@@ -82,3 +82,34 @@ export function threadUrl(href: string, bases: ThreadBases): string | null {
   // The id is used as written: T3's own links percent-encode it once more, `%` included.
   return base ? `${base}${environment}/${encodeURIComponent(thread)}` : null;
 }
+
+const COCKPIT_APP_SCHEMES = new Set(["t3-thread:", "t3:", "orca:", "herdr:"]);
+
+/**
+ * Resolves a cockpit deep-link returned by `POST /v1/tasks/{id}/surface` into a safe clickable
+ * `href`. Prefers an https T3 web link when `t3-thread://v2/...` maps through `bases`, then
+ * allows `https:`/`http:` URLs and strictly allowlisted desktop cockpit schemes (`t3-thread:`,
+ * `t3:`, `orca:`, `herdr:`), rejecting unsafe schemes such as `javascript:` or `data:`.
+ */
+export function resolveCockpitLink(
+  raw: string | null | undefined,
+  bases: ThreadBases,
+): { href: string; external: boolean } | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  const mapped = threadUrl(trimmed, bases);
+  if (mapped) return { href: mapped, external: true };
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol === "https:" || url.protocol === "http:") {
+    return { href: url.href, external: true };
+  }
+  if (COCKPIT_APP_SCHEMES.has(url.protocol)) {
+    return { href: trimmed, external: false };
+  }
+  return null;
+}

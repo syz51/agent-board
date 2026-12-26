@@ -15,6 +15,7 @@ function seed(id: string) {
     client.setQueryData(queries.boards().queryKey, state.boards());
     client.setQueryData(queries.openAsks().queryKey, []);
     client.setQueryData(queries.agents().queryKey, state.agents(none));
+    client.setQueryData(queries.devices().queryKey, []);
     client.setQueryData(queries.task(id).queryKey, detail);
     client.setQueryData(
       queries.boardTasks(detail.task.board).queryKey,
@@ -353,6 +354,109 @@ describe("a task's page", () => {
     await renderRoute(`/tasks/${id}`, { seed: seed(id) });
     await waitFor(() => screen.getByRole("heading", { level: 1 }));
     expect(screen.queryByRole("button", { name: /^Accept/ })).toBeNull();
+  });
+
+  test("surfaces an open task in cockpit with device selector and displays clickable deep-link", async () => {
+    const calls: { url: string; method: string | undefined; body: string | undefined }[] = [];
+    const original = globalThis.fetch;
+    const baseDetail = state.task("factory-12");
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, body });
+      if (url === "/v1/tasks/factory-12/surface" && init?.method === "POST") {
+        return Response.json({
+          task: {
+            ...baseDetail.task,
+            status: "doing",
+            owner: "t3:thr-surface-1",
+            version: baseDetail.task.version + 1,
+          },
+          device: "mac-air",
+          host_kind: "t3",
+          session_id: "thr-surface-1",
+          agent_id: "t3:thr-surface-1",
+          deep_link: "https://app.t3.codes/threads/env-1/thr-surface-1",
+          project: "agent-board",
+          worktree: "/tmp/wt-surface-1",
+          branch: "task/factory-12-20261226-090000",
+          transcript_path: "/tmp/transcripts/run-1.jsonl",
+          ask_id: null,
+          note_id: 99,
+          previous_owner: "acp:run-1",
+        });
+      }
+      if (url === "/v1/tasks/factory-12" && (!init?.method || init.method === "GET")) {
+        return Response.json(baseDetail);
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      await renderRoute("/tasks/factory-12", {
+        seed: (client) => {
+          seed("factory-12")(client);
+          client.setQueryData(queries.devices().queryKey, [
+            {
+              name: "mac-pro",
+              role: "runner",
+              status: "online",
+              status_source: "heartbeat",
+              drain: false,
+              sleepable: false,
+              os: "macos",
+              arch: "aarch64",
+              capacity: { weight_units: 8, mem_gib: 32, cpu_cores: 12 },
+              free_units: 6,
+              capabilities: [],
+              runners: ["t3", "acp"],
+              repos: [],
+              taints: [],
+              preference: 10,
+              protocol_features: ["v1-json", "device-rpc-v1"],
+              heartbeat_at: "2026-11-06T12:00:00Z",
+              telemetry_at: null,
+            },
+            {
+              name: "mac-air",
+              role: "runner",
+              status: "online",
+              status_source: "heartbeat",
+              drain: false,
+              sleepable: false,
+              os: "macos",
+              arch: "aarch64",
+              capacity: { weight_units: 4, mem_gib: 16, cpu_cores: 8 },
+              free_units: 4,
+              capabilities: [],
+              runners: ["t3", "acp"],
+              repos: [],
+              taints: [],
+              preference: 5,
+              protocol_features: ["v1-json", "device-rpc-v1"],
+              heartbeat_at: "2026-11-06T12:00:00Z",
+              telemetry_at: null,
+            },
+          ]);
+        },
+      });
+      const select = await waitFor(() =>
+        screen.getByRole("combobox", { name: "Target device for cockpit" }),
+      );
+      fireEvent.change(select, { target: { value: "mac-air" } });
+      fireEvent.click(screen.getByRole("button", { name: "Open in Cockpit" }));
+
+      const link = await waitFor(() => screen.getByRole("link", { name: "Open cockpit thread" }));
+      expect(link.getAttribute("href")).toBe("https://app.t3.codes/threads/env-1/thr-surface-1");
+      expect(screen.getByText(/Opened in t3 on mac-air/)).toBeTruthy();
+
+      const post = calls.find(
+        (c) => c.method === "POST" && c.url === "/v1/tasks/factory-12/surface",
+      );
+      expect(JSON.parse(post?.body ?? "{}")).toEqual({ device: "mac-air" });
+    } finally {
+      globalThis.fetch = original;
+    }
   });
 
   test("DevState.updateTask supports proposal boolean updates and rejects invalid transitions", () => {

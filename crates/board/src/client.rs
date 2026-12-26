@@ -18,8 +18,9 @@ use board_proto::{
     RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
     RunId, SchedulerHoldsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
     SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
-    StickyWake, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches,
-    UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
+    StickyWake, SurfaceTaskRequest, SurfaceTaskResponse, Task, TaskAction, TaskDetail, TaskId,
+    TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates,
+    Usage, UsageBucket, UsageReserve,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Serialize;
@@ -1237,6 +1238,18 @@ impl Client {
             body,
         )
         .await
+    }
+
+    /// Surfaces a task into an interactive host cockpit session on an online device
+    /// (`POST /v1/tasks/{id}/surface`), transferring task ownership cleanly and holding
+    /// autopilot dispatch.
+    pub async fn surface_task(
+        &self,
+        id: &TaskId,
+        body: &SurfaceTaskRequest,
+    ) -> Result<SurfaceTaskResponse> {
+        self.with_body(Method::POST, &format!("/v1/tasks/{id}/surface"), body)
+            .await
     }
 
     /// Reports usage windows for one `(provider, account)` bucket.

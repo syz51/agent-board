@@ -1177,3 +1177,57 @@ fn agent_parent_wakeable_and_heartbeat_harness_holds_are_v1_additive() {
     assert_eq!(holds[0].harness, "t3");
     assert_eq!(holds[1].harness, "herder");
 }
+
+#[test]
+fn surface_task_wire_types_are_additive() {
+    let empty_req: SurfaceTaskRequest = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(empty_req, SurfaceTaskRequest::default());
+    assert_eq!(serde_json::to_value(&empty_req).unwrap(), json!({}));
+
+    let full_req = SurfaceTaskRequest {
+        device: Some("mac-pro".parse().unwrap()),
+        ask_id: Some(42),
+    };
+    let encoded_req = serde_json::to_value(&full_req).unwrap();
+    assert_eq!(encoded_req, json!({ "device": "mac-pro", "ask_id": 42 }));
+    assert_eq!(
+        serde_json::from_value::<SurfaceTaskRequest>(encoded_req).unwrap(),
+        full_req
+    );
+
+    let ts = "2026-12-26T00:00:00Z";
+    let minimal_resp: SurfaceTaskResponse = serde_json::from_value(json!({
+        "task": {
+            "id": "app-1",
+            "board": "app",
+            "parent": null,
+            "title": "Surface me",
+            "body": "",
+            "acceptance": "",
+            "status": "doing",
+            "priority": "p2",
+            "blocked_reason": null,
+            "owner": "t3:thr-1",
+            "owner_stale": false,
+            "blockers": [],
+            "ready": false,
+            "auto": true,
+            "created_by": "acp:run-1",
+            "version": 2,
+            "created_at": ts,
+            "updated_at": ts
+        },
+        "device": "mac-pro",
+        "host_kind": "t3",
+        "session_id": "thr-1",
+        "agent_id": "t3:thr-1"
+    }))
+    .unwrap();
+    assert_eq!(minimal_resp.deep_link, None);
+    assert_eq!(minimal_resp.worktree, None);
+    assert_eq!(minimal_resp.branch, None);
+    assert_eq!(minimal_resp.transcript_path, None);
+    assert_eq!(minimal_resp.ask_id, None);
+    assert_eq!(minimal_resp.note_id, None);
+    assert_eq!(minimal_resp.previous_owner, None);
+}

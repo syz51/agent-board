@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vite-plus/test";
 import type { Agent } from "@/api/schema.ts";
-import { isT3ThreadWebUrl, threadBases, threadUrl } from "./thread-links.ts";
+import { isT3ThreadWebUrl, resolveCockpitLink, threadBases, threadUrl } from "./thread-links.ts";
 
 const withNativeIds = (native_ids: Record<string, string>): Agent => ({ native_ids }) as Agent;
 const withLink = (t3_link?: string): Agent =>
@@ -71,5 +71,36 @@ describe("threadUrl", () => {
 
   test("maps nothing before the agents load", () => {
     expect(threadUrl("t3-thread://v2/env-1/mcp:abc", new Map())).toBeNull();
+  });
+});
+
+describe("resolveCockpitLink", () => {
+  test("maps t3-thread:// to https when base is known, else keeps t3-thread://", () => {
+    expect(resolveCockpitLink("t3-thread://v2/env-1/mcp:abc", BASES)).toEqual({
+      href: "https://t3.example/threads/env-1/mcp%3Aabc",
+      external: true,
+    });
+    expect(resolveCockpitLink("t3-thread://v2/env-9/mcp:abc", BASES)).toEqual({
+      href: "t3-thread://v2/env-9/mcp:abc",
+      external: false,
+    });
+  });
+
+  test("allows https/http and allowlisted desktop cockpit schemes and rejects unsafe schemes", () => {
+    expect(resolveCockpitLink("https://app.t3.codes/threads/env-1/thr-1", BASES)).toEqual({
+      href: "https://app.t3.codes/threads/env-1/thr-1",
+      external: true,
+    });
+    expect(resolveCockpitLink("orca://session/orca-99", BASES)).toEqual({
+      href: "orca://session/orca-99",
+      external: false,
+    });
+    expect(resolveCockpitLink("herdr://session/h-1", BASES)).toEqual({
+      href: "herdr://session/h-1",
+      external: false,
+    });
+    expect(resolveCockpitLink("javascript:alert(1)", BASES)).toBeNull();
+    expect(resolveCockpitLink("data:text/html,<h1>hi</h1>", BASES)).toBeNull();
+    expect(resolveCockpitLink("", BASES)).toBeNull();
   });
 });

@@ -462,6 +462,7 @@ async fn execute_local_covers_mock_host_and_noop_host() {
         device: Some("mac-acp".parse().unwrap()),
         interactive_host: Some(InteractiveHostConfig {
             kind: InteractiveHostKind::None,
+            ..Default::default()
         }),
         ..Config::default()
     };

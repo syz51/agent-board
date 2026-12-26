@@ -125,6 +125,8 @@ export function createApi(fetchImpl: Fetch = (input, init) => fetch(input, init)
     task: (id: string) => get(`/v1/tasks/${seg(id)}`, s.taskDetail),
     updateTask: (id: string, patch: UpdateTaskPatch) =>
       request("PATCH", `/v1/tasks/${seg(id)}`, s.task, { agent: "user", ...patch }),
+    surfaceTask: (id: string, body: { device?: string; ask_id?: number } = {}) =>
+      request("POST", `/v1/tasks/${seg(id)}/surface`, s.surfaceTaskResponse, body),
     rankBoardTasks: (board: string, tasks: string[], clearOthers = false) =>
       request("POST", `/v1/boards/${seg(board)}/rank`, s.rankedTasks, {
         agent: "user",

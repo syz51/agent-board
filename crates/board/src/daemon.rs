@@ -494,6 +494,9 @@ pub struct Daemon {
     /// used to rotate across passes so live interactive idle threads cannot starve older finished
     /// threads (`agent-board-1023`).
     local_t3_idle_non_owner_cursor: Option<AgentId>,
+    /// Open ask ids already evaluated/dispatched for `[interactive_host] auto_surface_ask_reasons`
+    /// in this daemon process so event replays never double-surface the same ask.
+    auto_surfaced_asks: BTreeSet<i64>,
 }
 
 impl Daemon {
@@ -659,6 +662,7 @@ impl Daemon {
             last_pass: None,
             running: None,
             local_t3_idle_non_owner_cursor: None,
+            auto_surfaced_asks: BTreeSet::new(),
         }
     }
 
@@ -2015,8 +2019,69 @@ impl Daemon {
             };
             self.queue(agent, wake);
         }
+        if event.event_type == EventType::AskCreated
+            && let Some(host) = self.interactive_host.as_ref()
+            && !self.ctx.config.auto_surface_ask_reasons().is_empty()
+            && let Some(ask_id) = event.payload["id"].as_i64()
+            && let Some(task_id) = event.task.clone()
+            && self.auto_surfaced_asks.insert(ask_id)
+        {
+            let client = self.client().with_agent(Some(self.dispatch_agent()));
+            let device = self.ctx.device.clone();
+            let config = self.ctx.config.clone();
+            let host_source = host.agent_source();
+            tokio::spawn(async move {
+                match auto_surface_ask_if_eligible(
+                    &client,
+                    &device,
+                    &config,
+                    host_source,
+                    ask_id,
+                    &task_id,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        tracing::info!(
+                            "auto-surfaced {task_id} (ask #{ask_id}) into local interactive host on {device}"
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            "auto-surfacing {task_id} (ask #{ask_id}) on {device} failed: {err:#}"
+                        );
+                    }
+                }
+            });
+        }
         self.state.last_seq = Some(self.state.last_seq.unwrap_or(0).max(event.seq));
         Ok(reconcile)
+    }
+
+    /// Evaluates `[interactive_host] auto_surface_ask_reasons` for one newly created ask and,
+    /// when eligible on this device, surfaces `task_id` into the local interactive host via
+    /// `POST /v1/tasks/{id}/surface`. Returns `Ok(true)` when surfacing was triggered.
+    pub async fn try_auto_surface_ask(&mut self, ask_id: i64, task_id: &TaskId) -> Result<bool> {
+        let Some(host) = self.interactive_host.as_ref() else {
+            return Ok(false);
+        };
+        if self.ctx.config.auto_surface_ask_reasons().is_empty() {
+            return Ok(false);
+        }
+        if !self.auto_surfaced_asks.insert(ask_id) {
+            return Ok(false);
+        }
+        let client = self.client().with_agent(Some(self.dispatch_agent()));
+        auto_surface_ask_if_eligible(
+            &client,
+            &self.ctx.device,
+            &self.ctx.config,
+            host.agent_source(),
+            ask_id,
+            task_id,
+        )
+        .await
     }
 
     /// What the dispatcher of the event's board, when this device runs it now, takes from it:
@@ -2998,6 +3063,64 @@ fn idle_limited(
             )),
         }
     })
+}
+
+async fn auto_surface_ask_if_eligible(
+    client: &Client,
+    device: &DeviceName,
+    config: &Config,
+    host_source: AgentSource,
+    ask_id: i64,
+    task_id: &TaskId,
+) -> Result<bool> {
+    let reasons = config.auto_surface_ask_reasons();
+    if reasons.is_empty() {
+        return Ok(false);
+    }
+    let ask = client.ask(ask_id).await?;
+    if crate::task_surface::should_auto_surface_ask(&ask, host_source, reasons).is_none() {
+        return Ok(false);
+    }
+    let detail = client.task(task_id).await?;
+    if detail.task.status.is_closed() {
+        return Ok(false);
+    }
+    if detail
+        .task
+        .owner
+        .as_ref()
+        .is_some_and(|owner| owner.source() == host_source)
+    {
+        return Ok(false);
+    }
+    let board = client.board(&detail.task.board).await?;
+    let has_local_project = detail
+        .task
+        .repo
+        .as_deref()
+        .and_then(|r| lookup_project_repo(config, r))
+        .is_some_and(|(_, p)| p.is_dir())
+        || board
+            .repos
+            .iter()
+            .any(|r| lookup_project_repo(config, r).is_some_and(|(_, p)| p.is_dir()))
+        || config
+            .board_projects
+            .get(&detail.task.board)
+            .is_some_and(|p| p.is_dir());
+    if !has_local_project {
+        return Ok(false);
+    }
+    client
+        .surface_task(
+            task_id,
+            &board_proto::SurfaceTaskRequest {
+                device: Some(device.clone()),
+                ask_id: Some(ask_id),
+            },
+        )
+        .await?;
+    Ok(true)
 }
 
 #[cfg(test)]

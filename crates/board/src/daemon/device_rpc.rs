@@ -73,6 +73,26 @@ pub fn spawn(
     )
 }
 
+/// Like [`spawn`] with an explicit `$BOARD_HOME` for local `pr.*` and `task.surface` state.
+pub fn spawn_with_home(
+    client: Client,
+    device: DeviceName,
+    config_rx: watch::Receiver<Config>,
+    host: Option<Arc<dyn InteractiveHost>>,
+    home: Home,
+    shutdown: Shutdown,
+) -> JoinHandle<()> {
+    spawn_with_reachability_and_home(
+        client,
+        device,
+        config_rx,
+        host,
+        home,
+        shutdown,
+        Arc::new(ServerReachability::new()),
+    )
+}
+
 /// Like [`spawn`], sharing `reachability` with the rest of `board watch` so unreachable
 /// failures deduplicate `WARN` logs and recover immediately when any loop reconnects.
 pub(crate) fn spawn_with_reachability(
@@ -311,6 +331,13 @@ async fn handle_call_with_client(
         },
         "host.session.interrupt" => match require_host(host) {
             Ok(h) => handle_session_interrupt(h, call.params.clone()).await,
+            Err(err) => Err(err),
+        },
+        "task.surface" => match require_host(host) {
+            Ok(h) => {
+                crate::task_surface::handle_task_surface_rpc(h, config, home, call.params.clone())
+                    .await
+            }
             Err(err) => Err(err),
         },
         "host.report_now" => handle_host_report_now(config, report_target).await,
@@ -1007,6 +1034,11 @@ pub(crate) async fn handle_session_launch(
         if let Some(link) = snap.deep_link {
             out["deep_link"] = json!(link);
         }
+    }
+    if out.get("deep_link").is_none()
+        && let Ok(Some(link)) = host.session_link(&session_id).await
+    {
+        out["deep_link"] = json!(link);
     }
     Ok(out)
 }

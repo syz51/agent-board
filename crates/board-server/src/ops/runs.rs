@@ -1830,6 +1830,78 @@ pub(crate) fn cancel_waiting_merge_runs_for_task(
     Ok(waiting.len())
 }
 
+/// Cancels (or enqueues a `cancel` sticky wake for) every active managed run currently
+/// targeting `task_id` when the task is surfaced into an interactive cockpit session so
+/// no headless worker or merge runner can race with the live interactive owner.
+pub(crate) fn cancel_active_managed_runs_for_task(
+    cx: &mut Ctx<'_>,
+    task_id: &TaskId,
+    actor: &str,
+    reason: &str,
+) -> Result<usize> {
+    let active: Vec<Run> = cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {RUN_COLUMNS} FROM runs r \
+             WHERE r.origin = 'managed' \
+               AND r.task_id = ?1 \
+               AND r.state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
+             ORDER BY r.created_at, r.id"
+        ))?
+        .query_map([task_id.as_str()], run_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    let now = cx.now_ms();
+    for run in &active {
+        if run.state == RunState::Queued
+            || (run.kind == RunKind::Merge && run.state == RunState::WaitingExternal)
+        {
+            cancel_waiting_merge_run_row(cx, run, actor, "task_surfaced", reason, None, now)?;
+            continue;
+        }
+        let wake_payload = serde_json::json!({
+            "run_id": run.id,
+            "board": run.board,
+            "task_id": run.task_id,
+            "reason": reason,
+            "actor": actor,
+            "cause": "task_surfaced",
+        });
+        cx.db.execute(
+            "INSERT INTO sticky_wakes (run_id, agent_id, device, kind, payload_json, created_at) \
+             VALUES (?1, ?2, ?3, 'cancel', ?4, ?5)",
+            params![
+                run.id.as_str(),
+                run.agent_id.as_ref().map(AgentId::as_str),
+                run.device.as_str(),
+                wake_payload.to_string(),
+                now,
+            ],
+        )?;
+        let wake_id = cx.db.last_insert_rowid();
+        let mut payload = serde_json::json!({
+            "run_id": run.id,
+            "wake_id": wake_id,
+            "kind": run.kind,
+            "device": run.device,
+            "state": run.state,
+            "status": "cancel_requested",
+            "cause": "task_surfaced",
+            "reason": reason,
+        });
+        if let Some(ref agent) = run.agent_id {
+            payload["agent_id"] = serde_json::json!(agent);
+        }
+        cx.emit(
+            run.board.as_ref(),
+            actor,
+            EventType::RunCancelled,
+            run.task_id.as_ref(),
+            payload,
+        )?;
+    }
+    Ok(active.len())
+}
+
 fn cancel_waiting_merge_run_row(
     cx: &mut Ctx<'_>,
     run: &Run,

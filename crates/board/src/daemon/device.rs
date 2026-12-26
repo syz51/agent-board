@@ -2129,6 +2129,7 @@ mod tests {
         let interactive_none = Config {
             interactive_host: Some(crate::config::InteractiveHostConfig {
                 kind: crate::config::InteractiveHostKind::None,
+                ..Default::default()
             }),
             t3_bin: Some(PathBuf::from("/usr/local/bin/t3")),
             ..Default::default()

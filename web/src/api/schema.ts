@@ -302,6 +302,22 @@ export const rankedTasks = object({
   tasks: array(task),
 });
 
+export const surfaceTaskResponse = object({
+  task,
+  device: string,
+  host_kind: string,
+  session_id: string,
+  agent_id: string,
+  deep_link: nullable(string),
+  project: nullable(string),
+  worktree: nullable(string),
+  branch: nullable(string),
+  transcript_path: nullable(string),
+  ask_id: nullable(integer),
+  note_id: nullable(integer),
+  previous_owner: nullable(string),
+});
+
 export const RUN_KINDS = [
   "worker",
   "review",
@@ -1033,6 +1049,7 @@ export type Evidence = Decoded<typeof evidence>;
 export type Agent = Decoded<typeof agent>;
 export type Handoff = Decoded<typeof handoff>;
 export type Ask = Decoded<typeof ask>;
+export type SurfaceTaskResponse = Decoded<typeof surfaceTaskResponse>;
 /** One entry of the event log. Named to avoid the DOM's `Event`. */
 export type BoardEvent = Decoded<typeof event>;
 export type EventsPage = Decoded<typeof eventsPage>;
