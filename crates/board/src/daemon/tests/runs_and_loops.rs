@@ -4803,3 +4803,757 @@ async fn dual_host_wakes_sticky_wakes_cancels_and_probes_route_to_matching_host(
         ));
     }
 }
+
+#[tokio::test]
+async fn pause_interrupts_secondary_interruptible_host_and_tracks_secondary_managed_runs() {
+    use crate::interactive_host::{HostCapabilities, InteractiveHost, RecentMessages, SessionInfo};
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    struct PauseMockHost {
+        kind: &'static str,
+        source: AgentSource,
+        native_key: &'static str,
+        supports_interrupt: bool,
+        sessions: Mutex<BTreeMap<String, SessionInfo>>,
+        scheduled: Mutex<BTreeSet<String>>,
+        links: Mutex<BTreeMap<String, String>>,
+        session_info_calls: AtomicUsize,
+        interrupted: Mutex<Vec<String>>,
+    }
+
+    impl PauseMockHost {
+        fn new(
+            kind: &'static str,
+            source: AgentSource,
+            native_key: &'static str,
+            supports_interrupt: bool,
+        ) -> Self {
+            Self {
+                kind,
+                source,
+                native_key,
+                supports_interrupt,
+                sessions: Mutex::new(BTreeMap::new()),
+                scheduled: Mutex::new(BTreeSet::new()),
+                links: Mutex::new(BTreeMap::new()),
+                session_info_calls: AtomicUsize::new(0),
+                interrupted: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl InteractiveHost for PauseMockHost {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn agent_source(&self) -> AgentSource {
+            self.source
+        }
+        fn native_id_key(&self) -> &'static str {
+            self.native_key
+        }
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                supports_interrupt: self.supports_interrupt,
+                ..Default::default()
+            }
+        }
+        fn is_scheduled_session(&self, sid: &str) -> bool {
+            self.scheduled.lock().unwrap().contains(sid)
+        }
+        fn session_info<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            self.session_info_calls.fetch_add(1, Ordering::SeqCst);
+            let found = self.sessions.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.interrupted.lock().unwrap().push(sid.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn session_link<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+            let found = self.links.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+    let t0: Timestamp = "2026-12-26T14:00:00Z".parse().unwrap();
+    let t1: Timestamp = "2026-12-26T14:05:00Z".parse().unwrap();
+    let t2: Timestamp = "2026-12-26T14:06:00Z".parse().unwrap();
+    let board_slug: BoardSlug = "factory".parse().unwrap();
+
+    // Primary Orca cannot interrupt; secondary T3 can interrupt.
+    let orca = Arc::new(PauseMockHost::new(
+        "orca",
+        AgentSource::Orca,
+        "orca_session_id",
+        false,
+    ));
+    let t3 = Arc::new(PauseMockHost::new("t3", AgentSource::T3, "t3_thread", true));
+
+    let busy_info = SessionInfo {
+        archived: false,
+        settled: false,
+        pending_requests: 0,
+        has_open_pr: false,
+        has_watched_pr: false,
+        runtime: Runtime::Antigravity,
+        worktree: None,
+        runs: Some(1),
+        busy: true,
+    };
+    orca.sessions
+        .lock()
+        .unwrap()
+        .insert("orca-root-1".into(), busy_info.clone());
+    {
+        let mut s = t3.sessions.lock().unwrap();
+        s.insert("mcp:t3-busy-1".into(), busy_info.clone());
+        s.insert("t3-child-1".into(), busy_info.clone());
+        s.insert("mcp:t3-sched-1".into(), busy_info.clone());
+        s.insert("mcp:managed-t3-1".into(), busy_info);
+    }
+    t3.scheduled.lock().unwrap().insert("mcp:t3-sched-1".into());
+    t3.links.lock().unwrap().insert(
+        "mcp:t3-busy-1".into(),
+        "https://t3.example/thread/mcp:t3-busy-1".into(),
+    );
+
+    let make_agent = |id: &str, native_key: &str, parent: Option<&str>| {
+        let aid: AgentId = id.parse().unwrap();
+        Agent {
+            id: aid.clone(),
+            handle: aid.as_str().to_owned(),
+            runtime: Runtime::Antigravity,
+            device: "test-mac".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::from([(native_key.to_owned(), aid.native().to_owned())]),
+            forked_from: None,
+            parent_agent: parent.map(|p| p.parse().unwrap()),
+            wakeable: Some(true),
+            state: AgentState::Running,
+            paused_until: None,
+            boards: vec![board_slug.clone()],
+            last_seen: t0,
+            created_at: t0,
+        }
+    };
+
+    let orca_root = make_agent("orca:orca-root-1", "orca_session_id", None);
+    let t3_busy = make_agent("t3:mcp:t3-busy-1", "t3_thread", None);
+    let t3_child = make_agent("t3:t3-child-1", "t3_thread", Some("orca:orca-root-1"));
+    let t3_sched = make_agent("t3:mcp:t3-sched-1", "t3_thread", None);
+    let t3_managed = make_agent("t3:mcp:managed-t3-1", "t3_thread", None);
+
+    let run_id: RunId = "run-t3-1".parse().unwrap();
+    let t3_busy_state_path = format!(
+        "/v1/agents/{}/state",
+        t3_busy.id.as_str().replace(':', "%3A")
+    );
+    let t3_child_state_path = format!(
+        "/v1/agents/{}/state",
+        t3_child.id.as_str().replace(':', "%3A")
+    );
+    let t3_managed_state_path = format!(
+        "/v1/agents/{}/state",
+        t3_managed.id.as_str().replace(':', "%3A")
+    );
+
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("GET".to_owned(), "/v1/boards/factory".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "slug": "factory",
+                    "title": "Factory",
+                    "goal": "Ship",
+                    "status": "paused",
+                    "repos": ["github.com/syz51/agent-board"],
+                    "autopilot": true,
+                    "coordinator": null,
+                    "home_devices": ["test-mac"],
+                    "counts": {
+                        "open": 0,
+                        "doing": 4,
+                        "review": 0,
+                        "blocked": 0,
+                        "done": 0,
+                        "dropped": 0,
+                        "ready": 0
+                    },
+                    "open_asks": 0,
+                    "paused_at": t1,
+                    "created_at": t0,
+                    "updated_at": t1
+                }),
+            ),
+        );
+        resps.insert(
+            ("GET".to_owned(), "/v1/tasks".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!([
+                    {
+                        "id": "factory-1",
+                        "board": "factory",
+                        "title": "Orca root work",
+                        "body": "b",
+                        "acceptance": "a",
+                        "status": "doing",
+                        "priority": "p2",
+                        "owner": orca_root.id,
+                        "owner_stale": false,
+                        "created_by": orca_root.id,
+                        "auto": false,
+                        "ready": false,
+                        "version": 1,
+                        "blockers": [],
+                        "created_at": t0,
+                        "updated_at": t0
+                    },
+                    {
+                        "id": "factory-2",
+                        "board": "factory",
+                        "title": "Secondary T3 held work",
+                        "body": "b",
+                        "acceptance": "a",
+                        "status": "doing",
+                        "priority": "p2",
+                        "owner": t3_busy.id,
+                        "owner_stale": false,
+                        "created_by": t3_busy.id,
+                        "auto": false,
+                        "ready": false,
+                        "version": 1,
+                        "blockers": [],
+                        "created_at": t0,
+                        "updated_at": t0
+                    },
+                    {
+                        "id": "factory-3",
+                        "board": "factory",
+                        "title": "Scheduled T3 work",
+                        "body": "b",
+                        "acceptance": "a",
+                        "status": "doing",
+                        "priority": "p2",
+                        "owner": t3_sched.id,
+                        "owner_stale": false,
+                        "created_by": t3_sched.id,
+                        "auto": false,
+                        "ready": false,
+                        "version": 1,
+                        "blockers": [],
+                        "created_at": t0,
+                        "updated_at": t0
+                    },
+                    {
+                        "id": "factory-4",
+                        "board": "factory",
+                        "title": "Managed T3 run work",
+                        "body": "b",
+                        "acceptance": "a",
+                        "status": "doing",
+                        "priority": "p2",
+                        "owner": t3_managed.id,
+                        "owner_stale": false,
+                        "created_by": t3_managed.id,
+                        "auto": false,
+                        "ready": false,
+                        "version": 1,
+                        "blockers": [],
+                        "created_at": t0,
+                        "updated_at": t0
+                    }
+                ]),
+            ),
+        );
+        resps.insert(
+            ("GET".to_owned(), "/v1/agents".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::to_value(vec![
+                    orca_root.clone(),
+                    t3_busy.clone(),
+                    t3_child.clone(),
+                    t3_sched.clone(),
+                    t3_managed.clone(),
+                ])
+                .unwrap(),
+            ),
+        );
+        resps.insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": run_id,
+                    "board": "factory",
+                    "kind": "worker",
+                    "state": "cancelled",
+                    "runner": "t3",
+                    "created_at": t0,
+                    "updated_at": t1
+                }),
+            ),
+        );
+        for (path, agent) in [
+            (t3_busy_state_path.clone(), &t3_busy),
+            (t3_child_state_path.clone(), &t3_child),
+            (t3_managed_state_path.clone(), &t3_managed),
+        ] {
+            let mut idle = agent.clone();
+            idle.state = AgentState::Idle;
+            resps.insert(
+                ("POST".to_owned(), path),
+                (StatusCode::OK, serde_json::to_value(&idle).unwrap()),
+            );
+        }
+    }
+
+    let cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some("test-mac".parse().unwrap()),
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+
+    let t3_runner = crate::runner::FakeRunner::new("t3");
+    let mut daemon = Daemon::new_headless(ctx)
+        .with_runner(t3_runner)
+        .with_interactive_host(Some(Arc::clone(&orca) as Arc<dyn InteractiveHost>))
+        .with_extra_interactive_hosts(vec![Arc::clone(&t3) as Arc<dyn InteractiveHost>])
+        .with_clock(Arc::new(move || t1));
+
+    daemon.state.managed_runs.insert(
+        run_id.clone(),
+        ManagedRun {
+            run_id: run_id.clone(),
+            board: board_slug.clone(),
+            kind: RunKind::Worker,
+            task_id: Some("factory-4".parse().unwrap()),
+            tasks: vec!["factory-4".parse().unwrap()],
+            runner: "t3".to_owned(),
+            native_id: Some("mcp:managed-t3-1".to_owned()),
+            agent_id: Some(t3_managed.id.clone()),
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 1,
+            title: "Managed T3 run".to_owned(),
+            started_at: t0,
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+
+    daemon
+        .interrupt_for_paused_board(&board_slug, Some(t1), true, t1)
+        .await;
+
+    // Primary non-interruptible Orca host must not be probed or interrupted.
+    assert_eq!(orca.session_info_calls.load(Ordering::SeqCst), 0);
+    assert!(orca.interrupted.lock().unwrap().is_empty());
+
+    // Secondary interruptible T3 host interrupts direct + delegated held sessions, skips
+    // scheduled sessions and threads already cancelled as managed runs.
+    let interrupted: BTreeSet<String> = t3.interrupted.lock().unwrap().iter().cloned().collect();
+    assert_eq!(
+        interrupted,
+        BTreeSet::from(["mcp:t3-busy-1".to_owned(), "t3-child-1".to_owned()])
+    );
+
+    // PauseInterruptState tracks both secondary managed-run threads and interrupted held sessions.
+    let entry = daemon
+        .state
+        .pause_interrupts
+        .get(&board_slug)
+        .expect("pause_interrupts entry for factory");
+    assert!(entry.runs.contains(&run_id));
+    assert!(
+        entry.cancelled_run_threads.contains("mcp:managed-t3-1"),
+        "secondary interactive host kind must populate cancelled_run_threads on managed-run cancel"
+    );
+    assert!(entry.threads.contains("mcp:managed-t3-1"));
+    assert!(entry.threads.contains("mcp:t3-busy-1"));
+    assert!(entry.threads.contains("t3-child-1"));
+    assert_eq!(
+        entry
+            .stopped_threads
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([t3_busy.id.clone(), t3_child.id.clone()])
+    );
+    let stopped_busy = entry.stopped_threads.get(&t3_busy.id).unwrap();
+    assert_eq!(stopped_busy.stopped_at, t1);
+    assert!(!stopped_busy.closing_step_ran);
+    assert!(stopped_busy.cause.contains("board factory paused"));
+
+    // Persisted pause_interrupts KV matches in-memory state.
+    let saved = daemon.db.load_watch_state().unwrap();
+    assert_eq!(saved.pause_interrupts.get(&board_slug), Some(entry));
+
+    // Trail Rule records written to runner-cancels.jsonl and daemon-drops.jsonl.
+    let cancels = std::fs::read_to_string(home.state_dir().join("runner-cancels.jsonl")).unwrap();
+    assert!(cancels.contains("\"runner\":\"t3\""), "{cancels}");
+    assert!(
+        cancels.contains("\"native_id\":\"mcp:t3-busy-1\""),
+        "{cancels}"
+    );
+    assert!(
+        cancels.contains("\"native_id\":\"t3-child-1\""),
+        "{cancels}"
+    );
+    assert!(
+        cancels.contains("\"outcome\":\"board_paused_interrupt\""),
+        "{cancels}"
+    );
+
+    let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    assert!(
+        drops.contains("\"kind\":\"board_paused_cancel_run\""),
+        "{drops}"
+    );
+    assert!(
+        drops.contains("\"kind\":\"board_paused_interrupt_thread\""),
+        "{drops}"
+    );
+    assert!(drops.contains("\"thread_id\":\"mcp:t3-busy-1\""), "{drops}");
+    assert!(drops.contains("\"thread_id\":\"t3-child-1\""), "{drops}");
+
+    // Server stop record posted with thread_link for interrupted secondary session.
+    let busy_stop = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == &t3_busy_state_path)
+        .map(|(_, _, b)| b.clone())
+        .expect("stop state update for t3:mcp:t3-busy-1");
+    assert_eq!(busy_stop["state"], "idle");
+    assert_eq!(busy_stop["stop"]["closing_step_ran"], false);
+    assert_eq!(
+        busy_stop["stop"]["thread_link"],
+        "https://t3.example/thread/mcp:t3-busy-1"
+    );
+
+    // Resuming queues WakeAbout::Resumed for stopped secondary threads, not cancelled runs.
+    daemon.resume_stopped_threads(&board_slug, t2);
+    assert!(daemon.state.wakes.contains_key(&t3_busy.id));
+    assert!(daemon.state.wakes.contains_key(&t3_child.id));
+    assert!(!daemon.state.wakes.contains_key(&t3_managed.id));
+}
+
+#[tokio::test]
+async fn pause_interrupts_multiple_interruptible_hosts_fetches_board_state_once() {
+    use crate::interactive_host::{HostCapabilities, InteractiveHost, RecentMessages, SessionInfo};
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+
+    struct SimpleInterruptHost {
+        kind: &'static str,
+        source: AgentSource,
+        native_key: &'static str,
+        sessions: Mutex<BTreeMap<String, SessionInfo>>,
+        interrupted: Mutex<Vec<String>>,
+    }
+
+    impl InteractiveHost for SimpleInterruptHost {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn agent_source(&self) -> AgentSource {
+            self.source
+        }
+        fn native_id_key(&self) -> &'static str {
+            self.native_key
+        }
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                supports_interrupt: true,
+                ..Default::default()
+            }
+        }
+        fn session_info<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            let found = self.sessions.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.interrupted.lock().unwrap().push(sid.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+    let t0: Timestamp = "2026-12-26T14:10:00Z".parse().unwrap();
+    let t1: Timestamp = "2026-12-26T14:15:00Z".parse().unwrap();
+    let board_slug: BoardSlug = "factory".parse().unwrap();
+
+    let busy_info = SessionInfo {
+        archived: false,
+        settled: false,
+        pending_requests: 0,
+        has_open_pr: false,
+        has_watched_pr: false,
+        runtime: Runtime::Antigravity,
+        worktree: None,
+        runs: Some(1),
+        busy: true,
+    };
+
+    let primary = Arc::new(SimpleInterruptHost {
+        kind: "herder",
+        source: AgentSource::Herder,
+        native_key: "herder_session",
+        sessions: Mutex::new(BTreeMap::from([("h-busy-1".into(), busy_info.clone())])),
+        interrupted: Mutex::new(Vec::new()),
+    });
+    let secondary = Arc::new(SimpleInterruptHost {
+        kind: "t3",
+        source: AgentSource::T3,
+        native_key: "t3_thread",
+        sessions: Mutex::new(BTreeMap::from([("t3-busy-2".into(), busy_info)])),
+        interrupted: Mutex::new(Vec::new()),
+    });
+
+    let make_agent = |id: &str, native_key: &str| {
+        let aid: AgentId = id.parse().unwrap();
+        Agent {
+            id: aid.clone(),
+            handle: aid.as_str().to_owned(),
+            runtime: Runtime::Antigravity,
+            device: "test-mac".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::from([(native_key.to_owned(), aid.native().to_owned())]),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+            state: AgentState::Running,
+            paused_until: None,
+            boards: vec![board_slug.clone()],
+            last_seen: t0,
+            created_at: t0,
+        }
+    };
+    let h_agent = make_agent("herder:h-busy-1", "herder_session");
+    let t3_agent = make_agent("t3:t3-busy-2", "t3_thread");
+
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("GET".to_owned(), "/v1/boards/factory".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "slug": "factory",
+                    "title": "Factory",
+                    "goal": "Ship",
+                    "status": "paused",
+                    "repos": ["github.com/syz51/agent-board"],
+                    "autopilot": true,
+                    "coordinator": null,
+                    "home_devices": ["test-mac"],
+                    "counts": {
+                        "open": 0,
+                        "doing": 2,
+                        "review": 0,
+                        "blocked": 0,
+                        "done": 0,
+                        "dropped": 0,
+                        "ready": 0
+                    },
+                    "open_asks": 0,
+                    "paused_at": t1,
+                    "created_at": t0,
+                    "updated_at": t1
+                }),
+            ),
+        );
+        resps.insert(
+            ("GET".to_owned(), "/v1/tasks".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!([
+                    {
+                        "id": "factory-1",
+                        "board": "factory",
+                        "title": "Herder work",
+                        "body": "b",
+                        "acceptance": "a",
+                        "status": "doing",
+                        "priority": "p2",
+                        "owner": h_agent.id,
+                        "owner_stale": false,
+                        "created_by": h_agent.id,
+                        "auto": false,
+                        "ready": false,
+                        "version": 1,
+                        "blockers": [],
+                        "created_at": t0,
+                        "updated_at": t0
+                    },
+                    {
+                        "id": "factory-2",
+                        "board": "factory",
+                        "title": "T3 work",
+                        "body": "b",
+                        "acceptance": "a",
+                        "status": "doing",
+                        "priority": "p2",
+                        "owner": t3_agent.id,
+                        "owner_stale": false,
+                        "created_by": t3_agent.id,
+                        "auto": false,
+                        "ready": false,
+                        "version": 1,
+                        "blockers": [],
+                        "created_at": t0,
+                        "updated_at": t0
+                    }
+                ]),
+            ),
+        );
+        resps.insert(
+            ("GET".to_owned(), "/v1/agents".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::to_value(vec![h_agent.clone(), t3_agent.clone()]).unwrap(),
+            ),
+        );
+        for agent in [&h_agent, &t3_agent] {
+            let mut idle = agent.clone();
+            idle.state = AgentState::Idle;
+            resps.insert(
+                (
+                    "POST".to_owned(),
+                    format!("/v1/agents/{}/state", agent.id.as_str().replace(':', "%3A")),
+                ),
+                (StatusCode::OK, serde_json::to_value(&idle).unwrap()),
+            );
+        }
+    }
+
+    let cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some("test-mac".parse().unwrap()),
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+
+    let mut daemon = Daemon::new_headless(ctx)
+        .with_runner(crate::runner::FakeRunner::new("acp"))
+        .with_interactive_host(Some(Arc::clone(&primary) as Arc<dyn InteractiveHost>))
+        .with_extra_interactive_hosts(vec![Arc::clone(&secondary) as Arc<dyn InteractiveHost>])
+        .with_clock(Arc::new(move || t1));
+
+    daemon
+        .interrupt_for_paused_board(&board_slug, None, true, t1)
+        .await;
+
+    assert_eq!(
+        primary.interrupted.lock().unwrap().as_slice(),
+        &["h-busy-1".to_owned()]
+    );
+    assert_eq!(
+        secondary.interrupted.lock().unwrap().as_slice(),
+        &["t3-busy-2".to_owned()]
+    );
+    let entry = daemon
+        .state
+        .pause_interrupts
+        .get(&board_slug)
+        .expect("pause_interrupts entry");
+    assert_eq!(entry.paused_at, Some(t1));
+    assert_eq!(
+        entry
+            .stopped_threads
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([h_agent.id.clone(), t3_agent.id.clone()])
+    );
+
+    // Board, doing tasks, and running agents must each be fetched exactly once across both hosts.
+    let bodies = srv.bodies.lock().unwrap();
+    let board_gets = bodies
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == "/v1/boards/factory")
+        .count();
+    let task_gets = bodies
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == "/v1/tasks")
+        .count();
+    let agent_gets = bodies
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == "/v1/agents")
+        .count();
+    assert_eq!(board_gets, 1);
+    assert_eq!(task_gets, 1);
+    assert_eq!(agent_gets, 1);
+}
