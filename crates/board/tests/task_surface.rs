@@ -2181,3 +2181,1129 @@ async fn surface_task_clears_wait_for_device_and_releases_previous_owner_leases(
     stopper.stop();
     let _ = rpc_handle.await;
 }
+
+struct GatedHost {
+    prefix: &'static str,
+    host_kind: &'static str,
+    source: AgentSource,
+    launches: Arc<std::sync::atomic::AtomicUsize>,
+    gated: Arc<std::sync::atomic::AtomicBool>,
+    fail_remaining: Arc<std::sync::atomic::AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl GatedHost {
+    fn new(prefix: &'static str, gated: bool, fail_remaining: usize) -> Self {
+        Self::with_host(prefix, "orca", AgentSource::Herder, gated, fail_remaining)
+    }
+
+    fn with_host(
+        prefix: &'static str,
+        host_kind: &'static str,
+        source: AgentSource,
+        gated: bool,
+        fail_remaining: usize,
+    ) -> Self {
+        Self {
+            prefix,
+            host_kind,
+            source,
+            launches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            gated: Arc::new(std::sync::atomic::AtomicBool::new(gated)),
+            fail_remaining: Arc::new(std::sync::atomic::AtomicUsize::new(fail_remaining)),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn launch_count(&self) -> usize {
+        self.launches.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set_gated(&self, gated: bool) {
+        self.gated.store(gated, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl InteractiveHost for GatedHost {
+    fn kind(&self) -> &'static str {
+        self.host_kind
+    }
+
+    fn agent_source(&self) -> AgentSource {
+        self.source
+    }
+
+    fn native_id_key(&self) -> &'static str {
+        "orca_session"
+    }
+
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities::default()
+    }
+
+    fn session_info<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+        Box::pin(async {
+            Ok(Some(SessionInfo {
+                archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
+                has_watched_pr: false,
+                runtime: Runtime::Acp,
+                worktree: None,
+                runs: Some(1),
+                busy: true,
+            }))
+        })
+    }
+
+    fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recent_messages<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn session_link<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+        let link = format!("https://cockpit.example/sessions/{session_id}");
+        Box::pin(async move { Ok(Some(link)) })
+    }
+
+    fn read_session<'a>(
+        &'a self,
+        _: &'a str,
+        _: usize,
+    ) -> BoxFuture<'a, Result<Option<SessionDetail>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn launch_session<'a>(
+        &'a self,
+        _: &'a Path,
+        _: &'a str,
+        _: &'a LaunchOptions<'a>,
+    ) -> BoxFuture<'a, Result<String>> {
+        let n = self
+            .launches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let prefix = self.prefix;
+        let gated = self.gated.load(std::sync::atomic::Ordering::SeqCst);
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        let should_fail = self
+            .fail_remaining
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |cur| cur.checked_sub(1),
+            )
+            .is_ok();
+        Box::pin(async move {
+            entered.notify_waiters();
+            if gated {
+                release.notified().await;
+            }
+            if should_fail {
+                anyhow::bail!("simulated interactive host launch error #{n}");
+            }
+            Ok(format!("{prefix}-sess-{n}"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn concurrent_surface_task_launches_once_rejects_second_and_guards_already_surfaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let server = start_server(dir.path(), "mac-pro").await;
+    let user_client = Client::new(&server.base_url, server.user_token.clone(), None, None).unwrap();
+    let dev_client =
+        Client::new(&server.base_url, server.device_token.clone(), None, None).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+
+    let board_slug: BoardSlug = "race-demo".parse().unwrap();
+    user_client
+        .create_board(&CreateBoard {
+            slug: board_slug.clone(),
+            title: "Race Demo".into(),
+            goal: "Verify concurrent POST /v1/tasks/{id}/surface guard".into(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![device.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let acp_agent: AgentId = "acp:worker-race".parse().unwrap();
+    let acp_client = dev_client.with_agent(Some(acp_agent.clone()));
+    acp_client
+        .register(&RegisterAgent {
+            id: acp_agent.clone(),
+            runtime: Runtime::Acp,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+
+    let task = acp_client
+        .create_task(&CreateTask {
+            board: board_slug.clone(),
+            title: "Concurrent surface race".into(),
+            body: "Test concurrent surface guard.".into(),
+            acceptance: "Single launch only.".into(),
+            priority: Priority::P1,
+            parent: None,
+            blockers: vec![],
+            auto: Some(true),
+            agent: acp_agent.clone(),
+            claim: false,
+            not_before: None,
+            rank: None,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: vec![],
+            tolerations: vec![],
+            conflict_keys: vec![],
+            affinity: None,
+            preferred_runner: None,
+            origin: None,
+            size: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap();
+
+    let ask = acp_client
+        .create_ask(&CreateAsk {
+            board: board_slug.clone(),
+            task: Some(task.id.clone()),
+            agent: acp_agent.clone(),
+            kind: AskKind::Decision,
+            question: "Pick architecture?\nReason: design".into(),
+            options: vec!["A".into(), "B".into()],
+            change: None,
+        })
+        .await
+        .unwrap()
+        .ask;
+
+    dev_client
+        .device_heartbeat(
+            &device,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(4),
+                capabilities: vec![],
+                runners: vec!["acp".into()],
+                repos: vec![],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = Config {
+        server: Some(server.base_url.clone()),
+        device: Some(device.clone()),
+        interactive_host: Some(InteractiveHostConfig {
+            kind: InteractiveHostKind::Orca,
+            auto_surface_ask_reasons: vec![],
+        }),
+        ..Config::default()
+    };
+    cfg.board_projects.insert(board_slug.clone(), project_dir);
+
+    let host_impl = Arc::new(GatedHost::new("pro", true, 0));
+    let host: Arc<dyn InteractiveHost> = host_impl.clone();
+    let (_cfg_tx, cfg_rx) = watch::channel(cfg);
+    let (stopper, shutdown) = Shutdown::manual();
+    let rpc_handle = device_rpc::spawn_with_home(
+        dev_client.clone(),
+        device.clone(),
+        cfg_rx,
+        Some(Arc::clone(&host)),
+        home,
+        shutdown,
+    );
+
+    // 1. Start caller 1 and wait until it is deterministically inside `task.surface` RPC.
+    let entered = host_impl.entered.notified();
+    let c1 = user_client.clone();
+    let tid = task.id.clone();
+    let aid = ask.id;
+    let first = tokio::spawn(async move {
+        c1.surface_task(
+            &tid,
+            &SurfaceTaskRequest {
+                device: None,
+                ask_id: Some(aid),
+            },
+        )
+        .await
+    });
+    entered.await;
+    assert_eq!(host_impl.launch_count(), 1);
+
+    // 2. Concurrent caller 2 fails fast with 409 version_conflict + actionable next hint,
+    //    without ever triggering a second `task.surface` device RPC.
+    let second_err = user_client
+        .surface_task(
+            &task.id,
+            &SurfaceTaskRequest {
+                device: None,
+                ask_id: Some(ask.id),
+            },
+        )
+        .await
+        .unwrap_err();
+    let second_srv = second_err
+        .chain()
+        .find_map(|c| c.downcast_ref::<board::client::ServerError>())
+        .expect("expected structured ServerError");
+    assert_eq!(second_srv.status, reqwest::StatusCode::CONFLICT);
+    assert_eq!(second_srv.code(), board_proto::ErrorCode::VersionConflict);
+    assert!(
+        second_srv
+            .error
+            .next
+            .as_deref()
+            .unwrap_or("")
+            .contains(&format!("board show {}", task.id)),
+        "expected actionable next hint, got {:?}",
+        second_srv.error
+    );
+    assert_eq!(
+        host_impl.launch_count(),
+        1,
+        "losing concurrent caller must not invoke task.surface RPC"
+    );
+
+    // 3. Release caller 1 so it commits cleanly.
+    host_impl.release.notify_waiters();
+    let resp1 = first.await.unwrap().unwrap();
+    assert_eq!(resp1.task.status, TaskStatus::Doing);
+    assert_eq!(resp1.task.owner.as_ref(), Some(&resp1.agent_id));
+
+    // 4. Sequential caller 3 arriving AFTER caller 1 dropped its in-flight guard is still
+    //    rejected by `prepare_surface` with 409 version_conflict naming the existing session.
+    let third_err = user_client
+        .surface_task(
+            &task.id,
+            &SurfaceTaskRequest {
+                device: None,
+                ask_id: Some(ask.id),
+            },
+        )
+        .await
+        .unwrap_err();
+    let third_srv = third_err
+        .chain()
+        .find_map(|c| c.downcast_ref::<board::client::ServerError>())
+        .expect("expected structured ServerError");
+    assert_eq!(third_srv.status, reqwest::StatusCode::CONFLICT);
+    assert_eq!(third_srv.code(), board_proto::ErrorCode::VersionConflict);
+    let third_next = third_srv.error.next.as_deref().unwrap_or("");
+    assert!(
+        third_next.contains(resp1.agent_id.as_str())
+            && third_next.contains("mac-pro")
+            && third_next.contains("https://cockpit.example/sessions/pro-sess-1")
+            && third_next.contains(&format!("board release {}", task.id)),
+        "expected existing session details in next hint, got: {third_next}"
+    );
+    assert_eq!(
+        host_impl.launch_count(),
+        1,
+        "already-surfaced task must be rejected before issuing device RPC"
+    );
+
+    // 5. After releasing the task, surfacing succeeds cleanly again.
+    dev_client
+        .with_agent(Some(resp1.agent_id.clone()))
+        .task_action(&task.id, "release")
+        .await
+        .unwrap();
+    host_impl.set_gated(false);
+    let resp2 = user_client
+        .surface_task(&task.id, &SurfaceTaskRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(resp2.session_id, "pro-sess-2");
+    assert_eq!(host_impl.launch_count(), 2);
+
+    stopper.stop();
+    let _ = rpc_handle.await;
+}
+
+#[tokio::test]
+async fn commit_surface_rejects_when_interactive_owner_takes_task_during_rpc_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let server = start_server(dir.path(), "mac-pro").await;
+    let user_client = Client::new(&server.base_url, server.user_token.clone(), None, None).unwrap();
+    let dev_client =
+        Client::new(&server.base_url, server.device_token.clone(), None, None).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+
+    let board_slug: BoardSlug = "commit-guard".parse().unwrap();
+    user_client
+        .create_board(&CreateBoard {
+            slug: board_slug.clone(),
+            title: "Commit Guard".into(),
+            goal: "Protect interactive owner transition during RPC window".into(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![device.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let creator: AgentId = "acp:creator".parse().unwrap();
+    let creator_client = dev_client.with_agent(Some(creator.clone()));
+    creator_client
+        .register(&RegisterAgent {
+            id: creator.clone(),
+            runtime: Runtime::Acp,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+
+    let task = creator_client
+        .create_task(&CreateTask {
+            board: board_slug.clone(),
+            title: "Task taken mid-RPC".into(),
+            body: "Body".into(),
+            acceptance: "Acceptance".into(),
+            priority: Priority::P1,
+            parent: None,
+            blockers: vec![],
+            auto: Some(true),
+            agent: creator,
+            claim: false,
+            not_before: None,
+            rank: None,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: vec![],
+            tolerations: vec![],
+            conflict_keys: vec![],
+            affinity: None,
+            preferred_runner: None,
+            origin: None,
+            size: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap();
+
+    dev_client
+        .device_heartbeat(
+            &device,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(4),
+                capabilities: vec![],
+                runners: vec!["acp".into()],
+                repos: vec![],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = Config {
+        server: Some(server.base_url.clone()),
+        device: Some(device.clone()),
+        interactive_host: Some(InteractiveHostConfig {
+            kind: InteractiveHostKind::Orca,
+            auto_surface_ask_reasons: vec![],
+        }),
+        ..Config::default()
+    };
+    cfg.board_projects.insert(board_slug.clone(), project_dir);
+
+    let host_impl = Arc::new(GatedHost::new("pro", true, 0));
+    let host: Arc<dyn InteractiveHost> = host_impl.clone();
+    let (_cfg_tx, cfg_rx) = watch::channel(cfg);
+    let (stopper, shutdown) = Shutdown::manual();
+    let rpc_handle = device_rpc::spawn_with_home(
+        dev_client.clone(),
+        device.clone(),
+        cfg_rx,
+        Some(Arc::clone(&host)),
+        home,
+        shutdown,
+    );
+
+    // Pause `surface_task` while it is mid-RPC.
+    let entered = host_impl.entered.notified();
+    let c1 = user_client.clone();
+    let tid = task.id.clone();
+    let surface_fut =
+        tokio::spawn(async move { c1.surface_task(&tid, &SurfaceTaskRequest::default()).await });
+    entered.await;
+
+    // During the RPC window, a live interactive Claude session claims the task.
+    let human_agent: AgentId = "claude:human-takeover".parse().unwrap();
+    let human_client = dev_client.with_agent(Some(human_agent.clone()));
+    let mut human_native = BTreeMap::new();
+    human_native.insert(
+        "session_link".into(),
+        "https://claude.example/sessions/human-takeover".into(),
+    );
+    human_client
+        .register(&RegisterAgent {
+            id: human_agent.clone(),
+            runtime: Runtime::Claude,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: Some("Interactive human".into()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: human_native,
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+        })
+        .await
+        .unwrap();
+    human_client
+        .claim_task(&task.id, false, None, false)
+        .await
+        .unwrap();
+
+    // Resume RPC; `commit_surface` must reject with 409 version_conflict and keep `human_agent`.
+    host_impl.release.notify_waiters();
+    let err = surface_fut.await.unwrap().unwrap_err();
+    let srv = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<board::client::ServerError>())
+        .expect("expected structured ServerError");
+    assert_eq!(srv.status, reqwest::StatusCode::CONFLICT);
+    assert_eq!(srv.code(), board_proto::ErrorCode::VersionConflict);
+    let next = srv.error.next.as_deref().unwrap_or("");
+    assert!(
+        next.contains("claude:human-takeover")
+            && next.contains("https://claude.example/sessions/human-takeover"),
+        "expected interactive owner details in next hint, got: {next}"
+    );
+
+    let after = user_client.task(&task.id).await.unwrap().task;
+    assert_eq!(after.status, TaskStatus::Doing);
+    assert_eq!(
+        after.owner.as_ref(),
+        Some(&human_agent),
+        "commit_surface must not overwrite live interactive owner"
+    );
+
+    stopper.stop();
+    let _ = rpc_handle.await;
+}
+
+#[tokio::test]
+async fn multi_device_auto_surface_contention_launches_single_session_without_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let user_token =
+        board_server::create_device(&db_path, &"cli-user".parse::<DeviceName>().unwrap(), true)
+            .unwrap();
+    let pro_dev: DeviceName = "mac-pro".parse().unwrap();
+    let air_dev: DeviceName = "mac-air".parse().unwrap();
+    let mini_dev: DeviceName = "mac-mini".parse().unwrap();
+    let pro_token = board_server::create_device(&db_path, &pro_dev, false).unwrap();
+    let air_token = board_server::create_device(&db_path, &air_dev, false).unwrap();
+    let mini_token = board_server::create_device(&db_path, &mini_dev, false).unwrap();
+
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let db = Db::open(&db_path).unwrap();
+    let server_cfg: ServerConfig = toml::from_str(&format!(
+        "db = {:?}\nlisten = \"127.0.0.1:0\"\nusers = [\"tester@example.com\"]\n",
+        db_path.to_str().unwrap()
+    ))
+    .unwrap();
+    let state = AppState::new(db, &server_cfg, Arc::clone(&clock) as Arc<_>);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let _server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    let user_client = Client::new(&base_url, user_token, None, None).unwrap();
+    let pro_client = Client::new(&base_url, pro_token, None, None).unwrap();
+    let air_client = Client::new(&base_url, air_token, None, None).unwrap();
+    let mini_client = Client::new(&base_url, mini_token, None, None).unwrap();
+
+    let board_slug: BoardSlug = "fleet-surface".parse().unwrap();
+    user_client
+        .create_board(&CreateBoard {
+            slug: board_slug.clone(),
+            title: "Fleet Surface".into(),
+            goal: "Verify multi-device auto-surface contention".into(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![pro_dev.clone(), air_dev.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let acp_agent: AgentId = "acp:worker-multi".parse().unwrap();
+    let acp_client = pro_client.with_agent(Some(acp_agent.clone()));
+    acp_client
+        .register(&RegisterAgent {
+            id: acp_agent.clone(),
+            runtime: Runtime::Acp,
+            device: pro_dev.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+
+    let task = acp_client
+        .create_task(&CreateTask {
+            board: board_slug.clone(),
+            title: "Design ask across fleet".into(),
+            body: "Body".into(),
+            acceptance: "Acceptance".into(),
+            priority: Priority::P1,
+            parent: None,
+            blockers: vec![],
+            auto: Some(true),
+            agent: acp_agent.clone(),
+            claim: false,
+            not_before: None,
+            rank: None,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: vec![],
+            tolerations: vec![],
+            conflict_keys: vec![],
+            affinity: None,
+            preferred_runner: None,
+            origin: None,
+            size: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap();
+
+    let ask = acp_client
+        .create_ask(&CreateAsk {
+            board: board_slug.clone(),
+            task: Some(task.id.clone()),
+            agent: acp_agent,
+            kind: AskKind::Decision,
+            question: "Should we adopt split panes?\nReason: design".into(),
+            options: vec!["Yes".into(), "No".into()],
+            change: None,
+        })
+        .await
+        .unwrap()
+        .ask;
+
+    for (client, dev) in [
+        (&pro_client, &pro_dev),
+        (&air_client, &air_dev),
+        (&mini_client, &mini_dev),
+    ] {
+        client
+            .device_heartbeat(
+                dev,
+                &DeviceHeartbeat {
+                    os: Some("macos".into()),
+                    arch: Some("aarch64".into()),
+                    capacity: None,
+                    free_units: Some(4),
+                    capabilities: vec![],
+                    runners: vec!["acp".into()],
+                    repos: vec![],
+                    protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                    t3_list_holds: None,
+                    harness_list_holds: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let mk_cfg = |dev: &DeviceName| {
+        let mut cfg = Config {
+            server: Some(base_url.clone()),
+            device: Some(dev.clone()),
+            interactive_host: Some(InteractiveHostConfig {
+                kind: InteractiveHostKind::Orca,
+                auto_surface_ask_reasons: vec!["design".into()],
+            }),
+            ..Config::default()
+        };
+        cfg.board_projects
+            .insert(board_slug.clone(), project_dir.clone());
+        cfg
+    };
+
+    let pro_home = Home::at(dir.path().join("pro-home"));
+    let air_home = Home::at(dir.path().join("air-home"));
+    let mini_home = Home::at(dir.path().join("mini-home"));
+    for h in [&pro_home, &air_home, &mini_home] {
+        std::fs::create_dir_all(h.state_dir()).unwrap();
+    }
+
+    let pro_cfg = mk_cfg(&pro_dev);
+    let air_cfg = mk_cfg(&air_dev);
+    let mini_cfg = mk_cfg(&mini_dev);
+
+    let pro_host_impl = Arc::new(GatedHost::new("pro", true, 0));
+    let air_host_impl = Arc::new(GatedHost::new("air", false, 0));
+    // Use a distinct host source (`t3` vs `herder`) on Mini so it passes the local same-source
+    // pre-check and hits the server's `prepare_surface` 409 version_conflict guard directly.
+    let mini_host_impl = Arc::new(GatedHost::with_host(
+        "mini",
+        "t3",
+        AgentSource::T3,
+        false,
+        0,
+    ));
+    let pro_host: Arc<dyn InteractiveHost> = pro_host_impl.clone();
+    let air_host: Arc<dyn InteractiveHost> = air_host_impl.clone();
+    let mini_host: Arc<dyn InteractiveHost> = mini_host_impl.clone();
+
+    let (_p_tx, p_rx) = watch::channel(pro_cfg.clone());
+    let (_a_tx, a_rx) = watch::channel(air_cfg.clone());
+    let (_m_tx, m_rx) = watch::channel(mini_cfg.clone());
+    let (p_stop, p_down) = Shutdown::manual();
+    let (a_stop, a_down) = Shutdown::manual();
+    let (m_stop, m_down) = Shutdown::manual();
+
+    let p_rpc = device_rpc::spawn_with_home(
+        pro_client.clone(),
+        pro_dev.clone(),
+        p_rx,
+        Some(Arc::clone(&pro_host)),
+        pro_home.clone(),
+        p_down,
+    );
+    let a_rpc = device_rpc::spawn_with_home(
+        air_client.clone(),
+        air_dev.clone(),
+        a_rx,
+        Some(Arc::clone(&air_host)),
+        air_home.clone(),
+        a_down,
+    );
+    let m_rpc = device_rpc::spawn_with_home(
+        mini_client.clone(),
+        mini_dev.clone(),
+        m_rx,
+        Some(Arc::clone(&mini_host)),
+        mini_home.clone(),
+        m_down,
+    );
+
+    let mut pro_daemon = Daemon::new_with_interactive_host(
+        Ctx {
+            home: pro_home,
+            config: pro_cfg,
+            client: pro_client,
+            device: pro_dev,
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        Some(pro_host),
+        None,
+    );
+    let mut air_daemon = Daemon::new_with_interactive_host(
+        Ctx {
+            home: air_home,
+            config: air_cfg,
+            client: air_client,
+            device: air_dev,
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        Some(air_host),
+        None,
+    );
+    let mut mini_daemon = Daemon::new_with_interactive_host(
+        Ctx {
+            home: mini_home,
+            config: mini_cfg,
+            client: mini_client,
+            device: mini_dev,
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        Some(mini_host),
+        None,
+    );
+
+    // 1. Pro begins auto-surfacing and enters `task.surface` RPC.
+    let pro_entered = pro_host_impl.entered.notified();
+    let tid = task.id.clone();
+    let aid = ask.id;
+    let pro_task = tokio::spawn(async move { pro_daemon.try_auto_surface_ask(aid, &tid).await });
+    pro_entered.await;
+
+    // 2. Air races concurrently for the same ask -> hits 409 version_conflict from in-flight
+    //    guard and handles it cleanly as `Ok(false)` (no error, no launch).
+    assert!(
+        !air_daemon
+            .try_auto_surface_ask(ask.id, &task.id)
+            .await
+            .unwrap(),
+        "concurrent losing daemon must handle 409 conflict cleanly as Ok(false)"
+    );
+    assert_eq!(air_host_impl.launch_count(), 0);
+
+    // 3. Release Pro so its interactive session commits.
+    pro_host_impl.release.notify_waiters();
+    assert!(pro_task.await.unwrap().unwrap());
+    assert_eq!(pro_host_impl.launch_count(), 1);
+
+    // 4. Mini arrives after Pro finishes -> hits 409 version_conflict (or owner check) and
+    //    handles it cleanly as `Ok(false)` with zero launches.
+    assert!(
+        !mini_daemon
+            .try_auto_surface_ask(ask.id, &task.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(mini_host_impl.launch_count(), 0);
+
+    // Exactly one interactive session launched across all 3 devices and zero failure notes.
+    let detail = user_client.task(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Doing);
+    assert_eq!(
+        detail.task.owner.as_ref().map(AgentId::as_str),
+        Some("herder:pro-sess-1")
+    );
+    assert!(
+        detail
+            .notes
+            .iter()
+            .all(|n| !n.text.contains("Auto-surface failed")),
+        "409 contention must not write failure Trail Rule notes: {:?}",
+        detail.notes
+    );
+
+    p_stop.stop();
+    a_stop.stop();
+    m_stop.stop();
+    let _ = tokio::join!(p_rpc, a_rpc, m_rpc);
+}
+
+#[tokio::test]
+async fn auto_surface_real_failure_records_trail_note_and_bounds_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let server = start_server(dir.path(), "mac-pro").await;
+    let user_client = Client::new(&server.base_url, server.user_token.clone(), None, None).unwrap();
+    let dev_client =
+        Client::new(&server.base_url, server.device_token.clone(), None, None).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+
+    let board_slug: BoardSlug = "retry-surface".parse().unwrap();
+    user_client
+        .create_board(&CreateBoard {
+            slug: board_slug.clone(),
+            title: "Retry Surface".into(),
+            goal: "Verify Trail Rule note and bounded retries on auto-surface failure".into(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![device.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let acp_agent: AgentId = "acp:worker-retry".parse().unwrap();
+    let acp_client = dev_client.with_agent(Some(acp_agent.clone()));
+    acp_client
+        .register(&RegisterAgent {
+            id: acp_agent.clone(),
+            runtime: Runtime::Acp,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+
+    let mk_task_and_ask = |title: &'static str| {
+        let acp_client = acp_client.clone();
+        let board_slug = board_slug.clone();
+        let acp_agent = acp_agent.clone();
+        async move {
+            let task = acp_client
+                .create_task(&CreateTask {
+                    board: board_slug.clone(),
+                    title: title.into(),
+                    body: "Body".into(),
+                    acceptance: "Acceptance".into(),
+                    priority: Priority::P2,
+                    parent: None,
+                    blockers: vec![],
+                    auto: Some(true),
+                    agent: acp_agent.clone(),
+                    claim: false,
+                    not_before: None,
+                    rank: None,
+                    repo: None,
+                    weight: None,
+                    resource_units: None,
+                    requires: vec![],
+                    tolerations: vec![],
+                    conflict_keys: vec![],
+                    affinity: None,
+                    preferred_runner: None,
+                    origin: None,
+                    size: None,
+                    rank_top: false,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                    wait_for_device: None,
+                    proposal: None,
+                })
+                .await
+                .unwrap();
+            let ask = acp_client
+                .create_ask(&CreateAsk {
+                    board: board_slug,
+                    task: Some(task.id.clone()),
+                    agent: acp_agent,
+                    kind: AskKind::Decision,
+                    question: "Clarify design?\nReason: design".into(),
+                    options: vec!["A".into(), "B".into()],
+                    change: None,
+                })
+                .await
+                .unwrap()
+                .ask;
+            (task, ask)
+        }
+    };
+
+    let (task_recover, ask_recover) = mk_task_and_ask("Transiently failing auto-surface").await;
+    let (task_capped, ask_capped) = mk_task_and_ask("Persistently failing auto-surface").await;
+
+    dev_client
+        .device_heartbeat(
+            &device,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(4),
+                capabilities: vec![],
+                runners: vec!["acp".into()],
+                repos: vec![],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = Config {
+        server: Some(server.base_url.clone()),
+        device: Some(device.clone()),
+        interactive_host: Some(InteractiveHostConfig {
+            kind: InteractiveHostKind::Orca,
+            auto_surface_ask_reasons: vec!["design".into()],
+        }),
+        ..Config::default()
+    };
+    cfg.board_projects.insert(board_slug, project_dir);
+
+    // Fail first 2 launches, then succeed on attempt 3.
+    let host_impl = Arc::new(GatedHost::new("retry", false, 2));
+    let host: Arc<dyn InteractiveHost> = host_impl.clone();
+    let (_cfg_tx, cfg_rx) = watch::channel(cfg.clone());
+    let (stopper, shutdown) = Shutdown::manual();
+    let rpc_handle = device_rpc::spawn_with_home(
+        dev_client.clone(),
+        device.clone(),
+        cfg_rx,
+        Some(Arc::clone(&host)),
+        home.clone(),
+        shutdown,
+    );
+
+    let mut daemon = Daemon::new_with_interactive_host(
+        Ctx {
+            home,
+            config: cfg,
+            client: dev_client,
+            device,
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        Some(host),
+        None,
+    );
+
+    // Attempt 1 & 2 fail with ClaimRefused (real RPC error): each writes a durable Trail Rule
+    // note and leaves the ask eligible to retry.
+    assert!(
+        daemon
+            .try_auto_surface_ask(ask_recover.id, &task_recover.id)
+            .await
+            .is_err()
+    );
+    assert!(
+        daemon
+            .try_auto_surface_ask(ask_recover.id, &task_recover.id)
+            .await
+            .is_err()
+    );
+    let detail_mid = user_client.task(&task_recover.id).await.unwrap();
+    let fail_notes: Vec<&str> = detail_mid
+        .notes
+        .iter()
+        .map(|n| n.text.as_str())
+        .filter(|t| t.contains("Auto-surface failed"))
+        .collect();
+    assert_eq!(
+        fail_notes.len(),
+        2,
+        "expected 2 durable Trail Rule failure notes, got: {fail_notes:?}"
+    );
+    assert!(fail_notes[0].contains("attempt 1/3") && fail_notes[0].contains("retryable"));
+    assert!(fail_notes[1].contains("attempt 2/3") && fail_notes[1].contains("retryable"));
+
+    // Attempt 3 succeeds and marks ask done.
+    assert!(
+        daemon
+            .try_auto_surface_ask(ask_recover.id, &task_recover.id)
+            .await
+            .unwrap()
+    );
+    let detail_done = user_client.task(&task_recover.id).await.unwrap();
+    assert_eq!(detail_done.task.status, TaskStatus::Doing);
+    assert_eq!(
+        detail_done.task.owner.as_ref().map(AgentId::as_str),
+        Some("herder:retry-sess-3")
+    );
+
+    // Persistent failure hits the 3-attempt cap and stops retrying on attempt 4.
+    host_impl
+        .fail_remaining
+        .store(10, std::sync::atomic::Ordering::SeqCst);
+    let before_cap = host_impl.launch_count();
+    for _ in 0..3 {
+        assert!(
+            daemon
+                .try_auto_surface_ask(ask_capped.id, &task_capped.id)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(host_impl.launch_count(), before_cap + 3);
+    assert!(
+        !daemon
+            .try_auto_surface_ask(ask_capped.id, &task_capped.id)
+            .await
+            .unwrap(),
+        "attempt 4 must be suppressed once retry cap is reached"
+    );
+    assert_eq!(host_impl.launch_count(), before_cap + 3);
+    let detail_capped = user_client.task(&task_capped.id).await.unwrap();
+    assert!(
+        detail_capped
+            .notes
+            .iter()
+            .any(|n| n.text.contains("max attempts reached (3/3)")),
+        "expected final Trail Rule note recording max attempts reached: {:?}",
+        detail_capped.notes
+    );
+
+    stopper.stop();
+    let _ = rpc_handle.await;
+}

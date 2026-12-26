@@ -1348,6 +1348,7 @@ async fn surface_task(
     }
 
     let actor = caller.actor();
+    let _surface_guard = state.try_begin_surface(&id, actor.clone(), req.device.clone())?;
     let explicit_device = req.device.clone();
     let ask_id = req.ask_id;
     let id_for_read = id.clone();
@@ -1458,6 +1459,7 @@ async fn surface_task(
         title: opt_str("title"),
         repo: prepared.repo,
         ask_id: prepared.focused_ask_id,
+        expected_owner: prepared.expected_owner,
     };
     let resp = state
         .write(move |cx| tasks::commit_surface(cx, &id, &actor, outcome))
