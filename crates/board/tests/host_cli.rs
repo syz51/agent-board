@@ -145,6 +145,7 @@ impl InteractiveHost for MockHost {
                 run_count: Some(3),
                 runtime: None,
                 worktree: Some("/tmp/wt-busy".into()),
+                worktree_id: None,
                 branch: Some("feat/contract-a".into()),
                 updated_at: Some("2026-12-25T12:00:00Z".into()),
                 deep_link: Some("orca://session/orca-busy-1".into()),

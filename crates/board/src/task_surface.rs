@@ -194,10 +194,34 @@ async fn run_surface_cli(
                 && let Ok(user_cfg) = Config::load(&user_home)
                 && let Ok(user_client) = build_client(&user_home, &user_cfg)
             {
-                user_client.surface_task(&id, &req).await?
+                match user_client.surface_task(&id, &req).await {
+                    Ok(resp) => resp,
+                    Err(retry_err) if is_approver_token_rejection(&retry_err) => {
+                        return Err(surface_forbidden_with_guidance(
+                            err,
+                            &config,
+                            req.device.as_ref(),
+                            Some(&user_home),
+                        ));
+                    }
+                    Err(retry_err) => return Err(retry_err),
+                }
             } else {
-                return Err(err);
+                return Err(surface_forbidden_with_guidance(
+                    err,
+                    &config,
+                    req.device.as_ref(),
+                    None,
+                ));
             }
+        }
+        Err(err) if is_forbidden(&err) => {
+            return Err(surface_forbidden_with_guidance(
+                err,
+                &config,
+                req.device.as_ref(),
+                None,
+            ));
         }
         Err(err) => return Err(err),
     };
@@ -220,6 +244,46 @@ fn is_forbidden(err: &anyhow::Error) -> bool {
         .is_some_and(|s| s.status == reqwest::StatusCode::FORBIDDEN)
 }
 
+fn is_approver_token_rejection(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<ServerError>())
+        .is_some_and(|s| {
+            s.status == reqwest::StatusCode::FORBIDDEN
+                && s.error
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("approver token")
+        })
+}
+
+fn surface_forbidden_with_guidance(
+    original_err: anyhow::Error,
+    config: &Config,
+    requested_device: Option<&DeviceName>,
+    approver_user_home: Option<&Home>,
+) -> anyhow::Error {
+    let own_device_hint = match config.device.as_ref() {
+        Some(own) if requested_device != Some(own) => {
+            format!("pass `--device {own}` to surface on this device with its device token")
+        }
+        _ => "pass `--device <own-device>` to surface on this device with its device token"
+            .to_owned(),
+    };
+    let guidance = match approver_user_home {
+        Some(uh) => format!(
+            "user home `{}` holds a scoped `--approver` token (which cannot call `task.surface`); \
+             {own_device_hint}, or authenticate with a `--user` token (e.g. `BOARD_TOKEN` or \
+             `BOARD_USER_HOME` logged in with `board-server device add --user`)",
+            uh.root().display()
+        ),
+        None => format!(
+            "{own_device_hint}, or authenticate with a `--user` token (e.g. `BOARD_TOKEN` or \
+             `BOARD_USER_HOME` logged in with `board-server device add --user`)"
+        ),
+    };
+    original_err.context(guidance)
+}
+
 /// Formats a [`SurfaceTaskResponse`] into CLI text + JSON [`Output`].
 pub fn format_surface_output(resp: &SurfaceTaskResponse) -> Output {
     let mut text = format!(
@@ -234,6 +298,9 @@ pub fn format_surface_output(resp: &SurfaceTaskResponse) -> Output {
     }
     if let Some(wt) = &resp.worktree {
         let _ = write!(text, "\nworktree: {wt}");
+    }
+    if let Some(wt_id) = &resp.worktree_id {
+        let _ = write!(text, "\nworktree_id: {wt_id}");
     }
     if let Some(transcript) = &resp.transcript_path {
         let _ = write!(text, "\ntranscript: {transcript}");
@@ -277,6 +344,7 @@ pub(crate) async fn handle_task_surface_rpc_at(
         branch: ws.branch.as_deref(),
         local: ws.local,
         model: config.thread_model.as_ref(),
+        reveal: true,
     };
     let session_id = host
         .launch_session(&ws.project_path, &brief, &options)
@@ -317,6 +385,7 @@ pub(crate) async fn handle_task_surface_rpc_at(
                 .as_ref()
                 .map(|p| p.display().to_string())
         });
+    let launched_worktree_id = non_empty(detail.as_ref().and_then(|d| d.worktree_id.as_deref()));
     let launched_branch = non_empty(detail.as_ref().and_then(|d| d.branch.as_deref()))
         .or_else(|| ws.branch.clone())
         .or_else(|| ws.existing_branch.clone());
@@ -342,6 +411,9 @@ pub(crate) async fn handle_task_surface_rpc_at(
     if let Some(wt) = launched_worktree {
         out["worktree"] = json!(wt);
         out["cwd"] = json!(wt);
+    }
+    if let Some(wt_id) = launched_worktree_id {
+        out["worktree_id"] = json!(wt_id);
     }
     if let Some(br) = launched_branch {
         out["branch"] = json!(br);
@@ -1048,6 +1120,59 @@ mod tests {
         assert_eq!(
             should_auto_surface_ask(&acp_design, AgentSource::T3, &[]),
             None
+        );
+    }
+
+    #[test]
+    fn approver_token_rejection_and_forbidden_guidance_preserve_original_403() {
+        let approver_err: anyhow::Error = ServerError {
+            status: reqwest::StatusCode::FORBIDDEN,
+            error: board_proto::ApiError {
+                code: board_proto::ErrorCode::Forbidden,
+                message: "approver tokens may only call approved-change endpoints".into(),
+                next: Some(
+                    "use a regular device token or --user token for this route, or run `board approved ...`"
+                        .into(),
+                ),
+            },
+        }
+        .into();
+        assert!(is_approver_token_rejection(&approver_err));
+
+        let original_err: anyhow::Error = ServerError {
+            status: reqwest::StatusCode::FORBIDDEN,
+            error: board_proto::ApiError {
+                code: board_proto::ErrorCode::Forbidden,
+                message: "only the user may do this".into(),
+                next: Some("ask the user (ask_user), or use a token created with --user".into()),
+            },
+        }
+        .into();
+        assert!(!is_approver_token_rejection(&original_err));
+
+        let cfg = Config {
+            device: Some("laptop-pro".parse().unwrap()),
+            ..Config::default()
+        };
+        let user_home = Home::at(PathBuf::from("/tmp/agent-board-user"));
+        let wrapped = surface_forbidden_with_guidance(original_err, &cfg, None, Some(&user_home));
+        assert!(is_forbidden(&wrapped));
+        let rendered = format!("{wrapped:#}");
+        assert!(
+            rendered.contains("only the user may do this"),
+            "original 403 must be preserved: {rendered}"
+        );
+        assert!(
+            !rendered.contains("approver tokens may only call approved-change endpoints"),
+            "approver retry error must not mask original 403: {rendered}"
+        );
+        assert!(
+            rendered.contains("--device laptop-pro"),
+            "must include own-device guidance: {rendered}"
+        );
+        assert!(
+            rendered.contains("--user"),
+            "must include --user token guidance: {rendered}"
         );
     }
 }

@@ -7,8 +7,8 @@
 //! - `orca agent list [--state working] --json`, `orca agent show orca_session_id:<uuid> --json`,
 //!   `orca agent read orca_session_id:<uuid> [--limit <n>] --json`,
 //!   `orca agent wait <request-id> [--timeout <secs>] --json`
-//! - `orca agent launch --agent <agent> --surface chat --worktree path:<dir> [--model <id> --effort <lvl>] --prompt=<text> [--retry-launch <opId>] --json`
-//!   and `orca worktree create --repo path:<dir> --name <name> --no-parent --agent <agent> --surface chat [--base-branch <ref>] [--branch <name>] [--model <id> --effort <lvl>] --prompt=<text> [--retry-launch <opId>] --json`
+//! - `orca agent launch --agent <agent> --surface chat --worktree path:<dir> [--focus] [--model <id> --effort <lvl>] --prompt=<text> [--retry-launch <opId>] --json`
+//!   and `orca worktree create --repo path:<dir> --name <name> --no-parent --agent <agent> --surface chat [--activate] [--base-branch <ref>] [--branch <name>] [--model <id> --effort <lvl>] --prompt=<text> [--retry-launch <opId>] --json`
 //! - `orca agent send orca_session_id:<uuid> --text=<text> [--now] [--retry-request <reqId>] --json`
 //! - `orca reference add <url> --worktree <selector> --json` for PR linking
 //!
@@ -606,7 +606,7 @@ impl OrcaHost {
     ) -> Result<Value> {
         let project_str = project.display().to_string();
         let mut args: Vec<String> = if options.local {
-            vec![
+            let mut v = vec![
                 "agent".into(),
                 "launch".into(),
                 "--agent".into(),
@@ -615,7 +615,11 @@ impl OrcaHost {
                 "chat".into(),
                 "--worktree".into(),
                 format!("path:{project_str}"),
-            ]
+            ];
+            if options.reveal {
+                v.push("--focus".into());
+            }
+            v
         } else {
             let wt_name = derive_worktree_name(options.branch, options.title);
             let mut v = vec![
@@ -631,6 +635,9 @@ impl OrcaHost {
                 "--surface".into(),
                 "chat".into(),
             ];
+            if options.reveal {
+                v.push("--activate".into());
+            }
             if let Some(base) = options.worktree_base {
                 v.push("--base-branch".into());
                 v.push(base.to_owned());
@@ -962,17 +969,21 @@ impl InteractiveHost for OrcaHost {
             let Some(show_raw) = self.show_agent_raw(session_id).await? else {
                 return Ok(None);
             };
-            let read_raw = match self.read_agent_raw(session_id, messages).await {
-                Ok(Some(val)) => Some(val),
-                Ok(None) => None,
-                Err(err)
-                    if err
-                        .downcast_ref::<OrcaCliError>()
-                        .is_some_and(OrcaCliError::is_no_transcript) =>
-                {
-                    None
+            let read_raw = if messages == 0 {
+                None
+            } else {
+                match self.read_agent_raw(session_id, messages).await {
+                    Ok(Some(val)) => Some(val),
+                    Ok(None) => None,
+                    Err(err)
+                        if err
+                            .downcast_ref::<OrcaCliError>()
+                            .is_some_and(OrcaCliError::is_no_transcript) =>
+                    {
+                        None
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             };
             Ok(Some(parse_session_detail(
                 session_id,
@@ -1473,6 +1484,11 @@ fn parse_session_detail(
     let worktree = place
         .and_then(worktree_path_from_place)
         .map(|p| p.display().to_string());
+    let worktree_id = place
+        .and_then(|p| p["worktreeId"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let updated_at = place.and_then(|p| format_orca_timestamp(&p["updatedAt"]));
     let messages: Vec<SessionMessage> = read_raw
         .and_then(|r| r["entries"].as_array())
@@ -1511,6 +1527,7 @@ fn parse_session_detail(
         run_count,
         runtime,
         worktree,
+        worktree_id,
         branch: None,
         updated_at,
         deep_link: None,
@@ -1924,6 +1941,10 @@ esac
             .unwrap();
         assert_eq!(detail.messages.len(), 2);
         assert_eq!(detail.messages[1].text, "Working on driver");
+        assert_eq!(
+            detail.worktree_id.as_deref(),
+            Some(format!("repo-1::{}", wt.display()).as_str())
+        );
         let recent = local_host
             .recent_messages("11111111-2222-3333-4444-555555555555")
             .await
@@ -1955,6 +1976,7 @@ esac
                     branch: None,
                     local: true,
                     model: Some(&model),
+                    reveal: false,
                 },
             )
             .await
@@ -1972,6 +1994,7 @@ esac
                     branch: Some("feat/orca-wt"),
                     local: false,
                     model: None,
+                    reveal: false,
                 },
             )
             .await
@@ -2408,6 +2431,7 @@ esac
                         branch: None,
                         local: true,
                         model: None,
+                        reveal: false,
                     },
                 )
                 .await
@@ -2425,6 +2449,7 @@ esac
                         branch: Some("feat/dash"),
                         local: false,
                         model: None,
+                        reveal: false,
                     },
                 )
                 .await
@@ -2484,6 +2509,7 @@ esac
                     branch: None,
                     local: true,
                     model: None,
+                    reveal: false,
                 },
             )
             .await
@@ -2509,6 +2535,7 @@ esac
                     branch: None,
                     local: true,
                     model: None,
+                    reveal: false,
                 },
             )
             .await
@@ -2678,6 +2705,100 @@ esac
         assert!(
             format!("{err:#}").contains("orca daemon offline"),
             "{err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn orca_host_reveal_flag_passes_focus_and_activate_only_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("agent-board");
+        let wt = dir.path().join("wt-orca");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        // Pre-seed launch-retried so `agent launch` succeeds on first invocation.
+        std::fs::write(state.join("launch-retried"), "1").unwrap();
+        let log = dir.path().join("orca.log");
+        let bin = write_mock_orca(dir.path(), &repo, &wt, &log, &state);
+        let host = OrcaHost::new(&bin);
+
+        // 1. reveal=false omits --focus and --activate (background launch_session calls).
+        host.launch_session(
+            &repo,
+            "bg local",
+            &LaunchOptions {
+                local: true,
+                reveal: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        host.launch_session(
+            &repo,
+            "bg wt",
+            &LaunchOptions {
+                branch: Some("task/bg-1"),
+                local: false,
+                reveal: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. reveal=true passes --focus on `agent launch` and --activate on `worktree create`.
+        host.launch_session(
+            &repo,
+            "surface local",
+            &LaunchOptions {
+                local: true,
+                reveal: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        host.launch_session(
+            &repo,
+            "surface wt",
+            &LaunchOptions {
+                branch: Some("task/surface-1"),
+                local: false,
+                reveal: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. `read_session(..., 0)` skips `agent read` and still returns `worktree_id`.
+        let detail = host
+            .read_session("11111111-2222-3333-4444-555555555555", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.worktree_id.as_deref(),
+            Some(format!("repo-1::{}", wt.display()).as_str())
+        );
+        assert!(detail.messages.is_empty());
+
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 5, "unexpected orca invocations: {lines:?}");
+        assert!(lines[0].starts_with("agent launch ") && !lines[0].contains("--focus"));
+        assert!(lines[1].starts_with("worktree create ") && !lines[1].contains("--activate"));
+        assert!(lines[2].starts_with("agent launch ") && lines[2].contains("--focus"));
+        assert!(lines[3].starts_with("worktree create ") && lines[3].contains("--activate"));
+        assert!(
+            lines[4].starts_with("agent show "),
+            "read_session(..., 0) must call agent show only (no agent read): {lines:?}"
         );
     }
 }

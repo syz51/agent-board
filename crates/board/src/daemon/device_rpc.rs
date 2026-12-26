@@ -1336,6 +1336,7 @@ pub(crate) async fn handle_session_launch(
         branch,
         local,
         model: config.thread_model.as_ref(),
+        reveal: false,
     };
     let session_id = host.launch_session(&path, prompt, &options).await?;
 
@@ -2109,6 +2110,7 @@ fi
                         run_count: Some(1),
                         runtime: None,
                         worktree: None,
+                        worktree_id: None,
                         branch: Some("main".into()),
                         updated_at: Some("2026-12-25T10:00:00Z".into()),
                         deep_link: Some("herdr://session/hs-1".into()),

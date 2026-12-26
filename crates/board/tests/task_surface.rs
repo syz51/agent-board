@@ -1282,6 +1282,7 @@ auto_surface_ask_reasons = ["design", "intent"]
         deep_link: Some("orca://session/orca-99".into()),
         project: Some("orca-demo".into()),
         worktree: None,
+        worktree_id: None,
         branch: None,
         transcript_path: None,
         ask_id: Some(design_ask.id),
@@ -3599,6 +3600,8 @@ async fn surface_task_propagates_orca_session_runtime_and_falls_back_to_antigrav
                 .await
                 .unwrap();
             for call in calls {
+                assert_eq!(call.method, "task.surface");
+                assert_eq!(call.timeout_secs, board_proto::DEVICE_RPC_TIMEOUT_SECS_MAX);
                 handled += 1;
                 let result = if handled == 1 {
                     serde_json::json!({
@@ -3992,4 +3995,406 @@ async fn dual_host_reconcile_closes_secondary_interactive_runs_on_real_server() 
             .is_empty(),
         "deleted secondary orca: session's interactive run must be closed"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn surface_task_cli_preserves_original_403_when_user_home_has_approver_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let dev_name: DeviceName = "workstation-pro".parse().unwrap();
+    let dev_token = board_server::create_device(&db_path, &dev_name, false).unwrap();
+    let approver_token = board_server::create_device_with_kind(
+        &db_path,
+        &"workstation-approver".parse::<DeviceName>().unwrap(),
+        board_server::DeviceTokenKind::Approver,
+    )
+    .unwrap();
+    let user_token = board_server::create_device(
+        &db_path,
+        &"workstation-user".parse::<DeviceName>().unwrap(),
+        true,
+    )
+    .unwrap();
+
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let db = Db::open(&db_path).unwrap();
+    let server_cfg: ServerConfig = toml::from_str(&format!(
+        "db = {:?}\nlisten = \"127.0.0.1:0\"\nusers = [\"tester@example.com\"]\n",
+        db_path.to_str().unwrap()
+    ))
+    .unwrap();
+    let state = AppState::new(db, &server_cfg, Arc::clone(&clock) as Arc<_>);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    // 1. Verify server-side auth boundary stays intact: approver token is still rejected with 403.
+    let approver_client = Client::new(&base_url, approver_token.clone(), None, None).unwrap();
+    let missing_id: board_proto::TaskId = "app-999999".parse().unwrap();
+    let direct_err = approver_client
+        .surface_task(&missing_id, &SurfaceTaskRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        board::client::error_code(&direct_err),
+        Some(board_proto::ErrorCode::Forbidden)
+    );
+    assert!(
+        format!("{direct_err:#}")
+            .contains("approver tokens may only call approved-change endpoints"),
+        "approver token must remain rejected on task.surface: {direct_err:#}"
+    );
+
+    let dev_home = dir.path().join("dev-home");
+    let approver_home = dir.path().join("approver-user-home");
+    let real_user_home = dir.path().join("real-user-home");
+    for (home_dir, device_str, token) in [
+        (&dev_home, "workstation-pro", &dev_token),
+        (&approver_home, "workstation-approver", &approver_token),
+        (&real_user_home, "workstation-user", &user_token),
+    ] {
+        std::fs::create_dir_all(home_dir).unwrap();
+        std::fs::write(
+            home_dir.join("config.toml"),
+            format!("server = {:?}\ndevice = {:?}\n", base_url, device_str),
+        )
+        .unwrap();
+        std::fs::write(home_dir.join("token"), token).unwrap();
+    }
+
+    // 2. `board task surface app-999999 --json` with device token in BOARD_HOME and scoped
+    //    --approver token in BOARD_USER_HOME: preserves original 403 (`only the user may do this`),
+    //    does NOT mask it with `approver tokens may only call approved-change endpoints`, and
+    //    surfaces actionable guidance with `--device workstation-pro` and `--user`.
+    let out_masked_check = tokio::task::spawn_blocking({
+        let dev_home = dev_home.clone();
+        let approver_home = approver_home.clone();
+        move || {
+            Command::new(env!("CARGO_BIN_EXE_board"))
+                .env("BOARD_HOME", &dev_home)
+                .env("BOARD_USER_HOME", &approver_home)
+                .env_remove("BOARD_TOKEN")
+                .args(["task", "surface", "app-999999", "--json"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!out_masked_check.status.success());
+    let stderr = String::from_utf8_lossy(&out_masked_check.stderr);
+    assert!(
+        stderr.contains("only the user may do this"),
+        "must preserve original 403 context, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("approver tokens may only call approved-change endpoints"),
+        "must not mask original 403 with approver-token rejection, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("--device workstation-pro"),
+        "must guide caller toward --device <own-device>, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("--user"),
+        "must guide caller toward a --user token, got: {stderr}"
+    );
+
+    // 3. Same BOARD_HOME + approver BOARD_USER_HOME with `--device workstation-pro` passes auth
+    //    via own_daemon_self and reaches 404 not_found (proving --device works as guided).
+    let out_own_device = tokio::task::spawn_blocking({
+        let dev_home = dev_home.clone();
+        let approver_home = approver_home.clone();
+        move || {
+            Command::new(env!("CARGO_BIN_EXE_board"))
+                .env("BOARD_HOME", &dev_home)
+                .env("BOARD_USER_HOME", &approver_home)
+                .env_remove("BOARD_TOKEN")
+                .args([
+                    "task",
+                    "surface",
+                    "app-999999",
+                    "--device",
+                    "workstation-pro",
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!out_own_device.status.success());
+    let own_stderr = String::from_utf8_lossy(&out_own_device.stderr);
+    assert!(
+        own_stderr.contains("not_found"),
+        "--device workstation-pro must pass auth and reach not_found, got: {own_stderr}"
+    );
+
+    // 4. Same BOARD_HOME with a real `--user` token in BOARD_USER_HOME retries transparently and
+    //    reaches 404 not_found.
+    let out_real_user = tokio::task::spawn_blocking({
+        let dev_home = dev_home.clone();
+        let real_user_home = real_user_home.clone();
+        move || {
+            Command::new(env!("CARGO_BIN_EXE_board"))
+                .env("BOARD_HOME", &dev_home)
+                .env("BOARD_USER_HOME", &real_user_home)
+                .env_remove("BOARD_TOKEN")
+                .args(["task", "surface", "app-999999", "--json"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!out_real_user.status.success());
+    let user_stderr = String::from_utf8_lossy(&out_real_user.stderr);
+    assert!(
+        user_stderr.contains("not_found"),
+        "real --user home fallback must pass auth and reach not_found, got: {user_stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn surface_task_orca_requests_reveal_and_returns_worktree_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+
+    // Initialize a real git repo so `task.surface` exercises `orca worktree create --activate`.
+    let repo_dir = dir.path().join("orca-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+    ] {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    std::fs::write(repo_dir.join("README.md"), "# demo\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "init"][..]] {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    let wt_dir = dir.path().join("orca-wt-surfaced");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    let expected_wt_id = format!("repo-orca-1::{}", wt_dir.display());
+    let orca_log = dir.path().join("orca-surface.log");
+    let mock_orca = dir.path().join("mock-orca");
+    common::script::write_script(
+        &mock_orca,
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> '{log}'
+case "$1 $2" in
+  "worktree create")
+    printf '%s\n' '{{"id":"wc1","ok":true,"result":{{"launch":{{"outcome":{{"kind":"structured","orcaSessionId":"orca_session_id:aaaa9999-1111-2222-3333-bbbb44445555"}}}}}}}}'
+    ;;
+  "agent show")
+    printf '%s\n' '{{"id":"as1","ok":true,"result":{{"orcaSessionId":"orca_session_id:aaaa9999-1111-2222-3333-bbbb44445555","kind":"chat","places":[{{"orcaSessionId":"orca_session_id:aaaa9999-1111-2222-3333-bbbb44445555","kind":"chat","agent":"antigravity","state":"working","worktreeId":"{wt_id}","workspace":"task-surface","hostId":"local","title":"Surfaced chat","updatedAt":1798235331423}}]}}}}'
+    ;;
+  *)
+    echo "unexpected orca invocation: $@" >&2
+    exit 1
+    ;;
+esac
+"#,
+            log = orca_log.display(),
+            wt_id = expected_wt_id,
+        ),
+    );
+
+    let server = start_server(dir.path(), "orca-mac").await;
+    let user_client = Client::new(&server.base_url, server.user_token.clone(), None, None).unwrap();
+    let dev_client =
+        Client::new(&server.base_url, server.device_token.clone(), None, None).unwrap();
+    let device: DeviceName = "orca-mac".parse().unwrap();
+    let board_slug: BoardSlug = "orca-wt".parse().unwrap();
+
+    user_client
+        .create_board(&CreateBoard {
+            slug: board_slug.clone(),
+            title: "Orca WorktreeId".into(),
+            goal: "Verify Orca --activate and worktree_id propagation".into(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![device.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let acp_agent: AgentId = "acp:run-orca-wt".parse().unwrap();
+    let acp_client = dev_client.with_agent(Some(acp_agent.clone()));
+    acp_client
+        .register(&RegisterAgent {
+            id: acp_agent.clone(),
+            runtime: Runtime::Acp,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+
+    let task = acp_client
+        .create_task(&CreateTask {
+            board: board_slug.clone(),
+            title: "Reveal Orca worktree chat".into(),
+            body: "Should pass --activate and return worktree_id.".into(),
+            acceptance: "Surface response includes worktree_id.".into(),
+            priority: Priority::P2,
+            parent: None,
+            blockers: vec![],
+            auto: Some(true),
+            agent: acp_agent.clone(),
+            claim: false,
+            not_before: None,
+            rank: None,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: vec![],
+            tolerations: vec![],
+            conflict_keys: vec![],
+            affinity: None,
+            preferred_runner: None,
+            origin: None,
+            size: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap();
+
+    dev_client
+        .device_heartbeat(
+            &device,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(4),
+                capabilities: vec![],
+                runners: vec!["acp".into()],
+                repos: vec![],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = Config {
+        server: Some(server.base_url.clone()),
+        device: Some(device.clone()),
+        interactive_host: Some(InteractiveHostConfig {
+            kind: InteractiveHostKind::Orca,
+            orca_bin: Some(mock_orca.clone()),
+            ..Default::default()
+        }),
+        ..Config::default()
+    };
+    cfg.board_projects.insert(board_slug.clone(), repo_dir);
+
+    let orca_host: Arc<dyn InteractiveHost> =
+        Arc::new(board::interactive_host::orca::OrcaHost::new(&mock_orca));
+    let (_cfg_tx, cfg_rx) = watch::channel(cfg);
+    let (stopper, shutdown) = Shutdown::manual();
+    let rpc_handle = device_rpc::spawn_with_home(
+        dev_client,
+        device.clone(),
+        cfg_rx,
+        Some(orca_host),
+        home,
+        shutdown,
+    );
+
+    let resp = user_client
+        .surface_task(
+            &task.id,
+            &SurfaceTaskRequest {
+                device: Some(device.clone()),
+                ask_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.host_kind, "orca");
+    assert_eq!(resp.session_id, "aaaa9999-1111-2222-3333-bbbb44445555");
+    assert_eq!(resp.worktree_id.as_deref(), Some(expected_wt_id.as_str()));
+    assert_eq!(
+        resp.worktree.as_deref(),
+        Some(wt_dir.display().to_string().as_str())
+    );
+
+    let formatted = format_surface_output(&resp);
+    assert!(
+        formatted
+            .text
+            .contains(&format!("worktree_id: {expected_wt_id}")),
+        "CLI output must include worktree_id: {}",
+        formatted.text
+    );
+    assert_eq!(
+        formatted.json["worktree_id"].as_str(),
+        Some(expected_wt_id.as_str())
+    );
+
+    let detail = user_client.task(&task.id).await.unwrap();
+    assert!(
+        detail
+            .notes
+            .iter()
+            .any(|n| n.text.contains(&format!("worktree_id: {expected_wt_id}"))),
+        "Trail Rule note must record worktree_id"
+    );
+
+    let invocations: Vec<String> = std::fs::read_to_string(&orca_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        invocations
+            .iter()
+            .any(|l| l.starts_with("worktree create ") && l.contains("--activate")),
+        "task.surface must pass --activate to `orca worktree create`: {invocations:?}"
+    );
+    assert!(
+        !invocations.iter().any(|l| l.starts_with("agent read ")),
+        "task.surface read_session(..., 0) must not invoke unnecessary `orca agent read`: {invocations:?}"
+    );
+
+    stopper.stop();
+    let _ = rpc_handle.await;
 }
