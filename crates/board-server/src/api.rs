@@ -330,6 +330,7 @@ async fn register_agent(
 struct AgentsQuery {
     board: Option<BoardSlug>,
     state: Option<AgentState>,
+    has_paused_until: Option<bool>,
 }
 
 async fn list_agents(
@@ -339,7 +340,7 @@ async fn list_agents(
 ) -> Result<Json<Vec<Agent>>> {
     Ok(Json(
         state
-            .read(move |cx| agents::list(cx, q.board.as_ref(), q.state))
+            .read(move |cx| agents::list(cx, q.board.as_ref(), q.state, q.has_paused_until))
             .await?,
     ))
 }

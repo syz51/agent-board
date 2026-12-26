@@ -103,11 +103,13 @@ pub struct QuotaResumeReport {
 }
 
 /// Stateful monitor that tracks successive [`Usage`] readings (from `agy usage --json` /
-/// `antigravity -p /usage --output-format json` / server buckets) and emits a
-/// [`QuotaRefreshEvent`] whenever a rate-limited window rolls over or clears.
+/// `antigravity -p /usage --output-format json` / server buckets) and retains the latest
+/// [`QuotaRefreshEvent`] whenever a rate-limited window rolls over or clears (until explicitly
+/// cleared or superseded by a new fresh 100%-full spell).
 #[derive(Debug, Default, Clone)]
 pub struct QuotaResetWatcher {
     last: Option<QuotaSnapshot>,
+    latest_refresh: Option<QuotaRefreshEvent>,
 }
 
 impl QuotaResetWatcher {
@@ -119,14 +121,38 @@ impl QuotaResetWatcher {
         self.last.as_ref()
     }
 
+    /// Returns the currently retained [`QuotaRefreshEvent`], if any.
+    pub fn latest_refresh(&self) -> Option<&QuotaRefreshEvent> {
+        self.latest_refresh.as_ref()
+    }
+
+    /// Explicitly clears any retained [`QuotaRefreshEvent`].
+    pub fn clear_refresh(&mut self) {
+        self.latest_refresh = None;
+    }
+
     /// Observes a new [`Usage`] reading at `now`, returning `Some(QuotaRefreshEvent)` when a
     /// previously full/expired quota window has refreshed and no window is currently at 100%.
+    ///
+    /// Retains the latest [`QuotaRefreshEvent`] across subsequent non-full ticks (until
+    /// [`Self::clear_refresh`] is called or a new fresh 100%-full spell is observed) so
+    /// transient wake or server errors on `Paused` (`paused_until = None`) sessions retry on
+    /// later ticks while `daemon.db`'s `quota_resumes` table prevents duplicate wakes.
     pub fn observe(&mut self, usage: Option<&Usage>, now: Timestamp) -> Option<QuotaRefreshEvent> {
-        let event = detect_quota_refresh(self.last.as_ref(), usage, now);
+        if let Some(u) = usage
+            && u.over(100, now).is_some()
+        {
+            self.latest_refresh = None;
+            self.last = Some(QuotaSnapshot::from_usage(u, now));
+            return None;
+        }
+        if let Some(event) = detect_quota_refresh(self.last.as_ref(), usage, now) {
+            self.latest_refresh = Some(event);
+        }
         if let Some(u) = usage {
             self.last = Some(QuotaSnapshot::from_usage(u, now));
         }
-        event
+        self.latest_refresh.clone()
     }
 
     /// Parses raw `agy usage --json` / `antigravity -p /usage --output-format json` output and
@@ -197,7 +223,7 @@ pub fn detect_quota_refresh(
     let prev = prev?;
     // If the current reading is still full at 100%, quota has NOT refreshed yet.
     if let Some(u) = curr
-        && u.full_until(now).is_some()
+        && u.over(100, now).is_some()
     {
         return None;
     }
@@ -320,7 +346,7 @@ where
     let mut resumed = Vec::new();
     let host_source = host.agent_source();
     let host_kind = host.kind();
-    let quota_still_full = usage.and_then(|u| u.full_until(now)).is_some();
+    let quota_still_full = usage.and_then(|u| u.over(100, now)).is_some();
 
     for agent in agents {
         if &agent.device != device || agent.id.source() != host_source || is_managed(&agent.id) {

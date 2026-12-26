@@ -36,7 +36,7 @@ use board::quota_resume::{
 use board::t3::{self, ListedThread, SendMode, T3, ThreadInfo};
 use board_proto::{
     Agent, AgentId, AgentRole, AgentSource, AgentState, DeviceName, DeviceRpcCall, RegisterAgent,
-    Runtime, Timestamp, Usage, UsageWindow,
+    ReportUsage, Runtime, Timestamp, Usage, UsageWindow,
 };
 use board_server::{AppState, Db, ManualClock, ServerConfig};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -1623,4 +1623,508 @@ fn board_pr_cli_binary_watch_list_unwatch_and_structured_json_errors() {
     let err_j: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
     assert_eq!(err_j["error"]["code"], "invalid");
     assert!(err_j["error"]["next"].as_str().is_some());
+}
+
+#[test]
+fn quota_reset_watcher_retains_refresh_event_until_cleared_or_next_full_spell() {
+    let device: DeviceName = "mac-air".parse().unwrap();
+    let t0 = ts("2026-12-26T05:00:00Z");
+    let reset1 = ts("2026-12-26T07:00:00Z");
+    let reset2 = ts("2026-12-26T12:00:00Z");
+    let reset3 = ts("2026-12-26T17:00:00Z");
+
+    let make_usage = |pct: f64, resets_at: Timestamp, read_at: Timestamp| Usage {
+        five_hour: Some(UsageWindow {
+            percent: pct,
+            resets_at: Some(resets_at),
+        }),
+        seven_day: Some(UsageWindow {
+            percent: 40.0,
+            resets_at: Some(ts("2026-12-31T00:00:00Z")),
+        }),
+        read_at,
+        device: device.clone(),
+        pace: None,
+        reserve_until: None,
+        reserve_prev: None,
+    };
+
+    let mut watcher = QuotaResetWatcher::new();
+
+    // Initial 100%-full spell emits nothing.
+    let full1 = make_usage(100.0, reset1, t0);
+    assert!(watcher.observe(Some(&full1), t0).is_none());
+    assert!(watcher.latest_refresh().is_none());
+
+    // First post-reset reading emits and retains the refresh event.
+    let t_refresh1 = reset1 + TimeDelta::minutes(1);
+    let post1 = make_usage(2.0, reset2, t_refresh1);
+    let ev1 = watcher
+        .observe(Some(&post1), t_refresh1)
+        .expect("should emit refresh event on window reset");
+    assert_eq!(ev1.window, "5h");
+    assert_eq!(ev1.reset_at, reset1);
+    assert_eq!(watcher.latest_refresh(), Some(&ev1));
+
+    // Subsequent non-full tick retains the exact same refresh event so failed wakes can retry.
+    let t_tick2 = t_refresh1 + TimeDelta::minutes(1);
+    let post1_later = make_usage(5.0, reset2, t_tick2);
+    let retained = watcher
+        .observe(Some(&post1_later), t_tick2)
+        .expect("refresh event must remain retained on subsequent non-full ticks");
+    assert_eq!(retained, ev1);
+
+    // Explicit clear_refresh drops the retained event.
+    watcher.clear_refresh();
+    assert!(watcher.latest_refresh().is_none());
+    assert!(
+        watcher
+            .observe(Some(&post1_later), t_tick2 + TimeDelta::seconds(30))
+            .is_none()
+    );
+
+    // Entering a new 100%-full spell and then refreshing produces a new event, which is then
+    // superseded and cleared when another 100%-full spell arrives.
+    let t_full2 = ts("2026-12-26T09:00:00Z");
+    let full2 = make_usage(100.0, reset2, t_full2);
+    assert!(watcher.observe(Some(&full2), t_full2).is_none());
+
+    let t_refresh2 = reset2 + TimeDelta::minutes(1);
+    let post2 = make_usage(1.0, reset3, t_refresh2);
+    let ev2 = watcher
+        .observe(Some(&post2), t_refresh2)
+        .expect("should emit second refresh event");
+    assert_eq!(ev2.reset_at, reset2);
+    assert_eq!(watcher.latest_refresh(), Some(&ev2));
+
+    let t_full3 = ts("2026-12-26T14:00:00Z");
+    let full3 = make_usage(100.0, reset3, t_full3);
+    assert!(
+        watcher.observe(Some(&full3), t_full3).is_none(),
+        "new 100%-full spell must clear retained refresh event"
+    );
+    assert!(watcher.latest_refresh().is_none());
+}
+
+#[tokio::test]
+async fn daemon_quota_auto_resume_resumes_ended_rate_limited_after_restart_and_clock_skew() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("server.db");
+    let dev_name: DeviceName = "mac-test".parse().unwrap();
+    let token = board_server::create_device(&db_path, &dev_name, false).unwrap();
+    let srv_db = Db::open(&db_path).unwrap();
+    let server_cfg = ServerConfig::new(&db_path);
+    let t_start = ts("2026-12-26T08:00:00Z");
+    let reset_time = ts("2026-12-26T08:30:00Z");
+    let clock = Arc::new(ManualClock::new(t_start));
+    let state = AppState::new(srv_db, &server_cfg, clock.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let cfg = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some(dev_name.clone()),
+        ..Config::default()
+    };
+    cfg.save(&home).unwrap();
+    let client = board::client::Client::new(&format!("http://{addr}"), token, None, None).unwrap();
+
+    // 1. Register an interactive session, pause it on quota, then mark it Ended (simulating
+    //    T3 closing the idle session after 30 minutes while board-server preserves paused_until).
+    let limited_ended: AgentId = "herder:ended-limited-1".parse().unwrap();
+    let plain_ended: AgentId = "herder:ended-plain-1".parse().unwrap();
+    for (id, title) in [
+        (&limited_ended, "Rate-limited ended session"),
+        (&plain_ended, "Ordinary ended session"),
+    ] {
+        client
+            .with_agent(Some(id.clone()))
+            .register(&RegisterAgent {
+                id: id.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev_name.clone(),
+                role: AgentRole::Worker,
+                title: Some(title.into()),
+                repo: None,
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+                parent_agent: None,
+                wakeable: Some(true),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .with_agent(Some(limited_ended.clone()))
+        .set_state(
+            &limited_ended,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Paused,
+                paused_until: Some(reset_time),
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ended_info = client
+        .with_agent(Some(limited_ended.clone()))
+        .set_state(
+            &limited_ended,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended_info.state, AgentState::Ended);
+    assert_eq!(ended_info.paused_until, Some(reset_time));
+
+    client
+        .with_agent(Some(plain_ended.clone()))
+        .set_state(
+            &plain_ended,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mock_host = Arc::new(MockHost::new(true));
+    mock_host.set_session("ended-limited-1", idle_session(Some(1)));
+    mock_host.set_session("ended-plain-1", idle_session(Some(1)));
+
+    let make_daemon = || {
+        let ctx = Ctx {
+            home: home.clone(),
+            config: cfg.clone(),
+            client: client.clone(),
+            device: dev_name.clone(),
+            repo: board::identity::RepoInfo::default(),
+            known: None,
+        };
+        Daemon::new_with_interactive_host(
+            ctx,
+            Some(Arc::clone(&mock_host) as Arc<dyn InteractiveHost>),
+            None,
+        )
+        .with_gh(FakeGh::default())
+    };
+
+    // 2. Clock skew / early tick: 10s before paused_until, even with non-full quota, nothing
+    //    is resumed yet.
+    let t_early = reset_time - TimeDelta::seconds(10);
+    clock.set(t_early);
+    client
+        .report_usage(&ReportUsage {
+            five_hour: Some(UsageWindow {
+                percent: 1.0,
+                resets_at: Some(reset_time + TimeDelta::hours(5)),
+            }),
+            seven_day: Some(UsageWindow {
+                percent: 25.0,
+                resets_at: Some(ts("2026-12-31T00:00:00Z")),
+            }),
+            read_at: t_early,
+        })
+        .await
+        .unwrap();
+    let mut daemon_before_restart = make_daemon();
+    daemon_before_restart.reconcile(t_early).await.unwrap();
+    assert!(
+        mock_host.take_sent().is_empty(),
+        "must not wake before paused_until elapses"
+    );
+
+    // 3. Simulate daemon restart after reset_time: fresh Daemon has QuotaResetWatcher.last == None
+    //    (so refresh_event is None), yet the Ended session with paused_until <= now MUST resume.
+    let t_after = reset_time + TimeDelta::minutes(1);
+    clock.set(t_after);
+    let mut daemon_after_restart = make_daemon();
+    daemon_after_restart.reconcile(t_after).await.unwrap();
+
+    let sent = mock_host.take_sent();
+    assert_eq!(sent.len(), 1, "expected exactly 1 wake: {sent:?}");
+    assert_eq!(sent[0].0, "ended-limited-1");
+    assert!(sent[0].1.contains("rate limit"), "{}", sent[0].1);
+
+    let limited_now = client.agent_info(&limited_ended).await.unwrap();
+    assert_eq!(limited_now.state, AgentState::Idle);
+    assert_eq!(limited_now.paused_until, None);
+
+    let plain_now = client.agent_info(&plain_ended).await.unwrap();
+    assert_eq!(plain_now.state, AgentState::Ended);
+    assert_eq!(plain_now.paused_until, None);
+
+    // 4. Subsequent tick must NOT duplicate-wake the already-resumed session.
+    let t_next = t_after + TimeDelta::minutes(1);
+    clock.set(t_next);
+    daemon_after_restart.reconcile(t_next).await.unwrap();
+    assert!(mock_host.take_sent().is_empty());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn daemon_quota_auto_resume_retries_paused_and_ended_sessions_after_transient_wake_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("server.db");
+    let dev_name: DeviceName = "mac-test".parse().unwrap();
+    let token = board_server::create_device(&db_path, &dev_name, false).unwrap();
+    let srv_db = Db::open(&db_path).unwrap();
+    let server_cfg = ServerConfig::new(&db_path);
+    let t_full = ts("2026-12-26T08:00:00Z");
+    let reset_time = ts("2026-12-26T08:30:00Z");
+    let next_reset = ts("2026-12-26T13:30:00Z");
+    let clock = Arc::new(ManualClock::new(t_full));
+    let state = AppState::new(srv_db, &server_cfg, clock.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let cfg = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some(dev_name.clone()),
+        ..Config::default()
+    };
+    cfg.save(&home).unwrap();
+    let client = board::client::Client::new(&format!("http://{addr}"), token, None, None).unwrap();
+
+    // Register:
+    // - `paused_notime`: Paused with paused_until=None (requires QuotaRefreshEvent).
+    // - `ended_timed`: Paused with paused_until=reset_time, then Ended (preserves paused_until).
+    let paused_notime: AgentId = "herder:paused-notime-retry".parse().unwrap();
+    let ended_timed: AgentId = "herder:ended-timed-retry".parse().unwrap();
+    for id in [&paused_notime, &ended_timed] {
+        client
+            .with_agent(Some(id.clone()))
+            .register(&RegisterAgent {
+                id: id.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev_name.clone(),
+                role: AgentRole::Worker,
+                title: Some("Retry test session".into()),
+                repo: None,
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+                parent_agent: None,
+                wakeable: Some(true),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .with_agent(Some(paused_notime.clone()))
+        .set_state(
+            &paused_notime,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Paused,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .with_agent(Some(ended_timed.clone()))
+        .set_state(
+            &ended_timed,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Paused,
+                paused_until: Some(reset_time),
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .with_agent(Some(ended_timed.clone()))
+        .set_state(
+            &ended_timed,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mock_host = Arc::new(MockHost::new(true));
+    mock_host.set_session("paused-notime-retry", idle_session(Some(1)));
+    mock_host.set_session("ended-timed-retry", idle_session(Some(1)));
+
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg,
+        client: client.clone(),
+        device: dev_name.clone(),
+        repo: board::identity::RepoInfo::default(),
+        known: None,
+    };
+    let mut daemon = Daemon::new_with_interactive_host(
+        ctx,
+        Some(Arc::clone(&mock_host) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_gh(FakeGh::default());
+
+    // 1. Report 100%-full quota and reconcile so QuotaResetWatcher observes the full spell.
+    client
+        .report_usage(&ReportUsage {
+            five_hour: Some(UsageWindow {
+                percent: 100.0,
+                resets_at: Some(reset_time),
+            }),
+            seven_day: Some(UsageWindow {
+                percent: 40.0,
+                resets_at: Some(ts("2026-12-31T00:00:00Z")),
+            }),
+            read_at: t_full,
+        })
+        .await
+        .unwrap();
+    daemon.reconcile(t_full).await.unwrap();
+    assert!(mock_host.take_sent().is_empty());
+
+    // 2. Quota resets, but InteractiveHost::wake fails transiently on the refresh tick.
+    let t_refresh = reset_time + TimeDelta::minutes(1);
+    clock.set(t_refresh);
+    client
+        .report_usage(&ReportUsage {
+            five_hour: Some(UsageWindow {
+                percent: 1.0,
+                resets_at: Some(next_reset),
+            }),
+            seven_day: Some(UsageWindow {
+                percent: 40.0,
+                resets_at: Some(ts("2026-12-31T00:00:00Z")),
+            }),
+            read_at: t_refresh,
+        })
+        .await
+        .unwrap();
+    *mock_host.fail_send.lock().unwrap() = true;
+    daemon.reconcile(t_refresh).await.unwrap();
+    assert!(mock_host.take_sent().is_empty());
+
+    // 3. On the next tick, wake recovers. Because QuotaResetWatcher retains the latest
+    //    QuotaRefreshEvent and check_quota_auto_resume still queries state=ended&has_paused_until=true,
+    //    BOTH sessions retry and succeed.
+    *mock_host.fail_send.lock().unwrap() = false;
+    let t_retry = t_refresh + TimeDelta::minutes(1);
+    clock.set(t_retry);
+    client
+        .report_usage(&ReportUsage {
+            five_hour: Some(UsageWindow {
+                percent: 3.0,
+                resets_at: Some(next_reset),
+            }),
+            seven_day: Some(UsageWindow {
+                percent: 40.0,
+                resets_at: Some(ts("2026-12-31T00:00:00Z")),
+            }),
+            read_at: t_retry,
+        })
+        .await
+        .unwrap();
+    daemon.reconcile(t_retry).await.unwrap();
+
+    let mut woken_ids: Vec<String> = mock_host
+        .take_sent()
+        .into_iter()
+        .map(|(sid, _, _)| sid)
+        .collect();
+    woken_ids.sort();
+    assert_eq!(woken_ids, ["ended-timed-retry", "paused-notime-retry"]);
+
+    assert_eq!(
+        client.agent_info(&paused_notime).await.unwrap().state,
+        AgentState::Idle
+    );
+    let ended_after = client.agent_info(&ended_timed).await.unwrap();
+    assert_eq!(ended_after.state, AgentState::Idle);
+    assert_eq!(ended_after.paused_until, None);
+
+    // 4. Register a brand-new Paused(paused_until=None) session AFTER the refresh; neither the
+    //    already-resumed sessions nor the newly paused session should be woken on the next tick.
+    let t_after_post = t_retry + TimeDelta::minutes(1);
+    clock.set(t_after_post);
+    let paused_later: AgentId = "herder:paused-after-reset".parse().unwrap();
+    client
+        .with_agent(Some(paused_later.clone()))
+        .register(&RegisterAgent {
+            id: paused_later.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev_name,
+            role: AgentRole::Worker,
+            title: Some("Paused for user after reset".into()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+        })
+        .await
+        .unwrap();
+    client
+        .with_agent(Some(paused_later.clone()))
+        .set_state(
+            &paused_later,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Paused,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    mock_host.set_session("paused-after-reset", idle_session(Some(1)));
+
+    let t_final = t_after_post + TimeDelta::minutes(1);
+    clock.set(t_final);
+    daemon.reconcile(t_final).await.unwrap();
+    assert!(
+        mock_host.take_sent().is_empty(),
+        "must not duplicate-wake resumed sessions or wake sessions paused after reset"
+    );
+
+    let trail = std::fs::read_to_string(home.state_dir().join(QUOTA_RESUME_TRAIL_FILE)).unwrap();
+    assert!(trail.contains("quota_resume_wake_failed"), "{trail}");
+    assert!(trail.contains("quota_auto_resumed"), "{trail}");
+
+    server.abort();
 }
