@@ -25,10 +25,10 @@ use board::interactive_host::{
 };
 use board::local_db::{LocalDb, SCHEMA_VERSION};
 use board::ops::Ctx;
-use board::pr_cli::{PrCommand, execute_local};
+use board::pr_cli::{PrCommand, execute_local, execute_local_with_hosts};
 use board::pr_watch::{
-    PR_WATCH_TRAIL_FILE, PrWatch, PrWatchStatus, is_review_bot, normalize_pr_url, poll_due_watches,
-    process_webhook,
+    PR_WATCH_TRAIL_FILE, PrWatch, PrWatchHosts, PrWatchStatus, is_review_bot, normalize_pr_url,
+    poll_due_watches, process_webhook, process_webhook_with_hosts,
 };
 use board::quota_resume::{
     QUOTA_RESUME_TRAIL_FILE, QuotaResetWatcher, auto_resume_limited_sessions,
@@ -2127,4 +2127,441 @@ async fn daemon_quota_auto_resume_retries_paused_and_ended_sessions_after_transi
     assert!(trail.contains("quota_auto_resumed"), "{trail}");
 
     server.abort();
+}
+
+#[tokio::test]
+async fn daemon_poll_pr_watches_routes_secondary_host_and_skips_none_and_unmatched() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let db = LocalDb::open_for_home(&home).unwrap();
+    let dev_name: DeviceName = "dual-host-mac".parse().unwrap();
+    let cfg = Config {
+        device: Some(dev_name.clone()),
+        ..Config::default()
+    };
+
+    let t0 = ts("2026-12-26T10:00:00Z");
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+
+    let seed_watch = |db: &LocalDb, pr_url: &str, sid: &str, host_kind: Option<&str>| {
+        let mut w = PrWatch::new(
+            pr_url,
+            sid,
+            host_kind.map(str::to_owned),
+            None,
+            None,
+            3,
+            Vec::new(),
+            t0,
+        )
+        .unwrap();
+        w.last_pr_state = Some("open".into());
+        w.last_checks_sig = Some("pending".into());
+        w.last_head_oid = Some(sha.into());
+        w.last_seen_session_runs = Some(1);
+        db.upsert_pr_watch(&w).unwrap();
+    };
+
+    // 1. Primary = Orca (MockHost), Extra = [NoopHost ("none"), T3Host ("t3")].
+    let orca = Arc::new(MockHost::new(true));
+    let fake_t3 = Arc::new(FakeT3::default());
+    let t3 = Arc::new(T3Host::new(Arc::clone(&fake_t3)));
+
+    orca.set_session("orca-pri-1", idle_session(Some(1)));
+    orca.set_session("legacy-pri-1", idle_session(Some(1)));
+    fake_t3.set_thread("t3-sec-1", idle_t3_thread(Some(1)));
+    fake_t3.set_thread("t3-prefixed-2", idle_t3_thread(Some(1)));
+
+    let pr_t3_kind = "https://github.com/syz51/agent-board/pull/901";
+    let pr_t3_prefix = "https://github.com/syz51/agent-board/pull/902";
+    let pr_orca_pri = "https://github.com/syz51/agent-board/pull/903";
+    let pr_legacy = "https://github.com/syz51/agent-board/pull/904";
+    let pr_none = "https://github.com/syz51/agent-board/pull/905";
+    let pr_unattached = "https://github.com/syz51/agent-board/pull/906";
+
+    seed_watch(&db, pr_t3_kind, "t3-sec-1", Some("t3"));
+    seed_watch(&db, pr_t3_prefix, "t3:t3-prefixed-2", None);
+    seed_watch(&db, pr_orca_pri, "orca-pri-1", Some("orca"));
+    seed_watch(&db, pr_legacy, "legacy-pri-1", None);
+    seed_watch(&db, pr_none, "noop-sess", Some("none"));
+    seed_watch(&db, pr_unattached, "herdr-sess", Some("herdr"));
+
+    let gh = FakeGh::default();
+    for url in [
+        pr_t3_kind,
+        pr_t3_prefix,
+        pr_orca_pri,
+        pr_legacy,
+        pr_none,
+        pr_unattached,
+    ] {
+        let mut pr = sample_pr(url, sha);
+        pr.checks = Checks::Passed;
+        pr.passed_checks = vec!["rust".into()];
+        gh.set(PrWatchSnapshot::from_pull_request(pr));
+    }
+
+    let dummy_client =
+        board::client::Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg.clone(),
+        client: dummy_client.clone(),
+        device: dev_name.clone(),
+        repo: board::identity::RepoInfo::default(),
+        known: None,
+    };
+    let mut daemon = Daemon::new_with_interactive_host(
+        ctx,
+        Some(Arc::clone(&orca) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_extra_interactive_hosts(vec![
+        Arc::new(NoopHost) as Arc<dyn InteractiveHost>,
+        Arc::clone(&t3) as Arc<dyn InteractiveHost>,
+    ])
+    .with_gh(gh);
+
+    let report = daemon
+        .poll_pr_watches(t0 + TimeDelta::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(report.checked, 6);
+    assert_eq!(report.woken, 4);
+    assert_eq!(report.errors, 0);
+
+    // Secondary T3Host received ONLY the two T3 watches (raw + stripped native from t3:<id>).
+    let mut t3_woken: Vec<String> = fake_t3
+        .take_sent()
+        .into_iter()
+        .map(|(sid, _, _)| sid)
+        .collect();
+    t3_woken.sort();
+    assert_eq!(t3_woken, ["t3-prefixed-2", "t3-sec-1"]);
+    assert_eq!(
+        db.get_pr_watch(pr_t3_kind, "t3-sec-1")
+            .unwrap()
+            .unwrap()
+            .host_kind
+            .as_deref(),
+        Some("t3")
+    );
+    assert_eq!(
+        db.get_pr_watch(pr_t3_prefix, "t3:t3-prefixed-2")
+            .unwrap()
+            .unwrap()
+            .host_kind
+            .as_deref(),
+        Some("t3")
+    );
+
+    // Primary Orca received ONLY the Orca watch + legacy unset watch (never T3, none, or herdr).
+    let mut orca_woken: Vec<String> = orca
+        .take_sent()
+        .into_iter()
+        .map(|(sid, _, _)| sid)
+        .collect();
+    orca_woken.sort();
+    assert_eq!(orca_woken, ["legacy-pri-1", "orca-pri-1"]);
+
+    // Unmatched watches ("none" and unattached "herdr") preserved watermarks & recorded trail.
+    let w_none = db.get_pr_watch(pr_none, "noop-sess").unwrap().unwrap();
+    assert_eq!(w_none.last_checks_sig.as_deref(), Some("pending"));
+    assert_eq!(w_none.wake_count, 0);
+    let w_herdr = db
+        .get_pr_watch(pr_unattached, "herdr-sess")
+        .unwrap()
+        .unwrap();
+    assert_eq!(w_herdr.last_checks_sig.as_deref(), Some("pending"));
+    assert_eq!(w_herdr.wake_count, 0);
+    let trail = std::fs::read_to_string(home.state_dir().join(PR_WATCH_TRAIL_FILE)).unwrap();
+    assert!(trail.contains("pr_watch_host_unmatched"), "{trail}");
+
+    // 2. Reversed topology: Primary = T3Host, Extra = [Orca (MockHost)].
+    let pr_orca_sec = "https://github.com/syz51/agent-board/pull/907";
+    orca.set_session("orca-sec-1", idle_session(Some(1)));
+    seed_watch(&db, pr_orca_sec, "orca-sec-1", Some("orca"));
+    let gh2 = FakeGh::default();
+    let mut pr2 = sample_pr(pr_orca_sec, sha);
+    pr2.checks = Checks::Passed;
+    pr2.passed_checks = vec!["web".into()];
+    gh2.set(PrWatchSnapshot::from_pull_request(pr2));
+
+    let ctx2 = Ctx {
+        home: home.clone(),
+        config: cfg.clone(),
+        client: dummy_client.clone(),
+        device: dev_name.clone(),
+        repo: board::identity::RepoInfo::default(),
+        known: None,
+    };
+    let mut daemon_t3_pri = Daemon::new_with_interactive_host(
+        ctx2,
+        Some(Arc::clone(&t3) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_extra_interactive_hosts(vec![Arc::clone(&orca) as Arc<dyn InteractiveHost>])
+    .with_gh(gh2);
+
+    let report2 = daemon_t3_pri
+        .poll_pr_watches(t0 + TimeDelta::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(report2.woken, 1);
+    assert!(fake_t3.take_sent().is_empty());
+    let orca_sent = orca.take_sent();
+    assert_eq!(orca_sent.len(), 1);
+    assert_eq!(orca_sent[0].0, "orca-sec-1");
+
+    // 3. Primary = NoopHost ("none"), Extra = [T3Host]: explicit T3 wakes T3Host, legacy does NOT.
+    let dir3 = tempfile::tempdir().unwrap();
+    let home3 = Home::at(dir3.path().to_path_buf());
+    let db3 = LocalDb::open_for_home(&home3).unwrap();
+    let pr_t3_only = "https://github.com/syz51/agent-board/pull/908";
+    let pr_legacy_noop = "https://github.com/syz51/agent-board/pull/909";
+    seed_watch(&db3, pr_t3_only, "t3-sec-1", Some("t3"));
+    seed_watch(&db3, pr_legacy_noop, "legacy-no-primary", None);
+    let gh3 = FakeGh::default();
+    for url in [pr_t3_only, pr_legacy_noop] {
+        let mut pr = sample_pr(url, sha);
+        pr.checks = Checks::Passed;
+        pr.passed_checks = vec!["rust".into()];
+        gh3.set(PrWatchSnapshot::from_pull_request(pr));
+    }
+    let ctx3 = Ctx {
+        home: home3.clone(),
+        config: cfg,
+        client: dummy_client,
+        device: dev_name,
+        repo: board::identity::RepoInfo::default(),
+        known: None,
+    };
+    let mut daemon_noop_pri = Daemon::new_with_interactive_host(
+        ctx3,
+        Some(Arc::new(NoopHost) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_extra_interactive_hosts(vec![Arc::clone(&t3) as Arc<dyn InteractiveHost>])
+    .with_gh(gh3);
+
+    let report3 = daemon_noop_pri
+        .poll_pr_watches(t0 + TimeDelta::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(report3.checked, 2);
+    assert_eq!(report3.woken, 1);
+    let t3_sent3 = fake_t3.take_sent();
+    assert_eq!(t3_sent3.len(), 1);
+    assert_eq!(t3_sent3[0].0, "t3-sec-1");
+    assert_eq!(
+        db3.get_pr_watch(pr_legacy_noop, "legacy-no-primary")
+            .unwrap()
+            .unwrap()
+            .wake_count,
+        0
+    );
+}
+
+#[tokio::test]
+async fn pr_watch_webhook_and_device_rpc_route_to_matching_attached_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let db = LocalDb::open_for_home(&home).unwrap();
+    let cfg = Config::default();
+
+    let orca = MockHost::new(true);
+    let fake_t3 = Arc::new(FakeT3::default());
+    let t3 = T3Host::new(Arc::clone(&fake_t3));
+    orca.set_session("orca-hook-1", idle_session(Some(3)));
+    fake_t3.set_thread("t3-hook-1", idle_t3_thread(Some(7)));
+
+    let pr_url = "https://github.com/syz51/agent-board/pull/910";
+    let sha = "1234567890abcdef1234567890abcdef12345678";
+    let t0 = ts("2026-12-26T11:00:00Z");
+
+    let gh = FakeGh::default();
+    gh.set(PrWatchSnapshot::from_pull_request(sample_pr(pr_url, sha)));
+
+    let extras: [&dyn InteractiveHost; 2] = [&NoopHost, &t3];
+    let hosts = PrWatchHosts::new(Some(&orca), &extras);
+
+    // 1. Register a secondary-host T3 watch via `t3:<id>` when Orca is primary:
+    //    must strip prefix, stamp host_kind = "t3", and seed baseline runs from T3Host (7).
+    execute_local_with_hosts(
+        &home,
+        &db,
+        hosts,
+        &gh,
+        &cfg,
+        PrCommand::Watch {
+            pr_url: pr_url.into(),
+            session: Some("t3:t3-hook-1".into()),
+            project: None,
+            task: None,
+            max_cycles: Some(3),
+            ignore_bots: Vec::new(),
+            resume: false,
+            no_initial_fetch: false,
+        },
+        t0,
+    )
+    .await
+    .unwrap();
+    let reg_t3 = db.get_pr_watch(pr_url, "t3-hook-1").unwrap().unwrap();
+    assert_eq!(reg_t3.host_kind.as_deref(), Some("t3"));
+    assert_eq!(reg_t3.last_seen_session_runs, Some(7));
+
+    // Resuming with bare session id must preserve existing secondary host_kind = "t3"
+    // rather than clobbering it with primary "orca".
+    execute_local_with_hosts(
+        &home,
+        &db,
+        hosts,
+        &gh,
+        &cfg,
+        PrCommand::Watch {
+            pr_url: pr_url.into(),
+            session: Some("t3-hook-1".into()),
+            project: None,
+            task: None,
+            max_cycles: Some(3),
+            ignore_bots: Vec::new(),
+            resume: true,
+            no_initial_fetch: true,
+        },
+        t0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.get_pr_watch(pr_url, "t3-hook-1")
+            .unwrap()
+            .unwrap()
+            .host_kind
+            .as_deref(),
+        Some("t3")
+    );
+
+    // Also register a primary Orca watch + an unattached herdr watch on the same PR.
+    execute_local_with_hosts(
+        &home,
+        &db,
+        hosts,
+        &gh,
+        &cfg,
+        PrCommand::Watch {
+            pr_url: pr_url.into(),
+            session: Some("orca-hook-1".into()),
+            project: None,
+            task: None,
+            max_cycles: Some(3),
+            ignore_bots: Vec::new(),
+            resume: false,
+            no_initial_fetch: false,
+        },
+        t0,
+    )
+    .await
+    .unwrap();
+    let mut w_herdr = PrWatch::new(
+        pr_url,
+        "herdr-hook-1",
+        Some("herdr".into()),
+        None,
+        None,
+        3,
+        Vec::new(),
+        t0,
+    )
+    .unwrap();
+    w_herdr.last_pr_state = Some("open".into());
+    db.upsert_pr_watch(&w_herdr).unwrap();
+
+    // 2. Direct `process_webhook_with_hosts` for a human review comment wakes each watch on its own host.
+    let comment_hook = json!({
+        "event": "issue_comment",
+        "payload": {
+            "action": "created",
+            "issue": {
+                "html_url": pr_url,
+                "pull_request": { "html_url": pr_url }
+            },
+            "comment": {
+                "id": 4242,
+                "user": { "login": "alice", "type": "User" },
+                "body": "Please add a dual-host test.",
+                "created_at": "2026-12-26T11:01:00Z"
+            }
+        }
+    });
+    let report = process_webhook_with_hosts(
+        &home,
+        &db,
+        &cfg,
+        hosts,
+        &gh,
+        &comment_hook,
+        None,
+        t0 + TimeDelta::minutes(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.checked, 3);
+    assert_eq!(report.woken, 2);
+    assert_eq!(report.errors, 0);
+
+    let t3_sent = fake_t3.take_sent();
+    assert_eq!(t3_sent.len(), 1);
+    assert_eq!(t3_sent[0].0, "t3-hook-1");
+    assert!(t3_sent[0].1.contains("alice"));
+
+    let orca_sent = orca.take_sent();
+    assert_eq!(orca_sent.len(), 1);
+    assert_eq!(orca_sent[0].0, "orca-hook-1");
+    assert!(orca_sent[0].1.contains("alice"));
+
+    // 3. `device_rpc` `pr.webhook` (PR merged) routes to BOTH primary Orca and secondary T3Host.
+    let merge_call = DeviceRpcCall {
+        id: "rpc-dual-1".into(),
+        method: "pr.webhook".into(),
+        params: json!({
+            "event": "pull_request",
+            "payload": {
+                "action": "closed",
+                "pull_request": {
+                    "html_url": pr_url,
+                    "merged": true,
+                    "merge_commit_sha": "fedcba9876543210fedcba9876543210fedcba98"
+                }
+            }
+        }),
+        timeout_secs: 30,
+    };
+    let reply =
+        device_rpc::handle_call_with_home_and_hosts(Some(&orca), &extras, &cfg, &merge_call, &home)
+            .await;
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.result.as_ref().unwrap()["woken"], 2);
+    assert_eq!(reply.result.as_ref().unwrap()["stopped"], 2);
+
+    let t3_merge = fake_t3.take_sent();
+    assert_eq!(t3_merge.len(), 1);
+    assert_eq!(t3_merge[0].0, "t3-hook-1");
+    assert!(t3_merge[0].1.contains("merged"));
+
+    let orca_merge = orca.take_sent();
+    assert_eq!(orca_merge.len(), 1);
+    assert_eq!(orca_merge[0].0, "orca-hook-1");
+    assert!(orca_merge[0].1.contains("merged"));
+
+    // Unattached herdr watch remained active (not stopped or misrouted to primary Orca) with trail.
+    assert_eq!(
+        db.get_pr_watch(pr_url, "herdr-hook-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        PrWatchStatus::Active
+    );
+    let trail = std::fs::read_to_string(home.state_dir().join(PR_WATCH_TRAIL_FILE)).unwrap();
+    assert!(trail.contains("pr_watch_host_unmatched"), "{trail}");
 }

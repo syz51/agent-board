@@ -23,7 +23,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use board_proto::{TaskId, Timestamp};
+use board_proto::{AgentId, AgentSource, TaskId, Timestamp};
 use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -347,6 +347,181 @@ pub fn validate_session_id(raw: &str) -> Result<String> {
         bail!("session_id cannot contain control characters");
     }
     Ok(trimmed.to_owned())
+}
+
+/// Extracts an interactive-host hint (`"t3"`, `"orca"`, `"herder"`, `"pi"`, `"opencode"`) and
+/// native session id from a session identifier carrying an interactive agent-source prefix
+/// (`<source>:<native>`) or Orca selector prefix (`orca_session_id:<native>`).
+pub fn parse_prefixed_session_id(raw: &str) -> Option<(&'static str, &str)> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix(crate::identity::ORCA_SESSION_ID_PREFIX) {
+        let native = rest.trim();
+        return (!native.is_empty()).then_some(("orca", native));
+    }
+    let parsed: AgentId = trimmed.parse().ok()?;
+    let source = parsed.source();
+    let (_, rest) = trimmed.split_once(':')?;
+    let native = rest.trim();
+    if native.is_empty() {
+        return None;
+    }
+    match source {
+        AgentSource::T3
+        | AgentSource::Orca
+        | AgentSource::Herder
+        | AgentSource::Pi
+        | AgentSource::Opencode => Some((source.as_str(), native)),
+        _ => None,
+    }
+}
+
+/// Attached interactive hosts available for PR watch session queries and wake delivery.
+///
+/// The primary host is searched before `extra` hosts. Any host whose [`InteractiveHost::kind`]
+/// is `"none"` (such as [`crate::interactive_host::NoopHost`]) is ignored.
+#[derive(Clone, Copy, Default)]
+pub struct PrWatchHosts<'a> {
+    pub primary: Option<&'a dyn InteractiveHost>,
+    pub extra: &'a [&'a dyn InteractiveHost],
+}
+
+impl<'a> PrWatchHosts<'a> {
+    pub fn new(
+        primary: Option<&'a dyn InteractiveHost>,
+        extra: &'a [&'a dyn InteractiveHost],
+    ) -> Self {
+        Self { primary, extra }
+    }
+
+    pub fn single(host: &'a dyn InteractiveHost) -> Self {
+        Self {
+            primary: Some(host),
+            extra: &[],
+        }
+    }
+
+    /// Returns the primary host when present and not `"none"`.
+    pub fn active_primary(&self) -> Option<&'a dyn InteractiveHost> {
+        self.primary.filter(|h| h.kind() != "none")
+    }
+
+    /// True when at least one non-`"none"` interactive host (primary or extra) is attached.
+    pub fn has_any(&self) -> bool {
+        self.active_primary().is_some() || self.extra.iter().any(|h| h.kind() != "none")
+    }
+
+    /// Iterates all attached non-`"none"` hosts, primary first then `extra`.
+    pub fn iter(&self) -> impl Iterator<Item = &'a dyn InteractiveHost> + '_ {
+        self.active_primary()
+            .into_iter()
+            .chain(self.extra.iter().copied().filter(|h| h.kind() != "none"))
+    }
+
+    /// Returns the attached non-`"none"` host kinds in search order.
+    pub fn attached_kinds(&self) -> Vec<&'static str> {
+        self.iter().map(InteractiveHost::kind).collect()
+    }
+
+    /// Finds the first attached non-`"none"` host matching `target` by [`InteractiveHost::kind`]
+    /// first, then by [`InteractiveHost::agent_source`]. Returns `None` for empty or `"none"`.
+    pub fn find_by_kind_or_source(&self, target: &str) -> Option<&'a dyn InteractiveHost> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        self.iter()
+            .find(|h| h.kind().eq_ignore_ascii_case(trimmed))
+            .or_else(|| {
+                self.iter()
+                    .find(|h| h.agent_source().as_str().eq_ignore_ascii_case(trimmed))
+            })
+    }
+
+    /// Resolves the owning [`InteractiveHost`] and native session id for `watch`.
+    ///
+    /// - When `watch.host_kind` is set, matches only an attached host of that kind/source
+    ///   (never falling back to primary and skipping `"none"`).
+    /// - When `watch.host_kind` is unset and `watch.session_id` carries an interactive
+    ///   agent-source prefix (e.g. `t3:<thread>` or `orca:<session>`), matches only an
+    ///   attached host for that source and returns the stripped native session id.
+    /// - Only when both `watch.host_kind` and session-id prefix are unset (legacy watch),
+    ///   falls back to [`Self::active_primary`].
+    pub fn resolve_for_watch<'w>(
+        &self,
+        watch: &'w PrWatch,
+    ) -> Option<(&'a dyn InteractiveHost, &'w str)> {
+        let prefixed = parse_prefixed_session_id(&watch.session_id);
+        if let Some(raw_kind) = watch
+            .host_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let host = self.find_by_kind_or_source(raw_kind)?;
+            let session_id = match prefixed {
+                Some((src, native))
+                    if host.kind().eq_ignore_ascii_case(src)
+                        || host.agent_source().as_str().eq_ignore_ascii_case(src) =>
+                {
+                    native
+                }
+                _ => watch.session_id.as_str(),
+            };
+            return Some((host, session_id));
+        }
+        if let Some((src, native)) = prefixed {
+            let host = self.find_by_kind_or_source(src)?;
+            return Some((host, native));
+        }
+        self.active_primary()
+            .map(|host| (host, watch.session_id.as_str()))
+    }
+}
+
+fn requested_host_label(watch: &PrWatch) -> Option<&str> {
+    watch
+        .host_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| parse_prefixed_session_id(&watch.session_id).map(|(src, _)| src))
+}
+
+fn record_unmatched_host(
+    home: &Home,
+    db: &LocalDb,
+    watch: &PrWatch,
+    hosts: PrWatchHosts<'_>,
+    trigger: &str,
+    next_poll_at: Option<Timestamp>,
+    now: Timestamp,
+) {
+    let requested = requested_host_label(watch);
+    let attached = hosts.attached_kinds();
+    let cause = match requested {
+        Some(req) => format!(
+            "no attached interactive host matches requested host {req:?} (attached: {attached:?})"
+        ),
+        None => format!(
+            "no primary interactive host attached for legacy PR watch without host_kind (attached: {attached:?})"
+        ),
+    };
+    let mut deferred = watch.clone();
+    deferred.updated_at = now;
+    deferred.next_poll_at = next_poll_at;
+    append_trail(
+        home,
+        now,
+        "pr_watch_host_unmatched",
+        &deferred,
+        &cause,
+        json!({
+            "requested_host": requested,
+            "attached_hosts": attached,
+            "trigger": trigger,
+        }),
+    );
+    let _ = db.upsert_pr_watch(&deferred);
 }
 
 /// Returns `true` when `login` (or `api_is_bot`) identifies an automated review/CI bot whose
@@ -1453,6 +1628,29 @@ pub async fn poll_due_watches(
     only_pr_url: Option<&str>,
     now: Timestamp,
 ) -> Result<PrPollReport> {
+    poll_due_watches_with_hosts(
+        home,
+        db,
+        config,
+        PrWatchHosts::single(host),
+        gh,
+        only_pr_url,
+        now,
+    )
+    .await
+}
+
+/// Evaluates all due active [`PrWatch`] rows in `db` via `gh`, resolving each watch's owning
+/// [`InteractiveHost`] across primary and extra attached hosts via [`PrWatchHosts::resolve_for_watch`].
+pub async fn poll_due_watches_with_hosts(
+    home: &Home,
+    db: &LocalDb,
+    config: &Config,
+    hosts: PrWatchHosts<'_>,
+    gh: &dyn Gh,
+    only_pr_url: Option<&str>,
+    now: Timestamp,
+) -> Result<PrPollReport> {
     let poll_interval =
         TimeDelta::seconds(i64::try_from(config.pr_watch_poll_secs().max(10)).unwrap_or(60));
     let extra_bots = config.pr_watch_ignored_bots();
@@ -1469,6 +1667,18 @@ pub async fn poll_due_watches(
     let mut report = PrPollReport::default();
     for watch in due {
         report.checked += 1;
+        let Some((host, wake_session_id)) = hosts.resolve_for_watch(&watch) else {
+            record_unmatched_host(
+                home,
+                db,
+                &watch,
+                hosts,
+                "poll",
+                Some(now + poll_interval),
+                now,
+            );
+            continue;
+        };
         let project = resolve_project_dir(&watch, config);
         let snap = match gh.watch_snapshot(&project, &watch.pr_url).await {
             Ok(snap) => snap,
@@ -1512,11 +1722,12 @@ pub async fn poll_due_watches(
             }
         };
 
-        let session_info = match host.session_info(&watch.session_id).await {
+        let session_info = match host.session_info(wake_session_id).await {
             Ok(info) => info,
             Err(err) => {
                 tracing::debug!(
-                    session_id = %watch.session_id,
+                    session_id = %wake_session_id,
+                    host_kind = host.kind(),
                     "pr_watch: session_info failed ({err:#}); proceeding without session metadata"
                 );
                 None
@@ -1532,6 +1743,7 @@ pub async fn poll_due_watches(
             home,
             db,
             host,
+            wake_session_id,
             &watch,
             next,
             outcome,
@@ -1562,6 +1774,33 @@ pub async fn process_webhook(
     event_hint: Option<&str>,
     now: Timestamp,
 ) -> Result<PrPollReport> {
+    process_webhook_with_hosts(
+        home,
+        db,
+        config,
+        PrWatchHosts::single(host),
+        gh,
+        raw_payload,
+        event_hint,
+        now,
+    )
+    .await
+}
+
+/// Processes one `sai` GitHub webhook JSON payload against all matching active watches in `db`,
+/// routing each watch to its owning attached [`InteractiveHost`] via
+/// [`PrWatchHosts::resolve_for_watch`].
+#[allow(clippy::too_many_arguments)]
+pub async fn process_webhook_with_hosts(
+    home: &Home,
+    db: &LocalDb,
+    config: &Config,
+    hosts: PrWatchHosts<'_>,
+    gh: &dyn Gh,
+    raw_payload: &Value,
+    event_hint: Option<&str>,
+    now: Timestamp,
+) -> Result<PrPollReport> {
     let mut report = PrPollReport::default();
     let Some(event) = parse_github_webhook(raw_payload, event_hint)? else {
         return Ok(report);
@@ -1577,6 +1816,18 @@ pub async fn process_webhook(
 
     for watch in matching {
         report.checked += 1;
+        let Some((host, wake_session_id)) = hosts.resolve_for_watch(&watch) else {
+            record_unmatched_host(
+                home,
+                db,
+                &watch,
+                hosts,
+                "webhook",
+                Some(watch.next_poll_at.map_or(now, |t| t.min(now))),
+                now,
+            );
+            continue;
+        };
         let (mut next, outcome) = match &event {
             PrWebhookEvent::CheckCompleted {
                 check_name,
@@ -1610,11 +1861,12 @@ pub async fn process_webhook(
                         continue;
                     }
                 };
-                let session_info = match host.session_info(&watch.session_id).await {
+                let session_info = match host.session_info(wake_session_id).await {
                     Ok(info) => info,
                     Err(err) => {
                         tracing::debug!(
-                            session_id = %watch.session_id,
+                            session_id = %wake_session_id,
+                            host_kind = host.kind(),
                             "pr_watch: session_info failed ({err:#}); proceeding without session metadata"
                         );
                         None
@@ -1623,7 +1875,7 @@ pub async fn process_webhook(
                 evaluate_snapshot(&watch, &snap, session_info.as_ref(), &extra_bots, now)
             }
             _ => {
-                let session_info = host.session_info(&watch.session_id).await.ok().flatten();
+                let session_info = host.session_info(wake_session_id).await.ok().flatten();
                 evaluate_webhook_event(&watch, &event, session_info.as_ref(), &extra_bots, now)
             }
         };
@@ -1634,6 +1886,7 @@ pub async fn process_webhook(
             home,
             db,
             host,
+            wake_session_id,
             &watch,
             next,
             outcome,
@@ -1651,6 +1904,7 @@ async fn apply_outcome(
     home: &Home,
     db: &LocalDb,
     host: &dyn InteractiveHost,
+    wake_session_id: &str,
     original: &PrWatch,
     mut next: PrWatch,
     outcome: PrWatchOutcome,
@@ -1705,7 +1959,7 @@ async fn apply_outcome(
         } => {
             report.filtered_bots += filtered_bots;
             next.host_kind = Some(host.kind().to_owned());
-            match host.wake(&next.session_id, &message, urgent).await {
+            match host.wake(wake_session_id, &message, urgent).await {
                 Ok(()) => {
                     report.woken += 1;
                     if terminal_reason.is_some() {
