@@ -398,8 +398,13 @@ impl Daemon {
         }
 
         // 2. Interrupt held running interactive sessions for `board` on this device via
-        //    `InteractiveHost::interrupt` (skipped cleanly when `interactive_host` is `None`).
-        if let Some(host) = self.interactive_host.clone() {
+        //    `InteractiveHost::interrupt` (skipped cleanly when `interactive_host` is `None`
+        //    or advertises `supports_interrupt = false`, such as Orca v1.4.323).
+        if let Some(host) = self
+            .interactive_host
+            .clone()
+            .filter(|h| h.capabilities().supports_interrupt)
+        {
             let host_kind = host.kind();
             let host_source = host.agent_source();
             let mut held_roots: BTreeSet<AgentId> = BTreeSet::new();

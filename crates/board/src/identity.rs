@@ -8,6 +8,19 @@ use board_proto::{AgentId, Runtime, local_repo_key, normalize_remote_repo};
 
 /// Environment variable T3 Code sets in its threads.
 pub const T3_THREAD_ENV: &str = "T3CODE_THREAD_ID";
+/// Environment variable Orca sets in its interactive agent sessions (`orca:<uuid>`).
+pub const ORCA_SESSION_ENV: &str = "ORCA_AGENT_SESSION_ID";
+/// Optional prefix Orca CLI uses for agent session selectors (`orca_session_id:<uuid>`).
+pub const ORCA_SESSION_ID_PREFIX: &str = "orca_session_id:";
+
+/// Strips whitespace and any leading `orca_session_id:` selector prefix from an Orca
+/// session identifier so board identities always store the canonical `<uuid>` form.
+pub fn normalize_orca_session_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix(ORCA_SESSION_ID_PREFIX)
+        .unwrap_or(trimmed)
+}
 /// Environment variable injected by a runner (such as [`crate::acp_runner::AcpRunner`]) so
 /// `board` CLI and `board mcp` resolve the run's pre-assigned board agent identity.
 pub const BOARD_AGENT_ENV: &str = "BOARD_AGENT";
@@ -41,7 +54,8 @@ pub fn resolve_parent_agent(env: impl Fn(&str) -> Option<String>) -> Option<Agen
 }
 
 /// Resolves the highest-precedence proven harness identity candidate from the environment:
-/// `T3CODE_THREAD_ID` (`t3:<id>`, skipped under a non-T3 `BOARD_PARENT_AGENT`), then
+/// `T3CODE_THREAD_ID` (`t3:<id>`, skipped under a non-T3 `BOARD_PARENT_AGENT`),
+/// `ORCA_AGENT_SESSION_ID` (`orca:<id>`, skipped under a non-Orca `BOARD_PARENT_AGENT`),
 /// `BOARD_AGENT` (`<source>:<id>`), `ACP_SESSION_ID` (`acp:<id>`), `HERDER_SESSION_ID`
 /// (`herder:<id>`), `PI_SESSION_ID` (`pi:<id>`), and `OPENCODE_SESSION_ID`
 /// (`opencode:<id>`). Any candidate matching `BOARD_PARENT_AGENT` is skipped as inherited
@@ -60,6 +74,16 @@ fn proven_harness_candidate(env: &impl Fn(&str) -> Option<String>, nested: bool)
         .map(|s| format!("t3:{}", s.trim()))
         .filter(|candidate| {
             !is_parent(candidate) && parent.as_deref().is_none_or(|p| p.starts_with("t3:"))
+        })
+        .or_else(|| {
+            non_empty(ORCA_SESSION_ENV)
+                .map(|s| normalize_orca_session_id(&s).to_owned())
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("orca:{id}"))
+                .filter(|candidate| {
+                    !is_parent(candidate)
+                        && parent.as_deref().is_none_or(|p| p.starts_with("orca:"))
+                })
         })
         .or_else(|| {
             non_empty(BOARD_AGENT_ENV)
@@ -154,9 +178,10 @@ pub fn t3_identity_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option<
     explicit.is_none() && env(T3_THREAD_ENV).is_some_and(|v| !v.trim().is_empty())
 }
 
-/// True when a harness-assigned identity env var (`T3CODE_THREAD_ID`, `BOARD_AGENT`,
-/// `ACP_SESSION_ID`, `PI_SESSION_ID`, `OPENCODE_SESSION_ID`, or `HERDER_SESSION_ID`) is set
-/// and no explicit `--agent` override is given.
+/// True when a harness-assigned identity env var (`T3CODE_THREAD_ID`,
+/// `ORCA_AGENT_SESSION_ID`, `BOARD_AGENT`, `ACP_SESSION_ID`, `PI_SESSION_ID`,
+/// `OPENCODE_SESSION_ID`, or `HERDER_SESSION_ID`) is set and no explicit `--agent` override
+/// is given.
 pub fn harness_identity_applies(
     explicit: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
@@ -164,6 +189,7 @@ pub fn harness_identity_applies(
     explicit.is_none()
         && [
             T3_THREAD_ENV,
+            ORCA_SESSION_ENV,
             BOARD_AGENT_ENV,
             ACP_SESSION_ENV,
             PI_SESSION_ENV,
@@ -174,14 +200,15 @@ pub fn harness_identity_applies(
         .any(|name| env(name).is_some_and(|v| !v.trim().is_empty()))
 }
 
-/// True when any runtime session environment variable (`T3CODE_THREAD_ID`, `BOARD_AGENT`,
-/// `CLAUDE_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`,
-/// `ACP_SESSION_ID`, `PI_SESSION_ID`, or `HERDER_SESSION_ID`) would decide the identity
-/// unless this process runs nested inside another runtime.
+/// True when any runtime session environment variable (`T3CODE_THREAD_ID`,
+/// `ORCA_AGENT_SESSION_ID`, `BOARD_AGENT`, `CLAUDE_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`,
+/// `ANTIGRAVITY_CONVERSATION_ID`, `ACP_SESSION_ID`, `PI_SESSION_ID`, or `HERDER_SESSION_ID`)
+/// would decide the identity unless this process runs nested inside another runtime.
 pub fn env_identity_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> bool {
     explicit.is_none()
         && [
             T3_THREAD_ENV,
+            ORCA_SESSION_ENV,
             BOARD_AGENT_ENV,
             CLAUDE_SESSION_ENV,
             OPENCODE_SESSION_ENV,
@@ -1422,5 +1449,105 @@ mod tests {
         let spaced_info = RepoInfo::detect(&spaced);
         assert!(spaced_info.root.is_some());
         assert_eq!(spaced_info.key, None);
+    }
+
+    #[test]
+    fn orca_agent_session_env_resolves_proves_and_handles_lineage_and_nesting() {
+        let uuid = "3540ecf3-47c3-4876-b825-81bf5d6b3595";
+        let expected = format!("orca:{uuid}");
+
+        // Resolves from bare UUID or `orca_session_id:<uuid>` and beats unproven CLI vars + hook.
+        for raw in [
+            uuid,
+            &format!("orca_session_id:{uuid}"),
+            &format!(" {uuid} "),
+        ] {
+            let pairs = [
+                (ORCA_SESSION_ENV, raw),
+                (ANTIGRAVITY_CONVERSATION_ENV, "conv-ag-1"),
+                (CLAUDE_SESSION_ENV, "claude-1"),
+            ];
+            assert_eq!(
+                agent(None, &pairs, Some((Runtime::Antigravity, "hook-1"))).as_deref(),
+                Some(expected.as_str())
+            );
+            assert_eq!(
+                proven_identity_in(env(&pairs), false)
+                    .map(String::from)
+                    .as_deref(),
+                Some(expected.as_str())
+            );
+            assert!(harness_identity_applies(None, env(&pairs)));
+            assert!(env_identity_applies(None, env(&pairs)));
+        }
+
+        // Direct `agy` inside Orca.app is NOT nested; a second runtime spawned inside is nested.
+        let orca_agy = table(&[
+            (1, 0, "/sbin/launchd"),
+            (10, 1, "/Applications/Orca.app/Contents/MacOS/Orca"),
+            (20, 10, "/Users/me/.local/bin/agy"),
+            (30, 20, "/bin/sh"),
+            (40, 30, "board"),
+            (50, 30, "claude"),
+            (60, 50, "board"),
+        ]);
+        assert!(!is_nested(&orca_agy, 40));
+        assert!(is_nested(&orca_agy, 60));
+
+        // Nested session skips inherited `ORCA_AGENT_SESSION_ID`.
+        let nested_pairs = [
+            (ORCA_SESSION_ENV, uuid),
+            (CLAUDE_SESSION_ENV, "nested-claude"),
+        ];
+        assert_eq!(
+            resolve_agent(None, env(&nested_pairs), None, true)
+                .unwrap()
+                .map(String::from)
+                .as_deref(),
+            Some("claude:nested-claude")
+        );
+        assert_eq!(proven_identity_in(env(&nested_pairs), true), None);
+
+        // `BOARD_PARENT_AGENT` matching inherited `ORCA_AGENT_SESSION_ID` is skipped & marked nested.
+        let plain = table(&[(1, 0, "/sbin/launchd"), (5, 1, "/bin/zsh"), (6, 5, "board")]);
+        let inherited = [
+            (BOARD_PARENT_AGENT_ENV, expected.as_str()),
+            (ORCA_SESSION_ENV, uuid),
+        ];
+        assert_eq!(agent(None, &inherited, None), None);
+        assert_eq!(proven_identity_in(env(&inherited), false), None);
+        assert!(is_nested_in_env(Some(&plain), 6, env(&inherited)));
+
+        // Distinct child `ORCA_AGENT_SESSION_ID` under `orca:` parent resolves & proves cleanly.
+        let child_uuid = "99999999-47c3-4876-b825-81bf5d6b3595";
+        let child_pairs = [
+            (BOARD_PARENT_AGENT_ENV, expected.as_str()),
+            (ORCA_SESSION_ENV, child_uuid),
+        ];
+        assert_eq!(
+            agent(None, &child_pairs, None).as_deref(),
+            Some(format!("orca:{child_uuid}").as_str())
+        );
+        assert_eq!(
+            proven_identity_in(env(&child_pairs), false)
+                .map(String::from)
+                .as_deref(),
+            Some(format!("orca:{child_uuid}").as_str())
+        );
+        assert!(!is_nested_in_env(Some(&plain), 6, env(&child_pairs)));
+
+        // Non-Orca parent suppresses leaked grandparent `ORCA_AGENT_SESSION_ID`.
+        let under_pi = [
+            (BOARD_PARENT_AGENT_ENV, "pi:parent-1"),
+            (ORCA_SESSION_ENV, uuid),
+            (BOARD_AGENT_ENV, "acp:child-9"),
+        ];
+        assert_eq!(agent(None, &under_pi, None).as_deref(), Some("acp:child-9"));
+        assert_eq!(
+            proven_identity_in(env(&under_pi), false)
+                .map(String::from)
+                .as_deref(),
+            Some("acp:child-9")
+        );
     }
 }

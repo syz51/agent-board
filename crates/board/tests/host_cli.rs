@@ -675,19 +675,19 @@ esac
     assert_eq!(none_err_json["error"]["code"], "no_interactive_host");
     assert!(none_err_json["error"]["next"].as_str().is_some());
 
-    // 2b. Unattached `kind = "orca"` / `"herdr"` and offline `kind = "t3"` (missing binary).
-    for kind in ["orca", "herdr"] {
-        let hdir = dir.path().join(format!("board-home-{kind}"));
+    // 2b. Unattached `kind = "herdr"` and offline `kind = "orca"` / `"t3"` (missing binary).
+    {
+        let hdir = dir.path().join("board-home-herdr");
         std::fs::create_dir_all(&hdir).unwrap();
         std::fs::write(
             hdir.join("config.toml"),
-            format!("device = \"mac-{kind}\"\n[interactive_host]\nkind = \"{kind}\"\n"),
+            "device = \"mac-herdr\"\n[interactive_host]\nkind = \"herdr\"\n",
         )
         .unwrap();
         let info = run_bin(&hdir, &["host", "info", "--json"]);
         assert!(info.status.success());
         let info_j: Value = serde_json::from_slice(&info.stdout).unwrap();
-        assert_eq!(info_j["kind"], kind);
+        assert_eq!(info_j["kind"], "herdr");
         assert_eq!(info_j["available"], false);
 
         let sess = run_bin(&hdir, &["host", "sessions", "--json"]);
@@ -696,6 +696,34 @@ esac
         assert_eq!(err_j["error"]["code"], "host_unavailable");
         assert!(err_j["error"]["next"].as_str().is_some());
     }
+
+    let missing_orca_home = dir.path().join("board-home-orca-offline");
+    std::fs::create_dir_all(&missing_orca_home).unwrap();
+    std::fs::write(
+        missing_orca_home.join("config.toml"),
+        format!(
+            "device = \"mac-orca-offline\"\n[interactive_host]\nkind = \"orca\"\norca_bin = {:?}\n[projects]\n\"github.com/syz51/agent-board\" = {:?}\n",
+            dir.path().join("does-not-exist-orca").display().to_string(),
+            repo.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let orca_offline_info = run_bin(&missing_orca_home, &["host", "info", "--json"]);
+    assert!(orca_offline_info.status.success());
+    let orca_offline_info_j: Value = serde_json::from_slice(&orca_offline_info.stdout).unwrap();
+    assert_eq!(orca_offline_info_j["kind"], "orca");
+    assert_eq!(orca_offline_info_j["available"], false);
+    assert_eq!(
+        orca_offline_info_j["capabilities"]["supports_interrupt"],
+        false
+    );
+    assert_eq!(orca_offline_info_j["capabilities"]["supports_steer"], true);
+
+    let orca_offline_sess = run_bin(&missing_orca_home, &["host", "sessions", "--json"]);
+    assert!(!orca_offline_sess.status.success());
+    let orca_offline_err_j: Value = serde_json::from_slice(&orca_offline_sess.stdout).unwrap();
+    assert_eq!(orca_offline_err_j["error"]["code"], "host_offline");
+    assert!(orca_offline_err_j["error"]["next"].as_str().is_some());
 
     let missing_t3_home = dir.path().join("board-home-t3-offline");
     std::fs::create_dir_all(&missing_t3_home).unwrap();
@@ -1015,4 +1043,182 @@ async fn remote_host_falls_back_to_legacy_t3_rpc_methods_on_older_daemons() {
     assert_eq!(listed.projects[0].path, "/tmp/agent-board");
 
     legacy_poller.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn board_host_cli_works_end_to_end_with_orca_host_and_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("agent-board");
+    std::fs::create_dir_all(repo.join(".git/refs/remotes/origin")).unwrap();
+    std::fs::write(
+        repo.join(".git/refs/remotes/origin/HEAD"),
+        "ref: refs/remotes/origin/main\n",
+    )
+    .unwrap();
+    let log = dir.path().join("orca-cli.log");
+    let fake_orca = dir.path().join("fake-orca");
+    common::script::write_script(
+        &fake_orca,
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> '{log}'
+case "$1 $2" in
+  "status --json"|"status --environment")
+    printf '%s\n' '{{"id":"1","ok":true,"result":{{"runtime":{{"reachable":true,"state":"ready"}},"graph":{{"state":"ready"}}}}}}'
+    ;;
+  "repo list")
+    printf '%s\n' '{{"id":"2","ok":true,"result":{{"repos":[{{"id":"repo-1","path":"{repo}","displayName":"agent-board"}}]}}}}'
+    ;;
+  "agent list")
+    printf '%s\n' '{{"id":"3","ok":true,"result":{{"agents":[{{"orcaSessionId":"orca_session_id:11111111-2222-3333-4444-555555555555","kind":"chat","agent":"antigravity","state":"working","worktreeId":"repo-1::{repo}","workspace":"main","title":"Orca session","updatedAt":1798235331423}}],"truncated":false}}}}'
+    ;;
+  "agent show")
+    printf '%s\n' '{{"id":"4","ok":true,"result":{{"orcaSessionId":"orca_session_id:11111111-2222-3333-4444-555555555555","kind":"chat","places":[{{"orcaSessionId":"orca_session_id:11111111-2222-3333-4444-555555555555","kind":"chat","agent":"antigravity","state":"working","worktreeId":"repo-1::{repo}","workspace":"main","hostId":"local","title":"Orca session","updatedAt":1798235331423}}]}}}}'
+    ;;
+  "agent read")
+    printf '%s\n' '{{"id":"5","ok":true,"result":{{"orcaSessionId":"orca_session_id:11111111-2222-3333-4444-555555555555","kind":"chat","agent":"antigravity","source":"chat","state":"working","entries":[{{"kind":"message","role":"user","text":"hello orca"}},{{"kind":"message","role":"assistant","text":"ready on air"}}],"limited":false}}}}'
+    ;;
+  "agent launch")
+    printf '%s\n' '{{"id":"6","ok":true,"result":{{"outcome":{{"kind":"structured","sessionId":"22222222-3333-4444-5555-666666666666"}}}}}}'
+    ;;
+  "agent send")
+    printf '%s\n' '{{"id":"7","ok":true,"result":{{"status":"accepted","receipt":{{"v":1,"kind":"chat","orcaSessionId":"$3","requestId":"req-1","delivery":"admitted_submitted"}}}}}}'
+    ;;
+  *)
+    echo "unexpected: $@" >&2
+    exit 1
+    ;;
+esac
+"#,
+            log = log.display(),
+            repo = repo.display(),
+        ),
+    );
+
+    let board_home = dir.path().join("board-home-orca");
+    std::fs::create_dir_all(&board_home).unwrap();
+    std::fs::write(
+        board_home.join("config.toml"),
+        format!(
+            "device = \"mac-pro\"\n[interactive_host]\nkind = \"orca\"\norca_bin = {:?}\nenvironment = \"laptop-air\"\n[projects]\n\"github.com/syz51/agent-board\" = {:?}\n",
+            fake_orca.display().to_string(),
+            repo.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_board"))
+            .env("BOARD_HOME", &board_home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let info = run(&["host", "info", "--json"]);
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let info_j: Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info_j["kind"], "orca");
+    assert_eq!(info_j["available"], true);
+    assert_eq!(info_j["capabilities"]["supports_steer"], true);
+    assert_eq!(info_j["capabilities"]["supports_interrupt"], false);
+    assert_eq!(info_j["capabilities"]["supports_pr_link"], true);
+    assert_eq!(info_j["capabilities"]["supports_worktree_create"], true);
+
+    let sessions = run(&["host", "sessions", "--json"]);
+    assert!(
+        sessions.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sessions.stderr)
+    );
+    let sess_j: Value = serde_json::from_slice(&sessions.stdout).unwrap();
+    assert_eq!(
+        sess_j[0]["session_id"],
+        "11111111-2222-3333-4444-555555555555"
+    );
+    assert_eq!(
+        sess_j[0]["agent_id"],
+        "orca:11111111-2222-3333-4444-555555555555"
+    );
+    assert_eq!(sess_j[0]["host_kind"], "orca");
+
+    let launched = run(&[
+        "host",
+        "launch",
+        "--project",
+        "agent-board",
+        "--prompt",
+        "ping air",
+        "--worktree",
+        "none",
+        "--json",
+    ]);
+    assert!(
+        launched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&launched.stderr)
+    );
+    let launch_j: Value = serde_json::from_slice(&launched.stdout).unwrap();
+    assert_eq!(
+        launch_j["session_id"],
+        "22222222-3333-4444-5555-666666666666"
+    );
+    assert_eq!(
+        launch_j["agent_id"],
+        "orca:22222222-3333-4444-5555-666666666666"
+    );
+
+    let sent = run(&[
+        "host",
+        "send",
+        "11111111-2222-3333-4444-555555555555",
+        "--message",
+        "steer now",
+        "--steer",
+        "--json",
+    ]);
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let sent_j: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(sent_j["delivered"], true);
+    assert_eq!(sent_j["status"], "steered");
+
+    let read = run(&[
+        "host",
+        "read",
+        "11111111-2222-3333-4444-555555555555",
+        "--json",
+    ]);
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let read_j: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(read_j["last_message"], "ready on air");
+
+    let interrupted = run(&[
+        "host",
+        "interrupt",
+        "11111111-2222-3333-4444-555555555555",
+        "--json",
+    ]);
+    assert!(!interrupted.status.success());
+    let int_err: Value = serde_json::from_slice(&interrupted.stdout).unwrap();
+    assert_eq!(int_err["error"]["code"], "unsupported");
+    assert!(int_err["error"]["next"].as_str().is_some());
+
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        recorded.contains("--environment laptop-air --json"),
+        "{recorded}"
+    );
 }

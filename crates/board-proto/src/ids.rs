@@ -83,13 +83,14 @@ string_id!(
 
 string_id!(
     /// An agent (thread) id: `<source>:<native id>`, where the source is `t3` (a T3 Code
-    /// thread), `claude` (a standalone Claude Code session), `codex` (a standalone Codex
-    /// session), `opencode` (an OpenCode session), `antigravity` (an Antigravity session),
-    /// `acp` (an ACP harness session), `pi` (a Pi harness session), `herder` (a Herder
-    /// harness session), `dispatch` (a device daemon that dispatches a board's work, named
-    /// after its device: `dispatch:<device name>`), or `script` (a deterministic non-LLM
-    /// script or scheduled job, such as `script:config-sync`). The native id is 1–256
-    /// characters of `A-Z a-z 0-9 . _ - : %`; a `dispatch` one is a [`DeviceName`].
+    /// thread), `orca` (an Orca interactive agent session), `claude` (a standalone Claude
+    /// Code session), `codex` (a standalone Codex session), `opencode` (an OpenCode session),
+    /// `antigravity` (an Antigravity session), `acp` (an ACP harness session), `pi` (a Pi
+    /// harness session), `herder` (a Herder harness session), `dispatch` (a device daemon
+    /// that dispatches a board's work, named after its device: `dispatch:<device name>`), or
+    /// `script` (a deterministic non-LLM script or scheduled job, such as
+    /// `script:config-sync`). The native id is 1–256 characters of `A-Z a-z 0-9 . _ - : %`;
+    /// a `dispatch` one is a [`DeviceName`].
     AgentId,
     "agent id",
     check_agent_id
@@ -114,6 +115,7 @@ string_id!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSource {
     T3,
+    Orca,
     Claude,
     Codex,
     Opencode,
@@ -132,6 +134,7 @@ impl AgentSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::T3 => "t3",
+            Self::Orca => "orca",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Opencode => "opencode",
@@ -225,6 +228,7 @@ impl AgentId {
     pub fn source(&self) -> AgentSource {
         match self.0.split_once(':').map(|(source, _)| source) {
             Some("t3") => AgentSource::T3,
+            Some("orca") => AgentSource::Orca,
             Some("claude") => AgentSource::Claude,
             Some("dispatch") => AgentSource::Dispatch,
             Some("opencode") => AgentSource::Opencode,
@@ -326,7 +330,8 @@ fn check_agent_id(value: &str) -> Result<(), &'static str> {
         .ok_or("must be <source>:<native id>")?;
     if !matches!(
         source,
-        "t3" | "claude"
+        "t3" | "orca"
+            | "claude"
             | "codex"
             | "opencode"
             | "antigravity"
@@ -337,7 +342,7 @@ fn check_agent_id(value: &str) -> Result<(), &'static str> {
             | "script"
     ) {
         return Err(
-            "source must be t3, claude, codex, opencode, antigravity, acp, pi, herder, dispatch or script",
+            "source must be t3, orca, claude, codex, opencode, antigravity, acp, pi, herder, dispatch or script",
         );
     }
     if source == "dispatch" {
@@ -427,6 +432,12 @@ mod tests {
                 "ses_abc",
             ),
             ("herder:worker-7", AgentSource::Herder, "herder", "worker-7"),
+            (
+                "orca:3540ecf3-47c3-4876-b825-81bf5d6b3595",
+                AgentSource::Orca,
+                "orca",
+                "3540ecf3-47c3-4876-b825-81bf5d6b3595",
+            ),
         ] {
             let id: AgentId = raw.parse().unwrap();
             assert_eq!(id.source(), expected_source, "{raw}");
@@ -435,7 +446,15 @@ mod tests {
             assert!(id.source().tracks_interactive_run(), "{raw}");
             assert_eq!(id.dispatch_device(), None, "{raw}");
         }
-        for bad in ["acp:", "pi:", "herder:", "pi:a b", "herder:a/b"] {
+        for bad in [
+            "acp:",
+            "pi:",
+            "herder:",
+            "orca:",
+            "pi:a b",
+            "herder:a/b",
+            "orca:a b",
+        ] {
             assert!(bad.parse::<AgentId>().is_err(), "{bad}");
         }
     }

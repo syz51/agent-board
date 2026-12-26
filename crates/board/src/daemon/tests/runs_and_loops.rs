@@ -2054,6 +2054,13 @@ async fn custom_interactive_host_plugin_drives_reconcile_pause_and_wakes() {
         fn native_id_key(&self) -> &'static str {
             "herder_session"
         }
+        fn capabilities(&self) -> crate::interactive_host::HostCapabilities {
+            crate::interactive_host::HostCapabilities {
+                supports_steer: true,
+                supports_interrupt: true,
+                ..Default::default()
+            }
+        }
         fn session_info<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
             let found = self.sessions.lock().unwrap().get(sid).cloned();
             Box::pin(async move { Ok(found) })
@@ -2576,6 +2583,13 @@ async fn acp_runner_with_interactive_host_wakes_and_scans_interactive_agents() {
         }
         fn native_id_key(&self) -> &'static str {
             "herder_session"
+        }
+        fn capabilities(&self) -> crate::interactive_host::HostCapabilities {
+            crate::interactive_host::HostCapabilities {
+                supports_steer: true,
+                supports_interrupt: true,
+                ..Default::default()
+            }
         }
         fn session_info<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
             let found = self.sessions.lock().unwrap().get(sid).cloned();

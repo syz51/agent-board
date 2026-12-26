@@ -2505,8 +2505,10 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     let mut shutdown = Shutdown::listen()?;
     let ctx = Ctx::load(home, None, Some(crate::client::REQUEST_TIMEOUT))?;
     let attached_t3 = crate::interactive_host::t3::resolve_t3_for_watch(&ctx.config);
-    let interactive_host: Option<Arc<dyn InteractiveHost>> =
-        attached_t3.as_ref().map(|(_, host)| Arc::clone(host));
+    let interactive_host: Option<Arc<dyn InteractiveHost>> = attached_t3
+        .as_ref()
+        .map(|(_, host)| Arc::clone(host))
+        .or_else(|| crate::interactive_host::orca::resolve_orca_for_watch(&ctx.config));
     let interactive_runner: Option<Arc<dyn Runner>> = attached_t3.as_ref().map(|(t3, _)| {
         Arc::new(T3Runner::new(Arc::new(t3.clone()), ctx.home.clone())) as Arc<dyn Runner>
     });

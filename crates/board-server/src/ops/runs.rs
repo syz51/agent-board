@@ -2922,6 +2922,10 @@ fn interactive_runner(agent: &Agent) -> String {
         || agent.native_ids.contains_key("t3_thread")
     {
         "t3".to_owned()
+    } else if agent.id.source() == AgentSource::Orca
+        || agent.native_ids.contains_key("orca_session_id")
+    {
+        "orca".to_owned()
     } else {
         enum_str(&agent.runtime)
     }

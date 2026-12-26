@@ -1187,6 +1187,7 @@ auto_surface_ask_reasons = ["design", "intent"]
         interactive_host: Some(InteractiveHostConfig {
             kind: InteractiveHostKind::Orca,
             auto_surface_ask_reasons: vec!["design".into(), "intent".into()],
+            ..Default::default()
         }),
         ..Config::default()
     };
@@ -1568,6 +1569,7 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
         interactive_host: Some(InteractiveHostConfig {
             kind: InteractiveHostKind::Orca,
             auto_surface_ask_reasons: vec![],
+            ..Default::default()
         }),
         ..Config::default()
     };
@@ -2009,6 +2011,7 @@ async fn surface_task_clears_wait_for_device_and_releases_previous_owner_leases(
         interactive_host: Some(InteractiveHostConfig {
             kind: InteractiveHostKind::Orca,
             auto_surface_ask_reasons: vec![],
+            ..Default::default()
         }),
         ..Config::default()
     };
@@ -2440,6 +2443,7 @@ async fn concurrent_surface_task_launches_once_rejects_second_and_guards_already
         interactive_host: Some(InteractiveHostConfig {
             kind: InteractiveHostKind::Orca,
             auto_surface_ask_reasons: vec![],
+            ..Default::default()
         }),
         ..Config::default()
     };
@@ -2673,6 +2677,7 @@ async fn commit_surface_rejects_when_interactive_owner_takes_task_during_rpc_win
         interactive_host: Some(InteractiveHostConfig {
             kind: InteractiveHostKind::Orca,
             auto_surface_ask_reasons: vec![],
+            ..Default::default()
         }),
         ..Config::default()
     };
@@ -2908,6 +2913,7 @@ async fn multi_device_auto_surface_contention_launches_single_session_without_er
             interactive_host: Some(InteractiveHostConfig {
                 kind: InteractiveHostKind::Orca,
                 auto_surface_ask_reasons: vec!["design".into()],
+                ..Default::default()
             }),
             ..Config::default()
         };
@@ -3197,6 +3203,7 @@ async fn auto_surface_real_failure_records_trail_note_and_bounds_retries() {
         interactive_host: Some(InteractiveHostConfig {
             kind: InteractiveHostKind::Orca,
             auto_surface_ask_reasons: vec!["design".into()],
+            ..Default::default()
         }),
         ..Config::default()
     };

@@ -35,7 +35,8 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 
 use crate::config::{AcpPermissionPolicy, AcpRunnerConfig, CgroupConfig, Home, ThreadModel};
 use crate::identity::{
-    ANTIGRAVITY_CONVERSATION_ENV, CLAUDE_SESSION_ENV, OPENCODE_SESSION_ENV, T3_THREAD_ENV,
+    ANTIGRAVITY_CONVERSATION_ENV, CLAUDE_SESSION_ENV, OPENCODE_SESSION_ENV, ORCA_SESSION_ENV,
+    T3_THREAD_ENV,
 };
 use crate::local_db::{LocalDb, LocalRunRecord, LocalRunState};
 use crate::process_identity::{
@@ -1017,6 +1018,7 @@ impl AcpRunner {
         cmd.args(&launch.args)
             .current_dir(workdir)
             .env_remove(T3_THREAD_ENV)
+            .env_remove(ORCA_SESSION_ENV)
             .env_remove(CLAUDE_SESSION_ENV)
             .env_remove(OPENCODE_SESSION_ENV)
             .env_remove(ANTIGRAVITY_CONVERSATION_ENV)
