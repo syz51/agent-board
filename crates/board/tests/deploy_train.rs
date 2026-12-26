@@ -804,3 +804,286 @@ fi
     assert_eq!(records2.len(), 2);
     assert_eq!(records2[1]["status"], "deployed");
 }
+
+#[test]
+fn launchd_example_plist_matches_installer_and_passes_plutil() {
+    let example = repo_root().join("deploy/dev.agent-board.deploy-train.plist.example");
+    let text = fs::read_to_string(&example).expect("read example plist");
+    assert!(text.contains("<string>dev.agent-board.deploy-train</string>"));
+    assert!(text.contains("<string>--record-noop</string>"));
+    assert!(text.contains("<integer>21600</integer>"));
+    assert!(text.contains("<integer>8192</integer>"));
+    assert!(text.contains("<key>RunAtLoad</key>\n  <false/>"));
+
+    // Installer output for placeholder `/Users/you` must match the committed template verbatim.
+    let installer = repo_root().join("deploy/install-deploy-train-launchd.sh");
+    let rendered = Command::new(&installer)
+        .args([
+            "--repo",
+            "/Users/you/agent-board",
+            "--config",
+            "/Users/you/.config/agent-board/upgrade.conf",
+            "--board-home",
+            "/Users/you/.local/share/agent-board",
+            "--health-url",
+            "https://board-host.your-tailnet.ts.net/healthz",
+            "--min-commits",
+            "0",
+            "main",
+        ])
+        .env("HOME", "/Users/you")
+        .output()
+        .expect("render example plist via installer");
+    assert!(
+        rendered.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&rendered.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rendered.stdout),
+        text,
+        "deploy/dev.agent-board.deploy-train.plist.example drifted from deploy/install-deploy-train-launchd.sh output"
+    );
+
+    if cfg!(target_os = "macos") {
+        let out = Command::new("plutil")
+            .args(["-lint"])
+            .arg(&example)
+            .output()
+            .expect("run plutil -lint");
+        assert!(
+            out.status.success(),
+            "example plist failed plutil -lint: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn install_deploy_train_launchd_renders_escapes_and_writes_valid_plist() {
+    let dir = TempDir::new().expect("tempdir");
+    let repo = dir.path().join("repo & dev");
+    fs::create_dir_all(repo.join("deploy")).expect("create deploy dir");
+    let train_script = repo.join("deploy/deploy-train.sh");
+    fs::write(&train_script, "#!/usr/bin/env bash\nexit 0\n").expect("write stub train");
+    set_exec(&train_script);
+
+    let installer = repo_root().join("deploy/install-deploy-train-launchd.sh");
+    let plist_out = dir
+        .path()
+        .join("LaunchAgents/dev.agent-board.deploy-train.plist");
+    let config = dir.path().join("cfg/upgrade & prod.conf");
+    let board_home = dir.path().join("board & home");
+
+    // Stdout mode prints plist without writing file.
+    let dry = Command::new(&installer)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--board-home",
+            board_home.to_str().unwrap(),
+            "--health-url",
+            "https://board-host.example.ts.net/healthz",
+            "--min-commits",
+            "0",
+            "--interval",
+            "14400",
+            "main",
+        ])
+        .env("HOME", dir.path())
+        .output()
+        .expect("run installer stdout mode");
+    let stdout = String::from_utf8_lossy(&dry.stdout);
+    let stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(dry.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(!plist_out.exists(), "stdout mode must not write plist");
+    assert!(stdout.contains("<string>dev.agent-board.deploy-train</string>"));
+    assert!(stdout.contains("repo &amp; dev/deploy/deploy-train.sh"));
+    assert!(stdout.contains("upgrade &amp; prod.conf"));
+    assert!(stdout.contains("board &amp; home"));
+    assert!(stdout.contains("<string>https://board-host.example.ts.net/healthz</string>"));
+    assert!(stdout.contains("<string>--min-commits</string>\n    <string>0</string>"));
+    assert!(stdout.contains("<string>--record-noop</string>"));
+    assert!(stdout.contains("<integer>14400</integer>"));
+    assert!(stdout.contains("<integer>8192</integer>"));
+    assert!(stdout.contains("<key>RunAtLoad</key>\n  <false/>"));
+
+    // --write writes atomically and passes plutil -lint on macOS.
+    let write_out = Command::new(&installer)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--board-home",
+            board_home.to_str().unwrap(),
+            "--health-url",
+            "https://board-host.example.ts.net/healthz",
+            "--min-commits",
+            "0",
+            "--interval",
+            "14400",
+            "--no-record-noop",
+            "--run-at-load",
+            "--plist",
+            plist_out.to_str().unwrap(),
+            "--write",
+            "main",
+        ])
+        .env("HOME", dir.path())
+        .output()
+        .expect("run installer --write");
+    assert!(
+        write_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&write_out.stdout),
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+    let written = fs::read_to_string(&plist_out).expect("read written plist");
+    assert!(!written.contains("--record-noop"));
+    assert!(written.contains("<key>RunAtLoad</key>\n  <true/>"));
+    if cfg!(target_os = "macos") {
+        let lint = Command::new("plutil")
+            .args(["-lint"])
+            .arg(&plist_out)
+            .output()
+            .expect("plutil -lint");
+        assert!(
+            lint.status.success(),
+            "written plist failed plutil -lint: {}",
+            String::from_utf8_lossy(&lint.stderr)
+        );
+    }
+}
+
+#[test]
+fn launchd_exit_wrapper_normalizes_3_and_75_and_preserves_failures_and_args() {
+    let dir = TempDir::new().expect("tempdir");
+    let repo = dir.path().join("repo with spaces & chars");
+    fs::create_dir_all(repo.join("deploy")).expect("create deploy dir");
+    let args_log = dir.path().join("args.log");
+    let train_script = repo.join("deploy/deploy-train.sh");
+    fs::write(
+        &train_script,
+        format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {:?}\nexit \"${{STUB_EXIT:-0}}\"\n",
+            args_log.to_string_lossy()
+        ),
+    )
+    .expect("write stub train");
+    set_exec(&train_script);
+
+    let config = dir.path().join("cfg/upgrade & prod.conf");
+    let installer = repo_root().join("deploy/install-deploy-train-launchd.sh");
+    let plist_out = dir.path().join("agent.plist");
+    let write_out = Command::new(&installer)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--board-home",
+            dir.path().to_str().unwrap(),
+            "--plist",
+            plist_out.to_str().unwrap(),
+            "--write",
+            "main",
+        ])
+        .env("HOME", dir.path())
+        .output()
+        .expect("write plist");
+    assert!(
+        write_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+
+    // Extract the ProgramArguments array directly from the rendered plist.
+    let plist_text = fs::read_to_string(&plist_out).expect("read plist");
+    let prog_block = plist_text
+        .split("<key>ProgramArguments</key>")
+        .nth(1)
+        .and_then(|s| s.split("</array>").next())
+        .expect("ProgramArguments array");
+    let program_args: Vec<String> = prog_block
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix("<string>")
+                .and_then(|s| s.strip_suffix("</string>"))
+                .map(|s| {
+                    s.replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&amp;", "&")
+                })
+        })
+        .collect();
+    assert!(
+        program_args.len() >= 6,
+        "unexpected ProgramArguments: {program_args:?}"
+    );
+
+    for (stub_exit, expected_exit) in [(0, 0), (3, 0), (75, 0), (1, 1), (2, 2)] {
+        let out = Command::new(&program_args[0])
+            .args(&program_args[1..])
+            .env("STUB_EXIT", stub_exit.to_string())
+            .output()
+            .expect("execute ProgramArguments");
+        assert_eq!(
+            out.status.code(),
+            Some(expected_exit),
+            "stub exit {stub_exit} should map to {expected_exit}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Verify special characters and spaces in --config survived intact without shell expansion.
+    let recorded_args = read_lines(&args_log);
+    assert!(
+        recorded_args
+            .iter()
+            .any(|arg| arg == config.to_str().unwrap()),
+        "config path with spaces/& did not round-trip intact: {recorded_args:?}"
+    );
+}
+
+#[test]
+fn install_deploy_train_launchd_rejects_invalid_arguments() {
+    let dir = TempDir::new().expect("tempdir");
+    let installer = repo_root().join("deploy/install-deploy-train-launchd.sh");
+    let repo = repo_root();
+
+    for bad_args in [
+        &["--unknown-flag"][..],
+        &["--interval", "30"][..],
+        &["--interval", "abc"][..],
+        &["--min-commits", "abc"][..],
+        &["--health-url", "ftp://bad"][..],
+        &["--board", "Bad Board!"][..],
+        &["--label", "bad/label"][..],
+        &["--repo", "relative/path"][..],
+        &["--config", "relative/upgrade.conf"][..],
+        &["--board-home", "relative/board-home"][..],
+        &["--log", "relative/deploy-train.log"][..],
+        &["--plist", "relative/agent.plist"][..],
+        &["--no-ci", "--build"][..],
+        &["not-a-valid-rev"][..],
+    ] {
+        let out = Command::new(&installer)
+            .args(["--repo", repo.to_str().unwrap()])
+            .args(bad_args)
+            .env("HOME", dir.path())
+            .output()
+            .expect("run installer with bad args");
+        assert!(
+            !out.status.success(),
+            "expected failure for {bad_args:?}, got success: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
