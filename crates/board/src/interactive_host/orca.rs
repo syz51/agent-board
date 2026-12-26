@@ -7,9 +7,9 @@
 //! - `orca agent list [--state working] --json`, `orca agent show orca_session_id:<uuid> --json`,
 //!   `orca agent read orca_session_id:<uuid> [--limit <n>] --json`,
 //!   `orca agent wait <request-id> [--timeout <secs>] --json`
-//! - `orca agent launch --agent <agent> --surface chat --worktree path:<dir> [--model <id> --effort <lvl>] --prompt <text> [--retry-launch <opId>] --json`
-//!   and `orca worktree create --repo path:<dir> --name <name> --no-parent --agent <agent> --surface chat [--base-branch <ref>] [--branch <name>] [--model <id> --effort <lvl>] --prompt <text> [--retry-launch <opId>] --json`
-//! - `orca agent send orca_session_id:<uuid> <text> [--now] [--retry-request <reqId>] --json`
+//! - `orca agent launch --agent <agent> --surface chat --worktree path:<dir> [--model <id> --effort <lvl>] --prompt=<text> [--retry-launch <opId>] --json`
+//!   and `orca worktree create --repo path:<dir> --name <name> --no-parent --agent <agent> --surface chat [--base-branch <ref>] [--branch <name>] [--model <id> --effort <lvl>] --prompt=<text> [--retry-launch <opId>] --json`
+//! - `orca agent send orca_session_id:<uuid> --text=<text> [--now] [--retry-request <reqId>] --json`
 //! - `orca reference add <url> --worktree <selector> --json` for PR linking
 //!
 //! Reports `supports_interrupt = false` because Orca v1.4.323 exposes no general
@@ -72,10 +72,21 @@ impl OrcaCliError {
         self.code == "agent_no_transcript"
     }
 
-    /// Returns the durable `requestId` attached to an ambiguous `operation_unknown` send error
-    /// so the caller can replay safely via `--retry-request <requestId>`.
+    /// Returns the durable `requestId` attached to a retryable ambiguous send error
+    /// (`agent_session_operation_unknown`, `operation_unknown`, `runtime_timeout`, or any error
+    /// explicitly marked `data.retrySafe == true`) so the caller can replay safely via
+    /// `--retry-request <requestId>`. Returns `None` when `data.retrySafe == false`.
     pub fn retry_request_id(&self) -> Option<&str> {
-        (self.code == "operation_unknown")
+        let retry_safe = self.data["retrySafe"].as_bool();
+        if retry_safe == Some(false) {
+            return None;
+        }
+        let retryable = retry_safe == Some(true)
+            || matches!(
+                self.code.as_str(),
+                "operation_unknown" | "agent_session_operation_unknown" | "runtime_timeout"
+            );
+        retryable
             .then(|| self.data["requestId"].as_str())
             .flatten()
             .map(str::trim)
@@ -83,8 +94,12 @@ impl OrcaCliError {
     }
 
     /// Returns the durable `operationId` attached to an ambiguous launch error so the caller can
-    /// replay safely via `--retry-launch <operationId>`.
+    /// replay safely via `--retry-launch <operationId>`. Returns `None` when
+    /// `data.retrySafe == false`.
     pub fn retry_launch_id(&self) -> Option<&str> {
+        if self.data["retrySafe"].as_bool() == Some(false) {
+            return None;
+        }
         self.data["operationId"]
             .as_str()
             .map(str::trim)
@@ -451,10 +466,11 @@ impl OrcaHost {
         Ok(())
     }
 
-    /// Sends a prompt via `orca agent send <id> <text> [--now] [--retry-request <reqId>] --json`,
-    /// automatically replaying once with `--retry-request <requestId>` if Orca returns an
-    /// ambiguous `operation_unknown` error carrying a durable `requestId`. Returns the accepted
-    /// `requestId` when present.
+    /// Sends a prompt via `orca agent send <id> --text=<text> [--now] [--retry-request <reqId>] --json`,
+    /// automatically replaying once with `--retry-request <requestId>` if Orca returns a
+    /// retry-safe ambiguous error (such as `agent_session_operation_unknown`,
+    /// `operation_unknown`, or `runtime_timeout`) carrying a durable `requestId`. Returns the
+    /// accepted `requestId` when present.
     pub async fn send_prompt(
         &self,
         session_id: &str,
@@ -508,7 +524,7 @@ impl OrcaHost {
             "agent".into(),
             "send".into(),
             selector.to_owned(),
-            message.to_owned(),
+            format!("--text={message}"),
         ];
         if matches!(mode, SendMode::Steer | SendMode::Auto | SendMode::Restart) {
             args.push("--now".into());
@@ -550,9 +566,7 @@ impl OrcaHost {
             }
             Err(err) => return Err(err),
         };
-        extract_launched_session_id(&res).ok_or_else(|| {
-            anyhow!("orca launch succeeded but returned no session id in JSON result: {res}")
-        })
+        extract_launched_session_id(&res)
     }
 
     async fn run_launch_once(
@@ -600,8 +614,7 @@ impl OrcaHost {
             v
         };
         append_model_args(&mut args, options.model);
-        args.push("--prompt".into());
-        args.push(prompt.to_owned());
+        args.push(format!("--prompt={prompt}"));
         if let Some(op_id) = retry_launch_id {
             validate_orca_token("retry_launch_id", op_id)?;
             args.push("--retry-launch".into());
@@ -1083,24 +1096,91 @@ fn derive_worktree_name(branch: Option<&str>, title: Option<&str>) -> String {
     }
 }
 
-fn extract_launched_session_id(result: &Value) -> Option<String> {
+fn terminal_fallback_error(handle: Option<&str>, receipt_detail: Option<&str>) -> anyhow::Error {
+    let mut context_parts = Vec::new();
+    if let Some(h) = handle {
+        context_parts.push(format!("handle: {h}"));
+    }
+    if let Some(detail) = receipt_detail {
+        context_parts.push(format!("detail: {detail}"));
+    }
+    let context = if context_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", context_parts.join("; "))
+    };
+    anyhow!(
+        "orca launch fell back to a terminal session{context} instead of a chat session; \
+         OrcaHost requires a structured chat `orcaSessionId` because `orca agent show`/`read`/`send` \
+         reject terminal handles — check Orca's Chat | CLI setting for this agent or message the \
+         terminal handle via `orca orchestration send`"
+    )
+}
+
+fn extract_launched_session_id(result: &Value) -> Result<String> {
+    let outcome = result["launch"]
+        .get("outcome")
+        .filter(|v| v.is_object())
+        .or_else(|| result.get("outcome").filter(|v| v.is_object()));
+    let receipt_detail = result["launch"]["receipt"]["detail"]
+        .as_str()
+        .or_else(|| result["receipt"]["detail"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let outcome_kind = outcome
+        .and_then(|o| o["kind"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let outcome_handle = outcome
+        .and_then(|o| o["handle"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if outcome_kind == Some("terminal") {
+        let handle = outcome_handle.or_else(|| {
+            result["agentTerminalHandle"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        return Err(terminal_fallback_error(handle, receipt_detail));
+    }
+
+    let handle_candidate = outcome_handle.filter(|h| {
+        !h.starts_with("term_")
+            && (matches!(outcome_kind, Some("structured" | "chat"))
+                || h.starts_with(ORCA_SESSION_ID_PREFIX))
+    });
+
     let candidates = [
-        result["launch"]["outcome"]["orcaSessionId"].as_str(),
-        result["launch"]["outcome"]["sessionId"].as_str(),
-        result["launch"]["outcome"]["handle"].as_str(),
-        result["outcome"]["orcaSessionId"].as_str(),
-        result["outcome"]["sessionId"].as_str(),
-        result["outcome"]["handle"].as_str(),
+        outcome.and_then(|o| o["orcaSessionId"].as_str()),
+        outcome.and_then(|o| o["sessionId"].as_str()),
+        handle_candidate,
         result["orcaSessionId"].as_str(),
         result["sessionId"].as_str(),
-        result["agentTerminalHandle"].as_str(),
     ];
-    candidates
+    if let Some(id) = candidates
         .into_iter()
         .flatten()
         .map(normalize_orca_session_id)
-        .find(|s| !s.is_empty())
-        .map(str::to_owned)
+        .find(|s| !s.is_empty() && !s.starts_with("term_"))
+    {
+        return Ok(id.to_owned());
+    }
+
+    if let Some(term_handle) = outcome_handle
+        .filter(|h| h.starts_with("term_"))
+        .or_else(|| {
+            result["agentTerminalHandle"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        return Err(terminal_fallback_error(Some(term_handle), receipt_detail));
+    }
+
+    bail!("orca launch succeeded but returned no chat session id in JSON result: {result}")
 }
 
 fn select_primary_place(show_raw: &Value) -> Option<&Value> {
@@ -1783,18 +1863,22 @@ esac
         assert!(
             recorded.contains("agent launch --agent antigravity --surface chat --worktree path:")
                 && recorded.contains("--model gemini-4-neon --effort high")
+                && recorded.contains("--prompt=Audit Orca")
                 && recorded.contains("--retry-launch op-launch-77"),
             "launch args missing:\n{recorded}"
         );
         assert!(
             recorded.contains("worktree create --repo path:")
                 && recorded.contains("--base-branch origin/main --branch feat/orca-wt")
-                && recorded.contains("--agent antigravity --surface chat"),
+                && recorded.contains("--agent antigravity --surface chat")
+                && recorded.contains("--prompt=Build feature"),
             "worktree create args missing:\n{recorded}"
         );
         assert!(
-            recorded.contains("--now --retry-request req-retry-99 --json"),
-            "send --now/--retry-request missing:\n{recorded}"
+            recorded.contains(
+                "--text=Urgent steer trigger-retry --now --retry-request req-retry-99 --json"
+            ),
+            "send --text/--now/--retry-request missing:\n{recorded}"
         );
         assert!(
             recorded.contains(
@@ -1805,9 +1889,444 @@ esac
         assert!(
             recorded.contains("status --environment laptop-air --json")
                 && recorded.contains("repo list --environment laptop-air --json")
-                && recorded.contains("--now --environment laptop-air --json")
+                && recorded.contains("--text=Paired hello --now --environment laptop-air --json")
                 && recorded.contains("--worktree name:agent-board --environment laptop-air --json"),
             "--environment laptop-air missing:\n{recorded}"
+        );
+    }
+
+    #[test]
+    fn retry_request_id_and_retry_launch_id_respect_codes_and_retry_safe() {
+        use serde_json::json;
+
+        let mk = |code: &str, data: Value| OrcaCliError {
+            code: code.to_owned(),
+            message: "test".to_owned(),
+            data,
+        };
+
+        // Orca v1.4.323 real retryable codes & retrySafe flag.
+        assert_eq!(
+            mk(
+                "agent_session_operation_unknown",
+                json!({ "requestId": "req-1", "retrySafe": true })
+            )
+            .retry_request_id(),
+            Some("req-1")
+        );
+        assert_eq!(
+            mk("operation_unknown", json!({ "requestId": "req-2" })).retry_request_id(),
+            Some("req-2")
+        );
+        assert_eq!(
+            mk("runtime_timeout", json!({ "requestId": "req-3" })).retry_request_id(),
+            Some("req-3")
+        );
+        assert_eq!(
+            mk(
+                "transient_transport_error",
+                json!({ "requestId": "req-4", "retrySafe": true })
+            )
+            .retry_request_id(),
+            Some("req-4")
+        );
+
+        // Explicit retrySafe: false disables replay even for ambiguous codes.
+        assert_eq!(
+            mk(
+                "agent_session_operation_unknown",
+                json!({ "requestId": "req-5", "retrySafe": false })
+            )
+            .retry_request_id(),
+            None
+        );
+        assert_eq!(
+            mk(
+                "operation_unknown",
+                json!({ "requestId": "req-6", "retrySafe": false })
+            )
+            .retry_request_id(),
+            None
+        );
+        assert_eq!(
+            mk(
+                "runtime_timeout",
+                json!({ "requestId": "req-7", "retrySafe": false })
+            )
+            .retry_request_id(),
+            None
+        );
+        // Non-retryable error without retrySafe: true does not replay.
+        assert_eq!(
+            mk("retry_not_replayable", json!({ "requestId": "req-8" })).retry_request_id(),
+            None
+        );
+
+        // Launch retry id respects retrySafe != Some(false).
+        assert_eq!(
+            mk(
+                "runtime_timeout",
+                json!({ "operationId": "op-1", "retrySafe": true })
+            )
+            .retry_launch_id(),
+            Some("op-1")
+        );
+        assert_eq!(
+            mk("operation_unknown", json!({ "operationId": "op-2" })).retry_launch_id(),
+            Some("op-2")
+        );
+        assert_eq!(
+            mk(
+                "operation_unknown",
+                json!({ "operationId": "op-3", "retrySafe": false })
+            )
+            .retry_launch_id(),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_launched_session_id_accepts_chat_and_rejects_terminal_fallbacks() {
+        use serde_json::json;
+
+        assert_eq!(
+            extract_launched_session_id(&json!({
+                "outcome": {
+                    "kind": "structured",
+                    "handle": "orca_session_id:aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee"
+                }
+            }))
+            .unwrap(),
+            "aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee"
+        );
+        assert_eq!(
+            extract_launched_session_id(&json!({
+                "launch": {
+                    "outcome": {
+                        "kind": "structured",
+                        "handle": "orca_session_id:bbbb2222-cccc-dddd-eeee-ffffffffffff"
+                    }
+                }
+            }))
+            .unwrap(),
+            "bbbb2222-cccc-dddd-eeee-ffffffffffff"
+        );
+        assert_eq!(
+            extract_launched_session_id(&json!({
+                "outcome": {
+                    "kind": "chat",
+                    "handle": "cccc3333-dddd-eeee-ffff-000000000000"
+                }
+            }))
+            .unwrap(),
+            "cccc3333-dddd-eeee-ffff-000000000000"
+        );
+
+        // Terminal fallback from `orca agent launch` must error with receipt.detail.
+        let err = extract_launched_session_id(&json!({
+            "outcome": {
+                "kind": "terminal",
+                "handle": "term_abc123"
+            },
+            "receipt": {
+                "detail": "Chat surface unavailable for antigravity on this host"
+            }
+        }))
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("terminal"), "{msg}");
+        assert!(msg.contains("term_abc123"), "{msg}");
+        assert!(
+            msg.contains("Chat surface unavailable for antigravity on this host"),
+            "{msg}"
+        );
+
+        // Terminal fallback from `orca worktree create --agent` must error with launch.receipt.detail.
+        let wt_err = extract_launched_session_id(&json!({
+            "launch": {
+                "outcome": {
+                    "kind": "terminal",
+                    "handle": "term_wt999"
+                },
+                "receipt": {
+                    "detail": "Chat became unavailable after creating workspace"
+                }
+            }
+        }))
+        .unwrap_err();
+        let wt_msg = format!("{wt_err:#}");
+        assert!(wt_msg.contains("term_wt999"), "{wt_msg}");
+        assert!(
+            wt_msg.contains("Chat became unavailable after creating workspace"),
+            "{wt_msg}"
+        );
+
+        // Legacy Orca host returning only `agentTerminalHandle` must error.
+        let legacy_err = extract_launched_session_id(&json!({
+            "agentTerminalHandle": "term_legacy_1"
+        }))
+        .unwrap_err();
+        assert!(format!("{legacy_err:#}").contains("term_legacy_1"));
+
+        // Untyped terminal handle without `outcome.kind` must also be rejected.
+        let untyped_err = extract_launched_session_id(&json!({
+            "outcome": {
+                "handle": "term_untyped_2"
+            }
+        }))
+        .unwrap_err();
+        assert!(format!("{untyped_err:#}").contains("term_untyped_2"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn orca_host_handles_leading_dash_payloads_retry_codes_and_terminal_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let capture = dir.path().join("captured-payload.txt");
+        let calls_file = dir.path().join("calls.log");
+        std::fs::create_dir_all(&repo).unwrap();
+        let bin = dir.path().join("strict-orca");
+
+        // Strict mock that rejects bare leading-dash positional args or separated `--prompt`/`--text`
+        // flags when followed by a leading-dash value (matching Orca v1.4.323 CLI parsing).
+        let script = format!(
+            r#"#!/bin/sh
+cmd="$1 $2"
+printf '%s\n' "$cmd" >> '{calls}'
+shift 2
+
+payload=""
+has_retry_req=0
+has_retry_launch=0
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--prompt" ] || [ "$prev" = "--text" ]; then
+    case "$arg" in
+      -*)
+        printf '%s\n' '{{"ok":false,"error":{{"code":"invalid_argument","message":"Unknown flag '"$arg"'"}}}}'
+        exit 1
+        ;;
+    esac
+    payload="$arg"
+    prev=""
+    continue
+  fi
+  case "$arg" in
+    --prompt=*)
+      payload="${{arg#--prompt=}}"
+      ;;
+    --text=*)
+      payload="${{arg#--text=}}"
+      ;;
+    --prompt|--text)
+      prev="$arg"
+      ;;
+    --retry-request)
+      has_retry_req=1
+      prev="$arg"
+      ;;
+    --retry-launch)
+      has_retry_launch=1
+      prev="$arg"
+      ;;
+    --now|--json|--no-parent)
+      ;;
+    --agent|--surface|--worktree|--repo|--name|--base-branch|--branch|--model|--effort|--environment)
+      prev="$arg"
+      ;;
+    -*)
+      printf '%s\n' '{{"ok":false,"error":{{"code":"invalid_argument","message":"Unknown flag '"$arg"'"}}}}'
+      exit 1
+      ;;
+    *)
+      prev=""
+      ;;
+  esac
+done
+
+printf '%s' "$payload" > '{capture}'
+
+case "$cmd" in
+  "agent send")
+    case "$payload" in
+      "retry-agent-session-unknown")
+        if [ "$has_retry_req" -eq 0 ]; then
+          printf '%s\n' '{{"ok":false,"error":{{"code":"agent_session_operation_unknown","message":"Lost reply","data":{{"requestId":"req-v14323","retrySafe":true}}}}}}'
+          exit 1
+        fi
+        ;;
+      "retry-runtime-timeout")
+        if [ "$has_retry_req" -eq 0 ]; then
+          printf '%s\n' '{{"ok":false,"error":{{"code":"runtime_timeout","message":"Timed out","data":{{"requestId":"req-timeout-1"}}}}}}'
+          exit 1
+        fi
+        ;;
+      "no-retry-unsafe")
+        printf '%s\n' '{{"ok":false,"error":{{"code":"agent_session_operation_unknown","message":"Not safe to replay","data":{{"requestId":"req-unsafe","retrySafe":false}}}}}}'
+        exit 1
+        ;;
+    esac
+    printf '%s\n' '{{"ok":true,"result":{{"status":"accepted","receipt":{{"requestId":"req-ok"}}}}}}'
+    ;;
+  "agent launch")
+    case "$payload" in
+      "launch-unsafe")
+        printf '%s\n' '{{"ok":false,"error":{{"code":"operation_unknown","message":"Unsafe replay","data":{{"operationId":"op-unsafe","retrySafe":false}}}}}}'
+        exit 1
+        ;;
+      "launch-terminal-fallback")
+        printf '%s\n' '{{"ok":true,"result":{{"outcome":{{"kind":"terminal","handle":"term_fallback_1"}},"receipt":{{"detail":"Agent does not support chat surface on this host"}}}}}}'
+        exit 0
+        ;;
+    esac
+    printf '%s\n' '{{"ok":true,"result":{{"outcome":{{"kind":"structured","handle":"orca_session_id:11111111-2222-3333-4444-555555555555"}}}}}}'
+    ;;
+  "worktree create")
+    printf '%s\n' '{{"ok":true,"result":{{"launch":{{"outcome":{{"kind":"structured","handle":"orca_session_id:22222222-3333-4444-5555-666666666666"}}}}}}}}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            calls = calls_file.display(),
+            capture = capture.display(),
+        );
+        crate::test_script::write_script(&bin, &script);
+        let host = OrcaHost::new(&bin);
+
+        // 1. Leading `--` payloads (including `---`, `--json`, spaces, `=`, newlines) work cleanly.
+        for payload in ["---", "--json", "---\ntitle: a=b\n--now --help"] {
+            host.send(
+                "11111111-2222-3333-4444-555555555555",
+                payload,
+                SendMode::Queue,
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&capture).unwrap(), payload);
+
+            let sid_local = host
+                .launch_session(
+                    &repo,
+                    payload,
+                    &LaunchOptions {
+                        title: Some("Dash test"),
+                        worktree_base: None,
+                        branch: None,
+                        local: true,
+                        model: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(sid_local, "11111111-2222-3333-4444-555555555555");
+            assert_eq!(std::fs::read_to_string(&capture).unwrap(), payload);
+
+            let sid_wt = host
+                .launch_session(
+                    &repo,
+                    payload,
+                    &LaunchOptions {
+                        title: Some("Dash wt"),
+                        worktree_base: Some("origin/main"),
+                        branch: Some("feat/dash"),
+                        local: false,
+                        model: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(sid_wt, "22222222-3333-4444-5555-666666666666");
+            assert_eq!(std::fs::read_to_string(&capture).unwrap(), payload);
+        }
+
+        // 2. Real Orca v1.4.323 retry codes (`agent_session_operation_unknown` with `retrySafe: true`
+        //    and `runtime_timeout`) replay automatically with `--retry-request`.
+        host.send(
+            "11111111-2222-3333-4444-555555555555",
+            "retry-agent-session-unknown",
+            SendMode::Queue,
+        )
+        .await
+        .unwrap();
+        host.send(
+            "11111111-2222-3333-4444-555555555555",
+            "retry-runtime-timeout",
+            SendMode::Steer,
+        )
+        .await
+        .unwrap();
+
+        // 3. `retrySafe: false` prevents replay on both send and launch (only 1 CLI invocation each).
+        let before_send = std::fs::read_to_string(&calls_file)
+            .unwrap()
+            .lines()
+            .count();
+        let unsafe_send = host
+            .send(
+                "11111111-2222-3333-4444-555555555555",
+                "no-retry-unsafe",
+                SendMode::Queue,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{unsafe_send:#}").contains("agent_session_operation_unknown"),
+            "{unsafe_send:#}"
+        );
+        let after_send = std::fs::read_to_string(&calls_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(after_send, before_send + 1);
+
+        let before_launch = after_send;
+        let unsafe_launch = host
+            .launch_session(
+                &repo,
+                "launch-unsafe",
+                &LaunchOptions {
+                    title: None,
+                    worktree_base: None,
+                    branch: None,
+                    local: true,
+                    model: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{unsafe_launch:#}").contains("operation_unknown"),
+            "{unsafe_launch:#}"
+        );
+        let after_launch = std::fs::read_to_string(&calls_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(after_launch, before_launch + 1);
+
+        // 4. Terminal fallback from `launch_session` returns an actionable error citing `receipt.detail`.
+        let fallback_err = host
+            .launch_session(
+                &repo,
+                "launch-terminal-fallback",
+                &LaunchOptions {
+                    title: None,
+                    worktree_base: None,
+                    branch: None,
+                    local: true,
+                    model: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        let fallback_msg = format!("{fallback_err:#}");
+        assert!(fallback_msg.contains("term_fallback_1"), "{fallback_msg}");
+        assert!(
+            fallback_msg.contains("Agent does not support chat surface on this host"),
+            "{fallback_msg}"
         );
     }
 }
