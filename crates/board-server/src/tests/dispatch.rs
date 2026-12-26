@@ -20490,3 +20490,669 @@ async fn dispatch_claim_review_deferral_cooldown_ignores_pre_cancel_activity_and
         "post-cancel activity must still clear review deferral cooldown immediately: {r4}"
     );
 }
+
+#[tokio::test]
+async fn coalesced_merge_adaptive_backoff_bounds_long_ci_and_24h_stall_with_lease_headroom() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    let reviewer = "antigravity:judge";
+    t.register(WORKER, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(reviewer),
+            Some(json!({
+                "id": reviewer,
+                "runtime": "antigravity",
+                "device": "mac-pro",
+                "role": "coordinator",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "longwait", &[REPO], 2).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            None,
+            Some(json!({
+                "os": "macos",
+                "arch": "arm64",
+                "capacity": { "weight_units": 12, "mem_gib": 32, "cpu_cores": 10 },
+                "free_units": 12,
+                "capabilities": ["os:macos"],
+                "runners": ["t3", "acp", "deterministic"],
+                "repos": [REPO],
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let make_passed_task = |title: &str| {
+        let t = &t;
+        let tok = &tok;
+        let title = title.to_owned();
+        async move {
+            let tid = t.task(WORKER, "longwait", &title).await;
+            t.claim(WORKER, &tid).await;
+            assert_eq!(
+                t.patch(WORKER, &tid, json!({ "status": "review" })).await.0,
+                200
+            );
+            let (s, run) = send_as(
+                t,
+                tok,
+                "POST",
+                "/v1/runs",
+                None,
+                Some(json!({
+                    "task_id": tid,
+                    "board": "longwait",
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "mac-pro",
+                    "runner": "acp",
+                    "agent_id": reviewer,
+                })),
+            )
+            .await;
+            assert_eq!(s, 200, "{run}");
+            let rid = run["id"].as_str().unwrap();
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "running" })),
+                )
+                .await
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "POST",
+                    &format!("/v1/tasks/{tid}/notes"),
+                    Some(reviewer),
+                    Some(json!({
+                        "agent": reviewer,
+                        "kind": "decision",
+                        "text": "review: pass. Clean.\npr: https://github.com/o/r/pull/10",
+                    })),
+                )
+                .await
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "succeeded" })),
+                )
+                .await
+                .0,
+                200
+            );
+            tid
+        }
+    };
+
+    let fail_tid = make_passed_task("Checks failed backoff").await;
+
+    let claim_merge = || {
+        json!({
+            "device": "mac-pro",
+            "free_units": 4,
+            "runners": ["deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [REPO],
+            "supported_kinds": ["merge"],
+            "max_claims": 1,
+        })
+    };
+
+    // 1. Verify `checks failed` keeps the 300s floor on poll_count=1 and backs off to 600s
+    //    on poll_count=4, then close fail_tid before the 24h simulation.
+    let (s, cf) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{cf}");
+    assert_eq!(cf["claimed"][0]["task_id"], fail_tid);
+    let fail_run = cf["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    let fail_first_at = t.state.now().to_rfc3339();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{fail_run}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{fail_run}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "checks failed on bbb222: rust",
+                    "pr_head_sha": "bbb222",
+                    "poll_count": 1,
+                    "first_deferred_at": fail_first_at
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(299));
+    assert!(
+        claim_as(&t, &tok, claim_merge()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "checks-failed poll_count=1 must keep 300s floor at +299s"
+    );
+    t.advance(TimeDelta::seconds(1));
+    let (s, cf2) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{cf2}");
+    assert_eq!(cf2["claimed"][0]["run"]["id"], fail_run);
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{fail_run}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{fail_run}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "checks failed on bbb222: rust",
+                    "pr_head_sha": "bbb222",
+                    "poll_count": 4,
+                    "first_deferred_at": fail_first_at
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(599));
+    assert!(
+        claim_as(&t, &tok, claim_merge()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "checks-failed poll_count=4 must back off to 600s (held at +599s)"
+    );
+    t.advance(TimeDelta::seconds(1));
+    let (s, cf3) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{cf3}");
+    assert_eq!(cf3["claimed"][0]["run"]["id"], fail_run);
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{fail_run}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{fail_run}"),
+            None,
+            Some(json!({ "state": "succeeded", "outcome": { "status": "merged_and_done" } })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(t.done(WORKER, &fail_tid, check(0)).await.0.as_u16(), 200);
+
+    // 2. Walk main_tid through the full generic deferred backoff schedule across 24 hours:
+    //    1m -> 3m -> 5m -> 10m -> 15m -> 15m -> 30m -> 30m -> 60m -> 120m (cap).
+    let main_tid = make_passed_task("Long CI / shared-PR wait").await;
+    let (s, c1) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c1}");
+    assert_eq!(c1["claimed"][0]["task_id"], main_tid);
+    let main_run = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    let expected_secs: [i64; 10] = [60, 180, 300, 600, 900, 900, 1800, 1800, 3600, 7200];
+    let first_at = t.state.now().to_rfc3339();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{main_run}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{main_run}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "checks still pending",
+                    "pr_head_sha": "aaa111",
+                    "poll_count": 1,
+                    "first_deferred_at": first_at
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(59));
+    assert!(
+        claim_as(&t, &tok, claim_merge()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "poll_count=1 must stay in 60s cooldown at +59s"
+    );
+    t.advance(TimeDelta::seconds(1));
+
+    let mut elapsed_secs: i64 = 60;
+    let mut polls_at_30m = 0u64;
+    let mut polls_at_330m = 0u64;
+    let mut total_polls: u64 = 1;
+
+    while elapsed_secs < 24 * 3600 {
+        let (s, c) = claim_as(&t, &tok, claim_merge()).await;
+        assert_eq!(s, 200, "{c}");
+        assert_eq!(c["claimed"][0]["task_id"], main_tid, "{c}");
+        assert_eq!(
+            c["claimed"][0]["run"]["id"], main_run,
+            "every poll over 24h must reuse the single coalesced waiting_external run"
+        );
+        total_polls += 1;
+        if elapsed_secs <= 30 * 60 {
+            polls_at_30m = total_polls;
+        }
+        if elapsed_secs <= 330 * 60 {
+            polls_at_330m = total_polls;
+        }
+
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{main_run}"),
+                None,
+                Some(json!({ "state": "running" })),
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{main_run}"),
+                None,
+                Some(json!({
+                    "state": "waiting_external",
+                    "outcome": {
+                        "status": "deferred",
+                        "reason": "checks still pending",
+                        "pr_head_sha": "aaa111",
+                        "poll_count": total_polls,
+                        "first_deferred_at": first_at
+                    }
+                })),
+            )
+            .await
+            .0,
+            200
+        );
+
+        let idx = usize::try_from(total_polls - 1)
+            .unwrap()
+            .min(expected_secs.len() - 1);
+        let step_secs = expected_secs[idx];
+        // Advance to cooldown - 1s and run sweep_runs(): the run must STILL be waiting_external
+        // (dynamic wait lease exceeds cooldown by 15m) and NOT yet re-claimable!
+        t.advance(TimeDelta::seconds(step_secs - 1));
+        t.sweep_runs();
+        let parked = t
+            .ok("GET", &format!("/v1/runs/{main_run}"), None, None)
+            .await;
+        assert_eq!(
+            parked["state"], "waiting_external",
+            "sweep_runs must NOT orphan long-backoff merge run during {step_secs}s cooldown (poll {total_polls}): {parked}"
+        );
+        let (sc, empty) = claim_as(&t, &tok, claim_merge()).await;
+        assert_eq!(sc, 200, "{empty}");
+        assert!(
+            empty["claimed"].as_array().unwrap().is_empty(),
+            "poll_count={total_polls} must stay in {step_secs}s cooldown at -1s: {empty}"
+        );
+
+        t.advance(TimeDelta::seconds(1));
+        elapsed_secs += step_secs;
+    }
+
+    assert!(
+        polls_at_30m <= 6,
+        "30m CI wait must stay <= 6 polls, got {polls_at_30m}"
+    );
+    assert!(
+        polls_at_330m <= 11,
+        "5.5h hold must stay below WARN (12), got {polls_at_330m}"
+    );
+    assert!(
+        total_polls < 24,
+        "full 24h stall must stay strictly below RED threshold (24), got {total_polls}"
+    );
+
+    // If all runners vanish past cooldown (120m) + 15m grace, sweep_runs still orphans cleanly.
+    t.advance(TimeDelta::minutes(16));
+    t.sweep_runs();
+    let orphaned = t
+        .ok("GET", &format!("/v1/runs/{main_run}"), None, None)
+        .await;
+    assert_eq!(
+        orphaned["state"], "orphaned",
+        "wait lease past cooldown+15m grace must still orphan stuck run: {orphaned}"
+    );
+}
+
+#[tokio::test]
+async fn active_serialized_merge_head_backs_off_adaptively_during_long_ci_wait() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    let reviewer = "antigravity:judge";
+    t.register(WORKER, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(reviewer),
+            Some(json!({
+                "id": reviewer,
+                "runtime": "antigravity",
+                "device": "mac-pro",
+                "role": "coordinator",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "longhead", &[REPO], 2).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            None,
+            Some(json!({
+                "os": "macos",
+                "arch": "arm64",
+                "capacity": { "weight_units": 12, "mem_gib": 32, "cpu_cores": 10 },
+                "free_units": 12,
+                "capabilities": ["os:macos"],
+                "runners": ["t3", "acp", "deterministic"],
+                "repos": [REPO],
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let make_passed_task = |title: &str| {
+        let t = &t;
+        let tok = &tok;
+        let title = title.to_owned();
+        async move {
+            let tid = t.task(WORKER, "longhead", &title).await;
+            t.claim(WORKER, &tid).await;
+            assert_eq!(
+                t.patch(WORKER, &tid, json!({ "status": "review" })).await.0,
+                200
+            );
+            let (s, run) = send_as(
+                t,
+                tok,
+                "POST",
+                "/v1/runs",
+                None,
+                Some(json!({
+                    "task_id": tid,
+                    "board": "longhead",
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "mac-pro",
+                    "runner": "acp",
+                    "agent_id": reviewer,
+                })),
+            )
+            .await;
+            assert_eq!(s, 200, "{run}");
+            let rid = run["id"].as_str().unwrap();
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "running" })),
+                )
+                .await
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "POST",
+                    &format!("/v1/tasks/{tid}/notes"),
+                    Some(reviewer),
+                    Some(json!({
+                        "agent": reviewer,
+                        "kind": "decision",
+                        "text": "review: pass. Clean.\npr: https://github.com/o/r/pull/10",
+                    })),
+                )
+                .await
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "succeeded" })),
+                )
+                .await
+                .0,
+                200
+            );
+            tid
+        }
+    };
+
+    let t1 = make_passed_task("Active head long CI").await;
+    let t2 = make_passed_task("Queued sibling PR").await;
+
+    let claim_merge = || {
+        json!({
+            "device": "mac-pro",
+            "free_units": 4,
+            "runners": ["deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [REPO],
+            "supported_kinds": ["merge"],
+            "max_claims": 1,
+        })
+    };
+
+    let (s, c1) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c1}");
+    let head_tid = c1["claimed"][0]["task_id"].as_str().unwrap().to_owned();
+    assert!(head_tid == t1 || head_tid == t2);
+    let r1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    let first_at = t.state.now().to_rfc3339();
+
+    // Active serialized head with sibling waiting behind it:
+    // polls 1..=3 stay fast at 60s, then back off 120s -> 180s -> 300s -> 600s,
+    // keeping a 25-30m CI run at <= 9 polls (well below WARN 12 / RED 24).
+    let expected_head_secs: [i64; 7] = [60, 60, 60, 120, 180, 300, 600];
+    let mut elapsed_secs: i64 = 0;
+    let mut poll_count: u64 = 0;
+
+    for (idx, &wait_secs) in expected_head_secs.iter().enumerate() {
+        poll_count += 1;
+        if idx > 0 {
+            let (sc, c_next) = claim_as(&t, &tok, claim_merge()).await;
+            assert_eq!(sc, 200, "{c_next}");
+            assert_eq!(
+                c_next["claimed"][0]["task_id"], head_tid,
+                "active head must reclaim at poll {poll_count} after {wait_secs}s: {c_next}"
+            );
+            assert_eq!(c_next["claimed"][0]["run"]["id"], r1);
+        }
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{r1}"),
+                None,
+                Some(json!({ "state": "running" })),
+            )
+            .await
+            .0,
+            200
+        );
+        let reason = if poll_count == 1 {
+            "updated PR branch from base; waiting for checks"
+        } else {
+            "checks still pending"
+        };
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{r1}"),
+                None,
+                Some(json!({
+                    "state": "waiting_external",
+                    "outcome": {
+                        "status": "deferred",
+                        "reason": reason,
+                        "branch_updated": true,
+                        "pr_head_sha": "aaa111",
+                        "poll_count": poll_count,
+                        "first_deferred_at": first_at
+                    }
+                })),
+            )
+            .await
+            .0,
+            200
+        );
+
+        // At wait_secs - 1s: active head stays in cooldown AND sibling remains serialized.
+        t.advance(TimeDelta::seconds(wait_secs - 1));
+        assert!(
+            claim_as(&t, &tok, claim_merge()).await.1["claimed"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "active head poll_count={poll_count} must hold cooldown and siblings at {}s",
+            wait_secs - 1
+        );
+        t.advance(TimeDelta::seconds(1));
+        elapsed_secs += wait_secs;
+    }
+
+    // After 7 polls we are at 60+60+60+120+180+300+600 = 1380s (23 minutes < 25m safety valve)!
+    assert_eq!(elapsed_secs, 1380);
+    // Poll #8 at 23m still wakes head_tid while inside the 25m serialization window.
+    let (s8, c8) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s8, 200, "{c8}");
+    assert_eq!(c8["claimed"][0]["task_id"], head_tid);
+    assert_eq!(c8["claimed"][0]["run"]["id"], r1);
+    assert!(
+        poll_count < 10,
+        "23-30m active-head CI wait must stay well below WARN (12) and RED (24)"
+    );
+}

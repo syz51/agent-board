@@ -25,10 +25,11 @@ use crate::store::{NamedParams, agent_by_id_or_handle, get_board_uncounted, get_
 use crate::text::{check_line, check_line_or, check_text};
 
 /// Longest renewable run lease a request may ask for (24 hours).
-const MAX_RUN_LEASE_SECS: u64 = 24 * 3600;
-/// Default wait lease duration (seconds) for a `RunKind::Merge` run parked in
+pub(crate) const MAX_RUN_LEASE_SECS: u64 = 24 * 3600;
+/// Minimum wait lease duration (seconds) for a `RunKind::Merge` run parked in
 /// `waiting_external` while polling external CI / PR merge state (30 minutes).
-/// Exceeds the maximum poll backoff (5 minutes) so a healthy fleet re-polls well before
+/// Dynamically extended by `ops::dispatch::waiting_merge_lease_ms` to always exceed the
+/// run's adaptive poll backoff by 15 minutes so a healthy fleet re-polls well before
 /// expiry, while guaranteeing `sweep_expired` orphans stuck runs if all runners go away.
 pub(crate) const MERGE_WAIT_LEASE_SECS: u64 = 30 * 60;
 /// Maximum weighted cost units per run.
@@ -1106,9 +1107,13 @@ pub(crate) fn update(
         && next_state == RunState::WaitingExternal
         && before.origin == RunOrigin::Managed
     {
+        let effective_outcome = match req.outcome.as_ref() {
+            Some(v) => v.as_ref(),
+            None => before.outcome.as_ref(),
+        };
         Some(expires(
             cx,
-            i64::try_from(MERGE_WAIT_LEASE_SECS * 1000).unwrap_or(i64::MAX),
+            crate::ops::dispatch::waiting_merge_lease_ms(effective_outcome),
         ))
     } else if before.state == RunState::Queued
         && next_state == RunState::Leased
