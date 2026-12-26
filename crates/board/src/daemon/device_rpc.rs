@@ -789,13 +789,17 @@ fn match_project_entry(
     projects: &[ProjectEntry],
     q: &str,
 ) -> Option<(String, PathBuf)> {
-    let q_path = normalized_path_key(Path::new(q));
-    // 1. Exact path match.
-    if let Some(p) = projects
-        .iter()
-        .find(|p| p.path == Path::new(q) || normalized_path_key(&p.path) == q_path)
-    {
-        return Some((p.name.clone(), p.path.clone()));
+    // 1. Exact path match (absolute paths only — never canonicalize a relative project name
+    //    against the process CWD).
+    let q_as_path = Path::new(q);
+    if q_as_path.is_absolute() {
+        let q_path = normalized_path_key(q_as_path);
+        if let Some(p) = projects
+            .iter()
+            .find(|p| p.path == q_as_path || normalized_path_key(&p.path) == q_path)
+        {
+            return Some((p.name.clone(), p.path.clone()));
+        }
     }
     // 2. Exact repo key or board slug match (case-insensitive).
     if let Some((k, path)) = config
@@ -812,8 +816,16 @@ fn match_project_entry(
     {
         return Some((slug.to_string(), path.clone()));
     }
-    if let Some(p) = projects.iter().find(|p| p.key.eq_ignore_ascii_case(q)) {
+    let key_matches: Vec<&ProjectEntry> = projects
+        .iter()
+        .filter(|p| p.key.eq_ignore_ascii_case(q))
+        .collect();
+    if key_matches.len() == 1 {
+        let p = key_matches[0];
         return Some((p.name.clone(), p.path.clone()));
+    }
+    if key_matches.len() > 1 {
+        return None;
     }
     // 3. Exact display/short name match (e.g. "agent-board" or "orca-plugins").
     let q_lower = q.to_ascii_lowercase();
@@ -2604,6 +2616,60 @@ fi
         assert!(
             format!("{unknown_err:#}").contains("orca runtime unreachable"),
             "{unknown_err:#}"
+        );
+
+        // 6. Duplicate canonical keys across two host-only clones must not silently pick one
+        //    checkout, while exact absolute paths still resolve unambiguously.
+        let clone_a = dir.path().join("clone-a/orca-plugins");
+        let clone_b = dir.path().join("clone-b/orca-plugins");
+        std::fs::create_dir_all(&clone_a).unwrap();
+        std::fs::create_dir_all(&clone_b).unwrap();
+        let dup_host = CatalogHost {
+            projects: vec![
+                HostProject {
+                    id: "github.com/acme/orca-plugins".into(),
+                    name: "orca-plugins-a".into(),
+                    path: clone_a.clone(),
+                },
+                HostProject {
+                    id: "github.com/acme/orca-plugins".into(),
+                    name: "orca-plugins-b".into(),
+                    path: clone_b.clone(),
+                },
+            ],
+            fail_projects: false,
+            launched: std::sync::Mutex::new(Vec::new()),
+        };
+        assert!(
+            resolve_project_with_host(
+                &dup_host,
+                &Config::default(),
+                "github.com/acme/orca-plugins"
+            )
+            .await
+            .is_err()
+        );
+        let (b_label, b_path) =
+            resolve_project_with_host(&dup_host, &Config::default(), clone_b.to_str().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(b_label, "orca-plugins-b");
+        assert_eq!(b_path, clone_b);
+
+        // 7. Relative query names must not match a project path via process CWD canonicalization.
+        let cwd_dir = std::env::current_dir().unwrap();
+        let mut cwd_cfg = Config::default();
+        cwd_cfg
+            .projects
+            .insert("github.com/acme/legacy".into(), cwd_dir.clone());
+        let other_dot = dir.path().join("dot-project");
+        std::fs::create_dir_all(&other_dot).unwrap();
+        cwd_cfg
+            .board_projects
+            .insert("dot-project".parse().unwrap(), other_dot.clone());
+        assert!(
+            resolve_project(&cwd_cfg, ".").is_err(),
+            "relative '.' must not resolve to CWD project"
         );
     }
 }
