@@ -1110,6 +1110,13 @@ async fn an_approved_change_takes_the_users_login_and_only_the_listed_settings()
 async fn the_refusals_of_user_only_settings_name_both_routes() {
     let t = T::new();
     t.board("factory", &[]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "usage_stop_at": 90 })),
+    )
+    .await;
     for (body, flag) in [
         (json!({ "parallel_tasks": 2 }), "--parallel-tasks <n>"),
         (json!({ "usage_stop_at": 100 }), "--usage-stop-at <n>"),
@@ -1212,6 +1219,13 @@ async fn timed_board_limits_expire_and_restore_with_an_event() {
     let t = T::new();
     let at = |minutes: i64| super::iso(super::start() + TimeDelta::minutes(minutes));
     t.board("factory", &[]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "usage_stop_at": 90 })),
+    )
+    .await;
     t.register("t3:alpha", None, None).await;
 
     // Invalid until: not in the future, or sent without parallel_tasks/usage_stop_at.

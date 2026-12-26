@@ -1469,6 +1469,13 @@ async fn a_board_the_usage_stops_does_not_stall() {
     let t = T::new();
     t.register(A, None, None).await;
     t.board("factory", &[]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "usage_stop_at": 90 })),
+    )
+    .await;
     autopilot(&t, "factory");
     t.task_with(
         A,

@@ -238,7 +238,7 @@ fn one_parallel_task() -> u32 {
 }
 
 /// The default of [`Board::usage_stop_at`].
-pub const USAGE_STOP_AT_DEFAULT: u32 = 90;
+pub const USAGE_STOP_AT_DEFAULT: u32 = 100;
 
 fn usage_stop_at_default() -> u32 {
     USAGE_STOP_AT_DEFAULT

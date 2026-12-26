@@ -3109,6 +3109,10 @@ async fn the_daemon_reads_the_usage_endpoint_at_most_every_five_minutes_and_repo
     );
     e.stub.on("PUT /v1/usage", usage_reading(93.0, at()));
     e.stub.on("GET /v1/usage", usage_reading(93.0, at()));
+    let mut stop_90 = autopilot(None, &[DEVICE]);
+    stop_90.autopilot = false;
+    stop_90.usage_stop_at = 90;
+    e.stub.on("GET /v1/boards", [stop_90]);
 
     e.daemon.reconcile(at()).await.unwrap();
     let reads = e.stub.requests_to("GET /api/oauth/usage");
@@ -3177,6 +3181,10 @@ async fn an_empty_usage_answer_is_not_reported_and_a_failed_report_keeps_the_loc
     e.stub
         .on("GET /v1/usage", usage_reading(95.0, at()))
         .on("PUT /v1/usage", usage_reading(95.0, at()));
+    let mut stop_90 = autopilot(None, &[DEVICE]);
+    stop_90.autopilot = false;
+    stop_90.usage_stop_at = 90;
+    e.stub.on("GET /v1/boards", [stop_90]);
 
     // An answer in an unknown shape is no reading: nothing is reported, and the server's
     // reading still holds the board.
@@ -3535,7 +3543,13 @@ async fn a_daemon_board_starts_nothing_while_paused_or_at_its_usage_stop() {
     assert!(dispatch_claims(&e).is_empty());
     assert!(worker_starts(&e.t3).is_empty());
 
-    e.stub.on("GET /v1/boards", [daemon_board(None)]);
+    let mut active = daemon_board(None);
+    active.usage_stop_at = 90;
+    let mut active_claimed = daemon_board(Some(DISPATCH));
+    active_claimed.usage_stop_at = 90;
+    e.stub.on("GET /v1/boards", [active]);
+    e.stub
+        .on("POST /v1/boards/factory/coordinator", active_claimed);
     e.stub.on("GET /v1/usage", usage_reading(95.0, at()));
     e.daemon.reconcile(at()).await.unwrap();
     assert_eq!(dispatch_claims(&e).len(), 1, "the lease is still held");
@@ -5003,6 +5017,10 @@ async fn a_t3_snapshot_with_an_old_reading_under_a_new_date_is_not_taken() {
     use board::daemon::USAGE_POLL_EVERY;
 
     let (mut e, _) = owner_env(AgentState::Idle, None);
+    let mut stop_90 = autopilot(None, &[DEVICE]);
+    stop_90.autopilot = false;
+    stop_90.usage_stop_at = 90;
+    e.stub.on("GET /v1/boards", [stop_90]);
     let url = format!("{}/api/oauth/usage", e.stub.url);
     let snapshot = usage_source_with_snapshot(&mut e, url);
     let minutes = chrono::Duration::minutes;
@@ -5083,6 +5101,10 @@ async fn a_refused_usage_reading_is_tried_again_when_the_endpoint_says() {
 
     let (url, hits, retry_after) = refusing_usage_endpoint().await;
     let (mut e, _) = owner_env(AgentState::Idle, None);
+    let mut stop_90 = autopilot(None, &[DEVICE]);
+    stop_90.autopilot = false;
+    stop_90.usage_stop_at = 90;
+    e.stub.on("GET /v1/boards", [stop_90]);
     let snapshot = usage_source_with_snapshot(&mut e, url);
     e.stub.on("GET /v1/usage", usage_reading(95.0, at()));
     let hits = || hits.load(Ordering::SeqCst);
@@ -7020,6 +7042,13 @@ async fn a_passed_task_whose_pull_request_was_closed_is_set_open_with_a_note() {
 async fn a_board_at_its_usage_stop_gets_no_new_judge() {
     let task = review_task("factory-4", 0);
     let mut e = judges_env(std::slice::from_ref(&task));
+    let mut stop_90 = daemon_board(None);
+    stop_90.usage_stop_at = 90;
+    let mut stop_90_claimed = daemon_board(Some(DISPATCH));
+    stop_90_claimed.usage_stop_at = 90;
+    e.stub.on("GET /v1/boards", [stop_90]);
+    e.stub
+        .on("POST /v1/boards/factory/coordinator", stop_90_claimed);
     review_detail(&e, &task, vec![]);
     e.stub.on("GET /v1/usage", usage_reading(95.0, at()));
     e.daemon.reconcile(at()).await.unwrap();
@@ -7058,6 +7087,15 @@ async fn review_judge_skips_soft_pace_hold_while_other_judges_and_hard_limits_st
     // 1. Soft daily pace hold (25% >= line 15.8%, below usage_stop_at=90 and hard=95):
     //    review judge starts, verdict judge waits!
     let mut e = judges_env(&[review.clone(), prop]);
+    let mut stop_90 = daemon_board(None);
+    stop_90.usage_stop_at = 90;
+    let mut stop_90_claimed = daemon_board(Some(DISPATCH));
+    stop_90_claimed.usage_stop_at = 90;
+    e.stub.on("GET /v1/boards", [stop_90.clone()]);
+    e.stub.on(
+        "POST /v1/boards/factory/coordinator",
+        stop_90_claimed.clone(),
+    );
     review_detail(&e, &review, vec![]);
     e.stub.on("GET /v1/usage", paced_usage(25.0, 15.8, false));
     e.daemon.reconcile(at()).await.unwrap();
@@ -7109,6 +7147,10 @@ async fn review_judge_skips_soft_pace_hold_while_other_judges_and_hard_limits_st
 
     // 3. Board usage_stop_at (92% >= 90%, below hard reserve 95%): review judge is held!
     let mut e_stop = judges_env(std::slice::from_ref(&review));
+    e_stop.stub.on("GET /v1/boards", [stop_90]);
+    e_stop
+        .stub
+        .on("POST /v1/boards/factory/coordinator", stop_90_claimed);
     review_detail(&e_stop, &review, vec![]);
     e_stop
         .stub
@@ -7828,7 +7870,9 @@ async fn a_board_off_autopilot_gets_no_judge_where_this_device_is_no_home_or_it_
 #[tokio::test]
 async fn a_board_off_autopilot_at_its_usage_stop_gets_no_verdict_judge() {
     let tasks = [proposal("factory-10", None, 0)];
-    let mut e = off_autopilot_env(&[off_autopilot("factory")], &tasks);
+    let mut board = off_autopilot("factory");
+    board.usage_stop_at = 90;
+    let mut e = off_autopilot_env(&[board], &tasks);
     e.stub.on("GET /v1/usage", usage_reading(95.0, at()));
     e.daemon.reconcile(at()).await.unwrap();
     assert!(titles(&e.t3).is_empty());
