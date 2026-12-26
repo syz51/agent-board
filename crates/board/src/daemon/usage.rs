@@ -347,7 +347,8 @@ impl Daemon {
     }
 
     /// Evaluates due active Layer-4 PR watches stored in `daemon.db` via `self.gh` and wakes
-    /// their owning interactive sessions via `InteractiveHost::wake`.
+    /// their owning interactive sessions on the matching attached [`InteractiveHost`] (primary
+    /// `self.interactive_host` or `self.extra_interactive_hosts`, skipping `"none"`).
     pub async fn poll_pr_watches(
         &mut self,
         now: Timestamp,
@@ -355,17 +356,18 @@ impl Daemon {
         if !self.ctx.config.pr_watch_enabled() {
             return Ok(crate::pr_watch::PrPollReport::default());
         }
-        let Some(host) = self.interactive_host.clone() else {
-            return Ok(crate::pr_watch::PrPollReport::default());
-        };
-        if host.kind() == "none" {
+        if !self.has_reconcile_interactive_hosts() {
             return Ok(crate::pr_watch::PrPollReport::default());
         }
-        crate::pr_watch::poll_due_watches(
+        let primary = self.interactive_host.clone();
+        let extras = self.extra_interactive_hosts.clone();
+        let extra_refs: Vec<&dyn InteractiveHost> = extras.iter().map(Arc::as_ref).collect();
+        let hosts = crate::pr_watch::PrWatchHosts::new(primary.as_deref(), &extra_refs);
+        crate::pr_watch::poll_due_watches_with_hosts(
             &self.ctx.home,
             &self.db,
             &self.ctx.config,
-            host.as_ref(),
+            hosts,
             self.gh.as_ref(),
             None,
             now,

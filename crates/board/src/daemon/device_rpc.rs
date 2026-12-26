@@ -33,7 +33,8 @@ use crate::interactive_host::{
     host_info,
 };
 use crate::local_db::LocalDb;
-use crate::pr_cli::{PrCommand, execute_local as execute_pr_local};
+use crate::pr_cli::{PrCommand, execute_local_with_hosts as execute_pr_local_with_hosts};
+use crate::pr_watch::PrWatchHosts;
 use crate::t3::SendMode;
 
 /// Maximum concurrent RPC handlers running on one device so bursts do not spawn excessive
@@ -87,6 +88,7 @@ pub fn spawn_with_home(
         device,
         config_rx,
         host,
+        Vec::new(),
         home,
         shutdown,
         Arc::new(ServerReachability::new()),
@@ -108,6 +110,7 @@ pub(crate) fn spawn_with_reachability(
         device,
         config_rx,
         host,
+        Vec::new(),
         Home::from_env().ok(),
         shutdown,
         reachability,
@@ -117,12 +120,15 @@ pub(crate) fn spawn_with_reachability(
     )
 }
 
-/// Like [`spawn_with_reachability`] with an explicit `$BOARD_HOME` for local `pr.*` RPC state.
+/// Like [`spawn_with_reachability`] with an explicit `$BOARD_HOME` and secondary interactive hosts
+/// for local `pr.*` RPC state and multi-host webhook routing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_with_reachability_and_home(
     client: Client,
     device: DeviceName,
     config_rx: watch::Receiver<Config>,
     host: Option<Arc<dyn InteractiveHost>>,
+    extra_hosts: Vec<Arc<dyn InteractiveHost>>,
     home: Home,
     shutdown: Shutdown,
     reachability: Arc<ServerReachability>,
@@ -132,6 +138,7 @@ pub(crate) fn spawn_with_reachability_and_home(
         device,
         config_rx,
         host,
+        extra_hosts,
         Some(home),
         shutdown,
         reachability,
@@ -147,6 +154,7 @@ fn spawn_with_options(
     device: DeviceName,
     config_rx: watch::Receiver<Config>,
     host: Option<Arc<dyn InteractiveHost>>,
+    extra_hosts: Vec<Arc<dyn InteractiveHost>>,
     home: Option<Home>,
     mut shutdown: Shutdown,
     reachability: Arc<ServerReachability>,
@@ -174,6 +182,7 @@ fn spawn_with_options(
                         let device = device.clone();
                         let config_rx = config_rx.clone();
                         let host = host.clone();
+                        let extra_hosts = extra_hosts.clone();
                         let home = home.clone();
                         let permits = Arc::clone(&permits);
                         // Start the per-RPC deadline immediately when polled so queued
@@ -197,10 +206,13 @@ fn spawn_with_options(
                                 }
                             };
                             let cfg = config_rx.borrow().clone();
+                            let extra_refs: Vec<&dyn InteractiveHost> =
+                                extra_hosts.iter().map(Arc::as_ref).collect();
                             let reply = match tokio::time::timeout_at(
                                 deadline,
                                 handle_call_with_client(
                                     host.as_deref(),
+                                    &extra_refs,
                                     &cfg,
                                     &call,
                                     Some((&client, &device)),
@@ -278,7 +290,7 @@ pub async fn handle_call(
     config: &Config,
     call: &DeviceRpcCall,
 ) -> DeviceRpcReply {
-    handle_call_with_client(host, config, call, None, None).await
+    handle_call_with_client(host, &[], config, call, None, None).await
 }
 
 /// Dispatches one polled [`DeviceRpcCall`] locally with an explicit `$BOARD_HOME` (used by
@@ -289,7 +301,19 @@ pub async fn handle_call_with_home(
     call: &DeviceRpcCall,
     home: &Home,
 ) -> DeviceRpcReply {
-    handle_call_with_client(host, config, call, None, Some(home)).await
+    handle_call_with_client(host, &[], config, call, None, Some(home)).await
+}
+
+/// Dispatches one polled [`DeviceRpcCall`] locally with an explicit `$BOARD_HOME` and secondary
+/// interactive hosts (used for multi-host `pr.*` RPC routing in tests and the daemon).
+pub async fn handle_call_with_home_and_hosts(
+    host: Option<&dyn InteractiveHost>,
+    extra_hosts: &[&dyn InteractiveHost],
+    config: &Config,
+    call: &DeviceRpcCall,
+    home: &Home,
+) -> DeviceRpcReply {
+    handle_call_with_client(host, extra_hosts, config, call, None, Some(home)).await
 }
 
 fn require_host(host: Option<&dyn InteractiveHost>) -> Result<&dyn InteractiveHost> {
@@ -299,6 +323,7 @@ fn require_host(host: Option<&dyn InteractiveHost>) -> Result<&dyn InteractiveHo
 
 async fn handle_call_with_client(
     host: Option<&dyn InteractiveHost>,
+    extra_hosts: &[&dyn InteractiveHost],
     config: &Config,
     call: &DeviceRpcCall,
     report_target: Option<(&Client, &DeviceName)>,
@@ -342,7 +367,15 @@ async fn handle_call_with_client(
         },
         "host.report_now" => handle_host_report_now(config, report_target).await,
         "pr.watch" | "pr.unwatch" | "pr.list" | "pr.poll" | "pr.webhook" => {
-            handle_pr_rpc(host, config, home, &call.method, call.params.clone()).await
+            handle_pr_rpc(
+                host,
+                extra_hosts,
+                config,
+                home,
+                &call.method,
+                call.params.clone(),
+            )
+            .await
         }
         "secret.deliver" => handle_secret_deliver(host, config, call.params.clone()).await,
         "secret.cancel" => handle_secret_cancel(host, config, call.params.clone()).await,
@@ -479,6 +512,7 @@ async fn handle_secret_cancel(
 #[allow(clippy::disallowed_methods)] // device RPC boundary timestamp
 async fn handle_pr_rpc(
     host: Option<&dyn InteractiveHost>,
+    extra_hosts: &[&dyn InteractiveHost],
     config: &Config,
     explicit_home: Option<&Home>,
     method: &str,
@@ -561,7 +595,8 @@ async fn handle_pr_rpc(
         }
         other => bail!("unsupported pr RPC method {other:?}"),
     };
-    let out = execute_pr_local(home, &db, host, &gh, config, cmd, now)
+    let hosts = PrWatchHosts::new(host, extra_hosts);
+    let out = execute_pr_local_with_hosts(home, &db, hosts, &gh, config, cmd, now)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut val = out.json;
@@ -1591,6 +1626,7 @@ fi
                 device.clone(),
                 cfg_rx.clone(),
                 Some(Arc::clone(&t3)),
+                Vec::new(),
                 None,
                 shutdown,
                 Arc::clone(&reach),
@@ -1682,6 +1718,7 @@ fi
                 device,
                 cfg_rx,
                 Some(t3),
+                Vec::new(),
                 None,
                 shutdown500,
                 Arc::clone(&reach500),
