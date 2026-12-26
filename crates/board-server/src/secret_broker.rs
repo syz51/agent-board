@@ -109,6 +109,10 @@ struct PromptEntry {
     /// callers do not observe `status: Declined, woken: false` before the daemon's `woken`
     /// result is recorded.
     wake_pending: bool,
+    /// True while `submit_secret` holds a [`SubmitGuard`] across `device_rpc("secret.deliver")`
+    /// (and any direct-waiter fallback), blocking concurrent submits, declines, expiry sweeps,
+    /// and premature UDS cancellations until delivery completes or rolls back on drop.
+    submit_in_flight: bool,
     /// One-shot fallback values held ONLY while a live `/wait` caller is connected and the
     /// target host's `board watch` daemon was unreachable. Cleared + zeroized on read or drop.
     direct_values: Option<BTreeMap<String, String>>,
@@ -498,6 +502,139 @@ impl Drop for DeclineGuard {
     }
 }
 
+/// RAII guard for an in-flight `POST /v1/secrets/{id}/submit` delivery.
+///
+/// While held, `PromptEntry::submit_in_flight` is `true`, blocking concurrent submits,
+/// declines, expiry sweeps, and premature UDS cancellations until delivery either completes
+/// via [`Self::complete_daemon_delivery`] / [`Self::complete_direct_waiter_delivery`] or rolls
+/// back cleanly on drop if validation, RPC, or the request future fails.
+pub(crate) struct SubmitGuard {
+    inner: Arc<Mutex<BrokerInner>>,
+    notices: broadcast::Sender<SecretNotice>,
+    request_id: String,
+    finished: bool,
+}
+
+impl SubmitGuard {
+    /// Marks the guarded prompt as `Saved` after the target host daemon wrote the `0600` file
+    /// via `device_rpc("secret.deliver")`. Stores zero secret bytes.
+    pub(crate) fn complete_daemon_delivery(
+        mut self,
+        file: String,
+        file_expires_at: Timestamp,
+        woken: bool,
+        now: Timestamp,
+        public_url: Option<&str>,
+    ) -> Result<SecretPromptView> {
+        self.finished = true;
+        let view = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = guard.prompts.get_mut(&self.request_id) else {
+                return Err(not_found(
+                    format!("no secret request {}", self.request_id),
+                    "the request may have expired",
+                ));
+            };
+            entry.submit_in_flight = false;
+            if entry.status != SecretPromptStatus::Pending {
+                entry.notify.notify_waiters();
+                return Err(conflict(
+                    format!(
+                        "secret request {} is already {:?}",
+                        self.request_id, entry.status
+                    ),
+                    "no further submission is needed",
+                ));
+            }
+            entry.status = SecretPromptStatus::Saved;
+            entry.terminal_at = Some(now);
+            entry.file = Some(file);
+            entry.file_expires_at = Some(file_expires_at);
+            entry.delivered_by_daemon = true;
+            entry.woken = woken;
+            entry.notify.notify_waiters();
+            entry.view(public_url)
+        };
+        let _ = self.notices.send(SecretNotice::Resolved {
+            request_id: self.request_id.clone(),
+        });
+        Ok(view)
+    }
+
+    /// Fallback when `board watch` is offline on the target host: hands off secret values
+    /// strictly in memory to an actively connected `/wait` caller for one-shot consumption.
+    pub(crate) fn complete_direct_waiter_delivery(
+        mut self,
+        mut values: BTreeMap<String, String>,
+        now: Timestamp,
+        public_url: Option<&str>,
+    ) -> Result<SecretPromptView> {
+        self.finished = true;
+        let view = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = guard.prompts.get_mut(&self.request_id) else {
+                zeroize_values(&mut values);
+                return Err(not_found(
+                    format!("no secret request {}", self.request_id),
+                    "the request may have expired",
+                ));
+            };
+            entry.submit_in_flight = false;
+            if entry.status != SecretPromptStatus::Pending {
+                zeroize_values(&mut values);
+                entry.notify.notify_waiters();
+                return Err(conflict(
+                    format!(
+                        "secret request {} is already {:?}",
+                        self.request_id, entry.status
+                    ),
+                    "no further submission is needed",
+                ));
+            }
+            if entry.waiters == 0 {
+                zeroize_values(&mut values);
+                entry.notify.notify_waiters();
+                return Err(refused(
+                    format!(
+                        "device {} is offline and no local secret waiter is connected",
+                        entry.device
+                    ),
+                    format!(
+                        "ensure `board watch` is running on {} or retry while `request_secret` is waiting",
+                        entry.device
+                    ),
+                ));
+            }
+            entry.status = SecretPromptStatus::Saved;
+            entry.terminal_at = Some(now);
+            entry.delivered_by_daemon = false;
+            entry.woken = false;
+            entry.file_expires_at = Some(now + TimeDelta::seconds(entry.ttl_secs as i64));
+            entry.direct_values = Some(values);
+            entry.direct_values_deadline =
+                Some(now + TimeDelta::seconds(DIRECT_HANDOFF_GRACE_SECS));
+            entry.notify.notify_waiters();
+            entry.view(public_url)
+        };
+        let _ = self.notices.send(SecretNotice::Resolved {
+            request_id: self.request_id.clone(),
+        });
+        Ok(view)
+    }
+}
+
+impl Drop for SubmitGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.prompts.get_mut(&self.request_id) {
+                entry.submit_in_flight = false;
+                entry.notify.notify_waiters();
+            }
+        }
+    }
+}
+
 impl SecretBroker {
     pub(crate) fn new() -> Self {
         let (notices, _) = broadcast::channel(128);
@@ -525,7 +662,10 @@ impl SecretBroker {
 
     fn sweep_locked(guard: &mut BrokerInner, now: Timestamp, resolved: &mut Vec<SecretNotice>) {
         for entry in guard.prompts.values_mut() {
-            if entry.status == SecretPromptStatus::Pending && now >= entry.expires_at {
+            if entry.status == SecretPromptStatus::Pending
+                && !entry.submit_in_flight
+                && now >= entry.expires_at
+            {
                 entry.status = SecretPromptStatus::TimedOut;
                 entry.terminal_at = Some(now);
                 entry.notify.notify_waiters();
@@ -618,6 +758,7 @@ impl SecretBroker {
                 delivered_by_daemon: false,
                 woken: false,
                 wake_pending: false,
+                submit_in_flight: false,
                 direct_values: None,
                 direct_values_deadline: None,
                 waiters: 0,
@@ -696,14 +837,20 @@ impl SecretBroker {
         })
     }
 
-    /// Returns delivery metadata for a pending prompt before forwarding secrets to the target
-    /// host. Rejects non-pending or expired prompts.
-    pub(crate) fn prepare_submit(&self, id: &str, now: Timestamp) -> Result<SecretDeliveryMeta> {
+    /// Marks `id` as having an in-flight submission and returns delivery metadata plus an RAII
+    /// [`SubmitGuard`] that clears the in-flight flag on drop if delivery does not complete.
+    ///
+    /// Rejects non-pending, expired, or already-submitting prompts.
+    pub(crate) fn begin_submit(
+        &self,
+        id: &str,
+        now: Timestamp,
+    ) -> Result<(SecretDeliveryMeta, SubmitGuard)> {
         let mut resolved = Vec::new();
         let res = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             Self::sweep_locked(&mut guard, now, &mut resolved);
-            match guard.prompts.get(id) {
+            match guard.prompts.get_mut(id) {
                 None => Err(not_found(
                     format!("no secret request {id}"),
                     "the request may have expired or been cancelled",
@@ -712,7 +859,20 @@ impl SecretBroker {
                     format!("secret request {id} is already {:?}", entry.status),
                     "no further submission is needed",
                 )),
-                Some(entry) => Ok(entry.delivery_meta()),
+                Some(entry) if entry.submit_in_flight => Err(conflict(
+                    format!("secret request {id} submission is already in flight"),
+                    "wait for the in-flight submission to finish",
+                )),
+                Some(entry) => {
+                    entry.submit_in_flight = true;
+                    let submit_guard = SubmitGuard {
+                        inner: Arc::clone(&self.inner),
+                        notices: self.notices.clone(),
+                        request_id: entry.request_id.clone(),
+                        finished: false,
+                    };
+                    Ok((entry.delivery_meta(), submit_guard))
+                }
             }
         };
         for r in resolved {
@@ -725,101 +885,6 @@ impl SecretBroker {
     pub(crate) fn has_waiter(&self, id: &str) -> bool {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.prompts.get(id).is_some_and(|e| e.waiters > 0)
-    }
-
-    /// Marks `id` as `Saved` after the target host daemon wrote the `0600` file via
-    /// `device_rpc("secret.deliver")`. Stores zero secret bytes.
-    pub(crate) fn complete_daemon_delivery(
-        &self,
-        id: &str,
-        file: String,
-        file_expires_at: Timestamp,
-        woken: bool,
-        now: Timestamp,
-        public_url: Option<&str>,
-    ) -> Result<SecretPromptView> {
-        let view = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(entry) = guard.prompts.get_mut(id) else {
-                return Err(not_found(
-                    format!("no secret request {id}"),
-                    "the request may have expired",
-                ));
-            };
-            if entry.status != SecretPromptStatus::Pending {
-                return Err(conflict(
-                    format!("secret request {id} is already {:?}", entry.status),
-                    "no further submission is needed",
-                ));
-            }
-            entry.status = SecretPromptStatus::Saved;
-            entry.terminal_at = Some(now);
-            entry.file = Some(file);
-            entry.file_expires_at = Some(file_expires_at);
-            entry.delivered_by_daemon = true;
-            entry.woken = woken;
-            entry.notify.notify_waiters();
-            entry.view(public_url)
-        };
-        let _ = self.notices.send(SecretNotice::Resolved {
-            request_id: id.to_owned(),
-        });
-        Ok(view)
-    }
-
-    /// Fallback when `board watch` is offline on the target host: hands off secret values
-    /// strictly in memory to an actively connected `/wait` caller for one-shot consumption.
-    pub(crate) fn complete_direct_waiter_delivery(
-        &self,
-        id: &str,
-        mut values: BTreeMap<String, String>,
-        now: Timestamp,
-        public_url: Option<&str>,
-    ) -> Result<SecretPromptView> {
-        let view = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(entry) = guard.prompts.get_mut(id) else {
-                zeroize_values(&mut values);
-                return Err(not_found(
-                    format!("no secret request {id}"),
-                    "the request may have expired",
-                ));
-            };
-            if entry.status != SecretPromptStatus::Pending {
-                zeroize_values(&mut values);
-                return Err(conflict(
-                    format!("secret request {id} is already {:?}", entry.status),
-                    "no further submission is needed",
-                ));
-            }
-            if entry.waiters == 0 {
-                zeroize_values(&mut values);
-                return Err(refused(
-                    format!(
-                        "device {} is offline and no local secret waiter is connected",
-                        entry.device
-                    ),
-                    format!(
-                        "ensure `board watch` is running on {} or retry while `request_secret` is waiting",
-                        entry.device
-                    ),
-                ));
-            }
-            entry.status = SecretPromptStatus::Saved;
-            entry.terminal_at = Some(now);
-            entry.delivered_by_daemon = false;
-            entry.woken = false;
-            entry.file_expires_at = Some(now + TimeDelta::seconds(entry.ttl_secs as i64));
-            entry.direct_values = Some(values);
-            entry.direct_values_deadline =
-                Some(now + TimeDelta::seconds(DIRECT_HANDOFF_GRACE_SECS));
-            entry.notify.notify_waiters();
-            entry.view(public_url)
-        };
-        let _ = self.notices.send(SecretNotice::Resolved {
-            request_id: id.to_owned(),
-        });
-        Ok(view)
     }
 
     /// Marks `id` as `Declined` and returns `(view, delivery_meta, guard)` so the handler can
@@ -847,6 +912,12 @@ impl SecretBroker {
                     "no further action is needed",
                 ));
             }
+            if entry.submit_in_flight {
+                return Err(conflict(
+                    format!("secret request {id} submission is already in flight"),
+                    "wait for the in-flight submission to finish",
+                ));
+            }
             entry.status = SecretPromptStatus::Declined;
             entry.terminal_at = Some(now);
             entry.wake_pending = true;
@@ -867,6 +938,11 @@ impl SecretBroker {
     }
 
     /// Cancels `id` (or marks it `Saved` without values when `answered_locally = true`).
+    ///
+    /// While a Web UI submission is in flight (`submit_in_flight = true`), leaves `status` as
+    /// `Pending` and returns the current view unchanged so a local UDS card dismissal triggered
+    /// by `board watch`'s `secret.deliver` handler cannot cancel the in-flight delivery or cause
+    /// a `409 Conflict` on completion.
     pub(crate) fn cancel(
         &self,
         id: &str,
@@ -889,7 +965,8 @@ impl SecretBroker {
             } else {
                 SecretPromptStatus::Cancelled
             };
-            let changed = if entry.status == SecretPromptStatus::Pending {
+            let changed = if entry.status == SecretPromptStatus::Pending && !entry.submit_in_flight
+            {
                 entry.status = new_status;
                 entry.terminal_at = Some(now);
                 entry.notify.notify_waiters();
@@ -1192,9 +1269,10 @@ mod tests {
         assert!(!broker.is_telegram_message(1001, 43));
 
         // Optional blank field is omitted; unknown field and missing required field are rejected.
-        let meta = broker
-            .prepare_submit("sec-1", t0 + TimeDelta::seconds(20))
+        let (meta, submit_guard) = broker
+            .begin_submit("sec-1", t0 + TimeDelta::seconds(20))
             .unwrap();
+        drop(submit_guard);
         let ok = validate_submission(
             &meta.fields,
             SubmitSecretPrompt {
@@ -1314,5 +1392,192 @@ mod tests {
             .unwrap();
         assert_eq!(resp2.status, SecretPromptStatus::Declined);
         assert!(!resp2.woken);
+    }
+
+    #[tokio::test]
+    async fn begin_submit_guards_against_concurrent_submit_decline_cancel_and_expiry() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let mut notices = broker.subscribe();
+
+        broker
+            .create(sample_create("sec-sub-1", None), t0, None)
+            .unwrap();
+        let _ = notices.try_recv(); // Created
+
+        let (meta, submit_guard) = broker.begin_submit("sec-sub-1", t0).unwrap();
+        assert_eq!(meta.request_id, "sec-sub-1");
+
+        // Concurrent double-submit and decline are rejected with 409 Conflict while in flight.
+        assert_eq!(
+            broker
+                .begin_submit("sec-sub-1", t0)
+                .err()
+                .and_then(|e| e.code()),
+            Some(board_proto::ErrorCode::VersionConflict)
+        );
+        assert_eq!(
+            broker
+                .begin_decline("sec-sub-1", t0, None)
+                .err()
+                .and_then(|e| e.code()),
+            Some(board_proto::ErrorCode::VersionConflict)
+        );
+
+        // Racing UDS cancel (both answered_locally=false and true) leaves status Pending and
+        // does not emit a Resolved notice.
+        let (cancel_view, _, _) = broker.cancel("sec-sub-1", false, t0, None).unwrap();
+        assert_eq!(cancel_view.status, SecretPromptStatus::Pending);
+        let (local_view, _, _) = broker.cancel("sec-sub-1", true, t0, None).unwrap();
+        assert_eq!(local_view.status, SecretPromptStatus::Pending);
+        assert!(notices.try_recv().is_err());
+
+        // Expiry sweep past expires_at (60s) does not cancel an in-flight delivery.
+        broker.sweep(t0 + TimeDelta::seconds(65));
+        let (still_pending, _, _) = broker
+            .get("sec-sub-1", t0 + TimeDelta::seconds(65), None)
+            .unwrap();
+        assert_eq!(still_pending.status, SecretPromptStatus::Pending);
+
+        // Long-polling waiter unblocks with Saved + woken=true when daemon delivery completes.
+        let broker_bg = broker.clone();
+        let wait_task = tokio::spawn(async move {
+            broker_bg
+                .wait("sec-sub-1", 5, || t0, std::future::pending())
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!wait_task.is_finished());
+
+        let file_expires = t0 + TimeDelta::seconds(300);
+        let saved = submit_guard
+            .complete_daemon_delivery(
+                "/tmp/sec-sub-1".to_owned(),
+                file_expires,
+                true,
+                t0 + TimeDelta::seconds(65),
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved.status, SecretPromptStatus::Saved);
+
+        let resp = tokio::time::timeout(Duration::from_secs(1), wait_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status, SecretPromptStatus::Saved);
+        assert!(resp.delivered_by_daemon);
+        assert!(resp.woken);
+        assert_eq!(resp.file.as_deref(), Some("/tmp/sec-sub-1"));
+        assert!(matches!(
+            notices.try_recv(),
+            Ok(SecretNotice::Resolved { ref request_id }) if request_id == "sec-sub-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn submit_guard_drop_rolls_back_and_allows_retry_cancel_or_expiry() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+
+        // 1. Dropping the guard rolls back submit_in_flight so a retry or cancel succeeds.
+        broker
+            .create(sample_create("sec-sub-rb", None), t0, None)
+            .unwrap();
+        let (_, guard1) = broker.begin_submit("sec-sub-rb", t0).unwrap();
+        assert!(broker.begin_submit("sec-sub-rb", t0).is_err());
+        drop(guard1);
+
+        let (_, guard2) = broker.begin_submit("sec-sub-rb", t0).unwrap();
+        drop(guard2);
+
+        let (cancelled, _, _) = broker.cancel("sec-sub-rb", false, t0, None).unwrap();
+        assert_eq!(cancelled.status, SecretPromptStatus::Cancelled);
+
+        // 2. If expiry passed while submit was in flight and the guard drops without completing,
+        //    a parked waiter wakes immediately and observes TimedOut.
+        broker
+            .create(sample_create("sec-sub-exp", None), t0, None)
+            .unwrap();
+        let (_, exp_guard) = broker.begin_submit("sec-sub-exp", t0).unwrap();
+        let clock = Arc::new(Mutex::new(t0));
+        let broker_bg = broker.clone();
+        let clock_bg = Arc::clone(&clock);
+        let wait_task = tokio::spawn(async move {
+            broker_bg
+                .wait(
+                    "sec-sub-exp",
+                    5,
+                    || *clock_bg.lock().unwrap(),
+                    std::future::pending(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!wait_task.is_finished());
+
+        *clock.lock().unwrap() = t0 + TimeDelta::seconds(65);
+        drop(exp_guard);
+
+        let resp = tokio::time::timeout(Duration::from_secs(1), wait_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status, SecretPromptStatus::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn submit_guard_direct_waiter_delivery_and_no_waiter_rollback() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+
+        broker
+            .create(sample_create("sec-sub-dir", None), t0, None)
+            .unwrap();
+
+        // No waiter connected: complete_direct_waiter_delivery returns Refused and rolls back
+        // submit_in_flight so a subsequent submit can proceed once a waiter connects.
+        let (_, guard1) = broker.begin_submit("sec-sub-dir", t0).unwrap();
+        let err = guard1
+            .complete_direct_waiter_delivery(
+                BTreeMap::from([("password".to_owned(), "pw-1".to_owned())]),
+                t0,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Some(board_proto::ErrorCode::ClaimRefused));
+
+        let broker_bg = broker.clone();
+        let wait_task = tokio::spawn(async move {
+            broker_bg
+                .wait("sec-sub-dir", 5, || t0, std::future::pending())
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(broker.has_waiter("sec-sub-dir"));
+
+        let (_, guard2) = broker.begin_submit("sec-sub-dir", t0).unwrap();
+        let view = guard2
+            .complete_direct_waiter_delivery(
+                BTreeMap::from([("password".to_owned(), "pw-2".to_owned())]),
+                t0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(view.status, SecretPromptStatus::Saved);
+
+        let resp = tokio::time::timeout(Duration::from_secs(1), wait_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status, SecretPromptStatus::Saved);
+        assert!(!resp.delivered_by_daemon);
+        assert_eq!(
+            resp.values,
+            Some(BTreeMap::from([("password".to_owned(), "pw-2".to_owned())]))
+        );
     }
 }
