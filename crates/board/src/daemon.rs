@@ -2718,6 +2718,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             ctx.device.clone(),
             rx.clone(),
             interactive_host.clone(),
+            secondary_interactive_hosts.clone(),
             ctx.home.clone(),
             shutdown.clone(),
             Arc::clone(&reachability),

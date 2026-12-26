@@ -6,6 +6,7 @@
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use board_proto::{DeviceName, DeviceRpcRequest, TaskId, Timestamp};
 use chrono::Utc;
@@ -16,12 +17,15 @@ use crate::client::Client;
 use crate::config::{Config, Home, load_token};
 use crate::gh::{Gh, GhCli};
 use crate::host_cli::HostError;
-use crate::interactive_host::{InteractiveHost, resolve_local_host};
+use crate::interactive_host::{
+    InteractiveHost, resolve_local_host, resolve_secondary_hosts_for_watch,
+};
 use crate::local_db::LocalDb;
 use crate::ops::Output;
 use crate::pr_watch::{
-    MAX_PR_WATCH_CYCLES_LIMIT, PrWatch, PrWatchStatus, append_trail, dir_if_exists,
-    normalize_pr_url, poll_due_watches, process_webhook, resolve_project_dir, validate_session_id,
+    MAX_PR_WATCH_CYCLES_LIMIT, PrWatch, PrWatchHosts, PrWatchStatus, append_trail, dir_if_exists,
+    normalize_pr_url, parse_prefixed_session_id, poll_due_watches_with_hosts,
+    process_webhook_with_hosts, resolve_project_dir, validate_session_id,
 };
 
 /// Arguments for `board pr <subcommand>`.
@@ -99,52 +103,95 @@ pub enum PrCommand {
 /// variables (`BOARD_SESSION_ID`, `ORCA_AGENT_SESSION_ID`, `ORCA_SESSION_ID`,
 /// `HERDR_SESSION_ID`, `T3CODE_THREAD_ID`, or `BOARD_AGENT`).
 pub fn resolve_session_id(explicit: Option<&str>) -> std::result::Result<String, HostError> {
+    resolve_session_and_host(explicit).map(|(session_id, _)| session_id)
+}
+
+/// Resolves the current interactive session id together with an optional inferred host kind/source
+/// when the identifier comes from a host-specific prefix (`t3:<id>`, `orca:<id>`,
+/// `orca_session_id:<id>`, etc.) or host-specific environment variable.
+pub fn resolve_session_and_host(
+    explicit: Option<&str>,
+) -> std::result::Result<(String, Option<String>), HostError> {
     if let Some(raw) = explicit.filter(|s| !s.trim().is_empty()) {
+        if let Some((source, native)) = parse_prefixed_session_id(raw) {
+            let sid = validate_session_id(native).map_err(|e| {
+                HostError::new(
+                    "invalid",
+                    format!("{e:#}"),
+                    "pass a valid --session <session-id>",
+                )
+            })?;
+            return Ok((sid, Some(source.to_owned())));
+        }
         let normalized = crate::identity::normalize_orca_session_id(raw);
-        return validate_session_id(normalized).map_err(|e| {
+        let sid = validate_session_id(normalized).map_err(|e| {
             HostError::new(
                 "invalid",
                 format!("{e:#}"),
                 "pass a valid --session <session-id>",
             )
-        });
+        })?;
+        return Ok((sid, None));
     }
-    for key in [
-        "BOARD_SESSION_ID",
-        crate::identity::ORCA_SESSION_ENV,
-        "ORCA_SESSION_ID",
-        "HERDR_SESSION_ID",
-        crate::identity::T3_THREAD_ENV,
+    for (key, env_host) in [
+        ("BOARD_SESSION_ID", None),
+        (crate::identity::ORCA_SESSION_ENV, Some("orca")),
+        ("ORCA_SESSION_ID", Some("orca")),
+        ("HERDR_SESSION_ID", Some("herdr")),
+        (crate::identity::T3_THREAD_ENV, Some("t3")),
     ] {
         if let Ok(val) = std::env::var(key)
             && !val.trim().is_empty()
         {
+            if let Some((source, native)) = parse_prefixed_session_id(&val) {
+                let sid = validate_session_id(native).map_err(|e| {
+                    HostError::new(
+                        "invalid",
+                        format!("{e:#}"),
+                        format!("fix {key} or pass --session <session-id>"),
+                    )
+                })?;
+                return Ok((sid, Some(source.to_owned())));
+            }
             let normalized = if key == crate::identity::ORCA_SESSION_ENV || key == "ORCA_SESSION_ID"
             {
                 crate::identity::normalize_orca_session_id(&val)
             } else {
                 val.trim()
             };
-            return validate_session_id(normalized).map_err(|e| {
+            let sid = validate_session_id(normalized).map_err(|e| {
                 HostError::new(
                     "invalid",
                     format!("{e:#}"),
                     format!("fix {key} or pass --session <session-id>"),
                 )
-            });
+            })?;
+            return Ok((sid, env_host.map(str::to_owned)));
         }
     }
-    if let Ok(agent_raw) = std::env::var("BOARD_AGENT")
-        && let Some((_, native)) = agent_raw.trim().split_once(':')
-        && !native.trim().is_empty()
-    {
-        return validate_session_id(native).map_err(|e| {
-            HostError::new(
-                "invalid",
-                format!("{e:#}"),
-                "pass a valid --session <session-id>",
-            )
-        });
+    if let Ok(agent_raw) = std::env::var("BOARD_AGENT") {
+        if let Some((source, native)) = parse_prefixed_session_id(&agent_raw) {
+            let sid = validate_session_id(native).map_err(|e| {
+                HostError::new(
+                    "invalid",
+                    format!("{e:#}"),
+                    "pass a valid --session <session-id>",
+                )
+            })?;
+            return Ok((sid, Some(source.to_owned())));
+        }
+        if let Some((_, native)) = agent_raw.trim().split_once(':')
+            && !native.trim().is_empty()
+        {
+            let sid = validate_session_id(native).map_err(|e| {
+                HostError::new(
+                    "invalid",
+                    format!("{e:#}"),
+                    "pass a valid --session <session-id>",
+                )
+            })?;
+            return Ok((sid, None));
+        }
     }
     Err(HostError::new(
         "missing_session",
@@ -183,8 +230,12 @@ pub async fn run_cli(args: PrArgs, json_mode: bool) -> i32 {
                 )
             })?;
             let host = resolve_local_host(&config);
+            let extra_hosts = resolve_secondary_hosts_for_watch(&config, host.as_deref());
+            let extra_refs: Vec<&dyn InteractiveHost> =
+                extra_hosts.iter().map(Arc::as_ref).collect();
+            let hosts = PrWatchHosts::new(host.as_deref(), &extra_refs);
             let gh = GhCli::locate();
-            execute_local(&home, &db, host.as_deref(), &gh, &config, args.command, now).await
+            execute_local_with_hosts(&home, &db, hosts, &gh, &config, args.command, now).await
         }
     }
     .await;
@@ -227,6 +278,28 @@ pub async fn execute_local(
     command: PrCommand,
     now: Timestamp,
 ) -> std::result::Result<Output, HostError> {
+    execute_local_with_hosts(
+        home,
+        db,
+        PrWatchHosts::new(host, &[]),
+        gh,
+        config,
+        command,
+        now,
+    )
+    .await
+}
+
+/// Executes a `board pr` command locally against primary and extra attached [`InteractiveHost`]s.
+pub async fn execute_local_with_hosts(
+    home: &Home,
+    db: &LocalDb,
+    hosts: PrWatchHosts<'_>,
+    gh: &dyn Gh,
+    config: &Config,
+    command: PrCommand,
+    now: Timestamp,
+) -> std::result::Result<Output, HostError> {
     match command {
         PrCommand::Watch {
             pr_url,
@@ -245,10 +318,14 @@ pub async fn execute_local(
                     "pass a full PR URL such as https://github.com/owner/repo/pull/123",
                 )
             })?;
-            let session_id = resolve_session_id(session.as_deref())?;
-            let host_kind = host
-                .filter(|h| h.kind() != "none")
-                .map(|h| h.kind().to_owned());
+            let (session_id, inferred_host_kind) = resolve_session_and_host(session.as_deref())?;
+            let resolved_inferred_host = inferred_host_kind.map(|inferred| {
+                hosts
+                    .find_by_kind_or_source(&inferred)
+                    .map(|h| h.kind().to_owned())
+                    .unwrap_or(inferred)
+            });
+            let default_host_kind = hosts.active_primary().map(|h| h.kind().to_owned());
             let effective_max_cycles = max_cycles.unwrap_or_else(|| config.pr_watch_max_cycles());
 
             let mut watch = match db
@@ -281,15 +358,17 @@ pub async fn execute_local(
                             }
                         }
                     }
-                    if host_kind.is_some() {
-                        existing.host_kind = host_kind;
+                    if let Some(host_kind) = resolved_inferred_host {
+                        existing.host_kind = Some(host_kind);
+                    } else if existing.host_kind.is_none() {
+                        existing.host_kind = default_host_kind;
                     }
                     existing
                 }
                 None => PrWatch::new(
                     &canonical_url,
                     &session_id,
-                    host_kind,
+                    resolved_inferred_host.or(default_host_kind),
                     dir_if_exists(project.as_deref())
                         .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir())),
                     task,
@@ -303,8 +382,8 @@ pub async fn execute_local(
             if !no_initial_fetch {
                 let project_dir = resolve_project_dir(&watch, config);
                 if let Ok(snap) = gh.watch_snapshot(&project_dir, &watch.pr_url).await {
-                    let sinfo = match host.filter(|h| h.kind() != "none") {
-                        Some(h) => h.session_info(&watch.session_id).await.ok().flatten(),
+                    let sinfo = match hosts.resolve_for_watch(&watch) {
+                        Some((h, wake_sid)) => h.session_info(wake_sid).await.ok().flatten(),
                         None => None,
                     };
                     watch.seed_baseline(&snap, sinfo.as_ref());
@@ -350,9 +429,7 @@ pub async fn execute_local(
                 )
             })?;
             let target_session = match session {
-                Some(s) => Some(validate_session_id(&s).map_err(|e| {
-                    HostError::new("invalid", format!("{e:#}"), "pass a valid --session")
-                })?),
+                Some(s) => Some(resolve_session_id(Some(&s))?),
                 None => resolve_session_id(None).ok(),
             };
             let existing = db.list_pr_watches(true).map_err(db_err)?;
@@ -401,7 +478,9 @@ pub async fn execute_local(
         PrCommand::List { all, session } => {
             let mut watches = db.list_pr_watches(all).map_err(db_err)?;
             if let Some(sid) = session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                watches.retain(|w| w.session_id == sid);
+                let normalized = parse_prefixed_session_id(sid).map(|(_, native)| native);
+                watches
+                    .retain(|w| w.session_id == sid || normalized == Some(w.session_id.as_str()));
             }
             let text = render_watches(&watches);
             let json_val = serde_json::to_value(&watches).unwrap_or(Value::Array(Vec::new()));
@@ -411,9 +490,9 @@ pub async fn execute_local(
             })
         }
         PrCommand::Poll { pr_url } => {
-            let active_host = require_active_host(host)?;
+            require_any_active_host(hosts)?;
             let report =
-                poll_due_watches(home, db, config, active_host, gh, pr_url.as_deref(), now)
+                poll_due_watches_with_hosts(home, db, config, hosts, gh, pr_url.as_deref(), now)
                     .await
                     .map_err(|e| {
                         HostError::new(
@@ -437,7 +516,7 @@ pub async fn execute_local(
             })
         }
         PrCommand::Notify { payload, event } => {
-            let active_host = require_active_host(host)?;
+            require_any_active_host(hosts)?;
             let raw_text = load_payload_text(payload.as_deref())?;
             let raw_json: Value = serde_json::from_str(&raw_text).map_err(|err| {
                 HostError::new(
@@ -446,11 +525,11 @@ pub async fn execute_local(
                     "pass valid GitHub webhook JSON via --payload or stdin",
                 )
             })?;
-            let report = process_webhook(
+            let report = process_webhook_with_hosts(
                 home,
                 db,
                 config,
-                active_host,
+                hosts,
                 gh,
                 &raw_json,
                 event.as_deref(),
@@ -616,16 +695,16 @@ async fn execute_remote(
     Ok(Output { text, json: val })
 }
 
-fn require_active_host(
-    host: Option<&dyn InteractiveHost>,
-) -> std::result::Result<&dyn InteractiveHost, HostError> {
-    host.filter(|h| h.kind() != "none").ok_or_else(|| {
-        HostError::new(
+fn require_any_active_host(hosts: PrWatchHosts<'_>) -> std::result::Result<(), HostError> {
+    if hosts.has_any() {
+        Ok(())
+    } else {
+        Err(HostError::new(
             "no_interactive_host",
             crate::interactive_host::NO_INTERACTIVE_HOST_ERROR,
             "configure [interactive_host] kind = \"t3\" (or another host) or pass --device <alias>",
-        )
-    })
+        ))
+    }
 }
 
 fn db_err(err: anyhow::Error) -> HostError {

@@ -1535,11 +1535,31 @@ impl BoardMcp {
             "pr_watch" => {
                 let a: PrWatchArgs = parse(name, args)?;
                 let action = a.action.as_deref().unwrap_or("watch");
-                let session = a
-                    .session_id
-                    .or_else(|| ctx.client.agent().map(|id| id.native().to_owned()));
+                let session = a.session_id.or_else(|| {
+                    ctx.client.agent().map(|id| {
+                        if matches!(
+                            id.source(),
+                            board_proto::AgentSource::T3
+                                | board_proto::AgentSource::Orca
+                                | board_proto::AgentSource::Herder
+                                | board_proto::AgentSource::Pi
+                                | board_proto::AgentSource::Opencode
+                        ) {
+                            id.as_str().to_owned()
+                        } else {
+                            id.native().to_owned()
+                        }
+                    })
+                });
                 let db = crate::local_db::LocalDb::open_for_home(&ctx.home)?;
                 let host = crate::interactive_host::resolve_local_host(&ctx.config);
+                let extra_hosts = crate::interactive_host::resolve_secondary_hosts_for_watch(
+                    &ctx.config,
+                    host.as_deref(),
+                );
+                let extra_refs: Vec<&dyn crate::interactive_host::InteractiveHost> =
+                    extra_hosts.iter().map(std::sync::Arc::as_ref).collect();
+                let hosts = crate::pr_watch::PrWatchHosts::new(host.as_deref(), &extra_refs);
                 let gh = crate::gh::GhCli::locate();
                 let cmd = match action {
                     "watch" => {
@@ -1571,10 +1591,10 @@ impl BoardMcp {
                         "invalid pr_watch action {other:?}; expected watch, unwatch, or list"
                     ),
                 };
-                crate::pr_cli::execute_local(
+                crate::pr_cli::execute_local_with_hosts(
                     &ctx.home,
                     &db,
-                    host.as_deref(),
+                    hosts,
                     &gh,
                     &ctx.config,
                     cmd,
