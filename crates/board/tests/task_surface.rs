@@ -593,7 +593,9 @@ esac
         Some(Arc::clone(&t3_host)),
         None,
     );
-    daemon.reconcile_local_t3_agents(server.clock.now()).await;
+    daemon
+        .reconcile_local_interactive_agents(server.clock.now())
+        .await;
 
     let after_unanswered_settle = user_client.task(&task.id).await.unwrap();
     assert_eq!(after_unanswered_settle.task.status, TaskStatus::Blocked);
@@ -621,7 +623,9 @@ esac
         .unwrap();
     std::fs::write(&settled_flag, "1").unwrap();
     server.clock.advance(chrono::TimeDelta::seconds(30));
-    daemon.reconcile_local_t3_agents(server.clock.now()).await;
+    daemon
+        .reconcile_local_interactive_agents(server.clock.now())
+        .await;
 
     let after_resolved_settle = user_client.task(&task.id).await.unwrap();
     assert_eq!(after_resolved_settle.task.status, TaskStatus::Open);
@@ -1629,7 +1633,9 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
     ));
     assert_eq!(
-        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        daemon
+            .reconcile_local_interactive_agents(server.clock.now())
+            .await,
         0
     );
     *server.fault.lock().unwrap() = None;
@@ -1655,7 +1661,9 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
         axum::http::StatusCode::CONFLICT,
     ));
     assert_eq!(
-        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        daemon
+            .reconcile_local_interactive_agents(server.clock.now())
+            .await,
         0
     );
     *server.fault.lock().unwrap() = None;
@@ -1676,7 +1684,9 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
 
     // 3. Retry once PATCH succeeds: parks blocked, writes exactly one note, marks agent Ended.
     assert_eq!(
-        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        daemon
+            .reconcile_local_interactive_agents(server.clock.now())
+            .await,
         1
     );
     let agents = user_client.agents(None).await.unwrap();
@@ -1710,7 +1720,9 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
     ));
     assert_eq!(
-        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        daemon
+            .reconcile_local_interactive_agents(server.clock.now())
+            .await,
         0
     );
     *server.fault.lock().unwrap() = None;
@@ -1731,7 +1743,9 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
 
     // 5. Retry once release succeeds: releases to open, writes exactly one release note, marks agent Ended.
     assert_eq!(
-        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        daemon
+            .reconcile_local_interactive_agents(server.clock.now())
+            .await,
         1
     );
     let agents = user_client.agents(None).await.unwrap();
@@ -1774,7 +1788,9 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
         .unwrap();
     server.clock.advance(chrono::TimeDelta::seconds(30));
     assert_eq!(
-        daemon.reconcile_local_t3_agents(server.clock.now()).await,
+        daemon
+            .reconcile_local_interactive_agents(server.clock.now())
+            .await,
         1
     );
     let agents = user_client.agents(None).await.unwrap();
@@ -3660,4 +3676,320 @@ async fn surface_task_propagates_orca_session_runtime_and_falls_back_to_antigrav
 
     stopper.stop();
     let _ = rpc_handle.await;
+}
+
+#[tokio::test]
+async fn dual_host_reconcile_closes_secondary_interactive_runs_on_real_server() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MapHost {
+        kind: &'static str,
+        source: AgentSource,
+        native_key: &'static str,
+        sessions: Mutex<BTreeMap<String, SessionInfo>>,
+        calls: AtomicUsize,
+    }
+
+    impl MapHost {
+        fn new(kind: &'static str, source: AgentSource, native_key: &'static str) -> Self {
+            Self {
+                kind,
+                source,
+                native_key,
+                sessions: Mutex::new(BTreeMap::new()),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl InteractiveHost for MapHost {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn agent_source(&self) -> AgentSource {
+            self.source
+        }
+        fn native_id_key(&self) -> &'static str {
+            self.native_key
+        }
+        fn session_info<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let info = self.sessions.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(info) })
+        }
+        fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+    let device: DeviceName = "dual-mac".parse().unwrap();
+    let server = start_server(dir.path(), device.as_str()).await;
+
+    let user_client = Client::new(&server.base_url, server.user_token.clone(), None, None).unwrap();
+    let dev_client =
+        Client::new(&server.base_url, server.device_token.clone(), None, None).unwrap();
+
+    let orca = Arc::new(MapHost::new("orca", AgentSource::Orca, "orca_session_id"));
+    let t3 = Arc::new(MapHost::new("t3", AgentSource::T3, "t3_thread"));
+
+    let active_runs_for = |client: Client, agent_id: AgentId| async move {
+        client
+            .list_runs(&board_proto::RunFilter {
+                agent: Some(agent_id),
+                origin: Some(RunOrigin::Interactive),
+                active: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    };
+
+    // --- Scenario A: Primary = Orca, Secondary = T3 ---
+    let mut daemon = Daemon::new_with_interactive_host(
+        Ctx {
+            home: home.clone(),
+            config: Config {
+                server: Some(server.base_url.clone()),
+                device: Some(device.clone()),
+                interactive_host: Some(InteractiveHostConfig {
+                    kind: InteractiveHostKind::Orca,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            client: dev_client.clone(),
+            device: device.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        Some(Arc::clone(&orca) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_extra_interactive_hosts(vec![Arc::clone(&t3) as Arc<dyn InteractiveHost>]);
+
+    // With zero local t3: agents registered, secondary T3 host receives zero session_info RPCs.
+    assert_eq!(
+        daemon
+            .reconcile_local_interactive_agents(server.clock.now())
+            .await,
+        0
+    );
+    assert_eq!(t3.calls.load(Ordering::SeqCst), 0);
+
+    // Register two local t3: sessions in state=running (creating live run-interactive-* rows):
+    // 1. `t3_settled` settles without delivering a Stop hook -> Ended + run closed.
+    // 2. `t3_interrupted` finishes turn (!busy, runs=1) without Stop hook -> Idle + run closed.
+    let t3_settled: AgentId = "t3:mcp:settled-air-1".parse().unwrap();
+    let t3_interrupted: AgentId = "t3:mcp:interrupted-air-2".parse().unwrap();
+    for agent in [&t3_settled, &t3_interrupted] {
+        dev_client
+            .with_agent(Some(agent.clone()))
+            .register(&RegisterAgent {
+                id: agent.clone(),
+                runtime: Runtime::Antigravity,
+                device: device.clone(),
+                role: AgentRole::Worker,
+                title: None,
+                repo: None,
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::from([("t3_thread".into(), agent.native().to_owned())]),
+                forked_from: None,
+                parent_agent: None,
+                wakeable: Some(true),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            active_runs_for(user_client.clone(), agent.clone())
+                .await
+                .len(),
+            1,
+            "registered running {agent} must have an active interactive run before reconcile"
+        );
+    }
+
+    t3.sessions.lock().unwrap().insert(
+        t3_settled.native().to_owned(),
+        SessionInfo {
+            archived: false,
+            settled: true,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: false,
+        },
+    );
+    t3.sessions.lock().unwrap().insert(
+        t3_interrupted.native().to_owned(),
+        SessionInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: false,
+        },
+    );
+    server.clock.advance(chrono::TimeDelta::seconds(10));
+
+    let synced = daemon
+        .reconcile_local_interactive_agents(server.clock.now())
+        .await;
+    assert_eq!(synced, 2);
+    assert_eq!(
+        orca.calls.load(Ordering::SeqCst),
+        0,
+        "primary Orca host must receive zero session_info RPCs when no local orca: agents exist"
+    );
+
+    let agents = user_client.agents(None).await.unwrap();
+    assert_eq!(
+        agents.iter().find(|a| a.id == t3_settled).unwrap().state,
+        board_proto::AgentState::Ended
+    );
+    assert_eq!(
+        agents
+            .iter()
+            .find(|a| a.id == t3_interrupted)
+            .unwrap()
+            .state,
+        board_proto::AgentState::Idle
+    );
+    assert!(
+        active_runs_for(user_client.clone(), t3_settled.clone())
+            .await
+            .is_empty(),
+        "settled secondary t3: session's interactive run must be closed"
+    );
+    let interrupted_runs = active_runs_for(user_client.clone(), t3_interrupted.clone()).await;
+    assert_eq!(
+        interrupted_runs.len(),
+        1,
+        "idle non-settled t3: session retains its interactive run in waiting_external"
+    );
+    assert_eq!(
+        interrupted_runs[0].state,
+        RunState::WaitingExternal,
+        "non-busy secondary t3: session's interactive run must leave state=running for waiting_external"
+    );
+
+    // --- Scenario B: Primary = T3, Secondary = Orca ---
+    let mut daemon_t3_primary = Daemon::new_with_interactive_host(
+        Ctx {
+            home,
+            config: Config {
+                server: Some(server.base_url.clone()),
+                device: Some(device.clone()),
+                interactive_host: Some(InteractiveHostConfig {
+                    kind: InteractiveHostKind::T3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            client: dev_client.clone(),
+            device: device.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        Some(Arc::clone(&t3) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_extra_interactive_hosts(vec![Arc::clone(&orca) as Arc<dyn InteractiveHost>]);
+
+    // Register two local orca: sessions in state=running (creating live run-interactive-* rows):
+    // 1. `orca_closed`: closed in Orca (archived = true) -> Ended + interactive run closed.
+    // 2. `orca_deleted`: unknown to Orca (session_info = None, native_ids has orca_session_id)
+    //    -> Ended + interactive run closed.
+    let orca_closed: AgentId = "orca:11111111-2222-3333-4444-555555555555".parse().unwrap();
+    let orca_deleted: AgentId = "orca:66666666-7777-8888-9999-aaaaaaaaaaaa".parse().unwrap();
+    for agent in [&orca_closed, &orca_deleted] {
+        dev_client
+            .with_agent(Some(agent.clone()))
+            .register(&RegisterAgent {
+                id: agent.clone(),
+                runtime: Runtime::Antigravity,
+                device: device.clone(),
+                role: AgentRole::Worker,
+                title: None,
+                repo: None,
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::from([("orca_session_id".into(), agent.native().to_owned())]),
+                forked_from: None,
+                parent_agent: None,
+                wakeable: Some(true),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            active_runs_for(user_client.clone(), agent.clone())
+                .await
+                .len(),
+            1,
+            "registered running {agent} must have an active interactive run before reconcile"
+        );
+    }
+
+    orca.sessions.lock().unwrap().insert(
+        orca_closed.native().to_owned(),
+        SessionInfo {
+            archived: true,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: false,
+        },
+    );
+    // `orca_deleted` intentionally absent from `orca.sessions` -> returns Ok(None).
+    server.clock.advance(chrono::TimeDelta::seconds(10));
+
+    let synced_orca = daemon_t3_primary
+        .reconcile_local_interactive_running_agents(server.clock.now())
+        .await;
+    assert_eq!(synced_orca, 2);
+
+    let agents = user_client.agents(None).await.unwrap();
+    assert_eq!(
+        agents.iter().find(|a| a.id == orca_closed).unwrap().state,
+        board_proto::AgentState::Ended
+    );
+    assert_eq!(
+        agents.iter().find(|a| a.id == orca_deleted).unwrap().state,
+        board_proto::AgentState::Ended
+    );
+    assert!(
+        active_runs_for(user_client.clone(), orca_closed.clone())
+            .await
+            .is_empty(),
+        "closed secondary orca: session's interactive run must be closed"
+    );
+    assert!(
+        active_runs_for(user_client.clone(), orca_deleted.clone())
+            .await
+            .is_empty(),
+        "deleted secondary orca: session's interactive run must be closed"
+    );
 }

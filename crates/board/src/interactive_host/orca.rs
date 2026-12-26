@@ -968,6 +968,48 @@ pub(crate) fn should_attach_orca_with(
     }
 }
 
+/// Returns `true` when Orca is locally configured, active in the environment, or installed
+/// on `PATH` / `/Applications/Orca.app`, regardless of which primary `[interactive_host].kind`
+/// is selected.
+pub fn is_orca_locally_available(config: &Config) -> bool {
+    let cli_env = std::env::var_os(ORCA_CLI_COMMAND_ENV);
+    let session_env = std::env::var_os(ORCA_SESSION_ENV);
+    let path_env = std::env::var_os("PATH");
+    is_orca_locally_available_with(
+        config,
+        cli_env.as_deref(),
+        session_env.as_deref(),
+        path_env.as_deref(),
+        Path::new(DEFAULT_ORCA_APP_BIN),
+    )
+}
+
+pub(crate) fn is_orca_locally_available_with(
+    config: &Config,
+    orca_cli_env: Option<&OsStr>,
+    orca_session_env: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    app_bundle_bin: &Path,
+) -> bool {
+    if config
+        .interactive_host_orca_bin()
+        .is_some_and(|p| !p.as_os_str().is_empty())
+    {
+        return true;
+    }
+    if orca_cli_env.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        || orca_session_env.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        return true;
+    }
+    if let Some(paths) = path_env
+        && std::env::split_paths(paths).any(|dir| dir.join("orca").is_file())
+    {
+        return true;
+    }
+    app_bundle_bin.is_file()
+}
+
 /// Resolves an [`OrcaHost`] for `board watch` when [`should_attach_orca`] is true.
 pub fn resolve_orca_for_watch(config: &Config) -> Option<Arc<dyn InteractiveHost>> {
     if !should_attach_orca(config) {
@@ -980,6 +1022,27 @@ pub fn resolve_orca_for_watch(config: &Config) -> Option<Arc<dyn InteractiveHost
         host.environment
             .as_deref()
             .map_or_else(String::new, |e| format!("; --environment {e}"))
+    );
+    Some(Arc::new(host))
+}
+
+/// Builds a lazy secondary local [`OrcaHost`] for `board watch` local-agent reconciliation
+/// when Orca is installed or active locally while another host (such as T3) is primary.
+///
+/// Clears any paired `--environment` override so secondary reconciliation always probes the
+/// local Orca runtime on this device, and performs zero subprocesses until a local `orca:`
+/// agent actually needs reconciliation. Returns `None` when `[interactive_host] kind = "none"`
+/// or Orca is absent locally.
+pub fn resolve_orca_reconcile_host(config: &Config) -> Option<Arc<dyn InteractiveHost>> {
+    if config.interactive_host_kind() == InteractiveHostKind::None
+        || !is_orca_locally_available(config)
+    {
+        return None;
+    }
+    let host = OrcaHost::locate(config).with_environment(None);
+    tracing::info!(
+        "attached secondary Orca interactive host for local reconciliation ({})",
+        host.bin.display()
     );
     Some(Arc::new(host))
 }
@@ -1524,6 +1587,53 @@ mod tests {
                 "{disabled_kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn is_orca_locally_available_detects_installed_binary_even_when_t3_is_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty");
+        let path_dir = dir.path().join("bin");
+        let app_dir = dir.path().join("app");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let missing_app = app_dir.join("missing-orca");
+
+        let t3_primary = Config {
+            interactive_host: Some(InteractiveHostConfig {
+                kind: InteractiveHostKind::T3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!is_orca_locally_available_with(
+            &t3_primary,
+            None,
+            None,
+            Some(empty_path.as_os_str()),
+            &missing_app,
+        ));
+
+        let app_orca = app_dir.join("orca");
+        std::fs::write(&app_orca, "#!/bin/sh\n").unwrap();
+        assert!(is_orca_locally_available_with(
+            &t3_primary,
+            None,
+            None,
+            Some(empty_path.as_os_str()),
+            &app_orca,
+        ));
+
+        let path_orca = path_dir.join("orca");
+        std::fs::write(&path_orca, "#!/bin/sh\n").unwrap();
+        assert!(is_orca_locally_available_with(
+            &t3_primary,
+            None,
+            None,
+            Some(path_dir.as_os_str()),
+            &missing_app,
+        ));
     }
 
     #[cfg(unix)]

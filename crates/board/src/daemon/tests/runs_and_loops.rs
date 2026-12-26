@@ -1442,7 +1442,7 @@ async fn follow_event_stream_deduplicates_unreachable_warns_wakes_on_recovery_an
     daemon.runners = RunnerRegistry::new();
     daemon.timing = Timing {
         reconcile_every: Duration::from_secs(60),
-        local_t3_sync_every: Duration::from_secs(60),
+        local_interactive_sync_every: Duration::from_secs(60),
         flush_every: Duration::from_secs(60),
         heartbeat_every: Duration::from_secs(60),
         reconnect_first: Duration::from_millis(15),
@@ -1566,7 +1566,7 @@ async fn follow_event_stream_deduplicates_unreachable_warns_wakes_on_recovery_an
     daemon500.runners = RunnerRegistry::new();
     daemon500.timing = Timing {
         reconcile_every: Duration::from_secs(60),
-        local_t3_sync_every: Duration::from_secs(60),
+        local_interactive_sync_every: Duration::from_secs(60),
         flush_every: Duration::from_secs(60),
         heartbeat_every: Duration::from_secs(60),
         reconnect_first: Duration::from_millis(10),
@@ -2011,8 +2011,11 @@ async fn headless_daemon_without_interactive_host_runs_pure_acp_with_zero_t3() {
     assert!(daemon.interactive_host().is_none());
 
     // Local interactive sync must be a pure no-op (zero network calls) when host is None.
-    assert_eq!(daemon.reconcile_local_t3_running_agents(now).await, 0);
-    assert_eq!(daemon.reconcile_local_t3_agents(now).await, 0);
+    assert_eq!(
+        daemon.reconcile_local_interactive_running_agents(now).await,
+        0
+    );
+    assert_eq!(daemon.reconcile_local_interactive_agents(now).await, 0);
     assert!(
         srv.bodies.lock().unwrap().is_empty(),
         "headless local interactive sync must issue zero requests"
@@ -2308,7 +2311,7 @@ async fn custom_interactive_host_plugin_drives_reconcile_pause_and_wakes() {
 
     // 1. Local interactive reconciliation transitions archived `herder:sess-done` -> Ended
     //    and attaches token usage from `InteractiveHost::read_session_token_usage`.
-    let synced = daemon.reconcile_local_t3_running_agents(t1).await;
+    let synced = daemon.reconcile_local_interactive_running_agents(t1).await;
     assert_eq!(synced, 1);
     let done_path = format!(
         "/v1/agents/{}/state",
@@ -3787,4 +3790,354 @@ async fn acp_runner_with_orca_host_syncs_resource_ledger_and_does_not_stall_pull
             "interactive:orca:orca-live-1",
         ]
     );
+}
+
+#[tokio::test]
+async fn dual_host_reconcile_handles_secondary_hosts_zero_overhead_and_fault_isolation() {
+    use crate::interactive_host::{InteractiveHost, RecentMessages, SessionInfo};
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingMockHost {
+        kind: &'static str,
+        source: AgentSource,
+        native_key: &'static str,
+        sessions: Mutex<BTreeMap<String, SessionInfo>>,
+        tokens: Mutex<BTreeMap<String, RunTokenUsage>>,
+        fail_session_info: AtomicBool,
+        session_info_calls: AtomicUsize,
+        token_calls: AtomicUsize,
+    }
+
+    impl CountingMockHost {
+        fn new(kind: &'static str, source: AgentSource, native_key: &'static str) -> Self {
+            Self {
+                kind,
+                source,
+                native_key,
+                sessions: Mutex::new(BTreeMap::new()),
+                tokens: Mutex::new(BTreeMap::new()),
+                fail_session_info: AtomicBool::new(false),
+                session_info_calls: AtomicUsize::new(0),
+                token_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl InteractiveHost for CountingMockHost {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn agent_source(&self) -> AgentSource {
+            self.source
+        }
+        fn native_id_key(&self) -> &'static str {
+            self.native_key
+        }
+        fn session_info<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            self.session_info_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_session_info.load(Ordering::SeqCst) {
+                let kind = self.kind;
+                return Box::pin(async move { anyhow::bail!("{kind} host unreachable") });
+            }
+            let found = self.sessions.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn read_session_token_usage<'a>(
+            &'a self,
+            sid: &'a str,
+            _: Option<Timestamp>,
+            _: Option<Timestamp>,
+        ) -> BoxFuture<'a, Option<RunTokenUsage>> {
+            self.token_calls.fetch_add(1, Ordering::SeqCst);
+            let found = self.tokens.lock().unwrap().get(sid).copied();
+            Box::pin(async move { found })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+    let t0: Timestamp = "2026-12-26T12:00:00Z".parse().unwrap();
+    let t1: Timestamp = "2026-12-26T12:01:00Z".parse().unwrap();
+
+    let orca = Arc::new(CountingMockHost::new(
+        "orca",
+        AgentSource::Orca,
+        "orca_session_id",
+    ));
+    let t3 = Arc::new(CountingMockHost::new("t3", AgentSource::T3, "t3_thread"));
+
+    let make_agent = |id: &str, device: &str, state: AgentState, native_key: &str| {
+        let aid: AgentId = id.parse().unwrap();
+        Agent {
+            id: aid.clone(),
+            handle: aid.as_str().to_owned(),
+            runtime: Runtime::Antigravity,
+            device: device.parse().unwrap(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::from([(native_key.to_owned(), aid.native().to_owned())]),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+            state,
+            paused_until: None,
+            boards: vec![],
+            last_seen: t0,
+            created_at: t0,
+        }
+    };
+
+    let cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some("test-mac".parse().unwrap()),
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+
+    // --- 1. Zero extra RPC calls when no active/idle local agents exist for secondary host ---
+    let orca_live = make_agent(
+        "orca:orca-busy-1",
+        "test-mac",
+        AgentState::Running,
+        "orca_session_id",
+    );
+    let remote_t3 = make_agent(
+        "t3:remote-thr-1",
+        "other-mac",
+        AgentState::Running,
+        "t3_thread",
+    );
+    orca.sessions.lock().unwrap().insert(
+        "orca-busy-1".into(),
+        SessionInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: true,
+        },
+    );
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/agents".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::to_value(vec![orca_live.clone(), remote_t3.clone()]).unwrap(),
+        ),
+    );
+
+    let mut daemon = Daemon::new_headless(ctx)
+        .with_runner(crate::runner::FakeRunner::new("acp"))
+        .with_interactive_host(Some(Arc::clone(&orca) as Arc<dyn InteractiveHost>))
+        .with_extra_interactive_hosts(vec![Arc::clone(&t3) as Arc<dyn InteractiveHost>])
+        .with_clock(Arc::new(move || t1));
+
+    assert_eq!(
+        daemon.reconcile_local_interactive_running_agents(t1).await,
+        0
+    );
+    assert_eq!(daemon.reconcile_local_interactive_agents(t1).await, 0);
+    assert_eq!(
+        t3.session_info_calls.load(Ordering::SeqCst),
+        0,
+        "secondary T3 host must receive zero session_info RPCs when no local t3: agents exist"
+    );
+    assert_eq!(
+        t3.token_calls.load(Ordering::SeqCst),
+        0,
+        "secondary T3 host must receive zero token reads when no local t3: agents exist"
+    );
+    // Only running (1 from fast sync + 1 from full sync) and idle (1 from full sync) GET /v1/agents
+    // requests should be issued; zero GET /v1/tasks probes.
+    let agent_gets = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == "/v1/agents")
+        .count();
+    let task_gets = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == "/v1/tasks")
+        .count();
+    assert_eq!(agent_gets, 3);
+    assert_eq!(task_gets, 0);
+
+    // --- 2. Primary = Orca, Secondary = T3: settles local t3: running agent + attaches tokens ---
+    let t3_settled = make_agent(
+        "t3:mcp:settled-1",
+        "test-mac",
+        AgentState::Running,
+        "t3_thread",
+    );
+    t3.sessions.lock().unwrap().insert(
+        "mcp:settled-1".into(),
+        SessionInfo {
+            archived: false,
+            settled: true,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(2),
+            busy: false,
+        },
+    );
+    t3.tokens.lock().unwrap().insert(
+        "mcp:settled-1".into(),
+        RunTokenUsage {
+            tokens_in: 4_200,
+            cached_tokens: 1_000,
+            tokens_out: 150,
+            reasoning_tokens: 20,
+        },
+    );
+    let t3_settled_path = format!(
+        "/v1/agents/{}/state",
+        t3_settled.id.as_str().replace(':', "%3A")
+    );
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("GET".to_owned(), "/v1/agents".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::to_value(vec![orca_live.clone(), t3_settled.clone()]).unwrap(),
+            ),
+        );
+        let mut t3_ended = t3_settled.clone();
+        t3_ended.state = AgentState::Ended;
+        resps.insert(
+            ("POST".to_owned(), t3_settled_path.clone()),
+            (StatusCode::OK, serde_json::to_value(&t3_ended).unwrap()),
+        );
+    }
+    srv.bodies.lock().unwrap().clear();
+
+    assert_eq!(
+        daemon.reconcile_local_interactive_running_agents(t1).await,
+        1
+    );
+    let patch = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == &t3_settled_path)
+        .map(|(_, _, b)| b.clone())
+        .expect("state update for secondary t3: agent");
+    assert_eq!(patch["state"], "ended");
+    assert_eq!(patch["token_usage"]["tokens_in"], 4_200);
+
+    // --- 3. Fault isolation: unreachable primary Orca must NOT block secondary T3 sync ---
+    orca.fail_session_info.store(true, Ordering::SeqCst);
+    srv.bodies.lock().unwrap().clear();
+    assert_eq!(
+        daemon.reconcile_local_interactive_running_agents(t1).await,
+        1,
+        "secondary T3 agent must still reconcile when primary Orca host returns an error"
+    );
+
+    // --- 4. Reverse direction: Primary = T3 (failing), Secondary = Orca (healthy) ---
+    orca.fail_session_info.store(false, Ordering::SeqCst);
+    t3.fail_session_info.store(true, Ordering::SeqCst);
+    let orca_closed = make_agent(
+        "orca:orca-closed-2",
+        "test-mac",
+        AgentState::Running,
+        "orca_session_id",
+    );
+    orca.sessions.lock().unwrap().insert(
+        "orca-closed-2".into(),
+        SessionInfo {
+            archived: true,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: false,
+        },
+    );
+    let orca_closed_path = format!(
+        "/v1/agents/{}/state",
+        orca_closed.id.as_str().replace(':', "%3A")
+    );
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("GET".to_owned(), "/v1/agents".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::to_value(vec![t3_settled.clone(), orca_closed.clone()]).unwrap(),
+            ),
+        );
+        let mut orca_ended = orca_closed.clone();
+        orca_ended.state = AgentState::Ended;
+        resps.insert(
+            ("POST".to_owned(), orca_closed_path.clone()),
+            (StatusCode::OK, serde_json::to_value(&orca_ended).unwrap()),
+        );
+    }
+    srv.bodies.lock().unwrap().clear();
+
+    daemon = daemon
+        .with_interactive_host(Some(Arc::clone(&t3) as Arc<dyn InteractiveHost>))
+        .with_extra_interactive_hosts(vec![Arc::clone(&orca) as Arc<dyn InteractiveHost>]);
+
+    assert_eq!(
+        daemon.reconcile_local_interactive_running_agents(t1).await,
+        1,
+        "secondary Orca agent must still reconcile when primary T3 host returns an error"
+    );
+    let orca_patch = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == &orca_closed_path)
+        .map(|(_, _, b)| b.clone())
+        .expect("state update for secondary orca: agent");
+    assert_eq!(orca_patch["state"], "ended");
 }
