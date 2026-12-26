@@ -212,8 +212,10 @@ pub async fn execute_local(
             })
         }
         HostCommand::Projects => {
-            let _active = require_local_host(host, config)?;
-            let raw = device_rpc::handle_projects_list(config).map_err(classify_error)?;
+            let active = require_local_host(host, config)?;
+            let raw = device_rpc::handle_projects_list(active, config)
+                .await
+                .map_err(classify_error)?;
             let projects: Vec<Value> = raw["projects"]
                 .as_array()
                 .into_iter()

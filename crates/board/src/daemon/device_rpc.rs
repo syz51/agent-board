@@ -29,8 +29,8 @@ use crate::daemon::Shutdown;
 use crate::daemon::reachability::{ReachabilityLoop, ServerReachability};
 use crate::gh::GhCli;
 use crate::interactive_host::{
-    InteractiveHost, LaunchOptions, NO_INTERACTIVE_HOST_ERROR, SessionDetail, format_agent_id,
-    host_info,
+    HostProject, InteractiveHost, LaunchOptions, NO_INTERACTIVE_HOST_ERROR, SessionDetail,
+    format_agent_id, host_info,
 };
 use crate::local_db::LocalDb;
 use crate::pr_cli::{PrCommand, execute_local_with_hosts as execute_pr_local_with_hosts};
@@ -331,9 +331,10 @@ async fn handle_call_with_client(
 ) -> DeviceRpcReply {
     let outcome = match call.method.as_str() {
         "host.info" => handle_host_info(host, config).await,
-        "host.projects.list" | "t3.projects.list" => {
-            require_host(host).and_then(|_| handle_projects_list(config))
-        }
+        "host.projects.list" | "t3.projects.list" => match require_host(host) {
+            Ok(h) => handle_projects_list(h, config).await,
+            Err(err) => Err(err),
+        },
         "host.sessions.list" => match require_host(host) {
             Ok(h) => handle_sessions_list(h, config, call.params.clone(), true).await,
             Err(err) => Err(err),
@@ -661,35 +662,101 @@ pub(crate) struct ProjectEntry {
     pub(crate) default_branch: Option<String>,
 }
 
+fn normalized_path_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.components().collect())
+}
+
 pub(crate) fn configured_projects(config: &Config) -> Vec<ProjectEntry> {
     let mut by_path: BTreeMap<PathBuf, ProjectEntry> = BTreeMap::new();
     for (repo_key, path) in &config.projects {
         let name = short_project_name(repo_key, path);
         let default_branch = detect_default_branch(config, repo_key, &name, path);
-        by_path.entry(path.clone()).or_insert_with(|| ProjectEntry {
-            name,
-            key: repo_key.clone(),
-            path: path.clone(),
-            kind: "repo",
-            exists: path.is_dir(),
-            default_branch,
-        });
+        by_path
+            .entry(normalized_path_key(path))
+            .or_insert_with(|| ProjectEntry {
+                name,
+                key: repo_key.clone(),
+                path: path.clone(),
+                kind: "repo",
+                exists: path.is_dir(),
+                default_branch,
+            });
     }
     for (slug, path) in &config.board_projects {
         let slug_str = slug.to_string();
         let default_branch = detect_default_branch(config, &slug_str, &slug_str, path);
-        by_path.entry(path.clone()).or_insert_with(|| ProjectEntry {
-            name: slug_str.clone(),
-            key: slug_str,
-            path: path.clone(),
-            kind: "board",
-            exists: path.is_dir(),
-            default_branch,
-        });
+        by_path
+            .entry(normalized_path_key(path))
+            .or_insert_with(|| ProjectEntry {
+                name: slug_str.clone(),
+                key: slug_str,
+                path: path.clone(),
+                kind: "board",
+                exists: path.is_dir(),
+                default_branch,
+            });
     }
     let mut list: Vec<ProjectEntry> = by_path.into_values().collect();
     list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
     list
+}
+
+fn merge_projects(
+    config: &Config,
+    host_kind: &'static str,
+    host_projects: Vec<HostProject>,
+) -> Vec<ProjectEntry> {
+    let mut by_path: BTreeMap<PathBuf, ProjectEntry> = configured_projects(config)
+        .into_iter()
+        .map(|entry| (normalized_path_key(&entry.path), entry))
+        .collect();
+
+    for hp in host_projects {
+        if hp.path.as_os_str().is_empty() {
+            continue;
+        }
+        let norm = normalized_path_key(&hp.path);
+        by_path.entry(norm).or_insert_with(|| {
+            let key = {
+                let trimmed = hp.id.trim();
+                if trimmed.is_empty() {
+                    hp.path.display().to_string()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            let name = {
+                let trimmed = hp.name.trim();
+                if trimmed.is_empty() {
+                    short_project_name(&key, &hp.path)
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            let exists = hp.path.is_dir();
+            let default_branch = detect_default_branch(config, &key, &name, &hp.path);
+            ProjectEntry {
+                name,
+                key,
+                path: hp.path,
+                kind: host_kind,
+                exists,
+                default_branch,
+            }
+        });
+    }
+
+    let mut list: Vec<ProjectEntry> = by_path.into_values().collect();
+    list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    list
+}
+
+pub(crate) async fn effective_projects(
+    host: &dyn InteractiveHost,
+    config: &Config,
+) -> Result<Vec<ProjectEntry>> {
+    let host_projects = host.list_host_projects().await?;
+    Ok(merge_projects(config, host.kind(), host_projects))
 }
 
 fn detect_default_branch(config: &Config, key: &str, name: &str, path: &Path) -> Option<String> {
@@ -752,17 +819,22 @@ fn short_project_name(key: &str, path: &Path) -> String {
         .to_owned()
 }
 
-pub(crate) fn resolve_project(config: &Config, query: &str) -> Result<(String, PathBuf)> {
-    let q = query.trim();
-    if q.is_empty() || q.starts_with('-') {
-        bail!("invalid project {q:?}");
-    }
-    let q_lower = q.to_ascii_lowercase();
-    let projects = configured_projects(config);
-
-    // 1. Exact path match.
-    if let Some(p) = projects.iter().find(|p| p.path == Path::new(q)) {
-        return Ok((p.name.clone(), p.path.clone()));
+fn match_project_entry(
+    config: &Config,
+    projects: &[ProjectEntry],
+    q: &str,
+) -> Option<(String, PathBuf)> {
+    // 1. Exact path match (absolute paths only — never canonicalize a relative project name
+    //    against the process CWD).
+    let q_as_path = Path::new(q);
+    if q_as_path.is_absolute() {
+        let q_path = normalized_path_key(q_as_path);
+        if let Some(p) = projects
+            .iter()
+            .find(|p| p.path == q_as_path || normalized_path_key(&p.path) == q_path)
+        {
+            return Some((p.name.clone(), p.path.clone()));
+        }
     }
     // 2. Exact repo key or board slug match (case-insensitive).
     if let Some((k, path)) = config
@@ -770,25 +842,50 @@ pub(crate) fn resolve_project(config: &Config, query: &str) -> Result<(String, P
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(q))
     {
-        return Ok((short_project_name(k, path), path.clone()));
+        return Some((short_project_name(k, path), path.clone()));
     }
     if let Some((slug, path)) = config
         .board_projects
         .iter()
         .find(|(s, _)| s.as_str().eq_ignore_ascii_case(q))
     {
-        return Ok((slug.to_string(), path.clone()));
+        return Some((slug.to_string(), path.clone()));
     }
-    // 3. Exact short name match (e.g. "agent-board" for "github.com/syz51/agent-board").
+    let key_matches: Vec<&ProjectEntry> = projects
+        .iter()
+        .filter(|p| p.key.eq_ignore_ascii_case(q))
+        .collect();
+    if key_matches.len() == 1 {
+        let p = key_matches[0];
+        return Some((p.name.clone(), p.path.clone()));
+    }
+    if key_matches.len() > 1 {
+        return None;
+    }
+    // 3. Exact display/short name match (e.g. "agent-board" or "orca-plugins").
+    let q_lower = q.to_ascii_lowercase();
     let short_matches: Vec<&ProjectEntry> = projects
         .iter()
         .filter(|p| p.name.eq_ignore_ascii_case(&q_lower))
         .collect();
     if short_matches.len() == 1 {
         let p = short_matches[0];
-        return Ok((p.name.clone(), p.path.clone()));
+        return Some((p.name.clone(), p.path.clone()));
     }
-    // 4. Direct existing absolute path fallback (user-authorized).
+    if short_matches.is_empty() {
+        let key_short_matches: Vec<&ProjectEntry> = projects
+            .iter()
+            .filter(|p| short_project_name(&p.key, &p.path).eq_ignore_ascii_case(&q_lower))
+            .collect();
+        if key_short_matches.len() == 1 {
+            let p = key_short_matches[0];
+            return Some((p.name.clone(), p.path.clone()));
+        }
+    }
+    None
+}
+
+fn resolve_direct_abs_path(q: &str) -> Option<(String, PathBuf)> {
     let as_path = Path::new(q);
     if as_path.is_absolute() && as_path.is_dir() {
         let label = as_path
@@ -796,7 +893,23 @@ pub(crate) fn resolve_project(config: &Config, query: &str) -> Result<(String, P
             .and_then(|n| n.to_str())
             .unwrap_or(q)
             .to_owned();
-        return Ok((label, as_path.to_path_buf()));
+        return Some((label, as_path.to_path_buf()));
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_project(config: &Config, query: &str) -> Result<(String, PathBuf)> {
+    let q = query.trim();
+    if q.is_empty() || q.starts_with('-') {
+        bail!("invalid project {q:?}");
+    }
+    let projects = configured_projects(config);
+    if let Some(matched) = match_project_entry(config, &projects, q) {
+        return Ok(matched);
+    }
+    if let Some(direct) = resolve_direct_abs_path(q) {
+        return Ok(direct);
     }
 
     let known: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
@@ -809,8 +922,55 @@ pub(crate) fn resolve_project(config: &Config, query: &str) -> Result<(String, P
     )
 }
 
-pub(crate) fn handle_projects_list(config: &Config) -> Result<Value> {
-    let projects: Vec<Value> = configured_projects(config)
+pub(crate) async fn resolve_project_with_host(
+    host: &dyn InteractiveHost,
+    config: &Config,
+    query: &str,
+) -> Result<(String, PathBuf)> {
+    let q = query.trim();
+    if q.is_empty() || q.starts_with('-') {
+        bail!("invalid project {q:?}");
+    }
+    let configured = configured_projects(config);
+    if let Some(matched) = match_project_entry(config, &configured, q) {
+        return Ok(matched);
+    }
+
+    let projects = match host.list_host_projects().await {
+        Ok(host_projects) => merge_projects(config, host.kind(), host_projects),
+        Err(err) => {
+            if let Some(direct) = resolve_direct_abs_path(q) {
+                return Ok(direct);
+            }
+            return Err(err);
+        }
+    };
+    if let Some(matched) = match_project_entry(config, &projects, q) {
+        return Ok(matched);
+    }
+    if let Some(direct) = resolve_direct_abs_path(q) {
+        return Ok(direct);
+    }
+
+    let known: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+    if known.is_empty() {
+        bail!(
+            "unknown project {q:?} (no projects configured in config.toml or registered in {})",
+            host.kind()
+        );
+    }
+    bail!(
+        "unknown project {q:?}; available on this device: {}",
+        known.join(", ")
+    )
+}
+
+pub(crate) async fn handle_projects_list(
+    host: &dyn InteractiveHost,
+    config: &Config,
+) -> Result<Value> {
+    let projects: Vec<Value> = effective_projects(host, config)
+        .await?
         .into_iter()
         .map(|p| {
             let path_str = p.path.display().to_string();
@@ -866,8 +1026,9 @@ pub(crate) async fn handle_sessions_list(
     let limit = p.limit.unwrap_or(15).clamp(1, 50) as usize;
 
     let targets: Vec<(String, PathBuf)> = match p.project.as_deref() {
-        Some(proj) => vec![resolve_project(config, proj)?],
-        None => configured_projects(config)
+        Some(proj) => vec![resolve_project_with_host(host, config, proj).await?],
+        None => effective_projects(host, config)
+            .await?
             .into_iter()
             .filter(|e| e.exists)
             .map(|e| (e.name, e.path))
@@ -1148,7 +1309,7 @@ pub(crate) async fn handle_session_launch(
         bail!("invalid title: must not start with '-'");
     }
 
-    let (label, path) = resolve_project(config, &p.project)?;
+    let (label, path) = resolve_project_with_host(host, config, &p.project).await?;
     let options = LaunchOptions {
         title: title.as_deref(),
         worktree_base,
@@ -1423,8 +1584,8 @@ mod tests {
         rpc_host(T3Cli::locate(Some(&bin)))
     }
 
-    #[test]
-    fn projects_list_deduplicates_and_resolves_short_names() {
+    #[tokio::test]
+    async fn projects_list_deduplicates_and_resolves_short_names() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("agent-board");
         std::fs::create_dir_all(&repo).unwrap();
@@ -1436,7 +1597,8 @@ mod tests {
             .board_projects
             .insert("board-feedback".parse().unwrap(), repo.clone());
 
-        let listed = handle_projects_list(&config).unwrap();
+        let host = StubEmptyProjectsHost;
+        let listed = handle_projects_list(&host, &config).await.unwrap();
         assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
         assert_eq!(listed["projects"][0]["name"], "agent-board");
 
@@ -1447,6 +1609,56 @@ mod tests {
         let (board_label, board_resolved) = resolve_project(&config, "board-feedback").unwrap();
         assert_eq!(board_label, "board-feedback");
         assert_eq!(board_resolved, repo);
+    }
+
+    struct StubEmptyProjectsHost;
+
+    impl InteractiveHost for StubEmptyProjectsHost {
+        fn kind(&self) -> &'static str {
+            "orca"
+        }
+
+        fn agent_source(&self) -> board_proto::AgentSource {
+            board_proto::AgentSource::Orca
+        }
+
+        fn native_id_key(&self) -> &'static str {
+            "orca_session_id"
+        }
+
+        fn session_info<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<Option<crate::interactive_host::SessionInfo>>>
+        {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn send<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _message: &'a str,
+            _mode: SendMode,
+        ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn interrupt<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn recent_messages<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<Option<crate::interactive_host::RecentMessages>>,
+        > {
+            Box::pin(async { Ok(None) })
+        }
     }
 
     #[cfg(unix)]
@@ -2177,5 +2389,324 @@ fi
         .await;
         assert!(!missing_int.ok);
         assert!(missing_int.error.unwrap().contains("session_not_found"));
+    }
+
+    #[tokio::test]
+    async fn host_projects_merge_dedup_and_resolve_for_sessions_and_launch() {
+        struct CatalogHost {
+            projects: Vec<HostProject>,
+            fail_projects: bool,
+            launched: std::sync::Mutex<Vec<PathBuf>>,
+        }
+
+        impl InteractiveHost for CatalogHost {
+            fn kind(&self) -> &'static str {
+                "orca"
+            }
+
+            fn agent_source(&self) -> board_proto::AgentSource {
+                board_proto::AgentSource::Orca
+            }
+
+            fn native_id_key(&self) -> &'static str {
+                "orca_session_id"
+            }
+
+            fn session_info<'a>(
+                &'a self,
+                _session_id: &'a str,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<Option<crate::interactive_host::SessionInfo>>,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn send<'a>(
+                &'a self,
+                _session_id: &'a str,
+                _message: &'a str,
+                _mode: SendMode,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn interrupt<'a>(
+                &'a self,
+                _session_id: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn recent_messages<'a>(
+                &'a self,
+                _session_id: &'a str,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<Option<crate::interactive_host::RecentMessages>>,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn list_host_projects(
+                &self,
+            ) -> futures_util::future::BoxFuture<'_, Result<Vec<HostProject>>> {
+                let fail = self.fail_projects;
+                let projects = self.projects.clone();
+                Box::pin(async move {
+                    if fail {
+                        bail!("orca runtime unreachable");
+                    }
+                    Ok(projects)
+                })
+            }
+
+            fn list_project_sessions<'a>(
+                &'a self,
+                project: &'a Path,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<Option<Vec<crate::interactive_host::SessionSummary>>>,
+            > {
+                let is_plugins = project
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "orca-plugins");
+                Box::pin(async move {
+                    if !is_plugins {
+                        return Ok(Some(Vec::new()));
+                    }
+                    Ok(Some(vec![crate::interactive_host::SessionSummary {
+                        session_id: "plugins-sess-1".into(),
+                        title: "Plugin sidebar work".into(),
+                        status: "running".into(),
+                        busy: true,
+                        updated_at: "2026-12-27T00:00:00Z".into(),
+                        settled: false,
+                        open_prs: 0,
+                        parent_session_id: None,
+                        cwd: Some(project.display().to_string()),
+                        deep_link: None,
+                    }]))
+                })
+            }
+
+            fn launch_session<'a>(
+                &'a self,
+                project: &'a Path,
+                _prompt: &'a str,
+                _options: &'a LaunchOptions<'a>,
+            ) -> futures_util::future::BoxFuture<'a, Result<String>> {
+                self.launched.lock().unwrap().push(project.to_path_buf());
+                Box::pin(async { Ok("plugins-sess-2".into()) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let configured_repo = dir.path().join("haishitown");
+        let orca_only_repo = dir.path().join("orca-plugins");
+        std::fs::create_dir_all(configured_repo.join(".git")).unwrap();
+        std::fs::write(
+            configured_repo.join(".git/HEAD"),
+            "ref: refs/heads/develop\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(orca_only_repo.join(".git")).unwrap();
+        std::fs::write(orca_only_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.projects
+            .insert("github.com/acme/haishitown".into(), configured_repo.clone());
+        cfg.project_base_branches
+            .insert("github.com/acme/haishitown".into(), "fork".into());
+
+        // Host reports both `haishitown` (with a trailing slash / non-canonical path) and
+        // `orca-plugins` (not present in `config.toml`).
+        let host = CatalogHost {
+            projects: vec![
+                HostProject {
+                    id: "orca-dup-id".into(),
+                    name: "haishitown".into(),
+                    path: configured_repo.join("."),
+                },
+                HostProject {
+                    id: "github.com/acme/orca-plugins".into(),
+                    name: "orca-plugins".into(),
+                    path: orca_only_repo.clone(),
+                },
+            ],
+            fail_projects: false,
+            launched: std::sync::Mutex::new(Vec::new()),
+        };
+
+        // 1. `host.projects.list` merges both, deduplicates `haishitown` preserving config.toml
+        //    key + base branch, and includes `orca-plugins` with detected default branch.
+        let listed = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "m-projs".into(),
+                method: "host.projects.list".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(listed.ok, "{listed:?}");
+        let projs = listed.result.unwrap()["projects"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(projs.len(), 2, "{projs:?}");
+        assert_eq!(projs[0]["name"], "haishitown");
+        assert_eq!(projs[0]["id"], "github.com/acme/haishitown");
+        assert_eq!(projs[0]["default_branch"], "fork");
+        assert_eq!(projs[1]["name"], "orca-plugins");
+        assert_eq!(projs[1]["id"], "github.com/acme/orca-plugins");
+        assert_eq!(projs[1]["root_path"], orca_only_repo.display().to_string());
+        assert_eq!(projs[1]["default_branch"], "main");
+        assert_eq!(projs[1]["kind"], "orca");
+
+        // 2. `host.sessions.list` with no project filter includes sessions in `orca-plugins`.
+        let all_sessions = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "m-sess-all".into(),
+                method: "host.sessions.list".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(all_sessions.ok, "{all_sessions:?}");
+        let s_arr = all_sessions.result.unwrap()["sessions"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(s_arr.len(), 1);
+        assert_eq!(s_arr[0]["session_id"], "plugins-sess-1");
+        assert_eq!(s_arr[0]["project"], "orca-plugins");
+
+        // 3. `host.sessions.list` with `project: "orca-plugins"` and canonical key resolves it.
+        for query in ["orca-plugins", "github.com/acme/orca-plugins"] {
+            let filtered = handle_call(
+                Some(&host),
+                &cfg,
+                &DeviceRpcCall {
+                    id: "m-sess-one".into(),
+                    method: "host.sessions.list".into(),
+                    params: json!({ "project": query }),
+                    timeout_secs: 5,
+                },
+            )
+            .await;
+            assert!(filtered.ok, "query={query}: {filtered:?}");
+            assert_eq!(
+                filtered.result.unwrap()["sessions"][0]["session_id"],
+                "plugins-sess-1"
+            );
+        }
+
+        // 4. `host.session.launch` resolves `orca-plugins` by name and launches in its path.
+        let launched = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "m-launch".into(),
+                method: "host.session.launch".into(),
+                params: json!({ "project": "orca-plugins", "prompt": "Build plugin" }),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(launched.ok, "{launched:?}");
+        assert_eq!(launched.result.unwrap()["session_id"], "plugins-sess-2");
+        assert_eq!(
+            host.launched.lock().unwrap().as_slice(),
+            std::slice::from_ref(&orca_only_repo)
+        );
+
+        // 5. When `list_host_projects` fails: `host.projects.list` surfaces the error, while
+        //    `resolve_project_with_host` still resolves configured projects and existing abs paths.
+        let offline = CatalogHost {
+            projects: Vec::new(),
+            fail_projects: true,
+            launched: std::sync::Mutex::new(Vec::new()),
+        };
+        let offline_projs = handle_projects_list(&offline, &cfg).await;
+        assert!(offline_projs.is_err());
+        let (cfg_label, cfg_path) = resolve_project_with_host(&offline, &cfg, "haishitown")
+            .await
+            .unwrap();
+        assert_eq!(cfg_label, "haishitown");
+        assert_eq!(cfg_path, configured_repo);
+        let (abs_label, abs_path) =
+            resolve_project_with_host(&offline, &cfg, orca_only_repo.to_str().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(abs_label, "orca-plugins");
+        assert_eq!(abs_path, orca_only_repo);
+        let unknown_err = resolve_project_with_host(&offline, &cfg, "orca-plugins")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{unknown_err:#}").contains("orca runtime unreachable"),
+            "{unknown_err:#}"
+        );
+
+        // 6. Duplicate canonical keys across two host-only clones must not silently pick one
+        //    checkout, while exact absolute paths still resolve unambiguously.
+        let clone_a = dir.path().join("clone-a/orca-plugins");
+        let clone_b = dir.path().join("clone-b/orca-plugins");
+        std::fs::create_dir_all(&clone_a).unwrap();
+        std::fs::create_dir_all(&clone_b).unwrap();
+        let dup_host = CatalogHost {
+            projects: vec![
+                HostProject {
+                    id: "github.com/acme/orca-plugins".into(),
+                    name: "orca-plugins-a".into(),
+                    path: clone_a.clone(),
+                },
+                HostProject {
+                    id: "github.com/acme/orca-plugins".into(),
+                    name: "orca-plugins-b".into(),
+                    path: clone_b.clone(),
+                },
+            ],
+            fail_projects: false,
+            launched: std::sync::Mutex::new(Vec::new()),
+        };
+        assert!(
+            resolve_project_with_host(
+                &dup_host,
+                &Config::default(),
+                "github.com/acme/orca-plugins"
+            )
+            .await
+            .is_err()
+        );
+        let (b_label, b_path) =
+            resolve_project_with_host(&dup_host, &Config::default(), clone_b.to_str().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(b_label, "orca-plugins-b");
+        assert_eq!(b_path, clone_b);
+
+        // 7. Relative query names must not match a project path via process CWD canonicalization.
+        let cwd_dir = std::env::current_dir().unwrap();
+        let mut cwd_cfg = Config::default();
+        cwd_cfg
+            .projects
+            .insert("github.com/acme/legacy".into(), cwd_dir.clone());
+        let other_dot = dir.path().join("dot-project");
+        std::fs::create_dir_all(&other_dot).unwrap();
+        cwd_cfg
+            .board_projects
+            .insert("dot-project".parse().unwrap(), other_dot.clone());
+        assert!(
+            resolve_project(&cwd_cfg, ".").is_err(),
+            "relative '.' must not resolve to CWD project"
+        );
     }
 }

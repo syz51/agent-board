@@ -33,8 +33,8 @@ use serde_json::Value;
 use crate::config::{Config, InteractiveHostKind, ThreadModel};
 use crate::identity::{ORCA_SESSION_ENV, ORCA_SESSION_ID_PREFIX, normalize_orca_session_id};
 use crate::interactive_host::{
-    HostCapabilities, InteractiveHost, LaunchOptions, RecentMessages, RunningBatch, SessionDetail,
-    SessionInfo, SessionMessage, SessionSummary, UserMessage,
+    HostCapabilities, HostProject, InteractiveHost, LaunchOptions, RecentMessages, RunningBatch,
+    SessionDetail, SessionInfo, SessionMessage, SessionSummary, UserMessage,
 };
 use crate::t3::SendMode;
 
@@ -122,6 +122,18 @@ pub struct OrcaRepo {
     pub path: PathBuf,
     pub display_name: String,
     pub canonical_key: Option<String>,
+    pub execution_host_id: Option<String>,
+    pub hidden: bool,
+}
+
+impl OrcaRepo {
+    /// True when this repo lives on the Orca runtime itself (`executionHostId` absent or
+    /// `"local"`), as opposed to an attached remote SSH target (`"ssh:..."`, etc.).
+    pub fn is_local_host(&self) -> bool {
+        self.execution_host_id
+            .as_deref()
+            .is_none_or(|h| h.eq_ignore_ascii_case("local"))
+    }
 }
 
 /// Registered Orca project returned by `orca project list --json`.
@@ -328,14 +340,29 @@ impl OrcaHost {
                 if id.is_empty() || path.is_empty() {
                     return None;
                 }
+                let path_buf = PathBuf::from(path);
+                let display_name = r["displayName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| path_buf.file_name().and_then(|n| n.to_str()))
+                    .unwrap_or(id)
+                    .to_owned();
                 Some(OrcaRepo {
                     id: id.to_owned(),
-                    path: PathBuf::from(path),
-                    display_name: r["displayName"].as_str().unwrap_or(id).to_owned(),
+                    path: path_buf,
+                    display_name,
                     canonical_key: r["gitRemoteIdentity"]["canonicalKey"]
                         .as_str()
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
+                    execution_host_id: r["executionHostId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    hidden: !r["hiddenAt"].is_null(),
                 })
             })
             .collect();
@@ -855,6 +882,24 @@ impl InteractiveHost for OrcaHost {
                 unread: Vec::new(),
                 holds: Vec::new(),
             })
+        })
+    }
+
+    fn list_host_projects(&self) -> BoxFuture<'_, Result<Vec<HostProject>>> {
+        Box::pin(async move {
+            let repos = self.list_repos().await?;
+            Ok(repos
+                .into_iter()
+                .filter(|r| !r.hidden && r.is_local_host())
+                .map(|r| {
+                    let id = r.canonical_key.unwrap_or_else(|| r.id.clone());
+                    HostProject {
+                        id,
+                        name: r.display_name,
+                        path: r.path,
+                    }
+                })
+                .collect())
         })
     }
 
@@ -2443,6 +2488,57 @@ esac
         assert!(
             fallback_msg.contains("Agent does not support chat surface on this host"),
             "{fallback_msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn orca_host_list_host_projects_filters_hidden_and_remote_ssh_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_repo = dir.path().join("orca-plugins");
+        let home_folder = dir.path().join("Home");
+        let hidden_repo = dir.path().join("hidden-repo");
+        std::fs::create_dir_all(&plugins_repo).unwrap();
+        std::fs::create_dir_all(&home_folder).unwrap();
+        std::fs::create_dir_all(&hidden_repo).unwrap();
+
+        let bin = dir.path().join("orca-projects-mock");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1 $2" in
+  "repo list")
+    printf '%s\n' '{{"id":"r1","ok":true,"result":{{"repos":[{{"id":"repo-plugins","path":"{plugins}","displayName":"orca-plugins","executionHostId":null,"kind":"git","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/orca-plugins"}}}},{{"id":"repo-home","path":"{home}","displayName":"Home","executionHostId":"local","kind":"folder"}},{{"id":"repo-hidden","path":"{hidden}","displayName":"archived-tool","hiddenAt":1798299999999,"kind":"git","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/archived-tool"}}}},{{"id":"repo-ssh","path":"/srv/remote-app","displayName":"remote-app","executionHostId":"ssh:box-1","kind":"git","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/remote-app"}}}}]}}}}'
+    ;;
+  *)
+    echo "unexpected orca invocation: $@" >&2
+    exit 1
+    ;;
+esac
+"#,
+            plugins = plugins_repo.display(),
+            home = home_folder.display(),
+            hidden = hidden_repo.display(),
+        );
+        crate::test_script::write_script(&bin, &script);
+
+        let host = OrcaHost::new(&bin);
+        let listed = host.list_host_projects().await.unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert_eq!(
+            listed[0],
+            HostProject {
+                id: "github.com/acme/orca-plugins".to_owned(),
+                name: "orca-plugins".to_owned(),
+                path: plugins_repo,
+            }
+        );
+        assert_eq!(
+            listed[1],
+            HostProject {
+                id: "repo-home".to_owned(),
+                name: "Home".to_owned(),
+                path: home_folder,
+            }
         );
     }
 }
