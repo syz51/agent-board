@@ -443,6 +443,7 @@ pub async fn execute_local(
                 db,
                 config,
                 active_host,
+                gh,
                 &raw_json,
                 event.as_deref(),
                 now,
