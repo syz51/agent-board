@@ -1,0 +1,1376 @@
+//! Unit and integration tests for Layer-4 PR watch reactor (`board pr watch` / MCP / `sai`
+//! webhook / daemon poller) and `usage_pace` quota-reset auto-resume across `T3Host`,
+//! `MockHost`, `NoopHost`, `LocalDb` v5, `device_rpc`, and `Daemon`.
+
+#![allow(clippy::disallowed_methods)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use board::cli::{Cli, Command as CliCommand, try_parse_from};
+use board::config::{Config, Home};
+use board::daemon::Daemon;
+use board::daemon::device_rpc;
+use board::gh::{
+    Checks, Gh, MergeState, PrCommentItem, PrHeadCommit, PrReviewItem, PrState, PrWatchSnapshot,
+    PullRequest, ReviewDecision, Updated, parse_pr_watch_snapshot,
+};
+use board::interactive_host::t3::T3Host;
+use board::interactive_host::{
+    HostCapabilities, InteractiveHost, NoopHost, RecentMessages, SessionInfo,
+};
+use board::local_db::{LocalDb, SCHEMA_VERSION};
+use board::ops::Ctx;
+use board::pr_cli::{PrCommand, execute_local};
+use board::pr_watch::{
+    PR_WATCH_TRAIL_FILE, PrWatch, PrWatchStatus, is_review_bot, normalize_pr_url, poll_due_watches,
+    process_webhook,
+};
+use board::quota_resume::{
+    QUOTA_RESUME_TRAIL_FILE, QuotaResetWatcher, auto_resume_limited_sessions,
+};
+use board::t3::{self, ListedThread, SendMode, T3, ThreadInfo};
+use board_proto::{
+    Agent, AgentId, AgentRole, AgentSource, AgentState, DeviceName, DeviceRpcCall, RegisterAgent,
+    Runtime, Timestamp, Usage, UsageWindow,
+};
+use board_server::{AppState, Db, ManualClock, ServerConfig};
+use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::future::BoxFuture;
+use serde_json::json;
+use tokio::net::TcpListener;
+
+fn ts(s: &str) -> Timestamp {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+fn sample_pr(url: &str, head_oid: &str) -> PullRequest {
+    PullRequest {
+        url: url.to_owned(),
+        state: PrState::Open,
+        draft: false,
+        base_ref: "main".to_owned(),
+        head_ref: "feat/demo".to_owned(),
+        head_oid: head_oid.to_owned(),
+        cross_repository: false,
+        merge_commit: None,
+        merge_state: MergeState::Clean,
+        draft_mergeable: false,
+        review_decision: ReviewDecision::None,
+        checks: Checks::Pending,
+        passed_checks: Vec::new(),
+        billing_refused_checks: Vec::new(),
+    }
+}
+
+fn make_agent(
+    id: &str,
+    device: &str,
+    state: AgentState,
+    runtime: Runtime,
+    paused_until: Option<Timestamp>,
+    last_seen: Timestamp,
+) -> Agent {
+    Agent {
+        id: id.parse().unwrap(),
+        handle: id.to_owned(),
+        device: device.parse().unwrap(),
+        role: AgentRole::Worker,
+        runtime,
+        state,
+        paused_until,
+        last_seen,
+        created_at: last_seen,
+        boards: Vec::new(),
+        native_ids: BTreeMap::new(),
+        title: None,
+        repo: None,
+        branch: None,
+        cwd: None,
+        forked_from: None,
+        parent_agent: None,
+        wakeable: Some(true),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// MockHost (Layer-3-agnostic non-T3 InteractiveHost, e.g. Orca / Herdr)
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MockHost {
+    sessions: Mutex<BTreeMap<String, SessionInfo>>,
+    sent: Mutex<Vec<(String, String, SendMode)>>,
+    supports_steer: bool,
+    fail_send: Mutex<bool>,
+}
+
+impl MockHost {
+    fn new(supports_steer: bool) -> Self {
+        Self {
+            sessions: Mutex::new(BTreeMap::new()),
+            sent: Mutex::new(Vec::new()),
+            supports_steer,
+            fail_send: Mutex::new(false),
+        }
+    }
+
+    fn set_session(&self, sid: &str, info: SessionInfo) {
+        self.sessions.lock().unwrap().insert(sid.to_owned(), info);
+    }
+
+    fn take_sent(&self) -> Vec<(String, String, SendMode)> {
+        std::mem::take(&mut *self.sent.lock().unwrap())
+    }
+}
+
+fn idle_session(runs: Option<u64>) -> SessionInfo {
+    SessionInfo {
+        archived: false,
+        settled: false,
+        pending_requests: 0,
+        has_open_pr: false,
+        has_watched_pr: false,
+        runtime: Runtime::Antigravity,
+        worktree: None,
+        runs,
+        busy: false,
+    }
+}
+
+impl InteractiveHost for MockHost {
+    fn kind(&self) -> &'static str {
+        "orca"
+    }
+
+    fn agent_source(&self) -> AgentSource {
+        AgentSource::Herder
+    }
+
+    fn native_id_key(&self) -> &'static str {
+        "orca_session"
+    }
+
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            supports_steer: self.supports_steer,
+            supports_interrupt: true,
+            supports_pr_link: false,
+            supports_worktree_create: true,
+        }
+    }
+
+    fn session_info<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+        let info = self.sessions.lock().unwrap().get(session_id).cloned();
+        Box::pin(async move { Ok(info) })
+    }
+
+    fn send<'a>(
+        &'a self,
+        session_id: &'a str,
+        message: &'a str,
+        mode: SendMode,
+    ) -> BoxFuture<'a, Result<()>> {
+        if *self.fail_send.lock().unwrap() {
+            return Box::pin(async { anyhow::bail!("mock wake delivery failed") });
+        }
+        self.sent
+            .lock()
+            .unwrap()
+            .push((session_id.to_owned(), message.to_owned(), mode));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recent_messages<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// FakeT3 (for testing real T3Host wrapper)
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeT3 {
+    threads: Mutex<BTreeMap<String, ThreadInfo>>,
+    sent: Mutex<Vec<(String, String, SendMode)>>,
+    cache_invalidations: Mutex<u32>,
+}
+
+impl FakeT3 {
+    fn set_thread(&self, tid: &str, info: ThreadInfo) {
+        self.threads.lock().unwrap().insert(tid.to_owned(), info);
+    }
+
+    fn take_sent(&self) -> Vec<(String, String, SendMode)> {
+        std::mem::take(&mut *self.sent.lock().unwrap())
+    }
+}
+
+fn idle_t3_thread(runs: Option<u64>) -> ThreadInfo {
+    ThreadInfo {
+        archived: false,
+        settled: false,
+        pending_requests: 0,
+        has_open_pr: false,
+        has_watched_pr: false,
+        runtime: Runtime::Antigravity,
+        worktree: None,
+        runs,
+        busy: false,
+    }
+}
+
+impl T3 for FakeT3 {
+    async fn start_thread(
+        &self,
+        _: &Path,
+        _: &str,
+        _: &str,
+        _: Option<&board::t3::NewWorktree>,
+        _: Option<&board::config::ThreadModel>,
+    ) -> Result<String> {
+        Ok("t3-new".to_owned())
+    }
+
+    async fn send(&self, thread: &str, message: &str) -> Result<()> {
+        self.send_with_mode(thread, message, SendMode::Queue).await
+    }
+
+    async fn send_with_mode(&self, thread: &str, message: &str, mode: SendMode) -> Result<()> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((thread.to_owned(), message.to_owned(), mode));
+        Ok(())
+    }
+
+    async fn interrupt(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn thread_info(&self, thread: &str) -> Result<Option<ThreadInfo>> {
+        Ok(self.threads.lock().unwrap().get(thread).cloned())
+    }
+
+    async fn recent_messages(&self, _: &str) -> Result<Option<board::t3::RecentMessages>> {
+        Ok(None)
+    }
+
+    async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<ListedThread>> {
+        Ok(Vec::new())
+    }
+
+    async fn running_threads(&self, _: &Path) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn invalidate_running_cache(&self) {
+        *self.cache_invalidations.lock().unwrap() += 1;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// FakeGh (injectable PR watch snapshot provider)
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeGh {
+    snapshots: Mutex<BTreeMap<String, PrWatchSnapshot>>,
+}
+
+impl FakeGh {
+    fn set(&self, snap: PrWatchSnapshot) {
+        self.snapshots
+            .lock()
+            .unwrap()
+            .insert(snap.pr.url.clone(), snap);
+    }
+}
+
+impl Gh for FakeGh {
+    fn view<'a>(&'a self, _: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
+        let res = self
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(pr)
+            .map(|s| s.pr.clone())
+            .ok_or_else(|| anyhow::anyhow!("unknown PR {pr}"));
+        Box::pin(async move { res })
+    }
+
+    fn watch_snapshot<'a>(
+        &'a self,
+        _: &'a Path,
+        pr: &'a str,
+    ) -> BoxFuture<'a, Result<PrWatchSnapshot>> {
+        let res = self
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(pr)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown PR {pr}"));
+        Box::pin(async move { res })
+    }
+
+    fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn update_branch<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<Updated>> {
+        Box::pin(async { Ok(Updated::Done) })
+    }
+
+    fn merge<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[test]
+fn pr_url_validation_and_bot_filtering() {
+    assert_eq!(
+        normalize_pr_url("https://github.com/syz51/agent-board/pull/580/files#diff-1").unwrap(),
+        "https://github.com/syz51/agent-board/pull/580"
+    );
+    assert!(normalize_pr_url("http://github.com/syz51/agent-board/pull/580").is_err());
+    assert!(normalize_pr_url("https://github.com/syz51/agent-board/issues/580").is_err());
+    assert!(normalize_pr_url("https://github.com/syz51/agent-board/pull/0").is_err());
+
+    let extra = vec!["my-custom-reviewer".to_owned()];
+    assert!(is_review_bot("coderabbitai[bot]", false, &extra));
+    assert!(is_review_bot("github-actions[bot]", false, &extra));
+    assert!(is_review_bot("codecov-commenter", false, &extra));
+    assert!(is_review_bot("some-service-bot", false, &extra));
+    assert!(is_review_bot("normal-name", true, &extra));
+    assert!(is_review_bot("My-Custom-Reviewer", false, &extra));
+    assert!(!is_review_bot("syz51", false, &extra));
+    assert!(!is_review_bot("alice", false, &extra));
+}
+
+#[test]
+fn parse_gh_pr_watch_snapshot_extracts_reviews_comments_and_head_commit() {
+    let raw = json!({
+        "url": "https://github.com/syz51/agent-board/pull/901",
+        "state": "OPEN",
+        "isDraft": false,
+        "baseRefName": "main",
+        "headRefName": "task/agent-board-1059",
+        "headRefOid": "1111222233334444555566667777888899990000",
+        "isCrossRepository": false,
+        "mergeCommit": null,
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "REVIEW_REQUIRED",
+        "statusCheckRollup": [
+            { "name": "rust", "status": "COMPLETED", "conclusion": "SUCCESS" }
+        ],
+        "reviews": [
+            {
+                "id": "PRR_1",
+                "author": { "login": "coderabbitai[bot]", "__typename": "Bot" },
+                "state": "COMMENTED",
+                "body": "Nitpick from bot",
+                "submittedAt": "2026-12-26T00:05:00Z"
+            },
+            {
+                "id": "PRR_2",
+                "author": { "login": "alice", "__typename": "User" },
+                "state": "CHANGES_REQUESTED",
+                "body": "Please add a test for human push takeover.",
+                "submittedAt": "2026-12-26T00:06:00Z"
+            }
+        ],
+        "comments": [
+            {
+                "id": "IC_1",
+                "author": { "login": "bob", "__typename": "User" },
+                "body": "Looks good after that fix!",
+                "createdAt": "2026-12-26T00:07:00Z"
+            }
+        ],
+        "commits": [
+            {
+                "oid": "1111222233334444555566667777888899990000",
+                "messageHeadline": "feat: add pr watch reactor",
+                "authors": [{ "login": "syz51", "name": "Yizhe" }]
+            }
+        ]
+    });
+    let snap = parse_pr_watch_snapshot(&raw).unwrap();
+    assert_eq!(snap.pr.checks, Checks::Passed);
+    assert_eq!(snap.reviews.len(), 2);
+    assert!(snap.reviews[0].author_is_bot);
+    assert!(!snap.reviews[1].author_is_bot);
+    assert_eq!(snap.comments.len(), 1);
+    let head = snap.head_commit.unwrap();
+    assert_eq!(head.author_login.as_deref(), Some("syz51"));
+    assert!(!head.is_merge_commit);
+}
+
+#[test]
+fn clap_parses_board_pr_subcommands() {
+    let parsed: Cli = try_parse_from([
+        "board",
+        "pr",
+        "watch",
+        "--device",
+        "mac-pro",
+        "https://github.com/syz51/agent-board/pull/580",
+        "--session",
+        "orca-sess-1",
+        "--max-cycles",
+        "4",
+        "--ignore-bot",
+        "my-ci-bot",
+        "--resume",
+        "--json",
+    ])
+    .unwrap();
+    assert!(parsed.json);
+    match parsed.command {
+        CliCommand::Pr(args) => {
+            assert_eq!(
+                args.device.as_ref().map(DeviceName::as_str),
+                Some("mac-pro")
+            );
+            match args.command {
+                PrCommand::Watch {
+                    pr_url,
+                    session,
+                    max_cycles,
+                    ignore_bots,
+                    resume,
+                    ..
+                } => {
+                    assert_eq!(pr_url, "https://github.com/syz51/agent-board/pull/580");
+                    assert_eq!(session.as_deref(), Some("orca-sess-1"));
+                    assert_eq!(max_cycles, Some(4));
+                    assert_eq!(ignore_bots, vec!["my-ci-bot"]);
+                    assert!(resume);
+                }
+                other => panic!("expected Watch, got {other:?}"),
+            }
+        }
+        other => panic!("expected Pr, got {other:?}"),
+    }
+}
+
+#[test]
+fn local_db_opens_schema_v5_and_persists_pr_watches_and_quota_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let db = LocalDb::open_for_home(&home).unwrap();
+    let (_, version) = db.pragmas().unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 5);
+
+    let t0 = ts("2026-12-26T00:00:00Z");
+    let w = PrWatch::new(
+        "https://github.com/syz51/agent-board/pull/77",
+        "sess-1",
+        Some("orca".into()),
+        None,
+        None,
+        3,
+        Vec::new(),
+        t0,
+    )
+    .unwrap();
+    db.upsert_pr_watch(&w).unwrap();
+    let loaded = db.get_pr_watch(&w.pr_url, "sess-1").unwrap().unwrap();
+    assert_eq!(loaded.pr_url, w.pr_url);
+    assert_eq!(db.list_due_pr_watches(t0).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pr_watch_cycle_cap_bot_filter_human_takeover_and_merge_on_mock_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let db = LocalDb::open_for_home(&home).unwrap();
+    let cfg = Config {
+        pr_watch: Some(board::config::PrWatchConfig {
+            enabled: true,
+            poll_interval_secs: 30,
+            max_cycles: 3,
+            ignored_bots: vec!["custom-review-ai".into()],
+        }),
+        ..Config::default()
+    };
+
+    let pr_url = "https://github.com/syz51/agent-board/pull/101";
+    let sid = "orca-sess-101";
+    let host = MockHost::new(true);
+    host.set_session(sid, idle_session(Some(1)));
+
+    let gh = FakeGh::default();
+    let mut pr = sample_pr(pr_url, "aaaa111100000000000000000000000000000001");
+    gh.set(PrWatchSnapshot::from_pull_request(pr.clone()));
+
+    let t0 = ts("2026-12-26T01:00:00Z");
+    // Register watch (seeds initial baseline: Pending, head aaaa1111, runs=1).
+    let reg = execute_local(
+        &home,
+        &db,
+        Some(&host),
+        &gh,
+        &cfg,
+        PrCommand::Watch {
+            pr_url: pr_url.into(),
+            session: Some(sid.into()),
+            project: None,
+            task: None,
+            max_cycles: Some(3),
+            ignore_bots: Vec::new(),
+            resume: false,
+            no_initial_fetch: false,
+        },
+        t0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reg.json["status"], "active");
+    assert!(host.take_sent().is_empty());
+
+    // 1. Bot review & bot comment are filtered out (0 wakes!).
+    let mut snap = PrWatchSnapshot::from_pull_request(pr.clone());
+    snap.reviews.push(PrReviewItem {
+        id: "bot-r-1".into(),
+        author_login: "coderabbitai[bot]".into(),
+        author_is_bot: true,
+        state: "COMMENTED".into(),
+        body: "Automated summary".into(),
+        submitted_at: Some("2026-12-26T01:01:00Z".into()),
+    });
+    snap.comments.push(PrCommentItem {
+        id: "bot-c-1".into(),
+        author_login: "custom-review-ai".into(),
+        author_is_bot: false,
+        body: "Custom bot lint note".into(),
+        created_at: Some("2026-12-26T01:01:30Z".into()),
+    });
+    gh.set(snap.clone());
+
+    let t1 = t0 + TimeDelta::minutes(1);
+    let r1 = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t1)
+        .await
+        .unwrap();
+    assert_eq!(r1.checked, 1);
+    assert_eq!(r1.woken, 0);
+    assert_eq!(r1.filtered_bots, 2);
+    assert!(host.take_sent().is_empty());
+
+    // 2. Human review wakes urgently (SendMode::Auto because MockHost supports_steer=true).
+    snap.reviews.push(PrReviewItem {
+        id: "human-r-1".into(),
+        author_login: "alice".into(),
+        author_is_bot: false,
+        state: "CHANGES_REQUESTED".into(),
+        body: "Fix edge case <script>".into(),
+        submitted_at: Some("2026-12-26T01:02:00Z".into()),
+    });
+    gh.set(snap.clone());
+    let t2 = t1 + TimeDelta::minutes(1);
+    let r2 = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t2)
+        .await
+        .unwrap();
+    assert_eq!(r2.woken, 1);
+    let sent = host.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, sid);
+    assert_eq!(sent[0].2, SendMode::Auto);
+    assert!(sent[0].1.contains("CHANGES_REQUESTED by @alice"));
+    assert!(sent[0].1.contains("untrusted text:"));
+    assert!(
+        !sent[0].1.contains("<script>"),
+        "angle brackets must be escaped"
+    );
+
+    // 3. Cycle cap: 3 CI/conflict cycles wake, 4th auto-pauses with 0 wakes!
+    // Cycle 1: CI fails on aaaa1111.
+    pr.checks = Checks::Failed(vec!["rust".into()]);
+    snap.pr = pr.clone();
+    gh.set(snap.clone());
+    let t3 = t2 + TimeDelta::minutes(1);
+    let r3 = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t3)
+        .await
+        .unwrap();
+    assert_eq!(r3.woken, 1);
+    let sent = host.take_sent();
+    assert!(sent[0].1.contains("[cycle 1/3]"));
+    assert_eq!(sent[0].2, SendMode::Queue);
+
+    // Agent runs a turn (runs: 1 -> 2) and pushes bbbb2222; CI fails again -> cycle 2/3.
+    host.set_session(sid, idle_session(Some(2)));
+    pr.head_oid = "bbbb222200000000000000000000000000000002".into();
+    pr.checks = Checks::Failed(vec!["web".into()]);
+    snap.pr = pr.clone();
+    gh.set(snap.clone());
+    let t4 = t3 + TimeDelta::minutes(1);
+    let r4 = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t4)
+        .await
+        .unwrap();
+    assert_eq!(r4.woken, 1);
+    assert!(host.take_sent()[0].1.contains("[cycle 2/3]"));
+
+    // Agent runs turn (runs: 2 -> 3) and pushes cccc3333; merge conflict -> cycle 3/3.
+    host.set_session(sid, idle_session(Some(3)));
+    pr.head_oid = "cccc333300000000000000000000000000000003".into();
+    pr.checks = Checks::Pending;
+    pr.merge_state = MergeState::Conflict;
+    snap.pr = pr.clone();
+    gh.set(snap.clone());
+    let t5 = t4 + TimeDelta::minutes(1);
+    let r5 = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t5)
+        .await
+        .unwrap();
+    assert_eq!(r5.woken, 1);
+    assert!(host.take_sent()[0].1.contains("[cycle 3/3]"));
+
+    // Agent runs turn (runs: 3 -> 4) and pushes dddd4444; CI fails a 4th time -> AUTO-PAUSE!
+    host.set_session(sid, idle_session(Some(4)));
+    pr.head_oid = "dddd444400000000000000000000000000000004".into();
+    pr.merge_state = MergeState::Clean;
+    pr.checks = Checks::Failed(vec!["docker".into()]);
+    snap.pr = pr.clone();
+    gh.set(snap.clone());
+    let t6 = t5 + TimeDelta::minutes(1);
+    let r6 = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t6)
+        .await
+        .unwrap();
+    assert_eq!(r6.woken, 0);
+    assert_eq!(r6.paused, 1);
+    assert!(host.take_sent().is_empty());
+
+    let paused_w = db.get_pr_watch(pr_url, sid).unwrap().unwrap();
+    assert_eq!(paused_w.status, PrWatchStatus::Paused);
+    assert!(
+        paused_w
+            .pause_reason
+            .as_deref()
+            .unwrap()
+            .contains("cycle_cap_reached")
+    );
+
+    // 4. Resume watch -> resets cycles -> test direct human push takeover!
+    let t7 = t6 + TimeDelta::minutes(1);
+    pr.checks = Checks::Pending;
+    snap.pr = pr.clone();
+    gh.set(snap.clone());
+    execute_local(
+        &home,
+        &db,
+        Some(&host),
+        &gh,
+        &cfg,
+        PrCommand::Watch {
+            pr_url: pr_url.into(),
+            session: Some(sid.into()),
+            project: None,
+            task: None,
+            max_cycles: Some(3),
+            ignore_bots: Vec::new(),
+            resume: true,
+            no_initial_fetch: false,
+        },
+        t7,
+    )
+    .await
+    .unwrap();
+
+    // Base-branch update merge by web-flow while session is idle must NOT trip human takeover.
+    pr.head_oid = "eeee555500000000000000000000000000000005".into();
+    snap.pr = pr.clone();
+    snap.head_commit = Some(PrHeadCommit {
+        oid: pr.head_oid.clone(),
+        author_login: Some("web-flow".into()),
+        author_name: Some("GitHub".into()),
+        message_headline: "Merge branch 'main' into feat/demo".into(),
+        is_merge_commit: true,
+    });
+    gh.set(snap.clone());
+    let t8 = t7 + TimeDelta::minutes(1);
+    let r8 = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t8)
+        .await
+        .unwrap();
+    assert_eq!(r8.paused, 0);
+    assert_eq!(
+        db.get_pr_watch(pr_url, sid).unwrap().unwrap().status,
+        PrWatchStatus::Active
+    );
+
+    // Direct human push while session is still idle at runs=4 -> AUTO-PAUSE!
+    pr.head_oid = "ffff666600000000000000000000000000000006".into();
+    snap.pr = pr.clone();
+    snap.head_commit = Some(PrHeadCommit {
+        oid: pr.head_oid.clone(),
+        author_login: Some("syz51".into()),
+        author_name: Some("Yizhe".into()),
+        message_headline: "fix: manual takeover commit".into(),
+        is_merge_commit: false,
+    });
+    gh.set(snap.clone());
+    let t9 = t8 + TimeDelta::minutes(1);
+    let r9 = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t9)
+        .await
+        .unwrap();
+    assert_eq!(r9.paused, 1);
+    assert_eq!(r9.woken, 0);
+    assert!(host.take_sent().is_empty());
+    let takeover_w = db.get_pr_watch(pr_url, sid).unwrap().unwrap();
+    assert_eq!(takeover_w.status, PrWatchStatus::Paused);
+    assert!(
+        takeover_w
+            .pause_reason
+            .as_deref()
+            .unwrap()
+            .contains("human_push_takeover")
+    );
+
+    // 5. Resume and observe PR Merged -> wakes once and stops watching.
+    let t10 = t9 + TimeDelta::minutes(1);
+    execute_local(
+        &home,
+        &db,
+        Some(&host),
+        &gh,
+        &cfg,
+        PrCommand::Watch {
+            pr_url: pr_url.into(),
+            session: Some(sid.into()),
+            project: None,
+            task: None,
+            max_cycles: None,
+            ignore_bots: Vec::new(),
+            resume: true,
+            no_initial_fetch: true,
+        },
+        t10,
+    )
+    .await
+    .unwrap();
+    pr.state = PrState::Merged;
+    pr.merge_commit = Some("9999888877776666555544443333222211110000".into());
+    snap.pr = pr;
+    gh.set(snap);
+    let t11 = t10 + TimeDelta::minutes(1);
+    let r11 = poll_due_watches(&home, &db, &cfg, &host, &gh, None, t11)
+        .await
+        .unwrap();
+    assert_eq!(r11.woken, 1);
+    assert_eq!(r11.stopped, 1);
+    let sent = host.take_sent();
+    assert!(sent[0].1.contains("was merged"));
+    assert_eq!(
+        db.get_pr_watch(pr_url, sid).unwrap().unwrap().status,
+        PrWatchStatus::Stopped
+    );
+
+    // Verify Trail Rule file was written with durable records.
+    let trail = std::fs::read_to_string(home.state_dir().join(PR_WATCH_TRAIL_FILE)).unwrap();
+    assert!(trail.contains("pr_watch_cycle_cap"), "{trail}");
+    assert!(trail.contains("pr_watch_human_takeover"), "{trail}");
+    assert!(trail.contains("pr_watch_bot_filtered"), "{trail}");
+    assert!(trail.contains("pr_watch_woken"), "{trail}");
+}
+
+#[tokio::test]
+async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let db = LocalDb::open_for_home(&home).unwrap();
+    let cfg = Config::default();
+
+    let fake_t3 = Arc::new(FakeT3::default());
+    let tid = "t3-thread-77";
+    fake_t3.set_thread(tid, idle_t3_thread(Some(2)));
+    let t3_host = T3Host::new(Arc::clone(&fake_t3));
+
+    let pr_url = "https://github.com/syz51/agent-board/pull/202";
+    let t0 = ts("2026-12-26T02:00:00Z");
+    let mut watch = PrWatch::new(
+        pr_url,
+        tid,
+        Some("t3".into()),
+        None,
+        None,
+        3,
+        Vec::new(),
+        t0,
+    )
+    .unwrap();
+    watch.last_head_oid = Some("aaaa000011112222333344445555666677778888".into());
+    watch.last_seen_session_runs = Some(2);
+    watch.last_pr_state = Some("open".into());
+    db.upsert_pr_watch(&watch).unwrap();
+
+    // 1. sai webhook: bot issue_comment -> filtered (0 wakes).
+    let bot_hook = json!({
+        "event": "issue_comment",
+        "payload": {
+            "action": "created",
+            "issue": {
+                "html_url": pr_url,
+                "pull_request": { "html_url": pr_url }
+            },
+            "comment": {
+                "id": 9001,
+                "user": { "login": "vercel[bot]", "type": "Bot" },
+                "body": "Preview deployed",
+                "created_at": "2026-12-26T02:01:00Z"
+            }
+        }
+    });
+    let r_bot = process_webhook(
+        &home,
+        &db,
+        &cfg,
+        &t3_host,
+        &bot_hook,
+        None,
+        t0 + TimeDelta::minutes(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_bot.filtered_bots, 1);
+    assert_eq!(r_bot.woken, 0);
+    assert!(fake_t3.take_sent().is_empty());
+
+    // 2. sai webhook: check_suite completed with success -> wakes T3Host via InteractiveHost::wake!
+    let ci_hook = json!({
+        "event": "check_suite",
+        "payload": {
+            "action": "completed",
+            "repository": { "html_url": "https://github.com/syz51/agent-board" },
+            "check_suite": {
+                "head_sha": "aaaa000011112222333344445555666677778888",
+                "conclusion": "success",
+                "app": { "name": "GitHub Actions" },
+                "pull_requests": [{ "number": 202 }]
+            }
+        }
+    });
+    let r_ci = process_webhook(
+        &home,
+        &db,
+        &cfg,
+        &t3_host,
+        &ci_hook,
+        None,
+        t0 + TimeDelta::minutes(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_ci.woken, 1);
+    let sent = fake_t3.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, tid);
+    assert_eq!(sent[0].2, SendMode::Queue);
+    assert!(sent[0].1.contains("CI check GitHub Actions passed"));
+    assert_eq!(*fake_t3.cache_invalidations.lock().unwrap(), 1);
+
+    // 3. sai webhook over device_rpc (`pr.webhook`): PR closed without merging -> wakes & stops!
+    let close_call = DeviceRpcCall {
+        id: "rpc-1".into(),
+        method: "pr.webhook".into(),
+        params: json!({
+            "event": "pull_request",
+            "payload": {
+                "action": "closed",
+                "pull_request": {
+                    "html_url": pr_url,
+                    "merged": false
+                }
+            }
+        }),
+        timeout_secs: 30,
+    };
+    let reply = device_rpc::handle_call_with_home(Some(&t3_host), &cfg, &close_call, &home).await;
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.result.as_ref().unwrap()["woken"], 1);
+    assert_eq!(reply.result.as_ref().unwrap()["stopped"], 1);
+    let sent = fake_t3.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.contains("closed without merging"));
+    assert_eq!(
+        db.get_pr_watch(pr_url, tid).unwrap().unwrap().status,
+        PrWatchStatus::Stopped
+    );
+
+    // 4. NoopHost refuses `board pr poll` with actionable `no_interactive_host` error.
+    let gh = FakeGh::default();
+    let err = execute_local(
+        &home,
+        &db,
+        Some(&NoopHost),
+        &gh,
+        &cfg,
+        PrCommand::Poll { pr_url: None },
+        t0,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "no_interactive_host");
+    assert!(err.next.is_some());
+}
+
+#[tokio::test]
+async fn quota_reset_watcher_resumes_rate_limited_sessions_on_agy_window_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let db = LocalDb::open_for_home(&home).unwrap();
+    let device: DeviceName = "mac-air".parse().unwrap();
+
+    let t0 = ts("2026-12-26T05:00:00Z");
+    let reset_at = ts("2026-12-26T07:00:00Z");
+    let next_reset = ts("2026-12-26T12:00:00Z");
+
+    // 1. Feed full 5h window from `agy usage --json` (remaining_fraction = 0.0 -> 100% used).
+    let agy_full = json!({
+        "status": "SUCCESS",
+        "command": {
+            "data": {
+                "groups": [{
+                    "buckets": [
+                        { "id": "gemini-5h", "remaining_fraction": 0.0, "reset_time": reset_at.to_rfc3339() },
+                        { "id": "gemini-weekly", "remaining_fraction": 0.6, "reset_time": "2026-12-31T00:00:00Z" }
+                    ]
+                }]
+            }
+        }
+    })
+    .to_string();
+
+    let mut watcher = QuotaResetWatcher::new();
+    assert!(
+        watcher
+            .observe_agy_json(&agy_full, device.clone(), t0)
+            .unwrap()
+            .is_none()
+    );
+
+    let full_usage = Usage {
+        five_hour: Some(UsageWindow {
+            percent: 100.0,
+            resets_at: Some(reset_at),
+        }),
+        seven_day: Some(UsageWindow {
+            percent: 40.0,
+            resets_at: Some(ts("2026-12-31T00:00:00Z")),
+        }),
+        read_at: t0,
+        device: device.clone(),
+        pace: None,
+        reserve_until: None,
+        reserve_prev: None,
+    };
+
+    // Test against BOTH MockHost (Herder/Orca) and T3Host!
+    let mock_host = MockHost::new(true);
+    mock_host.set_session("sess-paused-timed", idle_session(Some(2)));
+    mock_host.set_session("sess-paused-notime", idle_session(Some(1)));
+    mock_host.set_session(
+        "sess-busy",
+        SessionInfo {
+            busy: true,
+            ..idle_session(Some(1))
+        },
+    );
+    mock_host.set_session(
+        "sess-archived",
+        SessionInfo {
+            archived: true,
+            ..idle_session(Some(1))
+        },
+    );
+
+    let agents = vec![
+        make_agent(
+            "herder:sess-paused-timed",
+            "mac-air",
+            AgentState::Paused,
+            Runtime::Antigravity,
+            Some(reset_at),
+            t0,
+        ),
+        make_agent(
+            "herder:sess-paused-notime",
+            "mac-air",
+            AgentState::Paused,
+            Runtime::Antigravity,
+            None,
+            t0,
+        ),
+        make_agent(
+            "herder:sess-busy",
+            "mac-air",
+            AgentState::Paused,
+            Runtime::Antigravity,
+            Some(reset_at),
+            t0,
+        ),
+        make_agent(
+            "herder:sess-archived",
+            "mac-air",
+            AgentState::Paused,
+            Runtime::Antigravity,
+            Some(reset_at),
+            t0,
+        ),
+        make_agent(
+            "herder:sess-other-mac",
+            "mac-pro",
+            AgentState::Paused,
+            Runtime::Antigravity,
+            Some(reset_at),
+            t0,
+        ),
+    ];
+
+    // While quota is still 100% full at t0 + 1h, nobody is resumed.
+    let (r_before, res_before) = auto_resume_limited_sessions(
+        &home,
+        &db,
+        &mock_host,
+        &device,
+        &agents,
+        Some(&full_usage),
+        None,
+        |_| false,
+        t0 + TimeDelta::hours(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_before.resumed, 0);
+    assert!(res_before.is_empty());
+
+    // 2. Window refreshes at t_after = reset_at + 1m (remaining_fraction = 0.99 -> 1% used).
+    let t_after = reset_at + TimeDelta::minutes(1);
+    let agy_refreshed = json!({
+        "five_hour": { "remaining_fraction": 0.99, "reset_time": next_reset.to_rfc3339() },
+        "seven_day": { "remaining_fraction": 0.60, "reset_time": "2026-12-31T00:00:00Z" }
+    })
+    .to_string();
+    let refresh_event = watcher
+        .observe_agy_json(&agy_refreshed, device.clone(), t_after)
+        .unwrap()
+        .expect("should detect 5h quota window refresh");
+    assert_eq!(refresh_event.window, "5h");
+
+    let refreshed_usage = Usage {
+        five_hour: Some(UsageWindow {
+            percent: 1.0,
+            resets_at: Some(next_reset),
+        }),
+        seven_day: Some(UsageWindow {
+            percent: 40.0,
+            resets_at: Some(ts("2026-12-31T00:00:00Z")),
+        }),
+        read_at: t_after,
+        device: device.clone(),
+        pace: None,
+        reserve_until: None,
+        reserve_prev: None,
+    };
+
+    let (r_after, res_after) = auto_resume_limited_sessions(
+        &home,
+        &db,
+        &mock_host,
+        &device,
+        &agents,
+        Some(&refreshed_usage),
+        Some(&refresh_event),
+        |_| false,
+        t_after,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_after.resumed, 2);
+    assert_eq!(r_after.skipped_busy, 1);
+    assert_eq!(r_after.skipped_gone, 1);
+    assert_eq!(res_after.len(), 2);
+
+    let sent = mock_host.take_sent();
+    assert_eq!(sent.len(), 2);
+    for (_, msg, mode) in &sent {
+        assert_eq!(*mode, SendMode::Queue);
+        assert!(
+            t3::is_notification_prompt(msg),
+            "resume message should match rate-limit notification classifier: {msg}"
+        );
+        assert!(msg.contains("5h quota window refreshed"));
+    }
+
+    // 3. Re-running on the next tick does NOT double-wake (deduped via daemon.db).
+    let (r_dedup, _) = auto_resume_limited_sessions(
+        &home,
+        &db,
+        &mock_host,
+        &device,
+        &agents,
+        Some(&refreshed_usage),
+        Some(&refresh_event),
+        |_| false,
+        t_after + TimeDelta::minutes(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_dedup.resumed, 0);
+    assert_eq!(r_dedup.skipped_already_resumed, 2);
+    assert!(mock_host.take_sent().is_empty());
+
+    // 4. Same quota-reset flow works identically against T3Host!
+    let fake_t3 = Arc::new(FakeT3::default());
+    fake_t3.set_thread("t3-limited-1", idle_t3_thread(Some(3)));
+    let t3_host = T3Host::new(Arc::clone(&fake_t3));
+    let t3_agents = vec![make_agent(
+        "t3:t3-limited-1",
+        "mac-air",
+        AgentState::Ended,
+        Runtime::Antigravity,
+        Some(reset_at),
+        t0,
+    )];
+    let (r_t3, _) = auto_resume_limited_sessions(
+        &home,
+        &db,
+        &t3_host,
+        &device,
+        &t3_agents,
+        Some(&refreshed_usage),
+        Some(&refresh_event),
+        |_| false,
+        t_after,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_t3.resumed, 1);
+    assert_eq!(fake_t3.take_sent().len(), 1);
+
+    let trail = std::fs::read_to_string(home.state_dir().join(QUOTA_RESUME_TRAIL_FILE)).unwrap();
+    assert!(trail.contains("quota_auto_resumed"), "{trail}");
+}
+
+#[tokio::test]
+async fn daemon_reconcile_runs_pr_watch_and_quota_auto_resume_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("server.db");
+    let dev_name: DeviceName = "mac-test".parse().unwrap();
+    let token = board_server::create_device(&db_path, &dev_name, false).unwrap();
+    let srv_db = Db::open(&db_path).unwrap();
+    let server_cfg = ServerConfig::new(&db_path);
+    let clock = Arc::new(ManualClock::new(ts("2026-12-26T08:00:00Z")));
+    let state = AppState::new(srv_db, &server_cfg, clock.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let cfg = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some(dev_name.clone()),
+        ..Config::default()
+    };
+    cfg.save(&home).unwrap();
+    let client = board::client::Client::new(&format!("http://{addr}"), token, None, None).unwrap();
+
+    // Register a paused interactive agent on MockHost whose paused_until has elapsed.
+    let agent_id: AgentId = "herder:orca-resumed-1".parse().unwrap();
+    let t_start = ts("2026-12-26T08:00:00Z");
+    let reset_time = ts("2026-12-26T08:30:00Z");
+    client
+        .with_agent(Some(agent_id.clone()))
+        .register(&RegisterAgent {
+            id: agent_id.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev_name.clone(),
+            role: AgentRole::Worker,
+            title: Some("Rate limited Orca session".into()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+        })
+        .await
+        .unwrap();
+    client
+        .with_agent(Some(agent_id.clone()))
+        .set_state(
+            &agent_id,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Paused,
+                paused_until: Some(reset_time),
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mock_host = Arc::new(MockHost::new(true));
+    mock_host.set_session("orca-resumed-1", idle_session(Some(1)));
+    mock_host.set_session("orca-pr-1", idle_session(Some(2)));
+
+    // Seed an active PR watch in the daemon's LocalDb whose CI just passed.
+    let pr_url = "https://github.com/syz51/agent-board/pull/303";
+    let local_db = LocalDb::open_for_home(&home).unwrap();
+    let mut pr_watch = PrWatch::new(
+        pr_url,
+        "orca-pr-1",
+        Some("orca".into()),
+        None,
+        None,
+        3,
+        Vec::new(),
+        t_start,
+    )
+    .unwrap();
+    pr_watch.last_pr_state = Some("open".into());
+    pr_watch.last_checks_sig = Some("pending".into());
+    pr_watch.last_head_oid = Some("1234567890abcdef1234567890abcdef12345678".into());
+    pr_watch.last_seen_session_runs = Some(2);
+    local_db.upsert_pr_watch(&pr_watch).unwrap();
+
+    let gh = FakeGh::default();
+    let mut pr = sample_pr(pr_url, "1234567890abcdef1234567890abcdef12345678");
+    pr.checks = Checks::Passed;
+    pr.passed_checks = vec!["rust".into(), "web".into()];
+    gh.set(PrWatchSnapshot::from_pull_request(pr));
+
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg,
+        client: client.clone(),
+        device: dev_name,
+        repo: board::identity::RepoInfo::default(),
+        known: None,
+    };
+    let mut daemon = Daemon::new_with_interactive_host(
+        ctx,
+        Some(Arc::clone(&mock_host) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_gh(gh);
+
+    let t_after = reset_time + TimeDelta::minutes(5);
+    clock.set(t_after);
+    daemon.reconcile(t_after).await.unwrap();
+
+    let sent = mock_host.take_sent();
+    assert_eq!(
+        sent.len(),
+        2,
+        "expected both quota auto-resume and PR CI pass wakes: {sent:?}"
+    );
+    assert!(
+        sent.iter()
+            .any(|(sid, msg, _)| sid == "orca-resumed-1" && msg.contains("rate limit"))
+    );
+    assert!(
+        sent.iter()
+            .any(|(sid, msg, _)| sid == "orca-pr-1" && msg.contains("CI checks passed (rust, web)"))
+    );
+
+    // Server agent state should have transitioned Paused -> Idle with paused_until cleared.
+    let info = client.agent_info(&agent_id).await.unwrap();
+    assert_eq!(info.state, AgentState::Idle);
+    assert_eq!(info.paused_until, None);
+
+    server.abort();
+}
+
+#[test]
+fn board_pr_cli_binary_watch_list_unwatch_and_structured_json_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("board-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "device = \"cli-dev\"\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_board");
+    let run_pr = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .env("BOARD_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Register PR watch via CLI with --no-initial-fetch --json.
+    let out = run_pr(&[
+        "pr",
+        "watch",
+        "https://github.com/syz51/agent-board/pull/555",
+        "--session",
+        "orca-cli-1",
+        "--max-cycles",
+        "3",
+        "--no-initial-fetch",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let watched: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        watched["pr_url"],
+        "https://github.com/syz51/agent-board/pull/555"
+    );
+    assert_eq!(watched["session_id"], "orca-cli-1");
+    assert_eq!(watched["status"], "active");
+
+    // 2. List active watches via CLI.
+    let out = run_pr(&["pr", "list", "--json"]);
+    assert!(out.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    // 3. Unwatch via CLI.
+    let out = run_pr(&[
+        "pr",
+        "unwatch",
+        "https://github.com/syz51/agent-board/pull/555",
+        "--session",
+        "orca-cli-1",
+        "--json",
+    ]);
+    assert!(out.status.success());
+    let unwatched: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(unwatched["stopped"], 1);
+
+    // 4. Invalid PR URL produces structured { error: { code, message, next } } JSON error.
+    let bad = run_pr(&["pr", "watch", "not-a-url", "--session", "s1", "--json"]);
+    assert!(!bad.status.success());
+    let err_j: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(err_j["error"]["code"], "invalid");
+    assert!(err_j["error"]["next"].as_str().is_some());
+}

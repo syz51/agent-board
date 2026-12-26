@@ -345,4 +345,119 @@ impl Daemon {
             },
         }
     }
+
+    /// Evaluates due active Layer-4 PR watches stored in `daemon.db` via `self.gh` and wakes
+    /// their owning interactive sessions via `InteractiveHost::wake`.
+    pub async fn poll_pr_watches(
+        &mut self,
+        now: Timestamp,
+    ) -> Result<crate::pr_watch::PrPollReport> {
+        if !self.ctx.config.pr_watch_enabled() {
+            return Ok(crate::pr_watch::PrPollReport::default());
+        }
+        let Some(host) = self.interactive_host.clone() else {
+            return Ok(crate::pr_watch::PrPollReport::default());
+        };
+        if host.kind() == "none" {
+            return Ok(crate::pr_watch::PrPollReport::default());
+        }
+        crate::pr_watch::poll_due_watches(
+            &self.ctx.home,
+            &self.db,
+            &self.ctx.config,
+            host.as_ref(),
+            self.gh.as_ref(),
+            None,
+            now,
+        )
+        .await
+    }
+
+    /// Observes the latest `usage` reading for quota window resets and nudges any rate-limited
+    /// local interactive sessions on `self.interactive_host` via `InteractiveHost::wake`.
+    pub async fn check_quota_auto_resume(
+        &mut self,
+        now: Timestamp,
+    ) -> Result<crate::quota_resume::QuotaResumeReport> {
+        let refresh_event = self.quota_watcher.observe(self.usage.as_ref(), now);
+        if !self.ctx.config.auto_resume_limited_sessions() {
+            return Ok(crate::quota_resume::QuotaResumeReport::default());
+        }
+        let Some(host) = self.interactive_host.clone() else {
+            return Ok(crate::quota_resume::QuotaResumeReport::default());
+        };
+        if host.kind() == "none" {
+            return Ok(crate::quota_resume::QuotaResumeReport::default());
+        }
+        // Only query the server for paused agents (and ended agents when a refresh event fired).
+        let mut candidates = match self
+            .client()
+            .agents_with_state(None, Some(AgentState::Paused))
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::debug!("listing paused agents for quota auto-resume: {err:#}");
+                return Ok(crate::quota_resume::QuotaResumeReport::default());
+            }
+        };
+        if refresh_event.is_some()
+            && let Ok(ended) = self
+                .client()
+                .agents_with_state(None, Some(AgentState::Ended))
+                .await
+        {
+            candidates.extend(ended.into_iter().filter(|a| a.paused_until.is_some()));
+        }
+        if candidates.is_empty() {
+            return Ok(crate::quota_resume::QuotaResumeReport::default());
+        }
+
+        let managed_ids: BTreeSet<AgentId> = candidates
+            .iter()
+            .filter(|a| self.is_tracked_managed_agent(&a.id))
+            .map(|a| a.id.clone())
+            .collect();
+
+        let (report, resumed) = crate::quota_resume::auto_resume_limited_sessions(
+            &self.ctx.home,
+            &self.db,
+            host.as_ref(),
+            &self.ctx.device,
+            &candidates,
+            self.usage.as_ref(),
+            refresh_event.as_ref(),
+            |id| managed_ids.contains(id),
+            now,
+        )
+        .await?;
+
+        for item in resumed {
+            tracing::info!(
+                "quota auto-resume nudged {} via {}: {}",
+                item.agent_id,
+                host.kind(),
+                item.reason
+            );
+            let update = board_proto::AgentStateUpdate {
+                state: AgentState::Idle,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            };
+            if let Err(err) = self
+                .client()
+                .with_agent(Some(item.agent_id.clone()))
+                .set_state(&item.agent_id, &update)
+                .await
+            {
+                tracing::debug!(
+                    "clearing paused_until on resumed agent {}: {err:#}",
+                    item.agent_id
+                );
+            }
+        }
+        Ok(report)
+    }
 }

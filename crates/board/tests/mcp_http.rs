@@ -735,7 +735,7 @@ async fn streamable_http_mcp_fleet_tools_end_to_end() {
         )
         .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 36);
+    assert_eq!(tools.len(), 37);
 
     // Check annotations on read-only vs write vs destructive tools (including generic host_* and legacy t3_* aliases).
     let find_tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
@@ -759,6 +759,7 @@ async fn streamable_http_mcp_fleet_tools_end_to_end() {
         "task_add",
         "host_session_launch",
         "host_session_send",
+        "pr_watch",
         "t3_thread_launch",
         "t3_thread_send",
     ] {

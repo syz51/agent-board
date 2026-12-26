@@ -258,6 +258,30 @@ pub trait InteractiveHost: Send + Sync {
         mode: SendMode,
     ) -> BoxFuture<'a, Result<()>>;
 
+    /// Wakes `session_id` with `message` on behalf of a Layer-4 reactor (such as `board pr watch`
+    /// or `usage_pace` quota-reset auto-resume).
+    ///
+    /// Uses `SendMode::Auto` when `urgent` is true and [`Self::capabilities`] reports
+    /// `supports_steer`, otherwise `SendMode::Queue`, and invalidates any cached
+    /// running-session snapshot after delivery.
+    fn wake<'a>(
+        &'a self,
+        session_id: &'a str,
+        message: &'a str,
+        urgent: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mode = if urgent && self.capabilities().supports_steer {
+            SendMode::Auto
+        } else {
+            SendMode::Queue
+        };
+        Box::pin(async move {
+            self.send(session_id, message, mode).await?;
+            self.invalidate_running_cache();
+            Ok(())
+        })
+    }
+
     /// Interrupts `session_id`'s active turn, treating idle, terminal, or unknown sessions
     /// idempotently as success.
     fn interrupt<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<()>>;

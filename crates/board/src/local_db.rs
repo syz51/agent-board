@@ -26,7 +26,7 @@ use crate::worktree::{WORKTREES_STATE_NAME, WorktreeRecord, WorktreeStatus, Work
 pub const DAEMON_DB_NAME: &str = "daemon.db";
 
 /// Current `PRAGMA user_version` of `daemon.db`.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Default retention window (days) for terminal rows in `local_runs`.
 pub const LOCAL_RUNS_RETENTION_DAYS: i64 = 30;
@@ -1685,6 +1685,153 @@ impl LocalDb {
         tx.commit()?;
         Ok(())
     }
+
+    // -------------------------------------------------------------------------
+    // pr_watches (Layer-4 PR watch reactor state)
+    // -------------------------------------------------------------------------
+
+    /// Inserts or updates a [`crate::pr_watch::PrWatch`] row durably in `pr_watches`.
+    pub fn upsert_pr_watch(&self, watch: &crate::pr_watch::PrWatch) -> Result<()> {
+        let json = serde_json::to_string(watch)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO pr_watches (pr_url, session_id, status, state_json, next_poll_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(pr_url, session_id) DO UPDATE SET
+               status = excluded.status,
+               state_json = excluded.state_json,
+               next_poll_at = excluded.next_poll_at,
+               updated_at = excluded.updated_at",
+            params![
+                watch.pr_url,
+                watch.session_id,
+                watch.status.as_str(),
+                json,
+                watch.next_poll_at.map(ts_ms),
+                ts_ms(watch.updated_at),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads one [`crate::pr_watch::PrWatch`] by `(pr_url, session_id)`.
+    pub fn get_pr_watch(
+        &self,
+        pr_url: &str,
+        session_id: &str,
+    ) -> Result<Option<crate::pr_watch::PrWatch>> {
+        let conn = self.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT state_json FROM pr_watches WHERE pr_url = ?1 AND session_id = ?2",
+                params![pr_url, session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).context("parsing pr_watches.state_json"))
+            .transpose()
+    }
+
+    /// Lists PR watches (`include_inactive = false` returns only `active` watches).
+    pub fn list_pr_watches(&self, include_inactive: bool) -> Result<Vec<crate::pr_watch::PrWatch>> {
+        let conn = self.lock();
+        let sql = if include_inactive {
+            "SELECT state_json FROM pr_watches ORDER BY updated_at DESC, pr_url ASC"
+        } else {
+            "SELECT state_json FROM pr_watches WHERE status = 'active' ORDER BY updated_at DESC, pr_url ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            let raw = raw?;
+            match serde_json::from_str::<crate::pr_watch::PrWatch>(&raw) {
+                Ok(w) => out.push(w),
+                Err(err) => tracing::warn!("daemon.db pr_watches: skipping unreadable row ({err})"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists active PR watches whose `next_poll_at` is due at or before `now`.
+    pub fn list_due_pr_watches(&self, now: Timestamp) -> Result<Vec<crate::pr_watch::PrWatch>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT state_json FROM pr_watches
+              WHERE status = 'active'
+                AND (next_poll_at IS NULL OR next_poll_at <= ?1)
+              ORDER BY COALESCE(next_poll_at, 0) ASC, pr_url ASC",
+        )?;
+        let rows = stmt.query_map([ts_ms(now)], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            let raw = raw?;
+            match serde_json::from_str::<crate::pr_watch::PrWatch>(&raw) {
+                Ok(w) => out.push(w),
+                Err(err) => tracing::warn!("daemon.db pr_watches: skipping unreadable row ({err})"),
+            }
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // quota_resumes (usage_pace quota-reset auto-resume state)
+    // -------------------------------------------------------------------------
+
+    /// Inserts or updates a [`crate::quota_resume::QuotaResumeRecord`] for `agent_id`.
+    pub fn upsert_quota_resume(
+        &self,
+        record: &crate::quota_resume::QuotaResumeRecord,
+    ) -> Result<()> {
+        let json = serde_json::to_string(record)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO quota_resumes (agent_id, state_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent_id) DO UPDATE SET
+               state_json = excluded.state_json,
+               updated_at = excluded.updated_at",
+            params![record.agent_id.as_str(), json, ts_ms(record.resumed_at)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads the latest [`crate::quota_resume::QuotaResumeRecord`] for `agent_id`, if any.
+    pub fn get_quota_resume(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<crate::quota_resume::QuotaResumeRecord>> {
+        let conn = self.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT state_json FROM quota_resumes WHERE agent_id = ?1",
+                [agent_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).context("parsing quota_resumes.state_json"))
+            .transpose()
+    }
+
+    /// Lists all persisted [`crate::quota_resume::QuotaResumeRecord`] rows.
+    pub fn list_quota_resumes(&self) -> Result<Vec<crate::quota_resume::QuotaResumeRecord>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT state_json FROM quota_resumes ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            let raw = raw?;
+            if let Ok(rec) = serde_json::from_str::<crate::quota_resume::QuotaResumeRecord>(&raw) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// SQLite-backed [`WorktreeStore`] persisting [`WorktreeRecord`] rows in `daemon.db`'s
@@ -1787,9 +1934,35 @@ fn configure_and_init(conn: &Connection, disk: bool) -> Result<()> {
     if version < 4 {
         migrate_v3_to_v4(conn).context("migrating daemon.db schema v3 -> v4")?;
     }
+    if version < 5 {
+        migrate_v4_to_v5(conn).context("migrating daemon.db schema v4 -> v5")?;
+    }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     }
+    Ok(())
+}
+
+fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pr_watches (
+             pr_url       TEXT NOT NULL,
+             session_id   TEXT NOT NULL,
+             status       TEXT NOT NULL,
+             state_json   TEXT NOT NULL,
+             next_poll_at INTEGER,
+             updated_at   INTEGER NOT NULL,
+             PRIMARY KEY (pr_url, session_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_pr_watches_status_poll
+             ON pr_watches (status, next_poll_at);
+
+         CREATE TABLE IF NOT EXISTS quota_resumes (
+             agent_id   TEXT PRIMARY KEY,
+             state_json TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
+         );",
+    )?;
     Ok(())
 }
 
