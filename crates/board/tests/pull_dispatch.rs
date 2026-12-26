@@ -4305,6 +4305,271 @@ async fn shared_pr_holds_merge_until_every_task_passes_same_head_and_holds_on_fa
 }
 
 #[tokio::test]
+async fn shared_pr_merges_when_blocked_or_no_commit_open_task_cites_pr_in_yield_note() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 2).await;
+
+    let shared_gh = FakeGh::default();
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, Some(shared_gh.clone()));
+    mac_pro.daemon = mac_pro.daemon.with_upgrade_conf(true);
+    mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
+
+    let worker_a: AgentId = "antigravity:worker-504".parse().unwrap();
+    let worker_b: AgentId = "antigravity:worker-502".parse().unwrap();
+    let worker_c: AgentId = "antigravity:worker-514".parse().unwrap();
+    let reviewer_a: AgentId = "antigravity:rev-504".parse().unwrap();
+    let dispatch_agent = AgentId::dispatch(&"mac-pro".parse().unwrap());
+
+    let worker_a_client = server.device_client(&mac_pro.token, Some(worker_a.clone()));
+    let worker_b_client = server.device_client(&mac_pro.token, Some(worker_b.clone()));
+    let worker_c_client = server.device_client(&mac_pro.token, Some(worker_c.clone()));
+    let rev_a_client = server.device_client(&mac_pro.token, Some(reviewer_a.clone()));
+    let dispatch_client = server.device_client(&mac_pro.token, Some(dispatch_agent.clone()));
+
+    for (c, id, role) in [
+        (&worker_a_client, &worker_a, AgentRole::Worker),
+        (&worker_b_client, &worker_b, AgentRole::Worker),
+        (&worker_c_client, &worker_c, AgentRole::Worker),
+        (&rev_a_client, &reviewer_a, AgentRole::Worker),
+        (&dispatch_client, &dispatch_agent, AgentRole::Coordinator),
+    ] {
+        c.register(&RegisterAgent {
+            id: id.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac-pro".parse().unwrap(),
+            role,
+            title: Some(id.to_string()),
+            repo: Some(REPO.into()),
+            branch: Some("task/vps-504".into()),
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+    }
+    dispatch_client
+        .claim_coordinator(
+            &board,
+            &board_proto::ClaimCoordinator {
+                device: "mac-pro".parse().unwrap(),
+                agent: Some(dispatch_agent.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let pr_url = format!("https://{REPO}/pull/321");
+    let head = "0e2ceedadc31888e2e839a699987eddaf6385dd6";
+    shared_gh.put(open_pr(&pr_url, head, MergeState::Clean, Checks::Passed));
+
+    // Task A (vps-504-style): opened PR #321, parked in review, received review: pass.
+    let task_a = server.add_ready_task(&board, "Vault Agent window").await;
+    let claimed_a = worker_a_client.task_action(&task_a, "claim").await.unwrap();
+    worker_a_client
+        .add_note(
+            &task_a,
+            &AddNote {
+                agent: worker_a.clone(),
+                kind: NoteKind::Note,
+                text: format!("Opened {pr_url} (head {head})."),
+            },
+        )
+        .await
+        .unwrap();
+    worker_a_client
+        .update_task(
+            &task_a,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_a.clone(), claimed_a.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_a_client
+        .set_state(
+            &worker_a,
+            &AgentStateUpdate {
+                state: AgentState::Idle,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let rev_run = dispatch_client
+        .create_run(&CreateRun {
+            task_id: Some(task_a.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Review,
+            origin: RunOrigin::Managed,
+            device: "mac-pro".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: Some(reviewer_a.clone()),
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(180),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some(format!("review {task_a}")),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+    rev_a_client
+        .add_note(
+            &task_a,
+            &AddNote {
+                agent: reviewer_a.clone(),
+                kind: NoteKind::Decision,
+                text: format!(
+                    "review: pass. Clean.\ncheck: cargo test => 0\nhead: {head}\npr: {pr_url}"
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    dispatch_client
+        .update_run(
+            &rev_run.id,
+            &UpdateRun {
+                state: Some(RunState::Succeeded),
+                ..UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Task B (vps-502-style): claimed, yielded without commits, returned to open with
+    // blockers: [task_a], citing task_a's PR #321 URL and head SHA 0e2ceeda in its yield note.
+    let task_b = server
+        .add_ready_task(&board, "Downstream task blocked on A")
+        .await;
+    let claimed_b = worker_b_client.task_action(&task_b, "claim").await.unwrap();
+    worker_b_client
+        .add_note(
+            &task_b,
+            &AddNote {
+                agent: worker_b.clone(),
+                kind: NoteKind::Note,
+                text: format!(
+                    "Yielding to {task_a} (PR #321, {pr_url}, currently in review, head 0e2ceeda)."
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    worker_b_client
+        .update_task(
+            &task_b,
+            &UpdateTask {
+                status: Some(TaskStatus::Open),
+                blockers: Some(vec![task_a.clone()]),
+                ..update_task_base(worker_b.clone(), claimed_b.version)
+            },
+        )
+        .await
+        .unwrap();
+    dispatch_client
+        .add_note(
+            &task_b,
+            &AddNote {
+                agent: dispatch_agent.clone(),
+                kind: NoteKind::Note,
+                text: format!(
+                    "removed empty worker worktree and deleted local branch task/{task_b} (worker stopped without commits)"
+                ),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Task C (vps-514-style without blockers): claimed, yielded without commits, returned to
+    // open citing PR #321 and short SHA 0e2ceeda in its yield note.
+    let task_c = server
+        .add_ready_task(&board, "Unblocked yield task citing A")
+        .await;
+    let claimed_c = worker_c_client.task_action(&task_c, "claim").await.unwrap();
+    worker_c_client
+        .add_note(
+            &task_c,
+            &AddNote {
+                agent: worker_c.clone(),
+                kind: NoteKind::Note,
+                text: format!(
+                    "Yielding to {task_a} (PR #321, {pr_url}, currently in review, head 0e2ceeda) due to lease overlap."
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    worker_c_client
+        .update_task(
+            &task_c,
+            &UpdateTask {
+                status: Some(TaskStatus::Open),
+                ..update_task_base(worker_c.clone(), claimed_c.version)
+            },
+        )
+        .await
+        .unwrap();
+
+    // Executing merge for Task A must succeed immediately without holding for Task B or Task C.
+    let runner = board::deterministic_runner::DeterministicRunner::new();
+    let board_info = server.user_client().board(&board).await.unwrap();
+    let mut merges = BTreeMap::new();
+    let project_for = |_: &board_proto::Task| mac_pro._dir.path().to_path_buf();
+
+    let out = runner
+        .execute_merge(
+            &board_info,
+            &task_a,
+            &dispatch_agent,
+            &dispatch_client,
+            &shared_gh,
+            project_for,
+            &mut merges,
+            server.now(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            board::deterministic_runner::MergeOutcome::MergedAndDone { pr_url: Some(ref u), .. }
+                if u == &pr_url
+        ),
+        "expected {task_a} to merge despite blocked/no-commit yield notes on {task_b}/{task_c}, got {out:?}"
+    );
+    let merge_calls: Vec<_> = shared_gh
+        .calls()
+        .into_iter()
+        .filter(|c| *c == format!("merge {pr_url} {head}"))
+        .collect();
+    assert_eq!(merge_calls.len(), 1);
+
+    let detail_a = server.user_client().task(&task_a).await.unwrap();
+    assert_eq!(detail_a.task.status, TaskStatus::Done);
+    assert!(
+        !detail_a
+            .notes
+            .iter()
+            .any(|n| n.text.starts_with("note: merge held for shared PR")),
+        "expected no shared-PR hold note on {task_a}: {:?}",
+        detail_a.notes
+    );
+}
+
+#[tokio::test]
 async fn pull_review_fast_spawn_failure_backs_off_across_ticks_clears_on_update_and_lets_peer_claim()
  {
     let server = TestServer::start().await;

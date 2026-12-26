@@ -791,13 +791,45 @@ fn is_non_work_decision_note(note: &Note) -> bool {
         || lower.starts_with("triage:")
 }
 
-/// The pull request URL a single note names: its `pr:` tag line first, else the last PR URL
-/// in `repos` that the note mentions.
-fn note_pr_url(text: &str, repos: &[String]) -> Option<String> {
+/// Substring recorded by empty-worktree cleanup notes when a worker ended without commits.
+const WORKER_STOPPED_WITHOUT_COMMITS_MARKER: &str = "worker stopped without commits";
+
+/// Maximum number of transitive blocker hops inspected when checking whether another
+/// `open` or `blocked` task is waiting on the merging task.
+const MAX_SHARED_PR_BLOCKER_VISITS: usize = 64;
+
+/// Whether `note` is a dispatcher empty-worktree cleanup note confirming the worker round
+/// ended without producing any commits.
+fn is_no_commit_worker_cleanup_note(note: &Note) -> bool {
+    note.agent.source() == AgentSource::Dispatch
+        && note.text.contains(WORKER_STOPPED_WITHOUT_COMMITS_MARKER)
+}
+
+/// The explicit pull request URL declared on a `pr: <url>` / `PR: <url>` tag line in `text`.
+fn note_explicit_pr_url(text: &str, repos: &[String]) -> Option<String> {
     text.lines()
-        .find_map(|l| tagged(l, "pr"))
-        .and_then(|v| pull_request_url_in(v, repos))
-        .or_else(|| pull_request_url_in(text, repos))
+        .rev()
+        .filter_map(tagged_pr)
+        .find_map(|v| pull_request_url_in(v, repos))
+}
+
+/// The pull request URL a single note names: its `pr:` / `PR:` tag line first, else the last
+/// PR URL in `repos` that the note mentions.
+fn note_pr_url(text: &str, repos: &[String]) -> Option<String> {
+    note_explicit_pr_url(text, repos).or_else(|| pull_request_url_in(text, repos))
+}
+
+/// Whether a task has ever reached `review` or received an authoritative `review:` verdict
+/// (distinguishing a task reopened after review from an `open` task whose worker yielded
+/// before ever submitting a PR for review).
+fn has_review_round(detail: &TaskDetail) -> bool {
+    detail
+        .notes
+        .iter()
+        .any(|n| decision_review_verdict(n).is_some())
+        || detail.history.iter().any(|e| {
+            e.event_type == EventType::TaskUpdated && e.payload["to"].as_str() == Some("review")
+        })
 }
 
 /// Whether a task has ever been worked on, reviewed, or given evidence (distinguishing a
@@ -820,14 +852,27 @@ fn has_work_or_review_activity(detail: &TaskDetail) -> bool {
 /// Whether `detail` (another non-closed task on the same board) shares the open pull request
 /// `target_url` (at `target_head_oid`), based on its standing pass, latest PR-bearing
 /// worker/review note, or PR/commit evidence.
+///
+/// When `merging_task` is given, an `open` or `blocked` task that lists `merging_task` in
+/// its `blockers` never shares the PR: it is waiting on `merging_task` to merge and close
+/// `done`, so holding `merging_task` for it would deadlock. For an `open` task that has
+/// never reached `review`, incidental prose URLs or short SHAs (such as a yield note citing
+/// another task's PR) are ignored; only explicit `pr: <url>` / `PR: <url>` ownership lines
+/// from a round that did not end without commits, or structured PR/commit evidence, match.
 pub(crate) fn task_shares_pr(
     detail: &TaskDetail,
     target_url: &str,
     target_head_oid: &str,
     repos: &[String],
     standing_pass: Option<&Note>,
+    merging_task: Option<&TaskId>,
 ) -> bool {
     if matches!(detail.task.status, TaskStatus::Done | TaskStatus::Dropped) || detail.task.proposal
+    {
+        return false;
+    }
+    if matches!(detail.task.status, TaskStatus::Open | TaskStatus::Blocked)
+        && merging_task.is_some_and(|tid| detail.task.blockers.contains(tid))
     {
         return false;
     }
@@ -846,10 +891,29 @@ pub(crate) fn task_shares_pr(
             PassedPr::Unclear(_) => {}
         }
     }
+    let open_unreviewed = detail.task.status == TaskStatus::Open && !has_review_round(detail);
+    let skip_no_commit_rounds =
+        matches!(detail.task.status, TaskStatus::Open | TaskStatus::Blocked);
+    let mut in_no_commit_round = false;
     for note in detail.notes.iter().rev() {
-        if note.agent.source() == AgentSource::Dispatch
-            && !note.text.starts_with(AFTER_MERGE_READY_NOTE)
-        {
+        if note.agent.source() == AgentSource::Dispatch {
+            if skip_no_commit_rounds && is_no_commit_worker_cleanup_note(note) {
+                in_no_commit_round = true;
+                continue;
+            }
+            if note.text.starts_with(WORKER_NOTE_PREFIX) {
+                in_no_commit_round = false;
+                continue;
+            }
+            if !note.text.starts_with(AFTER_MERGE_READY_NOTE) {
+                continue;
+            }
+            in_no_commit_round = false;
+        }
+        if decision_review_verdict(note).is_some() {
+            in_no_commit_round = false;
+        }
+        if in_no_commit_round {
             continue;
         }
         if is_non_work_decision_note(note) {
@@ -858,7 +922,12 @@ pub(crate) fn task_shares_pr(
         if has_pr_none(&note.text) {
             return false;
         }
-        if let Some(url) = note_pr_url(&note.text, repos) {
+        let url = if open_unreviewed {
+            note_explicit_pr_url(&note.text, repos)
+        } else {
+            note_pr_url(&note.text, repos)
+        };
+        if let Some(url) = url {
             return url.eq_ignore_ascii_case(&norm_target);
         }
     }
@@ -870,13 +939,32 @@ pub(crate) fn task_shares_pr(
     }) {
         return true;
     }
+    if open_unreviewed {
+        return false;
+    }
+    let mut in_no_commit_round = false;
     for note in detail.notes.iter().rev() {
         if decision_review_verdict(note) == Some(ReviewVerdict::Void) {
             break;
         }
-        if note.agent.source() == AgentSource::Dispatch
-            && !note.text.starts_with(AFTER_MERGE_READY_NOTE)
-        {
+        if note.agent.source() == AgentSource::Dispatch {
+            if skip_no_commit_rounds && is_no_commit_worker_cleanup_note(note) {
+                in_no_commit_round = true;
+                continue;
+            }
+            if note.text.starts_with(WORKER_NOTE_PREFIX) {
+                in_no_commit_round = false;
+                continue;
+            }
+            if !note.text.starts_with(AFTER_MERGE_READY_NOTE) {
+                continue;
+            }
+            in_no_commit_round = false;
+        }
+        if decision_review_verdict(note).is_some() {
+            in_no_commit_round = false;
+        }
+        if in_no_commit_round {
             continue;
         }
         if is_non_work_decision_note(note) {
@@ -887,6 +975,67 @@ pub(crate) fn task_shares_pr(
         }
     }
     false
+}
+
+/// Whether `other` has `target` in its `blockers` directly or transitively through
+/// non-closed intermediate blockers. Checks `known` (already-fetched task summaries/details)
+/// before reading intermediate blockers from `client`.
+async fn is_blocked_on(
+    client: &Client,
+    other: &TaskDetail,
+    target: &TaskId,
+    known: &mut HashMap<TaskId, (TaskStatus, Vec<TaskId>)>,
+) -> Result<bool> {
+    if other.task.blockers.is_empty() {
+        return Ok(false);
+    }
+    if other.task.blockers.iter().any(|b| b == target) {
+        return Ok(true);
+    }
+    let mut visited: BTreeSet<TaskId> = BTreeSet::new();
+    visited.insert(other.task.id.clone());
+    let mut stack: Vec<TaskId> = other.task.blockers.clone();
+    while let Some(bid) = stack.pop() {
+        if bid == *target {
+            return Ok(true);
+        }
+        if !visited.insert(bid.clone()) {
+            continue;
+        }
+        if visited.len() > MAX_SHARED_PR_BLOCKER_VISITS {
+            break;
+        }
+        let (status, blockers) = if let Some((st, bs)) = known.get(&bid) {
+            (*st, bs.clone())
+        } else {
+            match client.task(&bid).await {
+                Ok(d) => {
+                    let entry = (d.task.status, d.task.blockers);
+                    known.insert(bid.clone(), entry.clone());
+                    entry
+                }
+                Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => continue,
+                Err(err) => {
+                    return Err(err.context(format!(
+                        "reading blocker {bid} of {} for shared-PR merge gate",
+                        other.task.id
+                    )));
+                }
+            }
+        };
+        if matches!(status, TaskStatus::Done | TaskStatus::Dropped) {
+            continue;
+        }
+        for next in blockers {
+            if next == *target {
+                return Ok(true);
+            }
+            if !visited.contains(&next) {
+                stack.push(next);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn latest_review_verdict(detail: &TaskDetail) -> Option<ReviewVerdict> {
@@ -1011,6 +1160,7 @@ pub(crate) async fn check_shared_pr_merge_gate(
         Err(err) => return Err(err.context("listing judges for shared-PR merge gate")),
     };
 
+    let mut blocker_map: HashMap<TaskId, (TaskStatus, Vec<TaskId>)> = HashMap::new();
     let mut candidate_ids: BTreeSet<TaskId> = BTreeSet::new();
     for task in review_tasks
         .into_iter()
@@ -1019,10 +1169,15 @@ pub(crate) async fn check_shared_pr_merge_gate(
         .chain(url_tasks)
         .chain(head_tasks)
     {
+        blocker_map
+            .entry(task.id.clone())
+            .or_insert_with(|| (task.status, task.blockers.clone()));
         if task.id == detail.task.id
             || matches!(task.status, TaskStatus::Done | TaskStatus::Dropped)
             || task.proposal
             || task.any_word
+            || (matches!(task.status, TaskStatus::Open | TaskStatus::Blocked)
+                && task.blockers.contains(&detail.task.id))
         {
             continue;
         }
@@ -1057,7 +1212,10 @@ pub(crate) async fn check_shared_pr_merge_gate(
     let mut details: Vec<TaskDetail> = Vec::with_capacity(candidate_ids.len());
     for (cid, res) in detail_results {
         match res {
-            Ok(d) => details.push(d),
+            Ok(d) => {
+                blocker_map.insert(d.task.id.clone(), (d.task.status, d.task.blockers.clone()));
+                details.push(d);
+            }
             Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => continue,
             Err(err) => {
                 return Err(err.context(format!("reading {cid} for shared-PR merge gate")));
@@ -1119,7 +1277,19 @@ pub(crate) async fn check_shared_pr_merge_gate(
             StandingReview::Passed(p) => Some(p),
             _ => None,
         };
-        if !task_shares_pr(&other, &norm_url, &pr.head_oid, &board.repos, standing_pass) {
+        if !task_shares_pr(
+            &other,
+            &norm_url,
+            &pr.head_oid,
+            &board.repos,
+            standing_pass,
+            Some(&detail.task.id),
+        ) {
+            continue;
+        }
+        if matches!(other.task.status, TaskStatus::Open | TaskStatus::Blocked)
+            && is_blocked_on(client, &other, &detail.task.id, &mut blocker_map).await?
+        {
             continue;
         }
         if running_reviews.contains(&other.task.id) {
@@ -6593,8 +6763,8 @@ mod tests {
             )],
             serde_json::json!([]),
         );
-        assert!(task_shares_pr(&d, pr58, head, &repos, None));
-        assert!(!task_shares_pr(&d, pr60, head, &repos, None));
+        assert!(task_shares_pr(&d, pr58, head, &repos, None, None));
+        assert!(!task_shares_pr(&d, pr60, head, &repos, None, None));
 
         // 2. Reopened open task after review: fail (owner cleared to None) -> STILL shares PR #58.
         d.task.status = TaskStatus::Open;
@@ -6606,7 +6776,7 @@ mod tests {
             "review: fail. Two findings.",
             "2026-11-21T01:57:37Z",
         ));
-        assert!(task_shares_pr(&d, pr58, head, &repos, None));
+        assert!(task_shares_pr(&d, pr58, head, &repos, None, None));
 
         // 3. Once a new worker opens PR #60 on that task -> no longer shares PR #58.
         d.notes.push(note(
@@ -6616,8 +6786,8 @@ mod tests {
             "Opened https://github.com/o/r/pull/60 instead.",
             "2026-11-21T02:02:00Z",
         ));
-        assert!(!task_shares_pr(&d, pr58, head, &repos, None));
-        assert!(task_shares_pr(&d, pr60, head, &repos, None));
+        assert!(!task_shares_pr(&d, pr58, head, &repos, None, None));
+        assert!(task_shares_pr(&d, pr60, head, &repos, None, None));
 
         // 4. Untouched open backlog task casually mentioning PR #58 -> does NOT share PR #58.
         let mut backlog = detail(
@@ -6632,7 +6802,7 @@ mod tests {
         );
         backlog.task.status = TaskStatus::Open;
         backlog.task.owner = None;
-        assert!(!task_shares_pr(&backlog, pr58, head, &repos, None));
+        assert!(!task_shares_pr(&backlog, pr58, head, &repos, None, None));
 
         // 5. Task in review citing ONLY head SHA (no PR URL) -> shares PR by head SHA.
         let sha_only = detail(
@@ -6645,12 +6815,13 @@ mod tests {
             )],
             serde_json::json!([]),
         );
-        assert!(task_shares_pr(&sha_only, pr58, head, &repos, None));
+        assert!(task_shares_pr(&sha_only, pr58, head, &repos, None, None));
         assert!(!task_shares_pr(
             &sha_only,
             pr58,
             "deadbeef00000000000000000000000000000000",
             &repos,
+            None,
             None,
         ));
 
@@ -6663,14 +6834,312 @@ mod tests {
             agent: "t3:worker".parse().unwrap(),
             at: "2026-11-21T01:56:22Z".parse().unwrap(),
         });
-        assert!(task_shares_pr(&with_ev, pr58, head, &repos, None));
+        assert!(task_shares_pr(&with_ev, pr58, head, &repos, None, None));
 
         // 7. Done or dropped task never holds a PR merge.
         let mut done = sha_only;
         done.task.status = TaskStatus::Done;
-        assert!(!task_shares_pr(&done, pr58, head, &repos, None));
+        assert!(!task_shares_pr(&done, pr58, head, &repos, None, None));
         done.task.status = TaskStatus::Dropped;
-        assert!(!task_shares_pr(&done, pr58, head, &repos, None));
+        assert!(!task_shares_pr(&done, pr58, head, &repos, None, None));
+    }
+
+    #[test]
+    fn task_shares_pr_ignores_blocked_downstream_and_no_commit_yield_notes() {
+        let repos = vec!["github.com/o/r".to_owned()];
+        let pr321 = "https://github.com/o/r/pull/321";
+        let pr40 = "https://github.com/o/r/pull/40";
+        let head = "0e2ceedadc31888e2e839a699987eddaf6385dd6";
+        let merging_id: TaskId = "factory-504".parse().unwrap();
+
+        let claimed_history = serde_json::json!([
+            {
+                "seq": 1, "at": "2026-12-25T19:10:00Z", "board": "factory", "actor": "antigravity:w1",
+                "type": "task_claimed", "task": "factory-7", "payload": {},
+            },
+            {
+                "seq": 2, "at": "2026-12-25T19:14:00Z", "board": "factory", "actor": "antigravity:w1",
+                "type": "task_updated", "task": "factory-7",
+                "payload": {"from": "doing", "to": "open"},
+            },
+        ]);
+
+        // 1. Open task blocked on the merging task citing PR URL, PR number, and head SHA in
+        //    a yield note (even with an explicit `pr:` line) must NOT share the PR.
+        let mut blocked_open = detail(
+            vec![
+                note(
+                    1,
+                    "dispatch:pro",
+                    NoteKind::Note,
+                    &format!("{WORKER_NOTE_PREFIX} on branch task/factory-7: acp run 1"),
+                    "2026-12-25T19:09:00Z",
+                ),
+                note(
+                    2,
+                    "antigravity:w1",
+                    NoteKind::Note,
+                    "Yielding to factory-504 (PR #321, https://github.com/o/r/pull/321, head 0e2ceeda).\npr: https://github.com/o/r/pull/321",
+                    "2026-12-25T19:14:00Z",
+                ),
+            ],
+            claimed_history.clone(),
+        );
+        blocked_open.task.status = TaskStatus::Open;
+        blocked_open.task.owner = None;
+        blocked_open.task.blockers = vec![merging_id.clone()];
+        assert!(!task_shares_pr(
+            &blocked_open,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+
+        // Same for a Blocked task explicitly blocked on the merging task.
+        blocked_open.task.status = TaskStatus::Blocked;
+        assert!(!task_shares_pr(
+            &blocked_open,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+
+        // 2. Open task NOT blocked on the merging task that yielded without commits (never
+        //    reached review, no PR evidence, no `pr:` line) citing PR URL / #321 / head SHA
+        //    must NOT share the PR — even BEFORE empty-worktree cleanup runs.
+        let mut unblocked_yield = detail(
+            vec![
+                note(
+                    1,
+                    "dispatch:pro",
+                    NoteKind::Note,
+                    &format!("{WORKER_NOTE_PREFIX} on branch task/factory-7: acp run 1"),
+                    "2026-12-25T19:09:00Z",
+                ),
+                note(
+                    2,
+                    "antigravity:w1",
+                    NoteKind::Note,
+                    "Yielding to factory-504 (PR #321, https://github.com/o/r/pull/321, currently in review, head 0e2ceeda) due to lease overlap.",
+                    "2026-12-25T19:14:00Z",
+                ),
+            ],
+            claimed_history.clone(),
+        );
+        unblocked_yield.task.status = TaskStatus::Open;
+        unblocked_yield.task.owner = None;
+        assert!(!task_shares_pr(
+            &unblocked_yield,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+
+        // Head-SHA-only yield note without PR URL also must NOT share the PR.
+        let mut sha_yield = unblocked_yield.clone();
+        sha_yield.notes[1].text =
+            "Yielding to factory-504 (PR #321, currently in review, head 0e2ceeda).".to_owned();
+        assert!(!task_shares_pr(
+            &sha_yield,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+
+        // 3. Even an explicit `pr: <url>` line in a round terminated by `(worker stopped
+        //    without commits)` must NOT hold the PR once returned to open.
+        let mut explicit_no_commit = detail(
+            vec![
+                note(
+                    1,
+                    "dispatch:pro",
+                    NoteKind::Note,
+                    &format!("{WORKER_NOTE_PREFIX} on branch task/factory-7: acp run 1"),
+                    "2026-12-25T19:09:00Z",
+                ),
+                note(
+                    2,
+                    "antigravity:w1",
+                    NoteKind::Note,
+                    "Yielding to factory-504.\npr: https://github.com/o/r/pull/321",
+                    "2026-12-25T19:14:00Z",
+                ),
+                note(
+                    3,
+                    "dispatch:pro",
+                    NoteKind::Note,
+                    "removed empty worker worktree and deleted local branch task/factory-7 (worker stopped without commits)",
+                    "2026-12-25T19:15:00Z",
+                ),
+            ],
+            claimed_history.clone(),
+        );
+        explicit_no_commit.task.status = TaskStatus::Open;
+        explicit_no_commit.task.owner = None;
+        assert!(!task_shares_pr(
+            &explicit_no_commit,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+
+        // 4. Open task with prior `review: fail` on PR #40 followed by a later no-commit
+        //    yield round citing PR #321 -> does NOT hold PR #321, STILL holds PR #40.
+        let mut reviewed_then_yielded = detail(
+            vec![
+                note(
+                    1,
+                    "dispatch:pro",
+                    NoteKind::Note,
+                    &format!("{WORKER_NOTE_PREFIX} on branch task/factory-7: acp run 1"),
+                    "2026-12-25T18:00:00Z",
+                ),
+                note(
+                    2,
+                    "antigravity:w0",
+                    NoteKind::Note,
+                    "Opened https://github.com/o/r/pull/40.",
+                    "2026-12-25T18:10:00Z",
+                ),
+                note(
+                    3,
+                    "antigravity:judge",
+                    NoteKind::Decision,
+                    "review: fail. Needs tests.",
+                    "2026-12-25T18:20:00Z",
+                ),
+                note(
+                    4,
+                    "dispatch:pro",
+                    NoteKind::Note,
+                    &format!("{WORKER_NOTE_PREFIX} on branch task/factory-7: acp run 2"),
+                    "2026-12-25T19:09:00Z",
+                ),
+                note(
+                    5,
+                    "antigravity:w1",
+                    NoteKind::Note,
+                    "Yielding to factory-504 (https://github.com/o/r/pull/321, head 0e2ceeda).",
+                    "2026-12-25T19:14:00Z",
+                ),
+                note(
+                    6,
+                    "dispatch:pro",
+                    NoteKind::Note,
+                    "removed empty worker worktree and deleted local branch task/factory-7 (worker stopped without commits)",
+                    "2026-12-25T19:15:00Z",
+                ),
+            ],
+            claimed_history.clone(),
+        );
+        reviewed_then_yielded.task.status = TaskStatus::Open;
+        reviewed_then_yielded.task.owner = None;
+        assert!(!task_shares_pr(
+            &reviewed_then_yielded,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+        assert!(task_shares_pr(
+            &reviewed_then_yielded,
+            pr40,
+            "1111111111111111111111111111111111111111",
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+
+        // 5. Positive: open task NOT blocked on merging task with explicit `PR: <url>` tag
+        //    from a commit-bearing round (no empty-worktree cleanup) STILL holds the PR.
+        let mut explicit_open = detail(
+            vec![note(
+                1,
+                "antigravity:w1",
+                NoteKind::Note,
+                "Pushed partial work; handing off.\nPR: https://github.com/o/r/pull/321",
+                "2026-12-25T19:14:00Z",
+            )],
+            claimed_history.clone(),
+        );
+        explicit_open.task.status = TaskStatus::Open;
+        explicit_open.task.owner = None;
+        assert!(task_shares_pr(
+            &explicit_open,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+
+        // 6. Positive: open task NOT blocked on merging task with PR evidence STILL holds.
+        let mut ev_open = detail(vec![], claimed_history);
+        ev_open.task.status = TaskStatus::Open;
+        ev_open.task.owner = None;
+        ev_open.evidence.push(board_proto::Evidence {
+            kind: EvidenceKind::Pr,
+            value: pr321.to_owned(),
+            exit_code: None,
+            agent: "antigravity:w1".parse().unwrap(),
+            at: "2026-12-25T19:14:00Z".parse().unwrap(),
+        });
+        assert!(task_shares_pr(
+            &ev_open,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+
+        // 7. Positive: a Review task blocked on merging_id (ALONGSIDE_RULE: claimed and
+        //    parked in review in its blocker's PR) STILL holds the PR until it passes.
+        let mut alongside_review = detail(
+            vec![note(
+                1,
+                "antigravity:w1",
+                NoteKind::Note,
+                "Included in https://github.com/o/r/pull/321.",
+                "2026-12-25T19:14:00Z",
+            )],
+            serde_json::json!([parked("2026-12-25T19:14:00Z")]),
+        );
+        alongside_review.task.status = TaskStatus::Review;
+        alongside_review.task.blockers = vec![merging_id.clone()];
+        assert!(task_shares_pr(
+            &alongside_review,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
+
+        // 8. Positive: a Blocked sibling task NOT blocked on merging_id that legitimately
+        //    shares the PR STILL holds the PR.
+        let mut blocked_sibling = alongside_review;
+        blocked_sibling.task.status = TaskStatus::Blocked;
+        blocked_sibling.task.blockers = vec!["factory-999".parse().unwrap()];
+        assert!(task_shares_pr(
+            &blocked_sibling,
+            pr321,
+            head,
+            &repos,
+            None,
+            Some(&merging_id),
+        ));
     }
 
     #[test]
@@ -6840,10 +7309,14 @@ mod tests {
             "pushed commit abcdef123456",
             "2026-11-08T11:10:00Z",
         );
-        let mut d_spoof_sha = detail(vec![sha_note.clone(), spoof_void], serde_json::json!([]));
+        let mut d_spoof_sha = detail(
+            vec![sha_note.clone(), spoof_void],
+            serde_json::json!([parked("2026-11-08T11:15:00Z")]),
+        );
         d_spoof_sha.task.status = TaskStatus::Open;
+        d_spoof_sha.task.owner = None;
         assert!(
-            task_shares_pr(&d_spoof_sha, pr_url, head, &repos, None),
+            task_shares_pr(&d_spoof_sha, pr_url, head, &repos, None, None),
             "non-dispatcher review: void must not hide shared head SHA"
         );
         let disp_void_sha = note(
@@ -6853,10 +7326,14 @@ mod tests {
             "decision: review: void. Reopened.",
             "2026-11-08T11:20:00Z",
         );
-        let mut d_disp_sha = detail(vec![sha_note, disp_void_sha], serde_json::json!([]));
+        let mut d_disp_sha = detail(
+            vec![sha_note, disp_void_sha],
+            serde_json::json!([parked("2026-11-08T11:15:00Z")]),
+        );
         d_disp_sha.task.status = TaskStatus::Open;
+        d_disp_sha.task.owner = None;
         assert!(
-            !task_shares_pr(&d_disp_sha, pr_url, head, &repos, None),
+            !task_shares_pr(&d_disp_sha, pr_url, head, &repos, None, None),
             "dispatcher review: void must stop head SHA scan from prior round"
         );
     }
@@ -8779,6 +9256,407 @@ mod tests {
         assert!(
             hold_changed.is_some(),
             "shared PR merge gate must still hold when another task's pass head has new commits"
+        );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn check_shared_pr_merge_gate_ignores_direct_and_transitive_blocked_yield_notes() {
+        use board_proto::{
+            AgentRole, CreateBoard, CreateRun, CreateTask, Priority, RegisterAgent, Runtime,
+        };
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("server.db");
+        let db = Db::open(&db_path).unwrap();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(t0));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+        let dev: DeviceName = "mac-gate".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
+        let worker_id: AgentId = "antigravity:worker-g".parse().unwrap();
+        let judge_id: AgentId = "antigravity:judge-g".parse().unwrap();
+        let dispatch_client =
+            Client::new(&base_url, token.clone(), Some(dispatch_id.clone()), None).unwrap();
+        let worker_client =
+            Client::new(&base_url, token.clone(), Some(worker_id.clone()), None).unwrap();
+        let judge_client =
+            Client::new(&base_url, token.clone(), Some(judge_id.clone()), None).unwrap();
+
+        for (c, id, role) in [
+            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&judge_client, &judge_id, AgentRole::Worker),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                device: dev.clone(),
+                runtime: Runtime::Antigravity,
+                role,
+                repo: Some("github.com/o/r".into()),
+                branch: None,
+                cwd: None,
+                title: None,
+                forked_from: None,
+                native_ids: BTreeMap::new(),
+                parent_agent: None,
+                wakeable: None,
+            })
+            .await
+            .unwrap();
+        }
+        worker_client
+            .set_state(
+                &worker_id,
+                &board_proto::AgentStateUpdate {
+                    state: AgentState::Idle,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let board = dispatch_client
+            .create_board(&CreateBoard {
+                slug: "factory".parse().unwrap(),
+                title: "Factory".into(),
+                goal: String::new(),
+                repos: vec!["github.com/o/r".into()],
+                autopilot: true,
+                home_devices: vec![dev.clone()],
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        let pr_url = "https://github.com/o/r/pull/321";
+        let head = "0e2ceedadc31888e2e839a699987eddaf6385dd6";
+
+        let make_task = |title: &str, blockers: Vec<TaskId>, claim: bool| {
+            let worker_client = worker_client.clone();
+            let worker_id = worker_id.clone();
+            let title = title.to_owned();
+            async move {
+                worker_client
+                    .create_task(&CreateTask {
+                        agent: worker_id,
+                        board: "factory".parse().unwrap(),
+                        title,
+                        body: String::new(),
+                        acceptance: String::new(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers,
+                        auto: Some(true),
+                        claim,
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        repo: Some("github.com/o/r".into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                        wait_for_device: None,
+                        proposal: None,
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let update_blank = |version: i64| UpdateTask {
+            agent: Some(worker_id.clone().into()),
+            version,
+            status: None,
+            reason: None,
+            title: None,
+            body: None,
+            acceptance: None,
+            priority: None,
+            blockers: None,
+            blocked_reason: None,
+            auto: None,
+            not_before: None,
+            rank: None,
+            owner: None,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: None,
+            tolerations: None,
+            conflict_keys: None,
+            affinity: None,
+            preferred_runner: None,
+            size: None,
+            cooled: None,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        };
+
+        // Merging task A: in review with standing `review: pass` on PR #321.
+        let task_a = make_task("Merging task A", vec![], true).await;
+        worker_client
+            .update_task(
+                &task_a.id,
+                &UpdateTask {
+                    status: Some(TaskStatus::Review),
+                    ..update_blank(task_a.version)
+                },
+            )
+            .await
+            .unwrap();
+        let rev_run = dispatch_client
+            .create_run(&CreateRun {
+                task_id: Some(task_a.id.clone()),
+                board: Some("factory".parse().unwrap()),
+                kind: RunKind::Review,
+                origin: RunOrigin::Managed,
+                device: dev.clone(),
+                runner: "acp".into(),
+                agent_id: Some(judge_id.clone()),
+                state: Some(RunState::Running),
+                lease_ttl_secs: Some(300),
+                lease_expires_at: None,
+                worktree_branch: None,
+                cwd: None,
+                title: Some("review A".into()),
+                attach_hint: None,
+                cost_units: 2,
+                policy_version: None,
+                conflict_keys: vec![],
+            })
+            .await
+            .unwrap();
+        let pass_a = judge_client
+            .add_note(
+                &task_a.id,
+                &AddNote {
+                    agent: judge_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: format!("decision: review: pass. OK.\npr: {pr_url}\nheadRefOid: {head}"),
+                },
+            )
+            .await
+            .unwrap();
+        dispatch_client
+            .update_run(
+                &rev_run.id,
+                &UpdateRun {
+                    state: Some(RunState::Succeeded),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Task B: directly blocked on A, returned to open with yield note citing PR #321 + SHA.
+        let task_b = make_task("Blocked yield task B", vec![], true).await;
+        worker_client
+            .add_note(
+                &task_b.id,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!(
+                        "Yielding to {} (PR #321, {pr_url}, currently in review, head 0e2ceeda).",
+                        task_a.id
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+        worker_client
+            .update_task(
+                &task_b.id,
+                &UpdateTask {
+                    status: Some(TaskStatus::Open),
+                    blockers: Some(vec![task_a.id.clone()]),
+                    ..update_blank(task_b.version)
+                },
+            )
+            .await
+            .unwrap();
+        dispatch_client
+            .add_note(
+                &task_b.id,
+                &AddNote {
+                    agent: dispatch_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!(
+                        "removed empty worker worktree and deleted local branch task/{} (worker stopped without commits)",
+                        task_b.id
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Intermediate task M: blocked on A, never mentions PR #321 or head SHA (so it is
+        // absent from the candidate query results and exercises `is_blocked_on`'s fetch path).
+        let task_mid = make_task("Intermediate blocker M", vec![task_a.id.clone()], false).await;
+
+        // Task C: transitively blocked on A via M (`C -> M -> A`), even with an explicit `pr:`
+        // line in its note — still must NOT deadlock A's merge.
+        let task_c = make_task("Transitively blocked task C", vec![], true).await;
+        worker_client
+            .add_note(
+                &task_c.id,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("Waiting on {} -> {}.\npr: {pr_url}", task_mid.id, task_a.id),
+                },
+            )
+            .await
+            .unwrap();
+        worker_client
+            .update_task(
+                &task_c.id,
+                &UpdateTask {
+                    status: Some(TaskStatus::Open),
+                    blockers: Some(vec![task_mid.id.clone()]),
+                    ..update_blank(task_c.version)
+                },
+            )
+            .await
+            .unwrap();
+
+        // Task D: NOT blocked on A, returned to open without commits citing PR #321 + SHA
+        // (even before empty-worktree cleanup note is written).
+        let task_d = make_task("Unblocked lease-yield task D", vec![], true).await;
+        worker_client
+            .add_note(
+                &task_d.id,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!(
+                        "Yielding to {} (PR #321, {pr_url}, head 0e2ceeda) on lease overlap.",
+                        task_a.id
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+        worker_client
+            .update_task(
+                &task_d.id,
+                &UpdateTask {
+                    status: Some(TaskStatus::Open),
+                    ..update_blank(task_d.version)
+                },
+            )
+            .await
+            .unwrap();
+
+        let pr = PullRequest {
+            url: pr_url.to_owned(),
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: format!("task/{}", task_a.id),
+            head_oid: head.to_owned(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Clean,
+            draft_mergeable: false,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Passed,
+            passed_checks: vec!["rust".into()],
+            billing_refused_checks: Vec::new(),
+        };
+
+        let detail_a = dispatch_client.task(&task_a.id).await.unwrap();
+        let hold = check_shared_pr_merge_gate(
+            &board,
+            &dispatch_id,
+            &dispatch_client,
+            &detail_a,
+            &pass_a,
+            pr_url,
+            &pr,
+            None,
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hold, None,
+            "blocked and no-commit yield tasks must NOT hold A's merge: {hold:?}"
+        );
+
+        // Positive control: a sibling task parked in Review alongside A (with blockers: [A]
+        // via ALONGSIDE_RULE) sharing PR #321 MUST still hold A's merge until it passes!
+        let task_e = make_task("Alongside review task E", vec![task_a.id.clone()], true).await;
+        worker_client
+            .add_note(
+                &task_e.id,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("Covered by {pr_url} alongside {}.", task_a.id),
+                },
+            )
+            .await
+            .unwrap();
+        worker_client
+            .update_task(
+                &task_e.id,
+                &UpdateTask {
+                    status: Some(TaskStatus::Review),
+                    ..update_blank(task_e.version)
+                },
+            )
+            .await
+            .unwrap();
+
+        let detail_a = dispatch_client.task(&task_a.id).await.unwrap();
+        let hold_alongside = check_shared_pr_merge_gate(
+            &board,
+            &dispatch_id,
+            &dispatch_client,
+            &detail_a,
+            &pass_a,
+            pr_url,
+            &pr,
+            None,
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            hold_alongside
+                .as_deref()
+                .is_some_and(|r| r.contains(task_e.id.as_str())),
+            "sibling task parked in review alongside A must still hold A's merge: {hold_alongside:?}"
         );
 
         state.shutdown();
