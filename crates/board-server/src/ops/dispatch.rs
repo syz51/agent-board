@@ -156,6 +156,17 @@ const LEASE_OVERLAP_RESERVED_MARKER: &str = "reserved for higher-ranked waiting 
 /// already booted and yielded back to `open` due to an overlapping lease) from soft heuristic
 /// overlaps so yield-loop suppression is never bypassed by heuristic age-out.
 const LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER: &str = "suppressed after lease-overlap yield";
+/// Fallback re-dispatch cooldown (3 minutes) when a managed worker exits cleanly
+/// (`state = 'succeeded'`) having returned its task to `open` with zero commits and no
+/// explicit active lease was matched for post-yield suppression. Prevents tight-loop
+/// paid-run respawns while still retrying promptly after transient yields.
+const WORKER_ZERO_COMMIT_YIELD_COOLDOWN_MS: i64 = 3 * 60 * 1000;
+/// Marker in `scheduler_holds.detail` for zero-commit worker yield cooldown holds.
+const WORKER_ZERO_COMMIT_YIELD_COOLDOWN_MARKER: &str =
+    "cooling down after zero-commit worker yield";
+/// Marker written by the daemon's empty-worktree cleanup note when a worker exits with zero
+/// commits.
+const WORKER_STOPPED_WITHOUT_COMMITS_MARKER: &str = "worker stopped without commits";
 /// Rolling fair-share consumption window (24 hours).
 const FAIR_SHARE_WINDOW_MS: i64 = 24 * 3_600_000;
 /// Bounds matching `ops::devices`.
@@ -376,6 +387,10 @@ struct LeaseYieldSuppression {
     /// created at or before this timestamp so releasing/expiring the conflicting lease unblocks
     /// the task immediately even if the peer later starts a new lease.
     yield_at_ms: i64,
+    /// Fallback cooldown deadline (ms) when the latest managed worker exited cleanly
+    /// (`state = 'succeeded'`) having returned the task to `open` with zero commits and without
+    /// identifying any conflicting lease ID or peer task ID.
+    zero_commit_cooldown_until_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1083,7 +1098,8 @@ pub(crate) fn commit_claim(
             ) {
                 Ok(aged_out) => aged_out,
                 Err((reason, detail, conflict_key)) => {
-                    let path_conflict_hold = reason == DispatchHoldReason::LeaseOverlap
+                    let path_conflict_hold = (reason == DispatchHoldReason::LeaseOverlap
+                        && !detail.contains(WORKER_ZERO_COMMIT_YIELD_COOLDOWN_MARKER))
                         || (reason == DispatchHoldReason::ConflictKey
                             && conflict_key
                                 .as_deref()
@@ -1692,8 +1708,8 @@ fn first_active_lease_overlap_hold_at(cx: &Ctx<'_>, cand: &Candidate) -> Result<
         .prepare_cached(
             "SELECT MIN(at) FROM scheduler_holds \
              WHERE board = ?1 AND task_id = ?2 AND reason = 'lease_overlap' \
-               AND (detail IS NULL OR (detail NOT LIKE ?3 AND detail NOT LIKE ?4)) \
-               AND at > ?5",
+               AND (detail IS NULL OR (detail NOT LIKE ?3 AND detail NOT LIKE ?4 AND detail NOT LIKE ?5)) \
+               AND at > ?6",
         )?
         .query_row(
             params![
@@ -1701,6 +1717,7 @@ fn first_active_lease_overlap_hold_at(cx: &Ctx<'_>, cand: &Candidate) -> Result<
                 task_id.as_str(),
                 format!("%{LEASE_OVERLAP_RESERVED_MARKER}%"),
                 format!("%{LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER}%"),
+                format!("%{WORKER_ZERO_COMMIT_YIELD_COOLDOWN_MARKER}%"),
                 floor,
             ],
             |r| r.get(0),
@@ -2043,6 +2060,7 @@ fn record_scheduler_holds(
         let already: bool = if hold.reason == DispatchHoldReason::LeaseOverlap {
             let reserved_like = format!("%{LEASE_OVERLAP_RESERVED_MARKER}%");
             let yield_like = format!("%{LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER}%");
+            let cooldown_like = format!("%{WORKER_ZERO_COMMIT_YIELD_COOLDOWN_MARKER}%");
             if hold.detail.contains(LEASE_OVERLAP_RESERVED_MARKER) {
                 cx.db
                     .prepare_cached(
@@ -2087,6 +2105,31 @@ fn record_scheduler_holds(
                         ],
                         |r| r.get(0),
                     )?
+            } else if hold
+                .detail
+                .contains(WORKER_ZERO_COMMIT_YIELD_COOLDOWN_MARKER)
+            {
+                cx.db
+                    .prepare_cached(
+                        "SELECT EXISTS ( \
+                             SELECT 1 FROM scheduler_holds \
+                             WHERE board IS ?1 AND task_id IS ?2 AND reason = ?3 \
+                               AND conflict_key IS ?4 AND policy_version IS ?5 AND at > ?6 \
+                               AND detail LIKE ?7 \
+                         )",
+                    )?
+                    .query_row(
+                        params![
+                            hold.board.as_str(),
+                            task_str,
+                            &reason_str,
+                            ck_str,
+                            policy_version,
+                            cutoff,
+                            &cooldown_like,
+                        ],
+                        |r| r.get(0),
+                    )?
             } else {
                 cx.db
                     .prepare_cached(
@@ -2094,7 +2137,7 @@ fn record_scheduler_holds(
                              SELECT 1 FROM scheduler_holds \
                              WHERE board IS ?1 AND task_id IS ?2 AND reason = ?3 \
                                AND conflict_key IS ?4 AND policy_version IS ?5 AND at > ?6 \
-                               AND (detail IS NULL OR (detail NOT LIKE ?7 AND detail NOT LIKE ?8)) \
+                               AND (detail IS NULL OR (detail NOT LIKE ?7 AND detail NOT LIKE ?8 AND detail NOT LIKE ?9)) \
                          )",
                     )?
                     .query_row(
@@ -2107,6 +2150,7 @@ fn record_scheduler_holds(
                             cutoff,
                             &reserved_like,
                             &yield_like,
+                            &cooldown_like,
                         ],
                         |r| r.get(0),
                     )?
@@ -4101,7 +4145,7 @@ fn is_lease_yield_note(text: &str) -> bool {
     }
     const YIELD_CUES: &[&str] = &[
         "overlap", "conflict", "yield", "earlier", "senior", "held by", "holds", "stop", "reopen",
-        "defer", "wait",
+        "defer", "wait", "return", "releas", "block",
     ];
     YIELD_CUES.iter().any(|cue| lower.contains(cue))
 }
@@ -4119,18 +4163,26 @@ fn extract_referenced_task_ids_and_lease_ids(
                 '`', '"', '\'', '(', ')', '[', ']', '<', '>', ',', ';', ':', '*',
             ])
             .trim_end_matches(['.', '!', '?']);
+        let mut parsed_lease_id = false;
         if prev_was_lease
             && let Some(digits) = trimmed.strip_prefix('#')
             && !digits.is_empty()
             && digits.bytes().all(|b| b.is_ascii_digit())
             && let Ok(lid) = digits.parse::<i64>()
-            && !lease_ids.contains(&lid)
         {
-            lease_ids.push(lid);
+            if !lease_ids.contains(&lid) {
+                lease_ids.push(lid);
+            }
+            parsed_lease_id = true;
         }
-        prev_was_lease =
-            trimmed.eq_ignore_ascii_case("lease") || trimmed.eq_ignore_ascii_case("leases");
-        if let Ok(tid) = trimmed.parse::<TaskId>()
+        prev_was_lease = parsed_lease_id
+            || trimmed.eq_ignore_ascii_case("lease")
+            || trimmed.eq_ignore_ascii_case("leases");
+        let task_token = trimmed
+            .strip_suffix("'s")
+            .or_else(|| trimmed.strip_suffix("\u{2019}s"))
+            .unwrap_or(trimmed);
+        if let Ok(tid) = task_token.parse::<TaskId>()
             && &tid != self_id
             && !tasks.contains(&tid)
         {
@@ -4142,7 +4194,8 @@ fn extract_referenced_task_ids_and_lease_ids(
 
 /// Batch-loads post-yield suppression signals for open worker candidates whose latest attempt
 /// yielded back to `open` due to an overlapping lease (via `lease_created.conflict_lease_ids`
-/// and/or a lease-yield note naming the conflicting peer task or lease ID).
+/// and/or a lease-yield note naming the conflicting peer task or lease ID), or whose latest
+/// managed worker exited cleanly with zero commits returning the task to `open`.
 fn load_lease_yield_suppressions(
     cx: &Ctx<'_>,
     tasks: &[Task],
@@ -4166,6 +4219,8 @@ fn load_lease_yield_suppressions(
         yield_at_ms: i64,
         actors: Vec<String>,
         conflict_lease_ids: Vec<i64>,
+        returned_from_doing: bool,
+        managed_succeeded_ended_at_ms: Option<i64>,
     }
 
     let mut by_task: HashMap<TaskId, YieldAttemptState> = HashMap::new();
@@ -4230,6 +4285,8 @@ fn load_lease_yield_suppressions(
                         yield_at_ms: at_ms,
                         actors,
                         conflict_lease_ids: std::mem::take(&mut st.conflict_lease_ids),
+                        returned_from_doing: true,
+                        managed_succeeded_ended_at_ms: None,
                     });
                 } else {
                     st.latest_yield = None;
@@ -4280,6 +4337,8 @@ fn load_lease_yield_suppressions(
                                 yield_at_ms: at_ms,
                                 actors,
                                 conflict_lease_ids: std::mem::take(&mut st.conflict_lease_ids),
+                                returned_from_doing: true,
+                                managed_succeeded_ended_at_ms: None,
                             });
                         } else {
                             st.latest_yield = None;
@@ -4300,16 +4359,17 @@ fn load_lease_yield_suppressions(
     drop(rows);
     drop(stmt);
 
-    // Also include tasks whose latest terminal managed worker run ended without claiming
-    // `doing` (e.g. worker saw an active lease in `board leases`, wrote a lease-yield note,
-    // and exited).
+    // Correlate the latest terminal managed worker run with each yield window (for clean
+    // zero-commit yield cooldowns) and also include tasks whose latest managed worker run ended
+    // without claiming `doing` (e.g. worker saw an active lease in `board leases`, wrote a
+    // lease-yield note, and exited).
     let mut rstmt = cx.db.prepare_cached(
-        "SELECT task_id, created_at, COALESCE(ended_at, updated_at), agent_id \
+        "SELECT task_id, state, created_at, COALESCE(ended_at, updated_at), agent_id \
          FROM runs \
          WHERE origin = 'managed' AND kind = 'worker' \
            AND state IN ('succeeded', 'failed', 'cancelled', 'orphaned') \
            AND task_id IN (SELECT value FROM json_each(?1)) \
-         ORDER BY task_id, created_at DESC",
+         ORDER BY task_id, created_at DESC, COALESCE(ended_at, updated_at) DESC, id DESC",
     )?;
     let mut seen_run_task: HashSet<TaskId> = HashSet::new();
     let mut rrows = rstmt.query([&json_ids])?;
@@ -4318,12 +4378,24 @@ fn load_lease_yield_suppressions(
         if !seen_run_task.insert(tid.clone()) {
             continue;
         }
-        let created_at: i64 = r.get(1)?;
-        let ended_at: i64 = r.get(2)?;
-        let agent_id: Option<String> = r.get(3)?;
+        let state: String = r.get(1)?;
+        let created_at: i64 = r.get(2)?;
+        let ended_at: i64 = r.get(3)?;
+        let agent_id: Option<String> = r.get(4)?;
+        let succeeded = state == "succeeded";
         let st = by_task.entry(tid).or_default();
-        if st.latest_yield.is_none()
-            && !st.reached_review
+        if let Some(ref mut win) = st.latest_yield {
+            if ended_at >= win.started_at_ms && created_at <= win.yield_at_ms {
+                if let Some(ref agent) = agent_id
+                    && !win.actors.contains(agent)
+                {
+                    win.actors.push(agent.clone());
+                }
+                if succeeded {
+                    win.managed_succeeded_ended_at_ms = Some(ended_at);
+                }
+            }
+        } else if !st.reached_review
             && st.last_non_yield_ms.is_none_or(|t| ended_at > t)
             && st.attempt_start_ms.is_none_or(|s| s <= ended_at)
         {
@@ -4333,6 +4405,8 @@ fn load_lease_yield_suppressions(
                 yield_at_ms: ended_at,
                 actors,
                 conflict_lease_ids: std::mem::take(&mut st.conflict_lease_ids),
+                returned_from_doing: false,
+                managed_succeeded_ended_at_ms: succeeded.then_some(ended_at),
             });
         }
     }
@@ -4371,12 +4445,21 @@ fn load_lease_yield_suppressions(
             conflict_lease_ids: win.conflict_lease_ids,
             conflict_tasks: Vec::new(),
             yield_at_ms: win.yield_at_ms,
+            zero_commit_cooldown_until_ms: None,
         };
+        let mut has_pr_in_attempt = false;
+        let mut has_stopped_without_commits_note = false;
         if let Some(notes) = notes_by_task.get(&tid) {
-            let max_at = win.yield_at_ms.saturating_add(LEASE_YIELD_NOTE_GRACE_MS);
+            let note_anchor = win
+                .managed_succeeded_ended_at_ms
+                .map_or(win.yield_at_ms, |e| win.yield_at_ms.max(e));
+            let max_at = note_anchor.saturating_add(LEASE_YIELD_NOTE_GRACE_MS);
             for (note_at, author, text) in notes {
                 if *note_at < win.started_at_ms || *note_at > max_at {
                     continue;
+                }
+                if text.contains(WORKER_STOPPED_WITHOUT_COMMITS_MARKER) {
+                    has_stopped_without_commits_note = true;
                 }
                 if *note_at > win.yield_at_ms
                     && !win.actors.is_empty()
@@ -4384,24 +4467,39 @@ fn load_lease_yield_suppressions(
                 {
                     continue;
                 }
-                if !is_lease_yield_note(text) {
-                    continue;
-                }
-                let (ref_tasks, ref_leases) = extract_referenced_task_ids_and_lease_ids(text, &tid);
-                for rt in ref_tasks {
-                    if !sup.conflict_tasks.contains(&rt) {
-                        sup.conflict_tasks.push(rt);
+                if is_lease_yield_note(text) {
+                    let (ref_tasks, ref_leases) =
+                        extract_referenced_task_ids_and_lease_ids(text, &tid);
+                    for rt in ref_tasks {
+                        if !sup.conflict_tasks.contains(&rt) {
+                            sup.conflict_tasks.push(rt);
+                        }
                     }
-                }
-                for lid in ref_leases {
-                    if !sup.conflict_lease_ids.contains(&lid) {
-                        sup.conflict_lease_ids.push(lid);
+                    for lid in ref_leases {
+                        if !sup.conflict_lease_ids.contains(&lid) {
+                            sup.conflict_lease_ids.push(lid);
+                        }
                     }
+                    sup.yield_at_ms = sup.yield_at_ms.max(*note_at);
+                } else if note_has_pr_url(text) {
+                    has_pr_in_attempt = true;
                 }
-                sup.yield_at_ms = sup.yield_at_ms.max(*note_at);
             }
         }
-        if !sup.conflict_lease_ids.is_empty() || !sup.conflict_tasks.is_empty() {
+        if sup.conflict_lease_ids.is_empty()
+            && sup.conflict_tasks.is_empty()
+            && !has_pr_in_attempt
+            && (win.returned_from_doing || has_stopped_without_commits_note)
+            && let Some(ended_at_ms) = win.managed_succeeded_ended_at_ms
+        {
+            let anchor_ms = win.yield_at_ms.max(ended_at_ms);
+            sup.zero_commit_cooldown_until_ms =
+                Some(anchor_ms.saturating_add(WORKER_ZERO_COMMIT_YIELD_COOLDOWN_MS));
+        }
+        if !sup.conflict_lease_ids.is_empty()
+            || !sup.conflict_tasks.is_empty()
+            || sup.zero_commit_cooldown_until_ms.is_some()
+        {
             out.insert(tid, sup);
         }
     }
@@ -8857,10 +8955,23 @@ fn admit_candidate(
                 None,
             ));
         }
-        if let Some(ref repo) = cand.repo {
-            if let Some(ref sup) = cand.yield_suppression
-                && let Some(active_leases) = state.active_task_leases.get(repo)
+        if let Some(ref sup) = cand.yield_suppression {
+            // Check active leases across ALL repos (not just `cand.repo`) so multi-repo boards
+            // where a task inherits the board's primary repo but edits a secondary repo still
+            // suppress tight-loop re-dispatches while the conflicting peer lease remains live.
+            let mut matched: Option<(&str, &ActiveTaskLease)> = None;
+            let mut repos: Vec<&String> = state.active_task_leases.keys().collect();
+            repos.sort();
+            if let Some(ref own_repo) = cand.repo
+                && let Some(pos) = repos.iter().position(|r| *r == own_repo)
             {
+                let own = repos.remove(pos);
+                repos.insert(0, own);
+            }
+            'lease_scan: for lease_repo in repos {
+                let Some(active_leases) = state.active_task_leases.get(lease_repo) else {
+                    continue;
+                };
                 for lease in active_leases {
                     if lease.claimed_this_call
                         || (lease.task_id.as_ref().is_some() && lease.task_id == cand.task_id)
@@ -8876,97 +8987,124 @@ fn admit_candidate(
                         .is_some_and(|tid| sup.conflict_tasks.contains(tid))
                         && lease.created_at_ms <= sup.yield_at_ms;
                     if matched_by_id || matched_by_task {
-                        let holder = lease
-                            .task_id
-                            .as_ref()
-                            .map_or_else(|| "active task".to_owned(), ToString::to_string);
-                        let lease_label = lease
-                            .lease_id
-                            .map_or_else(String::new, |id| format!(" #{id}"));
+                        matched = Some((lease_repo.as_str(), lease));
+                        break 'lease_scan;
+                    }
+                }
+            }
+            if let Some((lease_repo, lease)) = matched {
+                let holder = lease
+                    .task_id
+                    .as_ref()
+                    .map_or_else(|| "active task".to_owned(), ToString::to_string);
+                let lease_label = lease
+                    .lease_id
+                    .map_or_else(String::new, |id| format!(" #{id}"));
+                let repo_suffix = if cand.repo.as_deref() == Some(lease_repo) {
+                    String::new()
+                } else {
+                    format!(" on {lease_repo}")
+                };
+                return Err((
+                    DispatchHoldReason::LeaseOverlap,
+                    format!(
+                        "{LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER} while active lease{lease_label} {:?}{repo_suffix} held by {holder} remains live",
+                        lease.glob
+                    ),
+                    None,
+                ));
+            }
+            if sup.conflict_lease_ids.is_empty()
+                && sup.conflict_tasks.is_empty()
+                && let Some(cooldown_until_ms) = sup.zero_commit_cooldown_until_ms
+                && cx.now_ms() < cooldown_until_ms
+            {
+                let remaining_secs = ((cooldown_until_ms - cx.now_ms()) + 999) / 1000;
+                let remaining_secs = remaining_secs.max(1);
+                let window_secs = WORKER_ZERO_COMMIT_YIELD_COOLDOWN_MS / 1000;
+                return Err((
+                    DispatchHoldReason::LeaseOverlap,
+                    format!(
+                        "{WORKER_ZERO_COMMIT_YIELD_COOLDOWN_MARKER} ({remaining_secs}s remaining of {window_secs}s cooldown)"
+                    ),
+                    None,
+                ));
+            }
+        }
+        if let Some(ref repo) = cand.repo
+            && !cand.likely_paths.is_empty()
+        {
+            if let Some(active_leases) = state.active_task_leases.get(repo) {
+                let mut active_overlap: Option<(&str, &str, String)> = None;
+                for cand_path in &cand.likely_paths {
+                    for lease in active_leases {
+                        if lease.task_id.as_ref().is_some() && lease.task_id == cand.task_id {
+                            continue;
+                        }
+                        if crate::ops::leases::globs_overlap(cand_path, &lease.glob) {
+                            let holder = lease.task_id.as_ref().map_or_else(
+                                || "active doing/review task".to_owned(),
+                                ToString::to_string,
+                            );
+                            if lease.claimed_this_call {
+                                return Err((
+                                    DispatchHoldReason::LeaseOverlap,
+                                    format!(
+                                        "path {cand_path:?} overlaps active lease {:?} held by {holder}",
+                                        lease.glob
+                                    ),
+                                    None,
+                                ));
+                            }
+                            if active_overlap.is_none() {
+                                active_overlap =
+                                    Some((cand_path.as_str(), lease.glob.as_str(), holder));
+                            }
+                        }
+                    }
+                }
+                if let Some((cand_path, active_glob, holder)) = active_overlap {
+                    let waited_ms = first_lease_overlap_hold_at
+                        .map(|first_at| cx.now_ms().saturating_sub(first_at));
+                    if is_hot_file_priority(cand)
+                        && let Some(waited) = waited_ms
+                        && waited >= LEASE_OVERLAP_AGE_OUT_MS
+                    {
+                        aged_out = Some(LeaseOverlapAgedOut {
+                            waited_ms: waited,
+                            path: cand_path.to_owned(),
+                            active_glob: active_glob.to_owned(),
+                            holder,
+                        });
+                    } else {
                         return Err((
                             DispatchHoldReason::LeaseOverlap,
                             format!(
-                                "{LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER} while active lease{lease_label} {:?} held by {holder} remains live",
-                                lease.glob
+                                "path {cand_path:?} overlaps active lease {active_glob:?} held by {holder}"
                             ),
                             None,
                         ));
                     }
                 }
             }
-            if !cand.likely_paths.is_empty() {
-                if let Some(active_leases) = state.active_task_leases.get(repo) {
-                    let mut active_overlap: Option<(&str, &str, String)> = None;
-                    for cand_path in &cand.likely_paths {
-                        for lease in active_leases {
-                            if lease.task_id.as_ref().is_some() && lease.task_id == cand.task_id {
-                                continue;
-                            }
-                            if crate::ops::leases::globs_overlap(cand_path, &lease.glob) {
-                                let holder = lease.task_id.as_ref().map_or_else(
-                                    || "active doing/review task".to_owned(),
-                                    ToString::to_string,
-                                );
-                                if lease.claimed_this_call {
-                                    return Err((
-                                        DispatchHoldReason::LeaseOverlap,
-                                        format!(
-                                            "path {cand_path:?} overlaps active lease {:?} held by {holder}",
-                                            lease.glob
-                                        ),
-                                        None,
-                                    ));
-                                }
-                                if active_overlap.is_none() {
-                                    active_overlap =
-                                        Some((cand_path.as_str(), lease.glob.as_str(), holder));
-                                }
-                            }
+            if let Some(reserved) = reserved_hot_paths.get(repo) {
+                for cand_path in &cand.likely_paths {
+                    for (reserved_glob, waiter_task) in reserved {
+                        if waiter_task.as_ref().is_some() && waiter_task == &cand.task_id {
+                            continue;
                         }
-                    }
-                    if let Some((cand_path, active_glob, holder)) = active_overlap {
-                        let waited_ms = first_lease_overlap_hold_at
-                            .map(|first_at| cx.now_ms().saturating_sub(first_at));
-                        if is_hot_file_priority(cand)
-                            && let Some(waited) = waited_ms
-                            && waited >= LEASE_OVERLAP_AGE_OUT_MS
-                        {
-                            aged_out = Some(LeaseOverlapAgedOut {
-                                waited_ms: waited,
-                                path: cand_path.to_owned(),
-                                active_glob: active_glob.to_owned(),
-                                holder,
-                            });
-                        } else {
+                        if crate::ops::leases::globs_overlap(cand_path, reserved_glob) {
+                            let waiter = waiter_task.as_ref().map_or_else(
+                                || "higher-ranked waiting task".to_owned(),
+                                ToString::to_string,
+                            );
                             return Err((
                                 DispatchHoldReason::LeaseOverlap,
                                 format!(
-                                    "path {cand_path:?} overlaps active lease {active_glob:?} held by {holder}"
+                                    "path {cand_path:?} {LEASE_OVERLAP_RESERVED_MARKER} {waiter} (reserved path {reserved_glob:?})"
                                 ),
                                 None,
                             ));
-                        }
-                    }
-                }
-                if let Some(reserved) = reserved_hot_paths.get(repo) {
-                    for cand_path in &cand.likely_paths {
-                        for (reserved_glob, waiter_task) in reserved {
-                            if waiter_task.as_ref().is_some() && waiter_task == &cand.task_id {
-                                continue;
-                            }
-                            if crate::ops::leases::globs_overlap(cand_path, reserved_glob) {
-                                let waiter = waiter_task.as_ref().map_or_else(
-                                    || "higher-ranked waiting task".to_owned(),
-                                    ToString::to_string,
-                                );
-                                return Err((
-                                    DispatchHoldReason::LeaseOverlap,
-                                    format!(
-                                        "path {cand_path:?} {LEASE_OVERLAP_RESERVED_MARKER} {waiter} (reserved path {reserved_glob:?})"
-                                    ),
-                                    None,
-                                ));
-                            }
                         }
                     }
                 }
@@ -9872,6 +10010,15 @@ mod path_token_tests {
             "Yielding back to open: earlier lease #42 held by agent-board-1030 overlaps."
         ));
         assert!(is_lease_yield_note("Hit lease_overlap with vps-456"));
+        assert!(is_lease_yield_note(
+            "Returning to open due to active lease #142 for demo-697."
+        ));
+        assert!(is_lease_yield_note(
+            "Blocked by lease #142 on github.com/example/papers src/main.rs."
+        ));
+        assert!(is_lease_yield_note(
+            "Releasing task: demo-697's lease on src/main.rs."
+        ));
         assert!(!is_lease_yield_note(
             "Opened draft PR #42 after running cargo test."
         ));
@@ -9892,5 +10039,13 @@ mod path_token_tests {
             ]
         );
         assert_eq!(leases, vec![42]);
+
+        let self_demo: TaskId = "demo-543".parse().unwrap();
+        let (demo_tasks, demo_leases) = extract_referenced_task_ids_and_lease_ids(
+            "Returning to open: demo-697's leases #142, #143 on papers/src/main.rs.",
+            &self_demo,
+        );
+        assert_eq!(demo_tasks, vec!["demo-697".parse::<TaskId>().unwrap()]);
+        assert_eq!(demo_leases, vec![142, 143]);
     }
 }
