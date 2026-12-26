@@ -193,6 +193,44 @@ pub struct Config {
     /// Optional `usage_pace` quota-reset auto-resume configuration (`[usage_pace]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_pace: Option<UsagePaceConfig>,
+    /// Optional CoW Rust build-cache retention configuration (`[build_cache]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_cache: Option<BuildCacheConfig>,
+}
+
+/// Optional `[build_cache]` configuration in `config.toml` controlling how many and how long
+/// CoW-cloned Cargo `target/` slots `board watch` retains under
+/// `$BOARD_HOME/worktrees/.build-cache/<repo>/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildCacheConfig {
+    /// Maximum number of per-task build-cache slots kept per repository slug (in addition to
+    /// at most one rolling `_baseline` slot). Defaults to
+    /// [`crate::worktree::BUILD_CACHE_MAX_PER_REPO`] (`2`). Set `0` to disable per-task
+    /// stashing while keeping `_baseline`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_repo: Option<usize>,
+    /// Hours an untouched build-cache slot (per-task or `_baseline`) is kept before pruning.
+    /// Defaults to [`crate::worktree::BUILD_CACHE_TTL`] (`4` hours). Set `0` to disable
+    /// build-cache retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_hours: Option<u32>,
+}
+
+impl BuildCacheConfig {
+    /// Resolves this config section into an effective [`crate::worktree::BuildCachePolicy`].
+    pub fn policy(&self) -> crate::worktree::BuildCachePolicy {
+        crate::worktree::BuildCachePolicy {
+            max_per_repo: self
+                .max_per_repo
+                .unwrap_or(crate::worktree::BUILD_CACHE_MAX_PER_REPO),
+            ttl: self
+                .ttl_hours
+                .map_or(crate::worktree::BUILD_CACHE_TTL, |h| {
+                    chrono::TimeDelta::hours(i64::from(h))
+                }),
+        }
+    }
 }
 
 fn default_pr_watch_poll_secs() -> u64 {
@@ -402,6 +440,14 @@ impl Config {
         self.usage_pace
             .as_ref()
             .is_none_or(|c| c.auto_resume_limited_sessions)
+    }
+
+    /// Effective CoW build-cache retention policy for `$BOARD_HOME/worktrees/.build-cache`.
+    pub fn build_cache_policy(&self) -> crate::worktree::BuildCachePolicy {
+        self.build_cache
+            .as_ref()
+            .map(BuildCacheConfig::policy)
+            .unwrap_or_default()
     }
 }
 
@@ -3263,6 +3309,35 @@ uri_prefix = "s3://archive-bucket/runs/"
 
         let bad_field: Result<Config, _> =
             toml::from_str("[interactive_host]\nkind = \"none\"\nextra = 1\n");
+        assert!(bad_field.is_err());
+    }
+
+    #[test]
+    fn build_cache_config_defaults_and_overrides() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        let default_policy = default_cfg.build_cache_policy();
+        assert_eq!(
+            default_policy.max_per_repo,
+            crate::worktree::BUILD_CACHE_MAX_PER_REPO
+        );
+        assert_eq!(default_policy.max_per_repo, 2);
+        assert_eq!(default_policy.ttl, crate::worktree::BUILD_CACHE_TTL);
+        assert_eq!(default_policy.ttl, chrono::TimeDelta::hours(4));
+
+        let custom_cfg: Config =
+            toml::from_str("[build_cache]\nmax_per_repo = 3\nttl_hours = 6\n").unwrap();
+        let custom_policy = custom_cfg.build_cache_policy();
+        assert_eq!(custom_policy.max_per_repo, 3);
+        assert_eq!(custom_policy.ttl, chrono::TimeDelta::hours(6));
+
+        let baseline_only_cfg: Config =
+            toml::from_str("[build_cache]\nmax_per_repo = 0\n").unwrap();
+        let baseline_only_policy = baseline_only_cfg.build_cache_policy();
+        assert_eq!(baseline_only_policy.max_per_repo, 0);
+        assert_eq!(baseline_only_policy.ttl, chrono::TimeDelta::hours(4));
+
+        let bad_field: Result<Config, _> =
+            toml::from_str("[build_cache]\nmax_per_repo = 1\nunknown = true\n");
         assert!(bad_field.is_err());
     }
 }

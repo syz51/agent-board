@@ -113,11 +113,30 @@ pub const BUILD_CACHE_BASELINE_SLOT: &str = "_baseline";
 /// repo slug.
 const BUILD_CACHE_STAGING_DIR: &str = ".staging";
 
-/// Maximum age of an untouched per-task build-cache entry before pruning.
-pub const BUILD_CACHE_TTL: TimeDelta = TimeDelta::hours(12);
+/// Default maximum age of an untouched build-cache entry before pruning.
+pub const BUILD_CACHE_TTL: TimeDelta = TimeDelta::hours(4);
 
-/// Maximum number of per-task build-cache entries kept per repository slug.
-pub const BUILD_CACHE_MAX_PER_REPO: usize = 6;
+/// Default maximum number of per-task build-cache entries kept per repository slug.
+pub const BUILD_CACHE_MAX_PER_REPO: usize = 2;
+
+/// Effective retention bounds for `$BOARD_HOME/worktrees/.build-cache/<repo>/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildCachePolicy {
+    /// Maximum number of per-task slots kept per repository slug (`0` disables per-task
+    /// stashing while still allowing `_baseline`).
+    pub max_per_repo: usize,
+    /// Maximum age of an untouched per-task or `_baseline` slot (`<= 0` disables caching).
+    pub ttl: TimeDelta,
+}
+
+impl Default for BuildCachePolicy {
+    fn default() -> Self {
+        Self {
+            max_per_repo: BUILD_CACHE_MAX_PER_REPO,
+            ttl: BUILD_CACHE_TTL,
+        }
+    }
+}
 
 /// Maximum time allowed for one CoW clone of a build cache `target/` directory.
 const COW_CLONE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -651,6 +670,7 @@ pub struct WorktreeManager {
     store: Arc<dyn WorktreeStore>,
     build_cache_lock: Arc<tokio::sync::RwLock<()>>,
     active_build_cache_staging: Arc<Mutex<BTreeSet<String>>>,
+    build_cache_policy: Arc<std::sync::RwLock<BuildCachePolicy>>,
     #[cfg(test)]
     cloner: BuildCacheCloner,
     #[cfg(test)]
@@ -688,6 +708,7 @@ impl WorktreeManager {
             store,
             build_cache_lock: Arc::new(tokio::sync::RwLock::new(())),
             active_build_cache_staging: Arc::new(Mutex::new(BTreeSet::new())),
+            build_cache_policy: Arc::new(std::sync::RwLock::new(BuildCachePolicy::default())),
             #[cfg(test)]
             cloner: BuildCacheCloner::CowOnly,
             #[cfg(test)]
@@ -733,6 +754,29 @@ impl WorktreeManager {
 
     pub fn records(&self) -> Result<Vec<WorktreeRecord>> {
         self.store.list()
+    }
+
+    /// Returns the active [`BuildCachePolicy`] applied to stashing and pruning.
+    pub fn build_cache_policy(&self) -> BuildCachePolicy {
+        *self
+            .build_cache_policy
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Updates the active [`BuildCachePolicy`] (for startup configuration and hot-reload).
+    pub fn set_build_cache_policy(&self, policy: BuildCachePolicy) {
+        *self
+            .build_cache_policy
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = policy;
+    }
+
+    /// Builder-style helper setting the initial [`BuildCachePolicy`].
+    #[must_use]
+    pub fn with_build_cache_policy(self, policy: BuildCachePolicy) -> Self {
+        self.set_build_cache_policy(policy);
+        self
     }
 
     /// Creates an isolated git worktree for `spec` at
@@ -1937,6 +1981,10 @@ impl WorktreeManager {
         repo_slug: &str,
         now: Timestamp,
     ) -> Option<BuildCacheCandidate> {
+        let ttl = self.build_cache_policy().ttl;
+        if ttl <= TimeDelta::zero() {
+            return None;
+        }
         let repo_dir = self.build_cache_root().join(safe_segment(repo_slug));
         let rd = std::fs::read_dir(&repo_dir).ok()?;
         let mut best: Option<BuildCacheCandidate> = None;
@@ -1955,7 +2003,7 @@ impl WorktreeManager {
             let Ok(meta) = serde_json::from_str::<BuildCacheMeta>(&meta_raw) else {
                 continue;
             };
-            if now - meta.updated_at >= BUILD_CACHE_TTL {
+            if now - meta.updated_at >= ttl {
                 continue;
             }
             let Ok(target_meta) = std::fs::symlink_metadata(&target_dir) else {
@@ -1999,6 +2047,12 @@ impl WorktreeManager {
         source_run_id: &str,
         now: Timestamp,
     ) -> Result<BuildCacheStashOutcome> {
+        let policy = self.build_cache_policy();
+        if policy.max_per_repo == 0 || policy.ttl <= TimeDelta::zero() {
+            return Ok(BuildCacheStashOutcome::Skipped {
+                reason: "per-task build cache disabled by policy".to_owned(),
+            });
+        }
         let src_target = worktree_path.join("target");
         match tokio::fs::symlink_metadata(&src_target).await {
             Ok(meta) if meta.file_type().is_dir() => {}
@@ -2213,6 +2267,11 @@ impl WorktreeManager {
         task_id: Option<&TaskId>,
         now: Timestamp,
     ) -> Result<BuildCacheStashOutcome> {
+        if self.build_cache_policy().ttl <= TimeDelta::zero() {
+            return Ok(BuildCacheStashOutcome::Skipped {
+                reason: "build cache disabled by policy".to_owned(),
+            });
+        }
         if src_target.file_name() != Some(OsStr::new("target")) {
             return Ok(BuildCacheStashOutcome::Skipped {
                 reason: format!("source {} is not named target", src_target.display()),
@@ -2796,10 +2855,64 @@ impl WorktreeManager {
         }
     }
 
-    /// Evicts expired build-cache entries (older than [`BUILD_CACHE_TTL`], including expired or
-    /// malformed `_baseline` slots) and enforces [`BUILD_CACHE_MAX_PER_REPO`] newest per-task
-    /// entries per repository slug (in addition to at most one `_baseline` slot per repo).
+    /// Lists all stashed per-task build-cache slots currently on disk under
+    /// `$BOARD_HOME/worktrees/.build-cache/<repo>/<task>` (excluding `.staging` and `_baseline`),
+    /// ordered newest-first by `meta.updated_at`.
+    pub async fn list_stashed_task_slots(&self) -> Result<Vec<(String, TaskId)>> {
+        let _read_guard = self.build_cache_lock.read().await;
+        let root = self.build_cache_root();
+        let mut repos = match tokio::fs::read_dir(&root).await {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", root.display())),
+        };
+        let mut found: Vec<(Timestamp, String, TaskId)> = Vec::new();
+        while let Some(repo_entry) = repos.next_entry().await? {
+            if !repo_entry.file_type().await?.is_dir() {
+                continue;
+            }
+            if repo_entry.file_name() == OsStr::new(BUILD_CACHE_STAGING_DIR) {
+                continue;
+            }
+            let Ok(mut slots) = tokio::fs::read_dir(repo_entry.path()).await else {
+                continue;
+            };
+            while let Some(slot_entry) = slots.next_entry().await? {
+                if !slot_entry.file_type().await?.is_dir() {
+                    continue;
+                }
+                if slot_entry.file_name() == OsStr::new(BUILD_CACHE_BASELINE_SLOT) {
+                    continue;
+                }
+                let meta_path = slot_entry.path().join("meta.json");
+                let Ok(raw) = tokio::fs::read_to_string(&meta_path).await else {
+                    continue;
+                };
+                let Ok(meta) = serde_json::from_str::<BuildCacheMeta>(&raw) else {
+                    continue;
+                };
+                if let Some(task_id) = meta.task_id {
+                    found.push((meta.updated_at, meta.repo_slug, task_id));
+                }
+            }
+        }
+        found.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        Ok(found
+            .into_iter()
+            .map(|(_, repo_slug, task_id)| (repo_slug, task_id))
+            .collect())
+    }
+
+    /// Evicts expired build-cache entries (older than the active [`BuildCachePolicy::ttl`],
+    /// including expired or malformed `_baseline` slots) and enforces
+    /// [`BuildCachePolicy::max_per_repo`] newest per-task entries per repository slug (in
+    /// addition to at most one `_baseline` slot per repo).
     pub async fn prune_build_cache(&self, now: Timestamp) -> Result<usize> {
+        let policy = self.build_cache_policy();
         let _write_guard = self.build_cache_lock.write().await;
         let root = self.build_cache_root();
         let mut repos = match tokio::fs::read_dir(&root).await {
@@ -2886,7 +2999,7 @@ impl WorktreeManager {
                     }
                     continue;
                 };
-                if now - meta.updated_at >= BUILD_CACHE_TTL {
+                if policy.ttl <= TimeDelta::zero() || now - meta.updated_at >= policy.ttl {
                     if tokio::fs::remove_dir_all(&slot_path).await.is_ok() {
                         removed += 1;
                         if is_baseline {
@@ -2906,9 +3019,9 @@ impl WorktreeManager {
                     live.push((meta.updated_at, slot_path));
                 }
             }
-            if live.len() > BUILD_CACHE_MAX_PER_REPO {
+            if live.len() > policy.max_per_repo {
                 live.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-                for (_, stale_path) in live.into_iter().skip(BUILD_CACHE_MAX_PER_REPO) {
+                for (_, stale_path) in live.into_iter().skip(policy.max_per_repo) {
                     if tokio::fs::remove_dir_all(&stale_path).await.is_ok() {
                         removed += 1;
                     }
@@ -8377,5 +8490,79 @@ mod tests {
             .unwrap(),
             b"baseline-after-expiry-v2"
         );
+    }
+
+    #[tokio::test]
+    async fn build_cache_policy_bounds_stashing_listing_and_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let manager = WorktreeManager::for_home(home)
+            .with_test_copy_fallback()
+            .with_build_cache_policy(BuildCachePolicy {
+                max_per_repo: 1,
+                ttl: TimeDelta::hours(2),
+            });
+        let slug = "github.com-owner-policy";
+        let src_wt = dir.path().join("src-wt");
+        std::fs::create_dir_all(src_wt.join("target/debug/deps")).unwrap();
+        std::fs::write(src_wt.join("target/debug/deps/libpol.rlib"), b"v1").unwrap();
+
+        let t0 = at();
+        let task1: TaskId = "pol-1".parse().unwrap();
+        let task2: TaskId = "pol-2".parse().unwrap();
+
+        // Stashing 2 tasks with max_per_repo = 1 retains only the newest task slot.
+        let out1 = manager
+            .stash_build_cache(slug, &task1, &src_wt, "worker", "run-1", t0)
+            .await
+            .unwrap();
+        assert!(matches!(out1, BuildCacheStashOutcome::Stashed { .. }));
+        let out2 = manager
+            .stash_build_cache(
+                slug,
+                &task2,
+                &src_wt,
+                "worker",
+                "run-2",
+                t0 + TimeDelta::minutes(10),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out2, BuildCacheStashOutcome::Stashed { .. }));
+
+        let slots = manager.list_stashed_task_slots().await.unwrap();
+        assert_eq!(slots, vec![(slug.to_owned(), task2.clone())]);
+
+        // Custom 2h TTL expires the remaining slot after 2h + 1s.
+        let pruned = manager
+            .prune_build_cache(t0 + TimeDelta::hours(2) + TimeDelta::minutes(11))
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
+        assert!(manager.list_stashed_task_slots().await.unwrap().is_empty());
+
+        // Setting max_per_repo = 0 skips per-task stashing while keeping _baseline working.
+        manager.set_build_cache_policy(BuildCachePolicy {
+            max_per_repo: 0,
+            ttl: TimeDelta::hours(2),
+        });
+        let skipped = manager
+            .stash_build_cache(slug, &task1, &src_wt, "worker", "run-3", t0)
+            .await
+            .unwrap();
+        assert!(matches!(skipped, BuildCacheStashOutcome::Skipped { .. }));
+        let base = manager
+            .refresh_baseline_build_cache(
+                slug,
+                &src_wt.join("target"),
+                "worker",
+                "run-3",
+                Some(&task1),
+                t0,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(base, BuildCacheStashOutcome::Stashed { .. }));
+        assert!(manager.baseline_build_cache_candidate(slug).is_some());
     }
 }

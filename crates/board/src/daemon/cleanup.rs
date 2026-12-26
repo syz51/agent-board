@@ -1010,6 +1010,101 @@ impl Daemon {
         if let Err(err) = self.worktrees.prune_build_cache(now).await {
             tracing::warn!("pruning build cache: {err:#}");
         }
+        self.evict_closed_task_build_caches(now).await;
+    }
+
+    /// Evicts stashed per-task build-cache slots whose task is already closed (`done` or
+    /// `dropped`) on the board, even when that task was merged or closed on another host.
+    /// When a non-expired `done` task's stashed cache is newer than `_baseline`, promotes it
+    /// to `_baseline` before removing the per-task slot. Throttled to at most once per 60s
+    /// and short-circuits on server reachability failures so outages never stall cleanup.
+    pub(super) async fn evict_closed_task_build_caches(&mut self, now: Timestamp) {
+        const EVICT_INTERVAL: TimeDelta = TimeDelta::seconds(60);
+        if self
+            .last_build_cache_closed_evict
+            .is_some_and(|last| now - last < EVICT_INTERVAL)
+        {
+            return;
+        }
+        let slots = match self.worktrees.list_stashed_task_slots().await {
+            Ok(slots) => slots,
+            Err(err) => {
+                tracing::warn!("listing stashed build-cache slots: {err:#}");
+                return;
+            }
+        };
+        if slots.is_empty() {
+            return;
+        }
+        self.last_build_cache_closed_evict = Some(now);
+        let ttl = self.worktrees.build_cache_policy().ttl;
+        for (repo_slug, task_id) in slots {
+            let detail = match self.client().task(&task_id).await {
+                Ok(detail) => detail,
+                Err(err) => {
+                    if err.to_string().contains("404") || err.to_string().contains("not found") {
+                        continue;
+                    }
+                    tracing::debug!(
+                        "stopping closed-task build-cache eviction after server error on {task_id}: {err:#}"
+                    );
+                    break;
+                }
+            };
+            if !detail.task.status.is_closed() {
+                continue;
+            }
+            if detail.task.status == board_proto::TaskStatus::Done
+                && ttl > TimeDelta::zero()
+                && let Some(stashed) = self
+                    .worktrees
+                    .task_build_cache_candidate(&repo_slug, &task_id)
+                && now - stashed.updated_at < ttl
+            {
+                let baseline_stale = self
+                    .worktrees
+                    .baseline_build_cache_candidate(&repo_slug)
+                    .is_none_or(|base| base.updated_at < stashed.updated_at);
+                if baseline_stale {
+                    let _ = self
+                        .worktrees
+                        .refresh_baseline_build_cache(
+                            &repo_slug,
+                            &stashed.target_dir,
+                            "closed_task",
+                            task_id.as_str(),
+                            Some(&task_id),
+                            now,
+                        )
+                        .await;
+                }
+            }
+            match self
+                .worktrees
+                .remove_task_build_cache(&repo_slug, &task_id)
+                .await
+            {
+                Ok(true) => {
+                    let _ = state::append_worktree_event(
+                        &self.ctx.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "build_cache_task_evicted",
+                            "repo_slug": repo_slug,
+                            "task_id": task_id,
+                            "task_status": detail.task.status,
+                            "reason": "task_closed",
+                        }),
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "evicting closed task build cache for {task_id} ({repo_slug}): {err:#}"
+                    );
+                }
+            }
+        }
     }
 
     /// Collects candidate `target/` build-cache directories for a review of `tasks`, ordered
@@ -1264,8 +1359,12 @@ impl Daemon {
         now: Timestamp,
     ) -> Option<crate::worktree::BuildCacheCandidate> {
         let slug = crate::worktree::repo_slug(repo_key, project);
+        let ttl = self.worktrees.build_cache_policy().ttl;
+        if ttl <= TimeDelta::zero() {
+            return None;
+        }
         if let Some(existing) = self.worktrees.baseline_build_cache_candidate(&slug)
-            && now - existing.updated_at < crate::worktree::BUILD_CACHE_TTL
+            && now - existing.updated_at < ttl
         {
             return Some(existing);
         }
@@ -1388,6 +1487,10 @@ impl Daemon {
         now: Timestamp,
     ) -> Option<crate::worktree::BuildCacheSeedOutcome> {
         let slug = crate::worktree::repo_slug(repo_key, project);
+        let ttl = self.worktrees.build_cache_policy().ttl;
+        if ttl <= TimeDelta::zero() {
+            return None;
+        }
         let baseline = self
             .ensure_repo_baseline_build_cache(project, repo_key, Some(dst_worktree), now)
             .await;
@@ -1395,7 +1498,7 @@ impl Daemon {
         let mut candidates: Vec<(bool, crate::worktree::BuildCacheCandidate)> = Vec::new();
         if let Some(tid) = task_id
             && let Some(task_cand) = self.worktrees.task_build_cache_candidate(&slug, tid)
-            && now - task_cand.updated_at < crate::worktree::BUILD_CACHE_TTL
+            && now - task_cand.updated_at < ttl
         {
             candidates.push((true, task_cand));
         }
@@ -1577,7 +1680,20 @@ impl Daemon {
         if !src_target.exists() {
             return;
         }
+        let mut allow_baseline = promote_baseline;
         for task_id in tasks {
+            if let Ok(detail) = self.client().task(task_id).await
+                && detail.task.status.is_closed()
+            {
+                if detail.task.status == board_proto::TaskStatus::Dropped {
+                    allow_baseline = false;
+                }
+                let _ = self
+                    .worktrees
+                    .remove_task_build_cache(&record.repo_slug, task_id)
+                    .await;
+                continue;
+            }
             match self
                 .worktrees
                 .stash_build_cache(
@@ -1614,7 +1730,7 @@ impl Daemon {
             }
         }
 
-        if promote_baseline && matches!(source_kind, "worker" | "review" | "after-merge") {
+        if allow_baseline && matches!(source_kind, "worker" | "review" | "after-merge") {
             if self.worktrees.worktree_is_git_clean(&record.path).await {
                 match self
                     .worktrees
