@@ -16,6 +16,7 @@ import { HomeScreen } from "./screens/boards.tsx";
 import { HealthScreen } from "./screens/health.tsx";
 import { RunDetailScreen, RunsScreen } from "./screens/runs.tsx";
 import { SchedulesScreen } from "./screens/schedules.tsx";
+import { SecretScreen, SecretsScreen } from "./screens/secrets.tsx";
 import { TaskScreen } from "./screens/task.tsx";
 
 /** A search value as a non-empty string, or nothing. */
@@ -148,6 +149,8 @@ const routeTree = rootRoute.addChildren([
     component: AsksScreen,
   }),
   createRoute({ getParentRoute: () => rootRoute, path: "/asks/$id", component: AskScreen }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/secrets", component: SecretsScreen }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/secrets/$id", component: SecretScreen }),
   createRoute({
     getParentRoute: () => rootRoute,
     path: "/runs",

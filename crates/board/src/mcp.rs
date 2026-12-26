@@ -926,6 +926,80 @@ const TOOLS: &[ToolSpec] = &[
             ]
         },
     },
+    ToolSpec {
+        name: "request_secret",
+        description: ToolDescription::Static(
+            "Request a secret (password/token/PIN) without plaintext entering chat. Saves to a 0600 file; detaches past 45s and wakes when answered.",
+        ),
+        params: || {
+            vec![
+                (
+                    "label",
+                    s("Short prompt title.", board_proto::SECRET_LABEL_CHARS_MAX),
+                    true,
+                ),
+                (
+                    "reason",
+                    s("Why it is needed.", board_proto::SECRET_REASON_CHARS_MAX),
+                    true,
+                ),
+                (
+                    "fields",
+                    json!({
+                        "type": "array",
+                        "maxItems": board_proto::SECRET_FIELDS_MAX,
+                        "description": "Optional masked fields (default: one required value).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": s("Field key.", board_proto::SECRET_FIELD_NAME_CHARS_MAX),
+                                "label": s("Field label.", board_proto::SECRET_FIELD_LABEL_CHARS_MAX),
+                                "optional": b("Allow blank."),
+                            },
+                            "required": ["name", "label"],
+                            "additionalProperties": false,
+                        },
+                    }),
+                    false,
+                ),
+                ("delivery", one_of(&["file", "ref"], "Default file."), false),
+                (
+                    "ttl_secs",
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": board_proto::SECRET_TTL_SECS_MAX,
+                        "description": "Default 900 (86400 with sudo_scope).",
+                    }),
+                    false,
+                ),
+                (
+                    "sudo_scope",
+                    s(
+                        "user@host to reuse valid 0600 file.",
+                        board_proto::SECRET_SUDO_SCOPE_CHARS_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "url",
+                    s(
+                        "Optional http/https sign-in link.",
+                        board_proto::SECRET_URL_CHARS_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "idempotency_key",
+                    s(
+                        "Reuse valid file for key.",
+                        board_proto::SECRET_IDEMPOTENCY_KEY_CHARS_MAX,
+                    ),
+                    false,
+                ),
+            ]
+        },
+    },
 ];
 
 fn tool(spec: &ToolSpec) -> Tool {
@@ -1509,6 +1583,27 @@ impl BoardMcp {
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?
             }
+            "request_secret" => {
+                let a: RequestSecretArgs = parse(name, args)?;
+                let params = crate::secret::RequestSecretParams::validate(
+                    a.label,
+                    a.reason,
+                    a.fields,
+                    a.delivery,
+                    a.ttl_secs,
+                    a.sudo_scope,
+                    a.url,
+                    a.idempotency_key,
+                )?;
+                let runtime = crate::secret::SecretRuntime::from_ctx(&ctx)?;
+                let outcome = crate::secret::execute_request_secret(params, runtime).await?;
+                let json_val = serde_json::to_value(&outcome)?;
+                let text = serde_json::to_string(&json_val)?;
+                Output {
+                    text,
+                    json: json_val,
+                }
+            }
             other => anyhow::bail!("unknown tool {other:?}; see tools/list"),
         };
         Ok(out.text)
@@ -1622,6 +1717,20 @@ struct BoardArgs {
 #[serde(deny_unknown_fields)]
 struct JoinArgs {
     board: Option<BoardSlug>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestSecretArgs {
+    label: String,
+    reason: String,
+    #[serde(default)]
+    fields: Vec<board_proto::SecretFieldSpec>,
+    delivery: Option<board_proto::SecretDelivery>,
+    ttl_secs: Option<u64>,
+    sudo_scope: Option<String>,
+    url: Option<String>,
+    idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1960,6 +2069,7 @@ mod tests {
                 "feedback_resolve",
                 "board_join",
                 "pr_watch",
+                "request_secret",
             ]
         );
         for tool in &tools {
@@ -2035,7 +2145,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 20_500, "tool list: {schemas}");
+        assert!(schemas < 22_200, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -2240,6 +2350,7 @@ mod tests {
             "feedback_resolve" => parse::<ResolveArgs>(tool, args).map(drop),
             "board_join" => parse::<JoinArgs>(tool, args).map(drop),
             "pr_watch" => parse::<PrWatchArgs>(tool, args).map(drop),
+            "request_secret" => parse::<RequestSecretArgs>(tool, args).map(drop),
             other => panic!("no argument type for {other}"),
         }
     }
