@@ -16,8 +16,8 @@ use board::config::{Config, Home};
 use board::daemon::Daemon;
 use board::daemon::device_rpc;
 use board::gh::{
-    Checks, Gh, MergeState, PrCommentItem, PrHeadCommit, PrReviewItem, PrState, PrWatchSnapshot,
-    PullRequest, ReviewDecision, Updated, parse_pr_watch_snapshot,
+    Checks, Gh, MergeState, MergeSubmit, PrCommentItem, PrHeadCommit, PrReviewItem, PrState,
+    PrWatchSnapshot, PullRequest, ReviewDecision, Updated, parse_pr_watch_snapshot,
 };
 use board::interactive_host::t3::T3Host;
 use board::interactive_host::{
@@ -344,8 +344,13 @@ impl Gh for FakeGh {
         Box::pin(async { Ok(Updated::Done) })
     }
 
-    fn merge<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn merge<'a>(
+        &'a self,
+        _: &'a Path,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<MergeSubmit>> {
+        Box::pin(async { Ok(MergeSubmit::Submitted) })
     }
 }
 

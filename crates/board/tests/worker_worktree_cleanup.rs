@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use board::client::Client;
 use board::config::{Config, DispatchMode, Home};
 use board::daemon::Daemon;
-use board::gh::{Gh, PullRequest, Updated};
+use board::gh::{Gh, MergeSubmit, PullRequest, Updated};
 use board::identity::RepoInfo;
 use board::ops::Ctx;
 use board::runner::{FakeRunner, Runner, RunnerRegistry, RunnerState, RunnerStatus, T3Runner};
@@ -136,7 +136,12 @@ impl Gh for NoopGh {
         Box::pin(async move { bail!("unexpected gh ready {pr}") })
     }
 
-    fn merge<'a>(&'a self, _: &'a Path, pr: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+    fn merge<'a>(
+        &'a self,
+        _: &'a Path,
+        pr: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<MergeSubmit>> {
         Box::pin(async move { bail!("unexpected gh merge {pr}") })
     }
 

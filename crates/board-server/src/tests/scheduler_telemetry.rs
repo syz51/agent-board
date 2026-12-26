@@ -3362,6 +3362,346 @@ async fn scheduler_holds_endpoint_lists_filters_and_validates() {
 }
 
 #[tokio::test]
+async fn interactive_runs_excluded_from_scheduler_latency_and_wum_metrics() {
+    let t = T::new();
+    let pro_tok = create_device(&t, "mac-pro").await;
+    let air_tok = create_device(&t, "mac-air").await;
+    t.register(WORKER, Some(REPO), None).await;
+
+    let repo_a = "github.com/example/a";
+    let repo_b = "github.com/example/b";
+    autopilot_board(&t, "alpha", &[repo_a], 4).await;
+    autopilot_board(&t, "beta", &[repo_b], 4).await;
+
+    heartbeat_device(&t, &pro_tok, "mac-pro", &["git:cloneable"], &[repo_a], 12).await;
+    heartbeat_device(&t, &air_tok, "mac-air", &["git:cloneable"], &[repo_b], 8).await;
+
+    // 1. Managed worker run on `alpha` via `mac-pro` (2u, 60s -> 2.0 wum; wait 10s; start 5s; conflict 15s).
+    let _t1 = t.task(WORKER, "alpha", "Alpha managed task").await;
+    t.advance(TimeDelta::seconds(10));
+    let (status, claimed) = send_as(
+        &t,
+        &pro_tok,
+        "POST",
+        "/v1/dispatch/claim",
+        None,
+        Some(json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["git:cloneable"],
+            "repos": [repo_a]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{claimed}");
+    let r1 = claimed["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.advance(TimeDelta::seconds(5));
+    let (status, v) = send_as(
+        &t,
+        &pro_tok,
+        "PATCH",
+        &format!("/v1/runs/{r1}"),
+        None,
+        Some(json!({ "state": "running" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    t.advance(TimeDelta::seconds(60));
+    let (status, v) = send_as(
+        &t,
+        &pro_tok,
+        "PATCH",
+        &format!("/v1/runs/{r1}"),
+        None,
+        Some(json!({
+            "state": "succeeded",
+            "outcome": {
+                "conflict_wait_secs": 15,
+                "tokens_in": 10_000,
+                "cached_tokens": 6_000,
+                "tokens_out": 400,
+                "reasoning_tokens": 50
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+
+    // 2. Newly closed multi-day interactive run on `beta` / `mac-air`, even with a claimed
+    //    task and a prior `conflict_key` scheduler hold on that task.
+    let beta_task = t.task(WORKER, "beta", "Beta interactive task").await;
+    let hold_at = t.state.now().timestamp_millis();
+    t.exec(&format!(
+        "INSERT INTO scheduler_holds (at, board, task_id, device, reason, detail, conflict_key, policy_version) \
+         VALUES ({hold_at}, 'beta', '{beta_task}', 'mac-air', 'conflict_key', 'held', 'repo:beta', 'v1-default')"
+    ));
+    t.advance(TimeDelta::minutes(5));
+
+    const INTERACTIVE_AGENT: &str = "claude:interactive-multiday";
+    let (status, v) = send_as(
+        &t,
+        &air_tok,
+        "POST",
+        "/v1/agents",
+        Some(INTERACTIVE_AGENT),
+        Some(json!({
+            "id": INTERACTIVE_AGENT,
+            "runtime": "claude",
+            "device": "mac-air",
+            "repo": repo_b,
+            "cwd": "/tmp/beta"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = send_as(
+        &t,
+        &air_tok,
+        "POST",
+        &format!("/v1/tasks/{beta_task}/claim"),
+        Some(INTERACTIVE_AGENT),
+        Some(json!({ "agent": INTERACTIVE_AGENT })),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    // Stay idle in waiting_external for 9 days, then end with token usage.
+    let (status, v) = send_as(
+        &t,
+        &air_tok,
+        "POST",
+        &format!("/v1/agents/{INTERACTIVE_AGENT}/state"),
+        Some(INTERACTIVE_AGENT),
+        Some(json!({ "state": "idle", "paused_until": null })),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    t.advance(TimeDelta::days(9));
+    let (status, v) = send_as(
+        &t,
+        &air_tok,
+        "POST",
+        &format!("/v1/agents/{INTERACTIVE_AGENT}/state"),
+        Some(INTERACTIVE_AGENT),
+        Some(json!({
+            "state": "ended",
+            "paused_until": null,
+            "token_usage": {
+                "tokens_in": 50_000,
+                "cached_tokens": 35_000,
+                "tokens_out": 1_500,
+                "reasoning_tokens": 250
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+
+    // Verify `record_run_outcome` stored NULL for all 5 latency/wum columns while keeping
+    // board/device/kind/terminal_state and token telemetry intact.
+    struct InteractiveOutcomeRow {
+        board: Option<String>,
+        device: Option<String>,
+        kind: String,
+        terminal_state: String,
+        r2l: Option<i64>,
+        l2r: Option<i64>,
+        rsecs: Option<i64>,
+        cwait: Option<i64>,
+        wum: Option<f64>,
+        ti: Option<i64>,
+        ct: Option<i64>,
+        to: Option<i64>,
+        rt: Option<i64>,
+        wch: Option<i64>,
+    }
+    let row = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            Ok(cx.db.query_row(
+                "SELECT board, device, kind, terminal_state, \
+                        ready_to_leased_secs, leased_to_running_secs, running_secs, \
+                        conflict_wait_secs, weight_unit_minutes, \
+                        tokens_in, cached_tokens, tokens_out, reasoning_tokens, warm_cache_hit \
+                 FROM run_outcomes WHERE kind = 'interactive'",
+                [],
+                |r| {
+                    Ok(InteractiveOutcomeRow {
+                        board: r.get(0)?,
+                        device: r.get(1)?,
+                        kind: r.get(2)?,
+                        terminal_state: r.get(3)?,
+                        r2l: r.get(4)?,
+                        l2r: r.get(5)?,
+                        rsecs: r.get(6)?,
+                        cwait: r.get(7)?,
+                        wum: r.get(8)?,
+                        ti: r.get(9)?,
+                        ct: r.get(10)?,
+                        to: r.get(11)?,
+                        rt: r.get(12)?,
+                        wch: r.get(13)?,
+                    })
+                },
+            )?)
+        })
+        .unwrap();
+    assert_eq!(row.board.as_deref(), Some("beta"));
+    assert_eq!(row.device.as_deref(), Some("mac-air"));
+    assert_eq!(row.kind, "interactive");
+    assert_eq!(row.terminal_state, "succeeded");
+    assert_eq!(
+        row.r2l, None,
+        "interactive ready_to_leased_secs must be NULL"
+    );
+    assert_eq!(
+        row.l2r, None,
+        "interactive leased_to_running_secs must be NULL"
+    );
+    assert_eq!(row.rsecs, None, "interactive running_secs must be NULL");
+    assert_eq!(
+        row.cwait, None,
+        "interactive conflict_wait_secs must be NULL"
+    );
+    assert_eq!(
+        row.wum, None,
+        "interactive weight_unit_minutes must be NULL"
+    );
+    assert_eq!(row.ti, Some(50_000));
+    assert_eq!(row.ct, Some(35_000));
+    assert_eq!(row.to, Some(1_500));
+    assert_eq!(row.rt, Some(250));
+    assert_eq!(row.wch, Some(1));
+
+    // 3. Seed a legacy historical interactive `run_outcomes` row with huge multi-day timing/wum
+    //    values to verify `scheduler_stats` ignores them without needing a manual DB backfill.
+    let now_ms = t.state.now().timestamp_millis();
+    let legacy_start = now_ms - TimeDelta::days(9).num_milliseconds();
+    t.exec(&format!(
+        "INSERT INTO runs ( \
+             id, origin, kind, runner, state, device, board, cost_units, \
+             created_at, started_at, ended_at, updated_at \
+         ) VALUES ( \
+             'run-interactive-legacy-9d', 'interactive', 'interactive', 'claude', 'succeeded', \
+             'mac-air', 'beta', 1, {legacy_start}, {legacy_start}, {now_ms}, {now_ms} \
+         ); \
+         INSERT INTO run_outcomes ( \
+             run_id, board, device, kind, terminal_state, \
+             ready_to_leased_secs, leased_to_running_secs, running_secs, conflict_wait_secs, \
+             weight_unit_minutes, tokens_in, cached_tokens, tokens_out, reasoning_tokens, \
+             warm_cache_hit, recorded_at \
+         ) VALUES ( \
+             'run-interactive-legacy-9d', 'beta', 'mac-air', 'interactive', 'succeeded', \
+             86400, 3600, 1906136, 2440243, \
+             56263003.7, 30000, 20000, 900, 180, \
+             1, {now_ms} \
+         )"
+    ));
+
+    // 4. Verify `/v1/stats/scheduler` excludes both new and legacy interactive rows from all
+    //    latency and weight-unit-minute metrics while preserving runs_by_kind and tokens_by_kind.
+    let stats = t.ok("GET", "/v1/stats/scheduler?days=30", None, None).await;
+    assert_eq!(stats["runs_total"], 3, "{stats}");
+    assert_eq!(stats["runs_by_kind"]["worker"], 1, "{stats}");
+    assert_eq!(stats["runs_by_kind"]["interactive"], 2, "{stats}");
+    assert!(
+        (stats["total_weight_unit_minutes"].as_f64().unwrap() - 2.0).abs() < 1e-6,
+        "expected 2.0 wum from managed worker only: {stats}"
+    );
+
+    assert_eq!(stats["ready_to_leased_secs"]["count"], 1, "{stats}");
+    assert_eq!(stats["ready_to_leased_secs"]["p50"], 10.0, "{stats}");
+    assert_eq!(stats["ready_to_leased_secs"]["p90"], 10.0, "{stats}");
+    assert_eq!(stats["leased_to_running_secs"]["count"], 1, "{stats}");
+    assert_eq!(stats["leased_to_running_secs"]["p50"], 5.0, "{stats}");
+    assert_eq!(stats["running_secs"]["count"], 1, "{stats}");
+    assert_eq!(stats["running_secs"]["p50"], 60.0, "{stats}");
+    assert_eq!(stats["running_secs"]["p90"], 60.0, "{stats}");
+    assert_eq!(stats["conflict_wait_secs"]["count"], 1, "{stats}");
+    assert_eq!(stats["conflict_wait_secs"]["p50"], 15.0, "{stats}");
+    assert_eq!(stats["conflict_wait_secs"]["p90"], 15.0, "{stats}");
+
+    let per_board = stats["per_board"].as_array().unwrap();
+    let alpha = per_board.iter().find(|b| b["board"] == "alpha").unwrap();
+    let beta = per_board.iter().find(|b| b["board"] == "beta").unwrap();
+    assert_eq!(alpha["runs"], 1);
+    assert!((alpha["weight_unit_minutes"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    assert!((alpha["fair_share_percent"].as_f64().unwrap() - 100.0).abs() < 1e-6);
+    assert_eq!(alpha["ready_to_leased_p50_secs"], 10.0);
+    assert_eq!(beta["runs"], 2);
+    assert!((beta["weight_unit_minutes"].as_f64().unwrap()).abs() < 1e-6);
+    assert!((beta["fair_share_percent"].as_f64().unwrap()).abs() < 1e-6);
+    assert!(beta["ready_to_leased_p50_secs"].is_null(), "{beta}");
+    assert!(beta["ready_to_leased_p90_secs"].is_null(), "{beta}");
+
+    let per_device = stats["per_device"].as_array().unwrap();
+    let pro = per_device
+        .iter()
+        .find(|d| d["device"] == "mac-pro")
+        .unwrap();
+    let air = per_device
+        .iter()
+        .find(|d| d["device"] == "mac-air")
+        .unwrap();
+    assert_eq!(pro["runs"], 1);
+    assert!((pro["weight_unit_minutes"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    assert_eq!(air["runs"], 2);
+    assert!((air["weight_unit_minutes"].as_f64().unwrap()).abs() < 1e-6);
+
+    let per_policy = stats["per_policy_version"].as_array().unwrap();
+    let v1 = per_policy
+        .iter()
+        .find(|p| p["policy_version"] == "v1-default")
+        .unwrap();
+    let unv = per_policy
+        .iter()
+        .find(|p| p["policy_version"] == "unversioned")
+        .unwrap();
+    assert_eq!(v1["runs"], 1);
+    assert!((v1["total_weight_unit_minutes"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    assert_eq!(v1["ready_to_leased_p50_secs"], 10.0);
+    assert_eq!(v1["running_p50_secs"], 60.0);
+    assert_eq!(unv["runs"], 2);
+    assert!((unv["total_weight_unit_minutes"].as_f64().unwrap()).abs() < 1e-6);
+    assert!(unv["ready_to_leased_p50_secs"].is_null(), "{unv}");
+    assert!(unv["ready_to_leased_p90_secs"].is_null(), "{unv}");
+    assert!(unv["running_p50_secs"].is_null(), "{unv}");
+
+    // Token telemetry remains intact across all runs including interactive.
+    assert_eq!(stats["runs_with_tokens"], 3, "{stats}");
+    assert_eq!(stats["tokens_in_total"], 90_000, "{stats}");
+    assert_eq!(stats["cached_tokens_total"], 61_000, "{stats}");
+    assert_eq!(stats["tokens_out_total"], 2_800, "{stats}");
+    assert_eq!(stats["reasoning_tokens_total"], 480, "{stats}");
+    assert_eq!(stats["tokens_by_kind"]["interactive"]["runs"], 2, "{stats}");
+    assert_eq!(
+        stats["tokens_by_kind"]["interactive"]["tokens_in"], 80_000,
+        "{stats}"
+    );
+    assert_eq!(
+        stats["tokens_by_kind"]["interactive"]["cached_tokens"], 55_000,
+        "{stats}"
+    );
+    assert_eq!(
+        stats["tokens_by_kind"]["interactive"]["tokens_out"], 2_400,
+        "{stats}"
+    );
+    assert_eq!(
+        stats["tokens_by_kind"]["interactive"]["reasoning_tokens"], 430,
+        "{stats}"
+    );
+    assert_eq!(stats["tokens_by_kind"]["worker"]["runs"], 1, "{stats}");
+    assert_eq!(
+        stats["tokens_by_kind"]["worker"]["tokens_in"], 10_000,
+        "{stats}"
+    );
+}
+
+#[tokio::test]
 async fn cancelled_pre_review_deferrals_skip_run_outcomes_while_keeping_runs_cooldown_and_normal_cancellations()
  {
     let t = T::new();
