@@ -1881,7 +1881,8 @@ async fn cleanup_evicts_closed_task_build_caches_across_hosts() {
     let t2 = t0 + TimeDelta::minutes(10);
     let t3 = t0 + TimeDelta::minutes(15);
 
-    let done_task: TaskId = "ab-1".parse().unwrap();
+    let done_older: TaskId = "ab-1".parse().unwrap();
+    let done_newer: TaskId = "ab-4".parse().unwrap();
     let dropped_task: TaskId = "ab-2".parse().unwrap();
     let review_task: TaskId = "ab-3".parse().unwrap();
 
@@ -1921,13 +1922,14 @@ async fn cleanup_evicts_closed_task_build_caches_across_hosts() {
             ),
         );
     };
-    stub_task(&done_task, "done");
+    stub_task(&done_older, "done");
+    stub_task(&done_newer, "done");
     stub_task(&dropped_task, "dropped");
     stub_task(&review_task, "review");
 
     let cfg = Config {
         build_cache: Some(crate::config::BuildCacheConfig {
-            max_per_repo: Some(4),
+            max_per_repo: Some(5),
             ttl_hours: Some(4),
         }),
         ..Config::default()
@@ -1943,13 +1945,26 @@ async fn cleanup_evicts_closed_task_build_caches_across_hosts() {
         std::fs::write(wt.join("target/debug/deps/libab.rlib"), bytes).unwrap();
         wt
     };
-    let wt_done = make_src("wt-done", b"done-task-build");
+    let wt_done_older = make_src("wt-done-older", b"done-older-build");
+    let wt_done_newer = make_src("wt-done-newer", b"done-newer-build");
     let wt_dropped = make_src("wt-dropped", b"dropped-task-build");
     let wt_review = make_src("wt-review", b"review-task-build");
 
     daemon
         .worktrees
-        .stash_build_cache(slug, &done_task, &wt_done, "worker", "run-1", t0)
+        .stash_build_cache(slug, &done_older, &wt_done_older, "worker", "run-1", t0)
+        .await
+        .unwrap();
+    daemon
+        .worktrees
+        .stash_build_cache(
+            slug,
+            &done_newer,
+            &wt_done_newer,
+            "worker",
+            "run-1b",
+            t0 + TimeDelta::minutes(8),
+        )
         .await
         .unwrap();
     daemon
@@ -1969,9 +1984,16 @@ async fn cleanup_evicts_closed_task_build_caches_across_hosts() {
     assert!(
         daemon
             .worktrees
-            .task_build_cache_candidate(slug, &done_task)
+            .task_build_cache_candidate(slug, &done_older)
             .is_none(),
-        "done task slot must be evicted during cleanup"
+        "older done task slot must be evicted during cleanup"
+    );
+    assert!(
+        daemon
+            .worktrees
+            .task_build_cache_candidate(slug, &done_newer)
+            .is_none(),
+        "newer done task slot must be evicted during cleanup"
     );
     assert!(
         daemon
@@ -1988,7 +2010,7 @@ async fn cleanup_evicts_closed_task_build_caches_across_hosts() {
         "in-flight review task slot must be preserved"
     );
 
-    // `_baseline` must be promoted from the `done` task, NOT overwritten by the `dropped` task.
+    // `_baseline` must be promoted from the NEWER `done` task, NOT the older `done` or `dropped` task.
     assert_eq!(
         std::fs::read(
             daemon
@@ -1997,6 +2019,25 @@ async fn cleanup_evicts_closed_task_build_caches_across_hosts() {
                 .join("target/debug/deps/libab.rlib")
         )
         .unwrap(),
-        b"done-task-build"
+        b"done-newer-build"
+    );
+
+    // An expired `done` task slot must be pruned rather than resurrected into `_baseline`.
+    let expired_done: TaskId = "ab-5".parse().unwrap();
+    stub_task(&expired_done, "done");
+    let wt_expired = make_src("wt-expired", b"expired-done-build");
+    daemon
+        .worktrees
+        .stash_build_cache(slug, &expired_done, &wt_expired, "worker", "run-5", t0)
+        .await
+        .unwrap();
+    let t_after_ttl = t3 + TimeDelta::hours(5);
+    daemon.cleanup_ended_worktrees(t_after_ttl).await;
+    assert!(
+        daemon
+            .worktrees
+            .baseline_build_cache_candidate(slug)
+            .is_none(),
+        "expired done slot must not resurrect into _baseline"
     );
 }

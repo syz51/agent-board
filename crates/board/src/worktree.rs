@@ -2856,7 +2856,8 @@ impl WorktreeManager {
     }
 
     /// Lists all stashed per-task build-cache slots currently on disk under
-    /// `$BOARD_HOME/worktrees/.build-cache/<repo>/<task>` (excluding `.staging` and `_baseline`).
+    /// `$BOARD_HOME/worktrees/.build-cache/<repo>/<task>` (excluding `.staging` and `_baseline`),
+    /// ordered newest-first by `meta.updated_at`.
     pub async fn list_stashed_task_slots(&self) -> Result<Vec<(String, TaskId)>> {
         let _read_guard = self.build_cache_lock.read().await;
         let root = self.build_cache_root();
@@ -2865,7 +2866,7 @@ impl WorktreeManager {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(err).with_context(|| format!("reading {}", root.display())),
         };
-        let mut found = Vec::new();
+        let mut found: Vec<(Timestamp, String, TaskId)> = Vec::new();
         while let Some(repo_entry) = repos.next_entry().await? {
             if !repo_entry.file_type().await?.is_dir() {
                 continue;
@@ -2891,11 +2892,19 @@ impl WorktreeManager {
                     continue;
                 };
                 if let Some(task_id) = meta.task_id {
-                    found.push((meta.repo_slug, task_id));
+                    found.push((meta.updated_at, meta.repo_slug, task_id));
                 }
             }
         }
-        Ok(found)
+        found.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        Ok(found
+            .into_iter()
+            .map(|(_, repo_slug, task_id)| (repo_slug, task_id))
+            .collect())
     }
 
     /// Evicts expired build-cache entries (older than the active [`BuildCachePolicy::ttl`],

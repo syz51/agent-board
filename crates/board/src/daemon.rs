@@ -487,6 +487,8 @@ pub struct Daemon {
     reachability: Arc<ServerReachability>,
     /// The time of the last reconcile.
     last_pass: Option<Timestamp>,
+    /// Last time [`Self::evict_closed_task_build_caches`] polled the server for closed tasks.
+    last_build_cache_closed_evict: Option<Timestamp>,
     /// The threads with a run in progress on this device, read from T3 at most once in a
     /// reconcile, when a board first wants a slot; `None` before that.
     running: Option<device::Running>,
@@ -623,6 +625,7 @@ impl Daemon {
             token_backfill_checked: BTreeSet::new(),
             last_token_backfill: None,
             last_local_prune: None,
+            last_build_cache_closed_evict: None,
             merge_backoffs: MergeBackoff::default(),
             review_waits: ReviewWaitBackoff::default(),
             review_deferred_this_tick: BTreeMap::new(),
