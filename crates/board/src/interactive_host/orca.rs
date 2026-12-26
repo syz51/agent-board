@@ -33,8 +33,9 @@ use serde_json::Value;
 use crate::config::{Config, InteractiveHostKind, ThreadModel};
 use crate::identity::{ORCA_SESSION_ENV, ORCA_SESSION_ID_PREFIX, normalize_orca_session_id};
 use crate::interactive_host::{
-    HostCapabilities, HostProject, InteractiveHost, LaunchOptions, RecentMessages, RunningBatch,
-    SessionDetail, SessionInfo, SessionMessage, SessionSummary, UserMessage,
+    HostCapabilities, HostProject, InteractiveHost, LaunchOptions, ProjectSessionsBatch,
+    RecentMessages, RunningBatch, SessionDetail, SessionInfo, SessionMessage, SessionSummary,
+    UserMessage,
 };
 use crate::t3::SendMode;
 
@@ -920,6 +921,35 @@ impl InteractiveHost for OrcaHost {
                 .filter_map(parse_session_summary)
                 .collect();
             Ok(Some(summaries))
+        })
+    }
+
+    fn list_all_project_sessions<'a>(
+        &'a self,
+        projects: &'a [(String, PathBuf)],
+    ) -> BoxFuture<'a, Option<Result<ProjectSessionsBatch>>> {
+        Box::pin(async move {
+            if projects.is_empty() {
+                return Some(Ok(Vec::new()));
+            }
+            let repos = match self.list_repos().await {
+                Ok(r) => r,
+                Err(err) => return Some(Err(err)),
+            };
+            let agents = match self.list_agents_raw(None).await {
+                Ok(a) => a,
+                Err(err) => return Some(Err(err)),
+            };
+            let mut out = Vec::with_capacity(projects.len());
+            for (label, path) in projects {
+                let matched = filter_agents_for_project(path, &repos, &agents);
+                let summaries = matched
+                    .into_iter()
+                    .filter_map(parse_session_summary)
+                    .collect();
+                out.push((label.clone(), path.clone(), summaries));
+            }
+            Some(Ok(out))
         })
     }
 
@@ -2539,6 +2569,115 @@ esac
                 name: "Home".to_owned(),
                 path: home_folder,
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn orca_host_list_all_project_sessions_spawns_at_most_two_cli_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-alpha");
+        let wt_a = dir.path().join("wt-alpha");
+        let repo_b = dir.path().join("repo-beta");
+        let repo_c = dir.path().join("repo-gamma");
+        let repo_d = dir.path().join("repo-unregistered");
+        for p in [&repo_a, &wt_a, &repo_b, &repo_c, &repo_d] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let log = dir.path().join("orca-batch.log");
+        let fail_flag = dir.path().join("fail-agent-list");
+        let bin = dir.path().join("mock-orca-batch");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> '{log}'
+case "$1 $2" in
+  "repo list")
+    printf '%s\n' '{{"id":"r1","ok":true,"result":{{"repos":[{{"id":"repo-a","path":"{ra}","displayName":"repo-alpha"}},{{"id":"repo-b","path":"{rb}","displayName":"repo-beta"}},{{"id":"repo-c","path":"{rc}","displayName":"repo-gamma"}}]}} }}'
+    ;;
+  "agent list")
+    if [ -f '{fail}' ]; then
+      printf '%s\n' '{{"id":"al-err","ok":false,"error":{{"code":"runtime_unavailable","message":"orca daemon offline"}}}}'
+      exit 1
+    fi
+    printf '%s\n' '{{"id":"al1","ok":true,"result":{{"agents":[{{"orcaSessionId":"orca_session_id:11111111-1111-1111-1111-111111111111","kind":"chat","agent":"antigravity","state":"working","worktreeId":"repo-a::{wta}","workspace":"feat-a","title":"Alpha work","updatedAt":1798235331000}},{{"orcaSessionId":"22222222-2222-2222-2222-222222222222","kind":"chat","agent":"claude","state":"done","worktreeId":"repo-b::{rb}","workspace":"main","title":"Beta audit","updatedAt":1798235000000}}],"truncated":false}}}}'
+    ;;
+  *)
+    echo "unexpected orca invocation: $@" >&2
+    exit 1
+    ;;
+esac
+"#,
+            log = log.display(),
+            ra = repo_a.display(),
+            wta = wt_a.display(),
+            rb = repo_b.display(),
+            rc = repo_c.display(),
+            fail = fail_flag.display(),
+        );
+        crate::test_script::write_script(&bin, &script);
+
+        let host = OrcaHost::new(&bin);
+
+        // Empty projects list spawns 0 CLI calls.
+        let empty = host.list_all_project_sessions(&[]).await.unwrap().unwrap();
+        assert!(empty.is_empty());
+        assert!(
+            !log.exists(),
+            "empty project slice should spawn 0 orca calls"
+        );
+
+        // Four projects (2 with sessions, 1 registered with 0 sessions, 1 unregistered)
+        // must spawn exactly 2 CLI calls (1x `repo list` + 1x `agent list`), not 2*4 = 8.
+        let projects = vec![
+            ("repo-alpha".to_owned(), repo_a.clone()),
+            ("repo-beta".to_owned(), repo_b.clone()),
+            ("repo-gamma".to_owned(), repo_c.clone()),
+            ("repo-unregistered".to_owned(), repo_d.clone()),
+        ];
+        let batch = host
+            .list_all_project_sessions(&projects)
+            .await
+            .expect("OrcaHost implements batch session listing")
+            .unwrap();
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[0].0, "repo-alpha");
+        assert_eq!(batch[0].2.len(), 1);
+        assert_eq!(
+            batch[0].2[0].session_id,
+            "11111111-1111-1111-1111-111111111111"
+        );
+        assert!(batch[0].2[0].busy);
+        assert_eq!(batch[1].0, "repo-beta");
+        assert_eq!(batch[1].2.len(), 1);
+        assert_eq!(
+            batch[1].2[0].session_id,
+            "22222222-2222-2222-2222-222222222222"
+        );
+        assert!(!batch[1].2[0].busy);
+        assert!(batch[2].2.is_empty());
+        assert!(batch[3].2.is_empty());
+
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["repo list --json", "agent list --json"],
+            "expected exactly 2 orca CLI calls across 4 projects, got: {calls:?}"
+        );
+
+        // Error from `orca agent list` returns `Some(Err(..))` instead of falling back (`None`).
+        std::fs::write(&fail_flag, "1").unwrap();
+        let err = host
+            .list_all_project_sessions(&projects)
+            .await
+            .expect("errors must return Some(Err), not None")
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("orca daemon offline"),
+            "{err:#}"
         );
     }
 }
