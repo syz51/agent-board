@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.agent-board.deploy-train</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>&quot;$@&quot;; rc=$?; case &quot;$rc&quot; in 0|3|75) exit 0;; *) exit &quot;$rc&quot;;; esac</string>
+    <string>deploy-train-launchd</string>
+    <string>/Users/you/agent-board/deploy/deploy-train.sh</string>
+    <string>--config</string>
+    <string>/Users/you/.config/agent-board/upgrade.conf</string>
+    <string>--health-url</string>
+    <string>https://board-host.your-tailnet.ts.net/healthz</string>
+    <string>--min-commits</string>
+    <string>0</string>
+    <string>--record-noop</string>
+    <string>main</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/you</string>
+    <key>BOARD_HOME</key>
+    <string>/Users/you/.local/share/agent-board</string>
+    <key>PATH</key>
+    <string>/Users/you/.cargo/bin:/Users/you/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>21600</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>8192</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/you/.local/share/agent-board/deploy-train.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/you/.local/share/agent-board/deploy-train.log</string>
+</dict>
+</plist>
