@@ -1878,6 +1878,13 @@ async fn starvation_respects_quota_holds_and_ignores_deterministic_merge_houseke
     let dev_tok = create_device(&t, "mac-starv").await;
     t.register(WORKER, Some(REPO), None).await;
     autopilot_board(&t, "quiet", &[REPO], 2).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/quiet",
+        None,
+        Some(json!({ "usage_stop_at": 90 })),
+    )
+    .await;
     autopilot_board(&t, "busy", &[REPO], 2).await;
     heartbeat_device(&t, &dev_tok, "mac-starv", &["git:cloneable"], &[REPO], 4).await;
 

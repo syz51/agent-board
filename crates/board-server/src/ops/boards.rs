@@ -197,9 +197,10 @@ pub(crate) fn create(cx: &mut Ctx<'_>, actor: &str, req: CreateBoard) -> Result<
     cx.db.execute(
         // A slug that was deleted before resumes its task numbering.
         "INSERT INTO boards (slug, title, goal, status, repos, autopilot, home_devices, \
-         temporary, dispatch, goal_review_every_secs, kind, next_number, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, 'daemon', ?8, ?9, \
-         COALESCE((SELECT next_number FROM deleted_boards WHERE slug = ?1), 1), ?10, ?10)",
+         temporary, dispatch, usage_stop_at, goal_review_every_secs, kind, next_number, \
+         created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, 'daemon', ?8, ?9, ?10, \
+         COALESCE((SELECT next_number FROM deleted_boards WHERE slug = ?1), 1), ?11, ?11)",
         params![
             req.slug.as_str(),
             req.title,
@@ -208,6 +209,7 @@ pub(crate) fn create(cx: &mut Ctx<'_>, actor: &str, req: CreateBoard) -> Result<
             req.autopilot,
             serde_json::to_string(&req.home_devices).expect("strings serialize"),
             req.temporary,
+            board_proto::USAGE_STOP_AT_DEFAULT,
             default_goal_every,
             enum_str(&default_kind),
             now,

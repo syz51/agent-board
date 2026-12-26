@@ -691,6 +691,13 @@ async fn admission_parallel_tasks_caps_workers_only_and_zero_llm_bypasses_over_q
     assert_eq!(t.claim(WORKER, &w1).await.0, 200);
 
     // 2. Now put `("anthropic", "default")` over usage_stop_at (95% >= 90%).
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "usage_stop_at": 90 })),
+    )
+    .await;
     let now = t.state.now();
     t.ok(
         "PUT",
@@ -8695,8 +8702,15 @@ async fn dispatch_claim_exempts_review_from_soft_pace_and_lifts_fresh_reading_at
     t.register(WORKER, Some(REPO), None).await;
     autopilot_board(&t, "pace-rev", &[REPO], 2).await;
 
-    // Raise usage_stop_at to 90 so soft pace (line ~15.8%) is well below both usage_stop_at
+    // Lower usage_stop_at to 90 so soft pace (line ~15.8%) is well below both usage_stop_at
     // and hard reserve (95.0%).
+    t.ok(
+        "PATCH",
+        "/v1/boards/pace-rev",
+        None,
+        Some(json!({ "usage_stop_at": 90 })),
+    )
+    .await;
     let (s, v) = t
         .as_user(
             "PUT",

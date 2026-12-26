@@ -106,7 +106,7 @@ async fn usage_reports_are_validated() {
 async fn only_the_user_raises_usage_stop_at_and_anyone_lowers_it() {
     let t = T::new();
     let board = t.board("factory", &[]).await;
-    assert_eq!(board["usage_stop_at"], 90);
+    assert_eq!(board["usage_stop_at"], 100);
 
     for n in [0, 101] {
         let (code, err, v) = t
@@ -172,6 +172,20 @@ async fn snapshots_show_the_usage_and_say_to_stop_while_it_is_over() {
     t.ok("PUT", "/v1/usage", None, Some(reading(0, 12.4, 74.9)))
         .await;
     t.advance(TimeDelta::minutes(3));
+    let full = snapshot(&t, "kind=full").await;
+    assert_eq!(
+        usage_line(&full),
+        Some("usage: 5h 12% · week 74% · this board starts no new task at 100%"),
+        "{full}"
+    );
+    // Lower the board's stop to 90% to test crossing a configured stop threshold.
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "usage_stop_at": 90 })),
+    )
+    .await;
     let full = snapshot(&t, "kind=full").await;
     assert_eq!(
         usage_line(&full),
@@ -258,14 +272,14 @@ async fn a_window_past_its_reset_is_not_over() {
         "/v1/usage",
         None,
         Some(json!({
-            "five_hour": { "percent": 99.0, "resets_at": at(10) },
+            "five_hour": { "percent": 100.0, "resets_at": at(10) },
             "read_at": at(0),
         })),
     )
     .await;
     let snap = snapshot(&t, "kind=delta").await;
     assert!(
-        usage_line(&snap).unwrap().starts_with("usage: 5h 99% >="),
+        usage_line(&snap).unwrap().starts_with("usage: 5h 100% >="),
         "{snap}"
     );
     t.advance(TimeDelta::minutes(11));

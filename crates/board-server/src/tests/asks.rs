@@ -366,6 +366,13 @@ async fn ask_with_change(
 async fn the_approving_option_of_an_ask_applies_its_board_change() {
     let t = T::new();
     t.board("factory", &[]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "usage_stop_at": 90 })),
+    )
+    .await;
     let (s, ask) = ask_with_change(&t, json!({ "parallel_tasks": 2, "usage_stop_at": 95 })).await;
     assert_eq!(s.as_u16(), 200, "{ask}");
     // The server writes the approving option, first, so the user reads what it applies.
@@ -506,6 +513,13 @@ async fn an_ask_carries_only_the_user_only_board_settings() {
 async fn a_late_approving_answer_never_lowers_a_setting_and_typed_text_counts() {
     let t = T::new();
     t.board("factory", &[]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "usage_stop_at": 90 })),
+    )
+    .await;
     let (s, ask) = ask_with_change(&t, json!({ "parallel_tasks": 2, "usage_stop_at": 95 })).await;
     assert_eq!(s.as_u16(), 200, "{ask}");
     let id = ask["id"].as_i64().unwrap();

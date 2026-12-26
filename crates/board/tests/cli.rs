@@ -3146,16 +3146,26 @@ fn usage_shows_the_reading_and_the_boards_it_holds() {
             "device": "mac",
         }),
     );
+    let mut factory = board_fixture("factory", &[]);
+    factory.usage_stop_at = 90;
     let mut loose = board_fixture("loose", &[]);
     loose.usage_stop_at = 95;
     // Paused boards count too, as the daemon holds them; closed ones do not.
     let mut parked = board_fixture("parked", &[]);
     parked.status = board_proto::BoardStatus::Paused;
+    parked.usage_stop_at = 90;
     let mut closed = board_fixture("closed", &[]);
     closed.status = board_proto::BoardStatus::Closed;
+    closed.usage_stop_at = 90;
     e.stub.on(
         "GET /v1/boards",
-        [board_fixture("factory", &[]), loose, parked, closed],
+        [
+            factory,
+            loose,
+            parked,
+            closed,
+            board_fixture("default", &[]),
+        ],
     );
     let out = e.run(&["usage"]);
     assert!(out.status.success(), "{}", stderr(&out));
