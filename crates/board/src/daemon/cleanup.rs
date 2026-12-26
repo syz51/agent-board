@@ -2,7 +2,47 @@
 
 use super::*;
 
+fn interactive_host_label(host: &dyn InteractiveHost) -> String {
+    if host.kind() == "t3" {
+        "T3 thread".to_owned()
+    } else {
+        format!("{} session", host.kind())
+    }
+}
+
 impl Daemon {
+    /// Resolves an attached non-noop [`InteractiveHost`] matching `kind`, checking primary
+    /// `self.interactive_host` first and then `self.extra_interactive_hosts`.
+    fn attached_interactive_host_by_kind(&self, kind: &str) -> Option<Arc<dyn InteractiveHost>> {
+        if kind == "none" {
+            return None;
+        }
+        self.interactive_host
+            .as_ref()
+            .filter(|h| h.kind() == kind)
+            .or_else(|| {
+                self.extra_interactive_hosts
+                    .iter()
+                    .find(|h| h.kind() == kind)
+            })
+            .cloned()
+    }
+
+    async fn cached_task_detail<'a>(
+        &self,
+        task_id: &TaskId,
+        cache: &'a mut Option<Result<board_proto::TaskDetail, String>>,
+    ) -> &'a Result<board_proto::TaskDetail, String> {
+        if cache.is_none() {
+            *cache = Some(
+                self.client()
+                    .task(task_id)
+                    .await
+                    .map_err(|err| format!("{err:#}")),
+            );
+        }
+        cache.as_ref().expect("populated above")
+    }
     /// Safely cleans up a daemon-managed worktree once its run has ended, logging errors
     /// without failing the reconcile.
     pub(super) async fn cleanup_worktree(&self, worktree_id: &str, now: Timestamp) {
@@ -282,14 +322,12 @@ impl Daemon {
 
         // Check the worker's own interactive host session first (which also discovers its `worktreePath`).
         let mut own_thread_running = false;
-        let is_host_worker = self
-            .interactive_host
-            .as_ref()
-            .is_some_and(|h| entry.runner.as_deref().unwrap_or("t3") == h.kind());
-        if is_host_worker
-            && let Some(host) = self.interactive_host.as_ref()
+        let worker_runner = entry.runner.as_deref().unwrap_or("t3");
+        let worker_host = self.attached_interactive_host_by_kind(worker_runner);
+        if let Some(host) = worker_host.as_ref()
             && let Some(tid) = entry.thread.as_deref()
         {
+            let host_label = interactive_host_label(host.as_ref());
             match tokio::time::timeout(self.timing.thread_check, host.session_info(tid)).await {
                 Ok(Ok(Some(info))) => {
                     if resolved_wt_path.is_none()
@@ -305,7 +343,7 @@ impl Daemon {
                 Ok(Ok(None)) => {}
                 Ok(Err(err)) => {
                     let reason = format!(
-                        "kept worker worktree and branch {}: could not check worker T3 thread {tid}: {err:#}",
+                        "kept worker worktree and branch {}: could not check worker {host_label} {tid}: {err:#}",
                         entry.branch
                     );
                     self.record_kept_empty_worktree_event(
@@ -323,7 +361,7 @@ impl Daemon {
                 }
                 Err(_) => {
                     let reason = format!(
-                        "kept worker worktree and branch {}: timed out checking worker T3 thread {tid}",
+                        "kept worker worktree and branch {}: timed out checking worker {host_label} {tid}",
                         entry.branch
                     );
                     self.record_kept_empty_worktree_event(
@@ -367,9 +405,9 @@ impl Daemon {
         }
         entry.worktree_path = resolved_wt_path.clone();
 
-        // Check live sessions on the attached interactive host (skipped cleanly when
-        // `interactive_host` is `None` or `NoopHost`).
-        // - Runner-backed hosts (`is_host_worker || self.runners.get(h.kind()).is_some()`)
+        // Check live sessions across all attached non-noop interactive hosts (primary +
+        // `extra_interactive_hosts`).
+        // - Runner-backed hosts (`is_worker_host || self.runners.get(h.kind()).is_some()`)
         //   always query `running_sessions` and fail closed on listing errors.
         // - Non-runner desktop hosts (e.g. `OrcaHost` or a non-runner `T3Host` on an ACP
         //   device) inspect live sessions when `host.is_available().await` is true, verify
@@ -378,18 +416,11 @@ impl Daemon {
         //   unowned ACP worktrees still clean up when the desktop app is closed, while
         //   surfaced worktrees are never deleted out from under an interactive session).
         let mut live_other_thread: Option<(String, String)> = None;
-        let attached_host = self
-            .interactive_host
-            .as_ref()
-            .filter(|h| h.kind() != "none")
-            .cloned();
-        if let Some(host) = attached_host {
-            let host_is_runner = is_host_worker || self.runners.get(host.kind()).is_some();
-            let host_label = if host.kind() == "t3" {
-                "T3 thread".to_owned()
-            } else {
-                format!("{} session", host.kind())
-            };
+        let mut cached_task: Option<Result<board_proto::TaskDetail, String>> = None;
+        for host in self.reconcile_interactive_hosts_map().into_values() {
+            let is_worker_host = host.kind() == worker_runner;
+            let host_is_runner = is_worker_host || self.runners.get(host.kind()).is_some();
+            let host_label = interactive_host_label(host.as_ref());
             let host_available = if host_is_runner {
                 true
             } else {
@@ -407,7 +438,7 @@ impl Daemon {
                 {
                     Ok(Ok(running_ids)) => {
                         for running_id in running_ids {
-                            if is_host_worker
+                            if is_worker_host
                                 && entry.thread.as_deref() == Some(running_id.as_str())
                             {
                                 own_thread_running = true;
@@ -502,6 +533,7 @@ impl Daemon {
                                 &entry,
                                 host.as_ref(),
                                 &format!("could not list live {host_label}s: {err:#}"),
+                                &mut cached_task,
                             )
                             .await
                         {
@@ -543,6 +575,7 @@ impl Daemon {
                                 &entry,
                                 host.as_ref(),
                                 &format!("timed out listing live {host_label}s"),
+                                &mut cached_task,
                             )
                             .await
                         {
@@ -566,6 +599,7 @@ impl Daemon {
                     &entry,
                     host.as_ref(),
                     &format!("interactive host `{}` is unavailable", host.kind()),
+                    &mut cached_task,
                 )
                 .await
             {
@@ -583,70 +617,84 @@ impl Daemon {
                 return;
             }
 
+            if live_other_thread.is_some() {
+                break;
+            }
+
             // Even when no turn is actively running on an available non-runner host, preserve
             // the worktree if the task's current owner is a non-archived session on that host
-            // pointing at `resolved_wt_path` (e.g. an idle surfaced Orca session between turns).
-            if live_other_thread.is_none()
-                && !host_is_runner
+            // pointing at `resolved_wt_path` (e.g. an idle surfaced Orca or T3 session between
+            // turns).
+            if !host_is_runner
                 && host_available
                 && let Some(wt_path) = resolved_wt_path.as_deref()
-                && let Ok(detail) = self.client().task(&entry.task).await
-                && let Some(owner) = detail
-                    .task
-                    .owner
-                    .as_ref()
-                    .filter(|o| o.source() == host.agent_source())
             {
-                let owner_sid = owner.native();
-                match tokio::time::timeout(self.timing.thread_check, host.session_info(owner_sid))
+                let owner = match self.cached_task_detail(&entry.task, &mut cached_task).await {
+                    Ok(detail) => detail
+                        .task
+                        .owner
+                        .as_ref()
+                        .filter(|o| o.source() == host.agent_source())
+                        .cloned(),
+                    Err(_) => None,
+                };
+                if let Some(owner) = owner {
+                    let owner_sid = owner.native();
+                    match tokio::time::timeout(
+                        self.timing.thread_check,
+                        host.session_info(owner_sid),
+                    )
                     .await
-                {
-                    Ok(Ok(Some(info))) => {
-                        if !info.archived
-                            && info
-                                .worktree
-                                .as_deref()
-                                .is_some_and(|p| crate::worktree::same_path_paths(p, wt_path))
-                        {
-                            live_other_thread = Some((host_label.clone(), owner_sid.to_owned()));
+                    {
+                        Ok(Ok(Some(info))) => {
+                            if !info.archived
+                                && info
+                                    .worktree
+                                    .as_deref()
+                                    .is_some_and(|p| crate::worktree::same_path_paths(p, wt_path))
+                            {
+                                live_other_thread =
+                                    Some((host_label.clone(), owner_sid.to_owned()));
+                                break;
+                            }
                         }
-                    }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(err)) => {
-                        let reason = format!(
-                            "kept worker worktree and branch {}: could not inspect owning {host_label} {owner}: {err:#}",
-                            entry.branch
-                        );
-                        self.record_kept_empty_worktree_event(
-                            &entry,
-                            Some(wt_path),
-                            "empty_worker_cleanup_failed",
-                            &reason,
-                            now,
-                        );
-                        if !entry.kept_noted {
-                            self.record_empty_worktree_note(&entry.task, note_agent, reason)
-                                .await;
+                        Ok(Ok(None)) => {}
+                        Ok(Err(err)) => {
+                            let reason = format!(
+                                "kept worker worktree and branch {}: could not inspect owning {host_label} {owner}: {err:#}",
+                                entry.branch
+                            );
+                            self.record_kept_empty_worktree_event(
+                                &entry,
+                                Some(wt_path),
+                                "empty_worker_cleanup_failed",
+                                &reason,
+                                now,
+                            );
+                            if !entry.kept_noted {
+                                self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                                    .await;
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    Err(_) => {
-                        let reason = format!(
-                            "kept worker worktree and branch {}: timed out inspecting owning {host_label} {owner}",
-                            entry.branch
-                        );
-                        self.record_kept_empty_worktree_event(
-                            &entry,
-                            Some(wt_path),
-                            "empty_worker_cleanup_failed",
-                            &reason,
-                            now,
-                        );
-                        if !entry.kept_noted {
-                            self.record_empty_worktree_note(&entry.task, note_agent, reason)
-                                .await;
+                        Err(_) => {
+                            let reason = format!(
+                                "kept worker worktree and branch {}: timed out inspecting owning {host_label} {owner}",
+                                entry.branch
+                            );
+                            self.record_kept_empty_worktree_event(
+                                &entry,
+                                Some(wt_path),
+                                "empty_worker_cleanup_failed",
+                                &reason,
+                                now,
+                            );
+                            if !entry.kept_noted {
+                                self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                                    .await;
+                            }
+                            return;
                         }
-                        return;
                     }
                 }
             }
@@ -671,8 +719,12 @@ impl Daemon {
 
         if own_thread_running {
             let thread_label = entry.thread.as_deref().unwrap_or("unknown");
+            let host_label = worker_host
+                .as_deref()
+                .map(interactive_host_label)
+                .unwrap_or_else(|| "T3 thread".to_owned());
             let reason = format!(
-                "kept worker worktree and branch {}: live T3 thread {thread_label} is still running (will clean up once it stops)",
+                "kept worker worktree and branch {}: live {host_label} {thread_label} is still running (will clean up once it stops)",
                 entry.branch
             );
             if !entry.kept_noted {
@@ -853,8 +905,9 @@ impl Daemon {
         entry: &PendingEmptyWorktreeCleanup,
         host: &dyn InteractiveHost,
         cause: &str,
+        cached_task: &mut Option<Result<board_proto::TaskDetail, String>>,
     ) -> Option<String> {
-        match self.client().task(&entry.task).await {
+        match self.cached_task_detail(&entry.task, cached_task).await {
             Ok(detail) => {
                 let owner = detail.task.owner.as_ref()?;
                 if owner.source() == host.agent_source() {
@@ -867,7 +920,7 @@ impl Daemon {
                 }
             }
             Err(err) => Some(format!(
-                "kept worker worktree and branch {}: could not verify task owner while {cause} ({err:#})",
+                "kept worker worktree and branch {}: could not verify task owner while {cause} ({err})",
                 entry.branch
             )),
         }
@@ -1151,10 +1204,7 @@ impl Daemon {
                         .worktree_path
                         .filter(|p| !p.as_os_str().is_empty() && !is_excluded_wt(p));
                     if wt.is_none()
-                        && let Some(host) = self
-                            .interactive_host
-                            .as_ref()
-                            .filter(|h| rec.runner == h.kind())
+                        && let Some(host) = self.attached_interactive_host_by_kind(&rec.runner)
                         && let Some(tid) = rec.session_id.as_deref()
                         && let Ok(Ok(Some(info))) =
                             tokio::time::timeout(self.timing.thread_check, host.session_info(tid))
@@ -1584,10 +1634,7 @@ impl Daemon {
         now: Timestamp,
     ) -> Option<PathBuf> {
         let mut resolved: Option<PathBuf> = None;
-        if let Some(host) = self
-            .interactive_host
-            .as_ref()
-            .filter(|h| handle.runner == h.kind())
+        if let Some(host) = self.attached_interactive_host_by_kind(&handle.runner)
             && let Ok(Ok(Some(info))) = tokio::time::timeout(
                 self.timing.thread_check,
                 host.session_info(&handle.native_id),
@@ -1785,5 +1832,186 @@ impl Daemon {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interactive_host::{InteractiveHost, RecentMessages, SessionInfo};
+
+    struct StubSessionHost {
+        kind: &'static str,
+        source: AgentSource,
+        sessions: BTreeMap<String, SessionInfo>,
+    }
+
+    impl InteractiveHost for StubSessionHost {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn agent_source(&self) -> AgentSource {
+            self.source
+        }
+        fn native_id_key(&self) -> &'static str {
+            if self.kind == "t3" {
+                "t3_thread"
+            } else {
+                "orca_session_id"
+            }
+        }
+        fn session_info<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, anyhow::Result<Option<SessionInfo>>> {
+            let found = self.sessions.get(session_id).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn send<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: crate::t3::SendMode,
+        ) -> futures_util::future::BoxFuture<'a, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, anyhow::Result<Option<RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn session_info_lookups_resolve_secondary_interactive_host_by_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::config::Home::at(dir.path().join("home"));
+        let project = dir.path().join("project");
+        let secondary_wt = dir.path().join("secondary-t3-wt");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&secondary_wt).unwrap();
+
+        let now: Timestamp = "2026-12-26T12:00:00Z".parse().unwrap();
+        let task_id: TaskId = "agent-board-1089".parse().unwrap();
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+        let session_id = "thread:sec-t3:w1";
+
+        let orca_primary: Arc<dyn InteractiveHost> = Arc::new(StubSessionHost {
+            kind: "orca",
+            source: AgentSource::Orca,
+            sessions: BTreeMap::new(),
+        });
+        let mut t3_sessions = BTreeMap::new();
+        t3_sessions.insert(
+            session_id.to_owned(),
+            SessionInfo {
+                archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
+                has_watched_pr: false,
+                runtime: Runtime::Claude,
+                worktree: Some(secondary_wt.clone()),
+                runs: Some(1),
+                busy: false,
+            },
+        );
+        let t3_secondary: Arc<dyn InteractiveHost> = Arc::new(StubSessionHost {
+            kind: "t3",
+            source: AgentSource::T3,
+            sessions: t3_sessions,
+        });
+
+        let client =
+            crate::client::Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+        let ctx = crate::ops::Ctx {
+            home,
+            config: crate::config::Config::default(),
+            client,
+            device: "mac-test".parse().unwrap(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+        };
+        let daemon = Daemon::new_headless(ctx)
+            .with_interactive_host(Some(orca_primary))
+            .with_extra_interactive_hosts(vec![t3_secondary]);
+
+        assert_eq!(
+            daemon
+                .attached_interactive_host_by_kind("orca")
+                .map(|h| h.kind()),
+            Some("orca")
+        );
+        assert_eq!(
+            daemon
+                .attached_interactive_host_by_kind("t3")
+                .map(|h| h.kind()),
+            Some("t3")
+        );
+        assert!(daemon.attached_interactive_host_by_kind("none").is_none());
+
+        // 1. `collect_review_build_cache_candidates` resolves missing `worktree_path` via
+        //    secondary T3 host `session_info`.
+        daemon
+            .db
+            .upsert_local_run(&crate::local_db::LocalRunRecord {
+                run_id: "run-sec-t3-1".to_owned(),
+                task_id: Some(task_id.clone()),
+                board: board_slug,
+                kind: "worker".to_owned(),
+                runner: "t3".to_owned(),
+                session_id: Some(session_id.to_owned()),
+                worktree_path: None,
+                branch: Some("task/agent-board-1089".to_owned()),
+                cost_units: 1,
+                pid: None,
+                process_identity: None,
+                state: crate::local_db::LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+                meta_json: None,
+            })
+            .unwrap();
+        let candidates = daemon
+            .collect_review_build_cache_candidates(
+                &project,
+                Some("github.com/syz51/agent-board"),
+                std::slice::from_ref(&task_id),
+                "run-review-other",
+                None,
+            )
+            .await;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].target_dir, secondary_wt.join("target"));
+
+        // 2. `seed_t3_worker_worktree` resolves worktree path via secondary T3 host
+        //    `session_info` even when `branch` and `handle.workdir` are absent.
+        let handle = crate::runner::RunHandle {
+            runner: "t3".to_owned(),
+            native_id: session_id.to_owned(),
+            link: None,
+            agent_id: None,
+            workdir: None,
+        };
+        let resolved = daemon
+            .seed_t3_worker_worktree(
+                &project,
+                Some("github.com/syz51/agent-board"),
+                Some(&task_id),
+                "run-sec-t3-2",
+                &handle,
+                None,
+                now,
+            )
+            .await;
+        assert_eq!(resolved, Some(secondary_wt));
     }
 }

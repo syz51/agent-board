@@ -827,8 +827,46 @@ impl Daemon {
         self
     }
 
+    /// Returns the attached non-noop [`InteractiveHost`] matching `source`, searching the
+    /// primary [`Self::interactive_host`] first and then [`Self::extra_interactive_hosts`].
+    pub(super) fn interactive_host_for_source(
+        &self,
+        source: AgentSource,
+    ) -> Option<&Arc<dyn InteractiveHost>> {
+        self.interactive_host
+            .as_ref()
+            .filter(|h| h.kind() != "none" && h.agent_source() == source)
+            .or_else(|| {
+                self.extra_interactive_hosts
+                    .iter()
+                    .find(|h| h.kind() != "none" && h.agent_source() == source)
+            })
+    }
+
+    /// Returns the attached non-noop [`InteractiveHost`] matching `kind`, searching the
+    /// primary [`Self::interactive_host`] first and then [`Self::extra_interactive_hosts`].
+    pub(super) fn interactive_host_for_kind(
+        &self,
+        kind: &str,
+    ) -> Option<&Arc<dyn InteractiveHost>> {
+        if kind == "none" {
+            return None;
+        }
+        self.interactive_host
+            .as_ref()
+            .filter(|h| h.kind() == kind)
+            .or_else(|| {
+                self.extra_interactive_hosts
+                    .iter()
+                    .find(|h| h.kind() == kind)
+            })
+    }
+
     pub(super) fn interactive_source(&self) -> Option<AgentSource> {
-        self.interactive_host.as_ref().map(|h| h.agent_source())
+        self.interactive_host
+            .as_ref()
+            .filter(|h| h.kind() != "none")
+            .map(|h| h.agent_source())
     }
 
     pub(super) fn interactive_kind(&self) -> Option<&'static str> {
@@ -836,12 +874,21 @@ impl Daemon {
     }
 
     pub(super) fn matches_interactive_host_source(&self, source: AgentSource) -> bool {
-        self.interactive_source() == Some(source)
+        self.interactive_host_for_source(source).is_some()
     }
 
     pub(super) fn invalidate_interactive_running_cache(&self) {
-        if let Some(host) = &self.interactive_host {
+        if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| h.kind() != "none")
+        {
             host.invalidate_running_cache();
+        }
+        for host in &self.extra_interactive_hosts {
+            if host.kind() != "none" {
+                host.invalidate_running_cache();
+            }
         }
     }
 
@@ -1883,11 +1930,7 @@ impl Daemon {
             }
             return (runner, handle);
         }
-        let kind = if let Some(host) = self
-            .interactive_host
-            .as_ref()
-            .filter(|h| agent.source() == h.agent_source())
-        {
+        let kind = if let Some(host) = self.interactive_host_for_source(agent.source()) {
             host.kind()
         } else {
             match agent.source() {
@@ -1951,8 +1994,7 @@ impl Daemon {
         agent: &AgentId,
         project: Option<&Path>,
     ) -> Result<RunnerStatus> {
-        if let Some(host) = self.interactive_host.as_ref()
-            && agent.source() == host.agent_source()
+        if let Some(host) = self.interactive_host_for_source(agent.source())
             && self.runner.kind() != host.kind()
         {
             let session_id = agent.native();

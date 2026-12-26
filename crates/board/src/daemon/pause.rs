@@ -255,9 +255,7 @@ impl Daemon {
             if let Some((ref runner, ref handle)) = target {
                 let cancel_outcome =
                     tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.cancel(handle, &reason)).await;
-                for host in attached_hosts.values() {
-                    host.invalidate_running_cache();
-                }
+                self.invalidate_interactive_running_cache();
                 match cancel_outcome {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {

@@ -37,17 +37,11 @@ impl Seen {
     /// been asked about yet. T3 closes a Claude session that sits idle (after 30 minutes),
     /// and the session's end marks the agent ended, but the thread lives on and a message
     /// resumes it.
-    pub(super) fn needs_thread_check(
-        &self,
-        device: &DeviceName,
-        runner_source: Option<AgentSource>,
-        interactive_source: Option<AgentSource>,
-    ) -> bool {
+    pub(super) fn needs_thread_check(&self, device: &DeviceName, owns_source: bool) -> bool {
         self.agent.state == AgentState::Ended
             && self.thread == ThreadCheck::NotAsked
             && &self.agent.device == device
-            && (runner_source == Some(self.agent.id.source())
-                || interactive_source == Some(self.agent.id.source()))
+            && owns_source
     }
 }
 
@@ -104,12 +98,11 @@ impl Reach {
     pub(super) fn of(
         seen: &Seen,
         device: &DeviceName,
-        runner_source: Option<AgentSource>,
-        interactive_source: Option<AgentSource>,
+        owns_source: bool,
         full_until: Option<Timestamp>,
         now: Timestamp,
     ) -> Self {
-        match Self::alone(seen, device, runner_source, interactive_source, now) {
+        match Self::alone(seen, device, owns_source, now) {
             // Codex and opencode agents spend other limits; Claude and Antigravity respect
             // the daemon's active usage reading.
             Self::Now | Self::Held
@@ -126,16 +119,14 @@ impl Reach {
     pub(super) fn alone(
         seen: &Seen,
         device: &DeviceName,
-        runner_source: Option<AgentSource>,
-        interactive_source: Option<AgentSource>,
+        owns_source: bool,
         now: Timestamp,
     ) -> Self {
         let agent = &seen.agent;
         if &agent.device != device {
             return Self::Never(Unreachable::Elsewhere);
         }
-        if runner_source != Some(agent.id.source()) && interactive_source != Some(agent.id.source())
-        {
+        if !owns_source {
             return Self::Never(Unreachable::NotT3);
         }
         if seen.thread == ThreadCheck::Gone {
@@ -886,20 +877,15 @@ impl Daemon {
         }
         let agent_id = wake.agent_id.clone()?;
         if let Some(host) = self
-            .interactive_host
-            .as_ref()
-            .filter(|h| agent_id.source() == h.agent_source() && self.runner.kind() != h.kind())
+            .interactive_host_for_source(agent_id.source())
+            .filter(|h| self.runner.kind() != h.kind())
         {
             return Some(StickyWakeTarget::InteractiveHost {
                 host: Arc::clone(host),
                 agent_id,
             });
         }
-        let runner_kind = if let Some(host) = self
-            .interactive_host
-            .as_ref()
-            .filter(|h| agent_id.source() == h.agent_source())
-        {
+        let runner_kind = if let Some(host) = self.interactive_host_for_source(agent_id.source()) {
             host.kind()
         } else {
             match agent_id.source() {
@@ -1139,8 +1125,9 @@ impl Daemon {
         agent: &AgentId,
     ) -> Result<Option<crate::interactive_host::RecentMessages>> {
         let (runner, handle) = self.resolve_runner_for_agent(agent);
-        if let Some(host) = self.interactive_host.as_ref()
-            && (runner.kind() == host.kind() || agent.source() == host.agent_source())
+        if let Some(host) = self
+            .interactive_host_for_source(agent.source())
+            .or_else(|| self.interactive_host_for_kind(runner.kind()))
         {
             return tokio::time::timeout(
                 self.timing.thread_check,
@@ -2157,8 +2144,7 @@ impl Daemon {
         // later is found by the next send that fails, which asks the runner again.
         if seen.needs_thread_check(
             &self.ctx.device,
-            self.runner_source(),
-            self.interactive_source(),
+            self.owns_agent_source(seen.agent.id.source()),
         ) {
             // Its folder: the worktree T3 names, else the one its session registered from.
             let _permit = reads.acquire().await;
@@ -2590,12 +2576,11 @@ impl Daemon {
     }
 
     /// Sends `message` to `agent`'s run through the active [`Runner`] (or directly through
-    /// `self.interactive_host` for local interactive sessions when the default managed runner
-    /// differs) with `mode`; on a failure, checks whether the session/run is gone.
+    /// a matching attached [`InteractiveHost`] for local interactive sessions when the default
+    /// managed runner differs) with `mode`; on a failure, checks whether the session/run is gone.
     pub(super) async fn send_wake(&self, agent: &AgentId, message: &str, mode: SendMode) -> Sent {
         let thread = agent.native();
-        if let Some(host) = self.interactive_host.as_ref()
-            && agent.source() == host.agent_source()
+        if let Some(host) = self.interactive_host_for_source(agent.source())
             && self.runner.kind() != host.kind()
         {
             let err =
@@ -2808,8 +2793,7 @@ impl Daemon {
         Reach::of(
             seen,
             &self.ctx.device,
-            self.runner_source(),
-            self.interactive_source(),
+            self.owns_agent_source(seen.agent.id.source()),
             self.usage_full_until(now),
             now,
         )

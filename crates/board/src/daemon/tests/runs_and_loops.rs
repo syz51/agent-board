@@ -2520,7 +2520,7 @@ async fn headless_daemon_without_runner_does_not_claim_t3_agents_or_release_t3_t
         thread: wakes::ThreadCheck::NotAsked,
         idle_busy_until: None,
     };
-    assert!(!seen.needs_thread_check(&device, daemon.runner_source(), daemon.interactive_source()));
+    assert!(!seen.needs_thread_check(&device, daemon.owns_agent_source(seen.agent.id.source()),));
     assert!(matches!(
         daemon.reach(&seen, now),
         wakes::Reach::Never(wakes::Unreachable::NotT3)
@@ -4140,6 +4140,668 @@ async fn dual_host_reconcile_handles_secondary_hosts_zero_overhead_and_fault_iso
         .map(|(_, _, b)| b.clone())
         .expect("state update for secondary orca: agent");
     assert_eq!(orca_patch["state"], "ended");
+}
+
+#[tokio::test]
+async fn dual_host_wakes_sticky_wakes_cancels_and_probes_route_to_matching_host() {
+    use crate::interactive_host::{
+        HostCapabilities, InteractiveHost, NoopHost, RecentMessages, SessionInfo, UserMessage,
+    };
+    use board_proto::StickyWake;
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockDualHost {
+        kind: &'static str,
+        source: AgentSource,
+        native_key: &'static str,
+        supports_interrupt: bool,
+        sessions: Mutex<BTreeMap<String, SessionInfo>>,
+        recent: Mutex<BTreeMap<String, RecentMessages>>,
+        sends: Mutex<Vec<(String, String, SendMode)>>,
+        interrupts: Mutex<Vec<String>>,
+        session_info_calls: Mutex<Vec<String>>,
+        recent_message_calls: Mutex<Vec<String>>,
+        cache_invalidations: AtomicUsize,
+    }
+
+    impl MockDualHost {
+        fn new(
+            kind: &'static str,
+            source: AgentSource,
+            native_key: &'static str,
+            supports_interrupt: bool,
+        ) -> Self {
+            Self {
+                kind,
+                source,
+                native_key,
+                supports_interrupt,
+                sessions: Mutex::new(BTreeMap::new()),
+                recent: Mutex::new(BTreeMap::new()),
+                sends: Mutex::new(Vec::new()),
+                interrupts: Mutex::new(Vec::new()),
+                session_info_calls: Mutex::new(Vec::new()),
+                recent_message_calls: Mutex::new(Vec::new()),
+                cache_invalidations: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl InteractiveHost for MockDualHost {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn agent_source(&self) -> AgentSource {
+            self.source
+        }
+        fn native_id_key(&self) -> &'static str {
+            self.native_key
+        }
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                supports_steer: true,
+                supports_interrupt: self.supports_interrupt,
+                ..Default::default()
+            }
+        }
+        fn session_info<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            self.session_info_calls.lock().unwrap().push(sid.to_owned());
+            let found = self.sessions.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn send<'a>(
+            &'a self,
+            sid: &'a str,
+            msg: &'a str,
+            mode: SendMode,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.sends
+                .lock()
+                .unwrap()
+                .push((sid.to_owned(), msg.to_owned(), mode));
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.interrupts.lock().unwrap().push(sid.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            sid: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+            self.recent_message_calls
+                .lock()
+                .unwrap()
+                .push(sid.to_owned());
+            let found = self.recent.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn invalidate_running_cache(&self) {
+            self.cache_invalidations.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let now: Timestamp = "2026-12-26T12:30:00Z".parse().unwrap();
+    let device: DeviceName = "test-mac".parse().unwrap();
+    let other_event = Event {
+        seq: 1,
+        at: now,
+        board: Some("factory".parse().unwrap()),
+        task: None,
+        actor: "human:owner".into(),
+        event_type: EventType::AskAnswered,
+        payload: serde_json::json!({}),
+    };
+
+    let make_seen = |id: &str, state: AgentState| wakes::Seen {
+        agent: Agent {
+            id: id.parse().unwrap(),
+            handle: id.to_owned(),
+            runtime: Runtime::Antigravity,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+            state,
+            paused_until: None,
+            boards: vec![],
+            last_seen: now,
+            created_at: now,
+        },
+        since: now,
+        idled: false,
+        thread: wakes::ThreadCheck::NotAsked,
+        idle_busy_until: None,
+    };
+
+    let build_ctx = |home: Home, addr: std::net::SocketAddr| {
+        let cfg = Config {
+            server: Some(format!("http://{addr}")),
+            device: Some(device.clone()),
+            ..Config::default()
+        };
+        let client = Client::new(
+            cfg.server.as_deref().unwrap(),
+            "test-token".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        Ctx {
+            home,
+            config: cfg,
+            device: device.clone(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client,
+        }
+    };
+
+    // --- 1. Primary = Orca, Secondary = T3 (supports_interrupt = true) on an ACP device ---
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let srv = UsageStubServer::start().await;
+        let acp_runner = crate::runner::FakeRunner::new("acp");
+        let orca = Arc::new(MockDualHost::new(
+            "orca",
+            AgentSource::Orca,
+            "orca_session_id",
+            false,
+        ));
+        let t3 = Arc::new(MockDualHost::new("t3", AgentSource::T3, "t3_thread", true));
+        let t3_agent: AgentId = "t3:th-sec-1".parse().unwrap();
+
+        t3.sessions.lock().unwrap().insert(
+            "th-sec-1".into(),
+            SessionInfo {
+                archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
+                has_watched_pr: false,
+                runtime: Runtime::Claude,
+                worktree: None,
+                runs: Some(2),
+                busy: true,
+            },
+        );
+        t3.recent.lock().unwrap().insert(
+            "th-sec-1".into(),
+            RecentMessages {
+                busy: true,
+                user: vec![UserMessage {
+                    text: "ping from secondary t3".into(),
+                    run: Some("r1".into()),
+                }],
+            },
+        );
+
+        let steer_wake = StickyWake {
+            id: 301,
+            run_id: None,
+            agent_id: Some(t3_agent.clone()),
+            device: device.clone(),
+            kind: "steer".into(),
+            payload: serde_json::json!({ "board": "factory", "message": "secondary t3 steer" }),
+            created_at: now,
+            delivered_at: None,
+            expires_at: None,
+        };
+        let cancel_wake = StickyWake {
+            id: 302,
+            run_id: None,
+            agent_id: Some(t3_agent.clone()),
+            device: device.clone(),
+            kind: "cancel".into(),
+            payload: serde_json::json!({ "board": "factory", "reason": "stop secondary t3" }),
+            created_at: now,
+            delivered_at: None,
+            expires_at: None,
+        };
+        {
+            let mut resps = srv.responses.lock().unwrap();
+            resps.insert(
+                ("GET".into(), format!("/v1/devices/{device}/wakes")),
+                (
+                    StatusCode::OK,
+                    serde_json::to_value(vec![steer_wake.clone(), cancel_wake.clone()]).unwrap(),
+                ),
+            );
+            resps.insert(
+                ("POST".into(), "/v1/wakes/301/ack".into()),
+                (StatusCode::OK, serde_json::to_value(&steer_wake).unwrap()),
+            );
+            resps.insert(
+                ("POST".into(), "/v1/wakes/302/ack".into()),
+                (StatusCode::OK, serde_json::to_value(&cancel_wake).unwrap()),
+            );
+        }
+
+        let mut daemon = Daemon::new_headless(build_ctx(home, srv.addr))
+            .with_runner(acp_runner.clone())
+            .with_interactive_host(Some(Arc::clone(&orca) as Arc<dyn InteractiveHost>))
+            .with_extra_interactive_hosts(vec![Arc::clone(&t3) as Arc<dyn InteractiveHost>])
+            .with_clock(Arc::new(move || now));
+
+        assert!(daemon.matches_interactive_host_source(AgentSource::Orca));
+        assert!(daemon.matches_interactive_host_source(AgentSource::T3));
+        assert!(daemon.owns_agent_source(AgentSource::T3));
+        assert_eq!(
+            daemon.wakeable(Some(&t3_agent), &other_event),
+            Some(&t3_agent)
+        );
+
+        let seen_ended = make_seen("t3:th-sec-1", AgentState::Ended);
+        assert!(seen_ended.needs_thread_check(
+            &device,
+            daemon.owns_agent_source(seen_ended.agent.id.source()),
+        ));
+        assert!(matches!(daemon.reach(&seen_ended, now), wakes::Reach::Now));
+
+        // Normal wake -> secondary T3 host
+        assert!(matches!(
+            daemon
+                .send_wake(&t3_agent, "hello secondary t3", SendMode::Auto)
+                .await,
+            wakes::Sent::Delivered
+        ));
+        assert_eq!(t3.sends.lock().unwrap().len(), 1);
+        assert_eq!(t3.sends.lock().unwrap()[0].0, "th-sec-1");
+        assert!(orca.sends.lock().unwrap().is_empty());
+        assert!(acp_runner.sends().is_empty());
+
+        // read_messages -> secondary T3 host
+        let recent = daemon.read_messages(&t3_agent).await.unwrap().unwrap();
+        assert!(recent.busy);
+        assert_eq!(recent.user.len(), 1);
+        assert_eq!(recent.user[0].text, "ping from secondary t3");
+        assert_eq!(
+            t3.recent_message_calls.lock().unwrap().as_slice(),
+            &["th-sec-1".to_owned()]
+        );
+        assert!(orca.recent_message_calls.lock().unwrap().is_empty());
+
+        // agent_thread_status -> secondary T3 host
+        let status = daemon.agent_thread_status(&t3_agent, None).await.unwrap();
+        assert_eq!(status.state, crate::runner::RunnerState::Running);
+        assert!(status.runnable);
+        assert!(status.busy);
+        assert_eq!(status.runs, Some(2));
+        assert_eq!(
+            t3.session_info_calls.lock().unwrap().as_slice(),
+            &["th-sec-1".to_owned()]
+        );
+        assert!(orca.session_info_calls.lock().unwrap().is_empty());
+
+        // poll_sticky_wakes + execute_cancel_wake -> secondary T3 host
+        let cache_before = t3.cache_invalidations.load(Ordering::SeqCst);
+        assert_eq!(daemon.poll_sticky_wakes(now).await.unwrap(), 2);
+        assert!(t3.cache_invalidations.load(Ordering::SeqCst) > cache_before);
+        assert_eq!(t3.sends.lock().unwrap().len(), 2);
+        assert!(t3.sends.lock().unwrap()[1].1.contains("secondary t3 steer"));
+        assert_eq!(
+            t3.interrupts.lock().unwrap().as_slice(),
+            &["th-sec-1".to_owned()]
+        );
+        assert!(orca.sends.lock().unwrap().is_empty());
+        assert!(orca.interrupts.lock().unwrap().is_empty());
+        assert!(acp_runner.sends().is_empty());
+        assert!(acp_runner.cancels().is_empty());
+    }
+
+    // --- 2. Primary = T3, Secondary = Orca on an ACP device ---
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let srv = UsageStubServer::start().await;
+        let acp_runner = crate::runner::FakeRunner::new("acp");
+        let t3 = Arc::new(MockDualHost::new("t3", AgentSource::T3, "t3_thread", true));
+        let orca = Arc::new(MockDualHost::new(
+            "orca",
+            AgentSource::Orca,
+            "orca_session_id",
+            false,
+        ));
+        let orca_agent: AgentId = "orca:sess-sec-1".parse().unwrap();
+
+        orca.sessions.lock().unwrap().insert(
+            "sess-sec-1".into(),
+            SessionInfo {
+                archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
+                has_watched_pr: false,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(1),
+                busy: false,
+            },
+        );
+        orca.recent.lock().unwrap().insert(
+            "sess-sec-1".into(),
+            RecentMessages {
+                busy: false,
+                user: vec![UserMessage {
+                    text: "ping from secondary orca".into(),
+                    run: None,
+                }],
+            },
+        );
+
+        let steer_wake = StickyWake {
+            id: 401,
+            run_id: None,
+            agent_id: Some(orca_agent.clone()),
+            device: device.clone(),
+            kind: "steer".into(),
+            payload: serde_json::json!({ "board": "factory", "message": "secondary orca steer" }),
+            created_at: now,
+            delivered_at: None,
+            expires_at: None,
+        };
+        let cancel_wake = StickyWake {
+            id: 402,
+            run_id: None,
+            agent_id: Some(orca_agent.clone()),
+            device: device.clone(),
+            kind: "cancel".into(),
+            payload: serde_json::json!({
+                "board": "factory",
+                "task_id": "factory-402",
+                "reason": "stop secondary orca",
+            }),
+            created_at: now,
+            delivered_at: None,
+            expires_at: None,
+        };
+        {
+            let mut resps = srv.responses.lock().unwrap();
+            resps.insert(
+                ("GET".into(), format!("/v1/devices/{device}/wakes")),
+                (
+                    StatusCode::OK,
+                    serde_json::to_value(vec![steer_wake.clone(), cancel_wake.clone()]).unwrap(),
+                ),
+            );
+            resps.insert(
+                ("POST".into(), "/v1/wakes/401/ack".into()),
+                (StatusCode::OK, serde_json::to_value(&steer_wake).unwrap()),
+            );
+            resps.insert(
+                ("POST".into(), "/v1/wakes/402/ack".into()),
+                (StatusCode::OK, serde_json::to_value(&cancel_wake).unwrap()),
+            );
+        }
+
+        let mut daemon = Daemon::new_headless(build_ctx(home.clone(), srv.addr))
+            .with_runner(acp_runner.clone())
+            .with_interactive_host(Some(Arc::clone(&t3) as Arc<dyn InteractiveHost>))
+            .with_extra_interactive_hosts(vec![Arc::clone(&orca) as Arc<dyn InteractiveHost>])
+            .with_clock(Arc::new(move || now));
+
+        assert!(daemon.matches_interactive_host_source(AgentSource::T3));
+        assert!(daemon.matches_interactive_host_source(AgentSource::Orca));
+        assert!(daemon.owns_agent_source(AgentSource::Orca));
+        assert_eq!(
+            daemon.wakeable(Some(&orca_agent), &other_event),
+            Some(&orca_agent)
+        );
+
+        let seen_ended = make_seen("orca:sess-sec-1", AgentState::Ended);
+        assert!(seen_ended.needs_thread_check(
+            &device,
+            daemon.owns_agent_source(seen_ended.agent.id.source()),
+        ));
+        assert!(matches!(daemon.reach(&seen_ended, now), wakes::Reach::Now));
+
+        // Normal wake -> secondary Orca host
+        assert!(matches!(
+            daemon
+                .send_wake(&orca_agent, "hello secondary orca", SendMode::Auto)
+                .await,
+            wakes::Sent::Delivered
+        ));
+        assert_eq!(orca.sends.lock().unwrap().len(), 1);
+        assert_eq!(orca.sends.lock().unwrap()[0].0, "sess-sec-1");
+        assert!(t3.sends.lock().unwrap().is_empty());
+        assert!(acp_runner.sends().is_empty());
+
+        // read_messages -> secondary Orca host
+        let recent = daemon.read_messages(&orca_agent).await.unwrap().unwrap();
+        assert!(!recent.busy);
+        assert_eq!(recent.user[0].text, "ping from secondary orca");
+        assert_eq!(
+            orca.recent_message_calls.lock().unwrap().as_slice(),
+            &["sess-sec-1".to_owned()]
+        );
+        assert!(t3.recent_message_calls.lock().unwrap().is_empty());
+
+        // agent_thread_status -> secondary Orca host
+        let status = daemon.agent_thread_status(&orca_agent, None).await.unwrap();
+        assert_eq!(status.state, crate::runner::RunnerState::Idle);
+        assert!(status.runnable);
+        assert!(!status.busy);
+        assert_eq!(
+            orca.session_info_calls.lock().unwrap().as_slice(),
+            &["sess-sec-1".to_owned()]
+        );
+        assert!(t3.session_info_calls.lock().unwrap().is_empty());
+
+        // poll_sticky_wakes + execute_cancel_wake -> secondary Orca host (supports_interrupt=false)
+        assert_eq!(daemon.poll_sticky_wakes(now).await.unwrap(), 2);
+        assert_eq!(orca.sends.lock().unwrap().len(), 2);
+        assert!(
+            orca.sends.lock().unwrap()[1]
+                .1
+                .contains("secondary orca steer")
+        );
+        assert!(orca.interrupts.lock().unwrap().is_empty());
+        assert!(t3.sends.lock().unwrap().is_empty());
+        assert!(t3.interrupts.lock().unwrap().is_empty());
+        assert!(acp_runner.sends().is_empty());
+        assert!(acp_runner.cancels().is_empty());
+        let drops_raw = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl"))
+            .expect("daemon-drops.jsonl exists");
+        let drops: Vec<serde_json::Value> = drops_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            drops.iter().any(|d| {
+                d["kind"] == "sticky_cancel_unsupported"
+                    && d["agent"] == "orca:sess-sec-1"
+                    && d["task"] == "factory-402"
+            }),
+            "expected sticky_cancel_unsupported drop for secondary orca host, got: {drops:?}"
+        );
+
+        // execute_cancel_wake directly when secondary Orca supports_interrupt = true
+        let orca_interruptible = Arc::new(MockDualHost::new(
+            "orca",
+            AgentSource::Orca,
+            "orca_session_id",
+            true,
+        ));
+        let cancel_wake_2 = StickyWake {
+            id: 403,
+            run_id: None,
+            agent_id: Some(orca_agent.clone()),
+            device: device.clone(),
+            kind: "cancel".into(),
+            payload: serde_json::json!({ "board": "factory", "reason": "interrupt secondary orca" }),
+            created_at: now,
+            delivered_at: None,
+            expires_at: None,
+        };
+        srv.responses.lock().unwrap().insert(
+            ("POST".into(), "/v1/wakes/403/ack".into()),
+            (
+                StatusCode::OK,
+                serde_json::to_value(&cancel_wake_2).unwrap(),
+            ),
+        );
+        daemon = daemon.with_extra_interactive_hosts(vec![
+            Arc::clone(&orca_interruptible) as Arc<dyn InteractiveHost>
+        ]);
+        assert!(daemon.execute_cancel_wake(&cancel_wake_2, now).await);
+        assert_eq!(
+            orca_interruptible.interrupts.lock().unwrap().as_slice(),
+            &["sess-sec-1".to_owned()]
+        );
+        assert!(t3.interrupts.lock().unwrap().is_empty());
+        assert!(acp_runner.cancels().is_empty());
+    }
+
+    // --- 3. Managed runner preference (runner.kind() == host.kind()) & skipping kind == "none" ---
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let srv = UsageStubServer::start().await;
+        let t3_runner = crate::runner::FakeRunner::new("t3");
+        t3_runner.set_status(
+            "th-managed",
+            crate::runner::RunnerStatus {
+                state: crate::runner::RunnerState::Running,
+                runnable: true,
+                busy: true,
+                runtime: Some(Runtime::Claude),
+                workdir: None,
+                runs: Some(3),
+            },
+        );
+        let t3_host = Arc::new(MockDualHost::new("t3", AgentSource::T3, "t3_thread", true));
+        let orca_host = Arc::new(MockDualHost::new(
+            "orca",
+            AgentSource::Orca,
+            "orca_session_id",
+            true,
+        ));
+        let t3_agent: AgentId = "t3:th-managed".parse().unwrap();
+        let orca_agent: AgentId = "orca:sess-extra".parse().unwrap();
+        let acp_agent: AgentId = "acp:sess-noop".parse().unwrap();
+
+        let daemon = Daemon::new_headless(build_ctx(home.clone(), srv.addr))
+            .with_runner(t3_runner.clone())
+            .with_interactive_host(Some(Arc::clone(&t3_host) as Arc<dyn InteractiveHost>))
+            .with_extra_interactive_hosts(vec![
+                Arc::new(NoopHost) as Arc<dyn InteractiveHost>,
+                Arc::clone(&orca_host) as Arc<dyn InteractiveHost>,
+            ])
+            .with_clock(Arc::new(move || now));
+
+        // NoopHost (kind == "none", source == Acp) must be skipped
+        assert!(!daemon.matches_interactive_host_source(AgentSource::Acp));
+        assert!(
+            daemon
+                .interactive_host_for_source(AgentSource::Acp)
+                .is_none()
+        );
+
+        // T3 managed runner preferred over T3 InteractiveHost when runner.kind() == host.kind()
+        assert!(matches!(
+            daemon
+                .send_wake(&t3_agent, "via managed t3 runner", SendMode::Auto)
+                .await,
+            wakes::Sent::Delivered
+        ));
+        assert_eq!(t3_runner.sends().len(), 1);
+        assert!(t3_host.sends.lock().unwrap().is_empty());
+
+        let t3_status = daemon.agent_thread_status(&t3_agent, None).await.unwrap();
+        assert_eq!(t3_status.runs, Some(3));
+        assert!(t3_host.session_info_calls.lock().unwrap().is_empty());
+
+        let t3_sticky = StickyWake {
+            id: 501,
+            run_id: None,
+            agent_id: Some(t3_agent.clone()),
+            device: device.clone(),
+            kind: "steer".into(),
+            payload: serde_json::json!({ "message": "managed" }),
+            created_at: now,
+            delivered_at: None,
+            expires_at: None,
+        };
+        assert!(matches!(
+            daemon.resolve_sticky_wake_target(&t3_sticky),
+            Some(wakes::StickyWakeTarget::Runner { ref runner, .. }) if runner.kind() == "t3"
+        ));
+
+        // Secondary Orca still routes to Orca InteractiveHost even when runner is T3
+        assert!(matches!(
+            daemon
+                .send_wake(&orca_agent, "via secondary orca", SendMode::Auto)
+                .await,
+            wakes::Sent::Delivered
+        ));
+        assert_eq!(orca_host.sends.lock().unwrap().len(), 1);
+        assert_eq!(t3_runner.sends().len(), 1);
+
+        // Primary NoopHost is also skipped for AgentSource::Acp across all routing helpers
+        let acp_runner = crate::runner::FakeRunner::new("acp");
+        acp_runner.set_status(
+            "sess-noop",
+            crate::runner::RunnerStatus {
+                state: crate::runner::RunnerState::Idle,
+                runnable: true,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: None,
+                runs: Some(1),
+            },
+        );
+        let noop_daemon = Daemon::new_headless(build_ctx(home, srv.addr))
+            .with_runner(acp_runner.clone())
+            .with_interactive_host(Some(Arc::new(NoopHost) as Arc<dyn InteractiveHost>))
+            .with_extra_interactive_hosts(vec![Arc::new(NoopHost) as Arc<dyn InteractiveHost>])
+            .with_clock(Arc::new(move || now));
+
+        assert!(!noop_daemon.matches_interactive_host_source(AgentSource::Acp));
+        assert!(matches!(
+            noop_daemon
+                .send_wake(&acp_agent, "via acp runner", SendMode::Auto)
+                .await,
+            wakes::Sent::Delivered
+        ));
+        assert_eq!(acp_runner.sends().len(), 1);
+        let acp_status = noop_daemon
+            .agent_thread_status(&acp_agent, None)
+            .await
+            .unwrap();
+        assert_eq!(acp_status.runs, Some(1));
+        assert!(
+            noop_daemon
+                .read_messages(&acp_agent)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let acp_sticky = StickyWake {
+            id: 502,
+            run_id: None,
+            agent_id: Some(acp_agent.clone()),
+            device: device.clone(),
+            kind: "steer".into(),
+            payload: serde_json::json!({ "message": "acp" }),
+            created_at: now,
+            delivered_at: None,
+            expires_at: None,
+        };
+        assert!(matches!(
+            noop_daemon.resolve_sticky_wake_target(&acp_sticky),
+            Some(wakes::StickyWakeTarget::Runner { ref runner, .. }) if runner.kind() == "acp"
+        ));
+    }
 }
 
 #[tokio::test]
