@@ -344,6 +344,8 @@ async fn handle_call_with_client(
         "pr.watch" | "pr.unwatch" | "pr.list" | "pr.poll" | "pr.webhook" => {
             handle_pr_rpc(host, config, home, &call.method, call.params.clone()).await
         }
+        "secret.deliver" => handle_secret_deliver(host, config, call.params.clone()).await,
+        "secret.cancel" => handle_secret_cancel(host, config, call.params.clone()).await,
         other => Err(anyhow::anyhow!("unknown device RPC method {other:?}")),
     };
     match outcome {
@@ -359,6 +361,119 @@ async fn handle_call_with_client(
 async fn handle_host_info(host: Option<&dyn InteractiveHost>, config: &Config) -> Result<Value> {
     let info = host_info(host, config).await;
     Ok(serde_json::to_value(info)?)
+}
+
+#[derive(Deserialize)]
+struct SecretDeliverParams {
+    request_id: String,
+    session: String,
+    #[serde(default)]
+    agent: Option<board_proto::AgentId>,
+    label: String,
+    #[serde(default)]
+    fields_count: usize,
+    values: BTreeMap<String, String>,
+    ttl_secs: u64,
+    #[serde(default)]
+    sudo_scope: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    wake: bool,
+}
+
+async fn handle_secret_deliver(
+    host: Option<&dyn InteractiveHost>,
+    config: &Config,
+    params: Value,
+) -> Result<Value> {
+    let vault = crate::secret::SecretVault::from_env()?;
+    handle_secret_deliver_with_vault(host, config, params, &vault).await
+}
+
+#[allow(clippy::disallowed_methods)]
+pub async fn handle_secret_deliver_with_vault(
+    host: Option<&dyn InteractiveHost>,
+    config: &Config,
+    params: Value,
+    vault: &crate::secret::SecretVault,
+) -> Result<Value> {
+    let mut p: SecretDeliverParams = serde_json::from_value(params)?;
+    let now = chrono::Utc::now();
+    let saved = match vault.write_secret(
+        &p.session,
+        &p.request_id,
+        &p.label,
+        p.fields_count,
+        &mut p.values,
+        p.ttl_secs,
+        p.sudo_scope,
+        p.idempotency_key,
+        now,
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            crate::secret::zeroize_values(&mut p.values);
+            return Err(err);
+        }
+    };
+    if let Some(sock) = crate::secret::default_desktop_socket_path() {
+        crate::secret::desktop_cancel_secret_prompt(&sock, &p.request_id).await;
+    }
+    let file_str = saved.file.display().to_string();
+    let woken = if p.wake {
+        let msg = crate::secret::format_secret_wake_message(
+            &p.label,
+            &p.request_id,
+            board_proto::SecretPromptStatus::Saved,
+            Some(&file_str),
+            Some(saved.expires_at),
+        );
+        crate::secret::wake_session(host, config, p.agent.as_ref(), &msg).await
+    } else {
+        false
+    };
+    Ok(json!({
+        "status": "saved",
+        "file": file_str,
+        "expires_at": saved.expires_at,
+        "woken": woken,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SecretCancelParams {
+    request_id: String,
+    #[serde(default)]
+    agent: Option<board_proto::AgentId>,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    status: Option<board_proto::SecretPromptStatus>,
+    #[serde(default)]
+    wake: bool,
+}
+
+async fn handle_secret_cancel(
+    host: Option<&dyn InteractiveHost>,
+    config: &Config,
+    params: Value,
+) -> Result<Value> {
+    let p: SecretCancelParams = serde_json::from_value(params)?;
+    if let Some(sock) = crate::secret::default_desktop_socket_path() {
+        crate::secret::desktop_cancel_secret_prompt(&sock, &p.request_id).await;
+    }
+    let woken = if p.wake {
+        let status = p
+            .status
+            .unwrap_or(board_proto::SecretPromptStatus::Cancelled);
+        let msg =
+            crate::secret::format_secret_wake_message(&p.label, &p.request_id, status, None, None);
+        crate::secret::wake_session(host, config, p.agent.as_ref(), &msg).await
+    } else {
+        false
+    };
+    Ok(json!({ "ok": true, "woken": woken }))
 }
 
 #[allow(clippy::disallowed_methods)] // device RPC boundary timestamp

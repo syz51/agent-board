@@ -267,6 +267,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -301,6 +302,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

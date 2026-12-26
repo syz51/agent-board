@@ -210,6 +210,7 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
             "feedback_resolve",
             "board_join",
             "pr_watch",
+            "request_secret",
         ]
     );
     for tool in tools {
@@ -1210,7 +1211,7 @@ fn an_unknown_argument_is_refused_before_anything_is_sent() {
 
     let listed = mcp.request(2, "tools/list", json!({}));
     let tools = listed["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 20);
+    assert_eq!(tools.len(), 21);
     for (n, tool) in (3..).zip(tools) {
         let name = tool["name"].as_str().unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");

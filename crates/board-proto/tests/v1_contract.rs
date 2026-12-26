@@ -308,6 +308,20 @@ fn all_open_enums_decode_unknown_and_pin_wire_spellings() {
         ScheduleSource::Unknown,
     );
     assert_open_enum(
+        &[(SecretDelivery::File, "file"), (SecretDelivery::Ref, "ref")],
+        SecretDelivery::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (SecretPromptStatus::Pending, "pending"),
+            (SecretPromptStatus::Saved, "saved"),
+            (SecretPromptStatus::Declined, "declined"),
+            (SecretPromptStatus::TimedOut, "timed_out"),
+            (SecretPromptStatus::Cancelled, "cancelled"),
+        ],
+        SecretPromptStatus::Unknown,
+    );
+    assert_open_enum(
         &[
             (ScheduleCategory::Backup, "backup"),
             (ScheduleCategory::Monitoring, "monitoring"),
@@ -642,6 +656,8 @@ fn every_public_enum_in_board_proto_is_classified_open_or_closed() {
         "ScheduleSource",
         "ScheduleCategory",
         "ScheduleState",
+        "SecretDelivery",
+        "SecretPromptStatus",
     ]
     .into_iter()
     .collect();

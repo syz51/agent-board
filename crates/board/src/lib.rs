@@ -32,6 +32,7 @@ pub mod render;
 pub mod review_guard;
 pub mod rlimit;
 pub mod runner;
+pub mod secret;
 pub mod state;
 pub mod t3;
 pub mod t3_mcp;

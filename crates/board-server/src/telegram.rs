@@ -26,8 +26,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use board_proto::{
-    AgentRole, AskStatus, Event, EventType, Runtime, ScheduleCategory, ScheduleState, Timestamp,
-    redact_tail,
+    AgentRole, AskStatus, Event, EventType, Runtime, ScheduleCategory, ScheduleState,
+    SecretPromptStatus, Timestamp, redact_tail,
 };
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeDelta};
 use serde::Deserialize;
@@ -220,6 +220,12 @@ pub(crate) fn spawn_with(
         schedule_alert_consecutive: config.schedule_alert_consecutive.max(1),
     };
     let notify = tokio::spawn(notify_loop(state.clone(), bot.clone(), events, since));
+    let secret_notices = state.secret_broker().subscribe();
+    let secrets = tokio::spawn(secret_notify_loop(
+        state.clone(),
+        bot.clone(),
+        secret_notices,
+    ));
     // With every alert off there is nothing to check.
     let alerts = (schedule.stuck_after_secs > 0
         || schedule.stalled_after_secs > 0
@@ -242,7 +248,7 @@ pub(crate) fn spawn_with(
                 let _ = alerts.await;
             }
         };
-        let _ = tokio::join!(notify, alerts, poll);
+        let _ = tokio::join!(notify, secrets, alerts, poll);
     })))
 }
 
@@ -1288,6 +1294,21 @@ async fn handle_update(
         return Ok(());
     };
     let original_id = original.message_id;
+    // Secrets are NEVER accepted via Telegram chat text: warn the user immediately without
+    // reading, logging, or storing the reply text.
+    if state
+        .secret_broker()
+        .is_telegram_message(current, original_id)
+    {
+        let _ = bot
+            .send(json!({
+                "chat_id": current,
+                "text": "Secrets are never accepted via Telegram chat text. Open the Tailscale Web link above instead.",
+                "reply_parameters": { "message_id": message.message_id },
+            }))
+            .await;
+        return Ok(());
+    }
     let found = state
         .read(move |cx| asks::by_telegram_message(cx, current, original_id))
         .await;
@@ -1354,6 +1375,141 @@ async fn answer(state: &AppState, id: i64, answer: Answer) -> String {
             )
         }
     }
+}
+
+/// Sends Telegram link-only notifications for in-memory secret prompts and edits those
+/// messages when the prompt is saved, declined, cancelled, or expires. Never accepts or
+/// transmits secret values via Telegram.
+async fn secret_notify_loop(
+    state: AppState,
+    bot: Bot,
+    mut notices: broadcast::Receiver<crate::secret_broker::SecretNotice>,
+) {
+    loop {
+        let notice = tokio::select! {
+            () = state.stopped() => return,
+            received = notices.recv() => match received {
+                Ok(n) => n,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+        };
+        match notice {
+            crate::secret_broker::SecretNotice::Created {
+                request_id,
+                notify_at,
+            } => {
+                let st = state.clone();
+                let b = bot.clone();
+                tokio::spawn(async move {
+                    let delay = (notify_at - st.now()).to_std().unwrap_or(Duration::ZERO);
+                    if !delay.is_zero() {
+                        tokio::select! {
+                            () = st.stopped() => return,
+                            () = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    if let Err(error) = send_secret_notice(&st, &b, &request_id).await {
+                        tracing::error!(%error, request_id = %request_id, "telegram: sending secret notice failed");
+                    }
+                });
+            }
+            crate::secret_broker::SecretNotice::Resolved { request_id } => {
+                if let Err(error) = edit_resolved_secret_notice(&state, &bot, &request_id).await {
+                    tracing::debug!(%error, request_id = %request_id, "telegram: updating resolved secret notice failed");
+                }
+            }
+        }
+    }
+}
+
+fn secret_notice_text(
+    state: &AppState,
+    meta: &crate::secret_broker::SecretTelegramMeta,
+    utc_offset: FixedOffset,
+) -> String {
+    let who = meta.agent.as_ref().map_or_else(
+        || meta.device.to_string(),
+        |a| format!("{a} on {}", meta.device),
+    );
+    match meta.status {
+        SecretPromptStatus::Pending => {
+            let mut text = format!(
+                "Secret requested ({who})\n{}\n\n{}\n\nExpires at {}.",
+                meta.label,
+                meta.reason,
+                local(meta.expires_at, utc_offset)
+            );
+            if let Some(url) = state.public_url() {
+                text.push_str(&format!(
+                    "\n\nOpen the Tailscale link to enter securely (do NOT reply with secrets in Telegram):\n{url}/secrets/{}",
+                    meta.request_id
+                ));
+            } else {
+                text.push_str(&format!(
+                    "\n\nOpen /secrets/{} in the Tailscale web UI (do NOT reply with secrets in Telegram).",
+                    meta.request_id
+                ));
+            }
+            text
+        }
+        other => {
+            let status_label = match other {
+                SecretPromptStatus::Saved => "Saved and delivered securely.",
+                SecretPromptStatus::Declined => "Declined.",
+                SecretPromptStatus::Cancelled => "Cancelled.",
+                SecretPromptStatus::TimedOut => "Expired.",
+                SecretPromptStatus::Pending | SecretPromptStatus::Unknown => "Closed.",
+            };
+            format!("Secret request ({who}): {}\n{status_label}", meta.label)
+        }
+    }
+}
+
+async fn send_secret_notice(state: &AppState, bot: &Bot, request_id: &str) -> Result<()> {
+    let Some(meta) = state
+        .secret_broker()
+        .claim_telegram_notify(request_id, state.now())
+    else {
+        return Ok(());
+    };
+    let Some(chat) = bot.chat(state).await? else {
+        return Ok(());
+    };
+    let text = secret_notice_text(state, &meta, bot.utc_offset);
+    let msg = bot.send(json!({ "chat_id": chat, "text": text })).await?;
+    if let Some(updated) =
+        state
+            .secret_broker()
+            .set_telegram_message(request_id, chat, msg.message_id)
+        && updated.status != SecretPromptStatus::Pending
+    {
+        let edited = secret_notice_text(state, &updated, bot.utc_offset);
+        let _ = bot
+            .call::<Value>(
+                "editMessageText",
+                &json!({ "chat_id": chat, "message_id": msg.message_id, "text": edited }),
+            )
+            .await;
+    }
+    Ok(())
+}
+
+async fn edit_resolved_secret_notice(state: &AppState, bot: &Bot, request_id: &str) -> Result<()> {
+    let Some(meta) = state.secret_broker().telegram_meta(request_id) else {
+        return Ok(());
+    };
+    let Some((chat, message_id)) = meta.telegram_message else {
+        return Ok(());
+    };
+    let text = secret_notice_text(state, &meta, bot.utc_offset);
+    let _ = bot
+        .call::<Value>(
+            "editMessageText",
+            &json!({ "chat_id": chat, "message_id": message_id, "text": text }),
+        )
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -160,6 +160,21 @@ export const queries = {
       queryFn: fetching(() => api.ask(id)),
       meta: { tags: [tags.asks] },
     }),
+  secrets: () =>
+    queryOptions({
+      queryKey: ["secrets"],
+      queryFn: fetching(() => api.secrets()),
+      staleTime: 5_000,
+      refetchInterval: 10_000,
+      meta: { tags: [tags.asks] },
+    }),
+  secret: (id: string) =>
+    queryOptions({
+      queryKey: ["secret", id],
+      queryFn: fetching(() => api.secret(id)),
+      staleTime: 5_000,
+      meta: { tags: [tags.asks] },
+    }),
   activeRuns: () =>
     queryOptions({
       queryKey: ["runs", "active"],

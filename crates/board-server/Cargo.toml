@@ -25,6 +25,7 @@ tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "s
 tokio-stream = { version = "0.1.19", default-features = false, features = ["sync"] }
 toml = { version = "1.2.0", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1.44"
+zeroize.workspace = true
 
 [dev-dependencies]
 # Tests record the SQL a request runs, to hold its statement count down.

@@ -149,6 +149,12 @@ export function createApi(fetchImpl: Fetch = (input, init) => fetch(input, init)
     ask: (id: number) => get(`/v1/asks/${id}`, s.ask),
     answerAsk: (id: number, answer: string) =>
       request("POST", `/v1/asks/${id}/answer`, s.ask, { answer }),
+    secrets: () => get("/v1/secrets", array(s.secretPrompt)),
+    secret: (id: string) => get(`/v1/secrets/${seg(id)}`, s.secretPrompt),
+    submitSecret: (id: string, values: Record<string, string>) =>
+      request("POST", `/v1/secrets/${seg(id)}/submit`, s.secretPrompt, { values }),
+    declineSecret: (id: string) =>
+      request("POST", `/v1/secrets/${seg(id)}/decline`, s.secretPrompt),
     /** An agent's newest turn endings, newest first (`limit` 1 to 50). */
     agentSaid: (agentId: string, limit?: number) =>
       get(`/v1/agents/${seg(agentId)}/said${query({ limit })}`, array(s.said)),

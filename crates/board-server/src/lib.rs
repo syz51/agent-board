@@ -15,6 +15,7 @@ mod events;
 mod han_fold;
 mod ops;
 mod search;
+mod secret_broker;
 mod snapshot;
 mod state;
 mod store;
@@ -140,6 +141,7 @@ pub async fn sweep_once(state: &AppState) {
     if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
         return;
     }
+    state.secret_broker().sweep(state.now());
     // Phase 1: fast lease/run/limit/reserve expirations.
     let swept = state
         .write(|cx| {

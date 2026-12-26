@@ -11,6 +11,7 @@ mod limits;
 mod model;
 mod redact;
 mod repo;
+mod secret;
 
 pub use api::*;
 pub use health::*;
@@ -22,6 +23,7 @@ pub use repo::{
     LOCAL_REPO_PREFIX, REPO_KEY_MAX, is_local_repo_key, local_repo_key, normalize_remote_repo,
     normalize_repo,
 };
+pub use secret::*;
 
 /// Version prefix of every API path.
 pub const API_PREFIX: &str = "/v1";
@@ -49,7 +51,7 @@ pub const BUILT_HEADER: &str = "x-board-built";
 pub const FEATURES_HEADER: &str = "x-board-features";
 
 /// Protocol/capability feature tokens advertised by this build of the board server.
-pub const SERVER_FEATURES: &str = "v1-json,sse-v1,device-caps-v1,usage-buckets-v1,runs-v1,dispatch-claim-v1,scheduler-telemetry-v1,run-events-v1,scheduler-autotune-v1,device-rpc-v1,health-schedules-v1";
+pub const SERVER_FEATURES: &str = "v1-json,sse-v1,device-caps-v1,usage-buckets-v1,runs-v1,dispatch-claim-v1,scheduler-telemetry-v1,run-events-v1,scheduler-autotune-v1,device-rpc-v1,health-schedules-v1,secrets-v1";
 
 /// Device capability tag opting a runner into on-demand git cloning. Only honored by pull
 /// dispatch when paired with [`GIT_CLONE_ON_DEMAND_FEATURE`] in `device.protocol_features`.
