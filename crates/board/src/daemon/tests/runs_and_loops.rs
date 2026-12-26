@@ -2868,3 +2868,610 @@ async fn acp_runner_with_interactive_host_wakes_and_scans_interactive_agents() {
         "live InteractiveHost session must not be released after a single notice"
     );
 }
+
+#[tokio::test]
+async fn acp_runner_sticky_wakes_route_to_non_runner_interactive_host_and_verify_timeouts() {
+    use crate::interactive_host::{
+        HostCapabilities, InteractiveHost, RecentMessages, SessionInfo, UserMessage,
+    };
+    use board_proto::StickyWake;
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockOrcaHost {
+        sends: Mutex<Vec<(String, String, SendMode)>>,
+        time_out_next_send: Mutex<Option<bool>>,
+        recent: Mutex<BTreeMap<String, RecentMessages>>,
+        cache_invalidations: Mutex<usize>,
+    }
+
+    impl InteractiveHost for MockOrcaHost {
+        fn kind(&self) -> &'static str {
+            "orca"
+        }
+        fn agent_source(&self) -> AgentSource {
+            AgentSource::Orca
+        }
+        fn native_id_key(&self) -> &'static str {
+            "orca_session_id"
+        }
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                supports_steer: true,
+                supports_interrupt: false,
+                ..Default::default()
+            }
+        }
+        fn session_info<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn send<'a>(
+            &'a self,
+            sid: &'a str,
+            msg: &'a str,
+            mode: SendMode,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.sends
+                .lock()
+                .unwrap()
+                .push((sid.to_owned(), msg.to_owned(), mode));
+            let timeout_mode = self.time_out_next_send.lock().unwrap().take();
+            if let Some(delivered_anyway) = timeout_mode {
+                if delivered_anyway {
+                    let mut recent = self.recent.lock().unwrap();
+                    let entry = recent.entry(sid.to_owned()).or_default();
+                    entry.user.push(UserMessage {
+                        text: msg.to_owned(),
+                        run: None,
+                    });
+                }
+                let sid_owned = sid.to_owned();
+                return Box::pin(
+                    async move { Err(TimedOut(format!("orca send {sid_owned}")).into()) },
+                );
+            }
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { anyhow::bail!("interrupt must not be called") })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            sid: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+            let found = self.recent.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn invalidate_running_cache(&self) {
+            *self.cache_invalidations.lock().unwrap() += 1;
+        }
+    }
+
+    use axum::{Router, extract::State, routing::any};
+
+    #[derive(Clone, Default)]
+    struct WakeStubState {
+        pending: Arc<Mutex<Vec<StickyWake>>>,
+        acked: Arc<Mutex<Vec<i64>>>,
+    }
+
+    async fn wake_stub_handler(
+        State(state): State<WakeStubState>,
+        req: axum::extract::Request,
+    ) -> (StatusCode, axum::Json<serde_json::Value>) {
+        let method = req.method().as_str().to_owned();
+        let path = req.uri().path().to_owned();
+        if method == "GET" && path.ends_with("/wakes") {
+            let list = state.pending.lock().unwrap().clone();
+            return (
+                StatusCode::OK,
+                axum::Json(serde_json::to_value(list).unwrap()),
+            );
+        }
+        if method == "POST"
+            && let Some(id_str) = path
+                .strip_prefix("/v1/wakes/")
+                .and_then(|s| s.strip_suffix("/ack"))
+            && let Ok(id) = id_str.parse::<i64>()
+        {
+            state.acked.lock().unwrap().push(id);
+            let mut pending = state.pending.lock().unwrap();
+            let wake = if let Some(pos) = pending.iter().position(|w| w.id == id) {
+                pending.remove(pos)
+            } else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({ "code": "not_found", "message": "missing" })),
+                );
+            };
+            return (
+                StatusCode::OK,
+                axum::Json(serde_json::to_value(wake).unwrap()),
+            );
+        }
+        (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "code": "not_found", "message": "missing" })),
+        )
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let wake_state = WakeStubState::default();
+    let app = Router::new()
+        .route("/{*path}", any(wake_stub_handler))
+        .with_state(wake_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let now: Timestamp = "2026-12-26T10:00:00Z".parse().unwrap();
+    let device: DeviceName = "test-mac".parse().unwrap();
+    let orca_agent: AgentId = "orca:sess-1".parse().unwrap();
+
+    let steer_wake = StickyWake {
+        id: 101,
+        run_id: None,
+        agent_id: Some(orca_agent.clone()),
+        device: device.clone(),
+        kind: "steer".into(),
+        payload: serde_json::json!({ "board": "factory", "message": "check edge case" }),
+        created_at: now,
+        delivered_at: None,
+        expires_at: None,
+    };
+    let answered_wake = StickyWake {
+        id: 102,
+        run_id: None,
+        agent_id: Some(orca_agent.clone()),
+        device: device.clone(),
+        kind: "answered".into(),
+        payload: serde_json::json!({
+            "board": "factory",
+            "ask_id": 7,
+            "task_id": "factory-42",
+            "answer": "Ship it",
+        }),
+        created_at: now,
+        delivered_at: None,
+        expires_at: None,
+    };
+    wake_state
+        .pending
+        .lock()
+        .unwrap()
+        .extend([steer_wake, answered_wake]);
+
+    let cfg = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some(device.clone()),
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: device.clone(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+
+    let acp_runner = crate::runner::FakeRunner::new("acp");
+    let host = Arc::new(MockOrcaHost::default());
+    let mut daemon = Daemon::new_headless(ctx)
+        .with_runner(acp_runner.clone())
+        .with_interactive_host(Some(Arc::clone(&host) as Arc<dyn InteractiveHost>))
+        .with_clock(Arc::new(move || now));
+
+    // 1. Direct delivery of steer + answered sticky wakes routes via MockOrcaHost::send (never AcpRunner).
+    let delivered = daemon.poll_sticky_wakes(now).await.unwrap();
+    assert_eq!(delivered, 2);
+    assert_eq!(wake_state.acked.lock().unwrap().as_slice(), &[101, 102]);
+    assert!(
+        acp_runner.sends().is_empty(),
+        "ACP runner must not receive sticky wakes for attached InteractiveHost sessions"
+    );
+    {
+        let sends = host.sends.lock().unwrap();
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[0].0, "sess-1");
+        assert!(sends[0].1.contains("check edge case"), "{}", sends[0].1);
+        assert!(sends[0].1.contains("(wake-up "), "{}", sends[0].1);
+        assert_eq!(sends[0].2, SendMode::Auto);
+        assert_eq!(sends[1].0, "sess-1");
+        assert!(
+            sends[1]
+                .1
+                .contains("the user answered ask #7 about factory-42: \"Ship it\""),
+            "{}",
+            sends[1].1
+        );
+        assert!(sends[1].1.contains("(wake-up "), "{}", sends[1].1);
+        assert_eq!(sends[1].2, SendMode::Auto);
+    }
+    assert!(
+        daemon.state.unsure_wakes.is_empty(),
+        "acked sticky wakes must be cleared from unsure_wakes"
+    );
+    assert_eq!(*host.cache_invalidations.lock().unwrap(), 2);
+
+    // 2. Timeout -> write-before-send persists in unsure_sends, avoids double-send before
+    //    SEND_CHECK_AFTER, and acks once host.recent_messages confirms delivery.
+    let timeout_wake = StickyWake {
+        id: 103,
+        run_id: None,
+        agent_id: Some(orca_agent.clone()),
+        device: device.clone(),
+        kind: "steer".into(),
+        payload: serde_json::json!({ "board": "factory", "message": "timeout but arrived" }),
+        created_at: now,
+        delivered_at: None,
+        expires_at: None,
+    };
+    wake_state.pending.lock().unwrap().push(timeout_wake);
+    *host.time_out_next_send.lock().unwrap() = Some(true);
+
+    assert_eq!(daemon.poll_sticky_wakes(now).await.unwrap(), 0);
+    assert_eq!(host.sends.lock().unwrap().len(), 3);
+    assert!(acp_runner.sends().is_empty());
+    assert!(
+        daemon.state.unsure_wakes.contains_key(&orca_agent),
+        "timed-out sticky wake must remain in unsure_wakes"
+    );
+    assert!(
+        !wake_state.acked.lock().unwrap().contains(&103),
+        "timed-out sticky wake must not be acked before verification"
+    );
+    let persisted = daemon.db.load_watch_state().unwrap().unsure_wakes;
+    assert!(
+        persisted.contains_key(&orca_agent),
+        "write-before-send must persist unsure_sends in daemon.db"
+    );
+
+    // Before SEND_CHECK_AFTER: must not re-send or ack yet.
+    assert_eq!(
+        daemon
+            .poll_sticky_wakes(now + TimeDelta::seconds(10))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(host.sends.lock().unwrap().len(), 3);
+
+    // After SEND_CHECK_AFTER: verify_unsure_sticky_wakes reads host.recent_messages and acks.
+    let later = now + SEND_CHECK_AFTER + TimeDelta::seconds(1);
+    assert_eq!(daemon.poll_sticky_wakes(later).await.unwrap(), 1);
+    assert_eq!(
+        host.sends.lock().unwrap().len(),
+        3,
+        "confirmed timed-out wake must not be re-sent"
+    );
+    assert!(daemon.state.unsure_wakes.is_empty());
+    assert!(
+        daemon
+            .db
+            .load_watch_state()
+            .unwrap()
+            .unsure_wakes
+            .is_empty()
+    );
+    assert!(
+        wake_state.acked.lock().unwrap().contains(&103),
+        "confirmed timed-out wake must be acked"
+    );
+
+    // 3. Timeout where host.recent_messages confirms the message did NOT arrive (idle, empty):
+    //    resends once via MockOrcaHost::send and acks.
+    let missing_wake = StickyWake {
+        id: 104,
+        run_id: None,
+        agent_id: Some(orca_agent.clone()),
+        device: device.clone(),
+        kind: "steer".into(),
+        payload: serde_json::json!({ "board": "factory", "message": "timeout and missing" }),
+        created_at: later,
+        delivered_at: None,
+        expires_at: None,
+    };
+    wake_state.pending.lock().unwrap().push(missing_wake);
+    *host.time_out_next_send.lock().unwrap() = Some(false);
+    assert_eq!(daemon.poll_sticky_wakes(later).await.unwrap(), 0);
+    assert_eq!(host.sends.lock().unwrap().len(), 4);
+    assert!(daemon.state.unsure_wakes.contains_key(&orca_agent));
+
+    let after_check = later + SEND_CHECK_AFTER + TimeDelta::seconds(1);
+    assert_eq!(daemon.poll_sticky_wakes(after_check).await.unwrap(), 1);
+    assert_eq!(
+        host.sends.lock().unwrap().len(),
+        5,
+        "confirmed-missing timed-out wake must be resent once via InteractiveHost::send"
+    );
+    assert!(acp_runner.sends().is_empty());
+    assert!(daemon.state.unsure_wakes.is_empty());
+    assert!(
+        wake_state.acked.lock().unwrap().contains(&104),
+        "resent sticky wake must be acked after delivery"
+    );
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn acp_runner_sticky_cancel_wake_routes_to_interactive_host_interrupt_and_unsupported() {
+    use crate::interactive_host::{HostCapabilities, InteractiveHost, RecentMessages, SessionInfo};
+    use board_proto::StickyWake;
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+
+    struct MockCancelHost {
+        supports_interrupt: bool,
+        interrupts: Mutex<Vec<String>>,
+    }
+
+    impl InteractiveHost for MockCancelHost {
+        fn kind(&self) -> &'static str {
+            "orca"
+        }
+        fn agent_source(&self) -> AgentSource {
+            AgentSource::Orca
+        }
+        fn native_id_key(&self) -> &'static str {
+            "orca_session_id"
+        }
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                supports_steer: true,
+                supports_interrupt: self.supports_interrupt,
+                ..Default::default()
+            }
+        }
+        fn session_info<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.interrupts.lock().unwrap().push(sid.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let now: Timestamp = "2026-12-26T10:30:00Z".parse().unwrap();
+    let device: DeviceName = "test-mac".parse().unwrap();
+
+    // Case 1: supports_interrupt = false (Orca-like) -> records Trail Rule sticky_cancel_unsupported,
+    // does NOT invoke host.interrupt or AcpRunner::cancel, acks the wake, and keeps server Run live.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let srv = UsageStubServer::start().await;
+        let orca_agent: AgentId = "orca:sess-no-int".parse().unwrap();
+        let run_id: board_proto::RunId = "run-orca-1".parse().unwrap();
+        let cancel_wake = StickyWake {
+            id: 201,
+            run_id: Some(run_id.clone()),
+            agent_id: Some(orca_agent.clone()),
+            device: device.clone(),
+            kind: "cancel".into(),
+            payload: serde_json::json!({
+                "board": "factory",
+                "task_id": "factory-99",
+                "reason": "user stopped session",
+            }),
+            created_at: now,
+            delivered_at: None,
+            expires_at: None,
+        };
+        {
+            let mut resps = srv.responses.lock().unwrap();
+            resps.insert(
+                ("GET".into(), format!("/v1/devices/{device}/wakes")),
+                (
+                    StatusCode::OK,
+                    serde_json::to_value(vec![cancel_wake.clone()]).unwrap(),
+                ),
+            );
+            resps.insert(
+                ("POST".into(), "/v1/wakes/201/ack".into()),
+                (StatusCode::OK, serde_json::to_value(&cancel_wake).unwrap()),
+            );
+        }
+
+        let cfg = Config {
+            server: Some(format!("http://{}", srv.addr)),
+            device: Some(device.clone()),
+            ..Config::default()
+        };
+        let client = Client::new(
+            cfg.server.as_deref().unwrap(),
+            "test-token".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = Ctx {
+            home: home.clone(),
+            config: cfg,
+            device: device.clone(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client,
+        };
+        let acp_runner = crate::runner::FakeRunner::new("acp");
+        let host = Arc::new(MockCancelHost {
+            supports_interrupt: false,
+            interrupts: Mutex::new(Vec::new()),
+        });
+        let mut daemon = Daemon::new_headless(ctx)
+            .with_runner(acp_runner.clone())
+            .with_interactive_host(Some(Arc::clone(&host) as Arc<dyn InteractiveHost>))
+            .with_clock(Arc::new(move || now));
+
+        assert_eq!(daemon.poll_sticky_wakes(now).await.unwrap(), 1);
+        assert!(
+            host.interrupts.lock().unwrap().is_empty(),
+            "host.interrupt must not be called when supports_interrupt is false"
+        );
+        assert!(
+            acp_runner.cancels().is_empty(),
+            "ACP runner must not receive cancels for InteractiveHost sessions"
+        );
+        let reqs = srv.requests.lock().unwrap();
+        assert!(
+            reqs.iter()
+                .any(|(m, p)| m == "POST" && p == "/v1/wakes/201/ack"),
+            "unsupported cancel wake must be acked"
+        );
+        assert!(
+            !reqs
+                .iter()
+                .any(|(m, p)| m == "PATCH" && p == &format!("/v1/runs/{run_id}")),
+            "unsupported cancel must keep server Run live"
+        );
+        let drops_path = home.state_dir().join("daemon-drops.jsonl");
+        let drops_raw = std::fs::read_to_string(&drops_path).expect("daemon-drops.jsonl exists");
+        let drops: Vec<serde_json::Value> = drops_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            drops.iter().any(|d| {
+                d["kind"] == "sticky_cancel_unsupported"
+                    && d["agent"] == "orca:sess-no-int"
+                    && d["board"] == "factory"
+                    && d["task"] == "factory-99"
+            }),
+            "expected sticky_cancel_unsupported Trail Rule drop, got: {drops:?}"
+        );
+        let cancels_path = home.state_dir().join("runner-cancels.jsonl");
+        let cancels_raw =
+            std::fs::read_to_string(&cancels_path).expect("runner-cancels.jsonl exists");
+        let cancels: Vec<serde_json::Value> = cancels_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            cancels.iter().any(|c| {
+                c["runner"] == "orca"
+                    && c["native_id"] == "sess-no-int"
+                    && c["supported"] == false
+                    && c["outcome"] == "unsupported"
+            }),
+            "expected runner-cancels.jsonl unsupported entry, got: {cancels:?}"
+        );
+    }
+
+    // Case 2: supports_interrupt = true -> calls host.interrupt(native_id), records cancel
+    // trail, does NOT invoke AcpRunner::cancel, and acks the wake.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let srv = UsageStubServer::start().await;
+        let orca_agent: AgentId = "orca:sess-can-int".parse().unwrap();
+        let cancel_wake = StickyWake {
+            id: 202,
+            run_id: None,
+            agent_id: Some(orca_agent.clone()),
+            device: device.clone(),
+            kind: "cancel".into(),
+            payload: serde_json::json!({ "board": "factory", "reason": "preempted" }),
+            created_at: now,
+            delivered_at: None,
+            expires_at: None,
+        };
+        {
+            let mut resps = srv.responses.lock().unwrap();
+            resps.insert(
+                ("GET".into(), format!("/v1/devices/{device}/wakes")),
+                (
+                    StatusCode::OK,
+                    serde_json::to_value(vec![cancel_wake.clone()]).unwrap(),
+                ),
+            );
+            resps.insert(
+                ("POST".into(), "/v1/wakes/202/ack".into()),
+                (StatusCode::OK, serde_json::to_value(&cancel_wake).unwrap()),
+            );
+        }
+
+        let cfg = Config {
+            server: Some(format!("http://{}", srv.addr)),
+            device: Some(device.clone()),
+            ..Config::default()
+        };
+        let client = Client::new(
+            cfg.server.as_deref().unwrap(),
+            "test-token".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = Ctx {
+            home: home.clone(),
+            config: cfg,
+            device: device.clone(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client,
+        };
+        let acp_runner = crate::runner::FakeRunner::new("acp");
+        let host = Arc::new(MockCancelHost {
+            supports_interrupt: true,
+            interrupts: Mutex::new(Vec::new()),
+        });
+        let mut daemon = Daemon::new_headless(ctx)
+            .with_runner(acp_runner.clone())
+            .with_interactive_host(Some(Arc::clone(&host) as Arc<dyn InteractiveHost>))
+            .with_clock(Arc::new(move || now));
+
+        assert_eq!(daemon.poll_sticky_wakes(now).await.unwrap(), 1);
+        assert_eq!(
+            host.interrupts.lock().unwrap().as_slice(),
+            &["sess-can-int".to_owned()]
+        );
+        assert!(acp_runner.cancels().is_empty());
+        assert!(
+            srv.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "POST" && p == "/v1/wakes/202/ack"),
+            "interrupted cancel wake must be acked"
+        );
+        assert!(
+            !home.state_dir().join("daemon-drops.jsonl").exists(),
+            "supported interrupt must not record a sticky_cancel_unsupported drop"
+        );
+        let cancels_path = home.state_dir().join("runner-cancels.jsonl");
+        let cancels_raw =
+            std::fs::read_to_string(&cancels_path).expect("runner-cancels.jsonl exists");
+        let cancels: Vec<serde_json::Value> = cancels_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            cancels.iter().any(|c| {
+                c["runner"] == "orca"
+                    && c["native_id"] == "sess-can-int"
+                    && c["supported"] == true
+                    && c["outcome"] == "interrupted"
+            }),
+            "expected runner-cancels.jsonl interrupted entry, got: {cancels:?}"
+        );
+    }
+}
