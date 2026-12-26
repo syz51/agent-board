@@ -15,7 +15,7 @@ use axum::response::Response;
 use board::client::{Client, ErrorsQuery, error_code};
 use board::config::{Config, DispatchMode, Home};
 use board::daemon::Daemon;
-use board::gh::{Gh, PullRequest, Updated};
+use board::gh::{Gh, MergeSubmit, PullRequest, Updated};
 use board::identity::RepoInfo;
 use board::ops::Ctx;
 use board::runner::{FakeRunner, RunnerRegistry};
@@ -96,8 +96,13 @@ impl Gh for NoopGh {
         Box::pin(async { Ok(Updated::Done) })
     }
 
-    fn merge<'a>(&'a self, _: &'a Path, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn merge<'a>(
+        &'a self,
+        _: &'a Path,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<MergeSubmit>> {
+        Box::pin(async { Ok(MergeSubmit::Submitted) })
     }
 }
 

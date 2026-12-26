@@ -1428,8 +1428,8 @@ async fn finalize_and_merged_and_done_resolve_multi_repo_and_uncached_board_base
             _project: &'a Path,
             _pr: &'a str,
             _head: &'a str,
-        ) -> futures_util::future::BoxFuture<'a, Result<()>> {
-            Box::pin(async { Ok(()) })
+        ) -> futures_util::future::BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+            Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
         }
 
         fn commit_check_status<'a>(

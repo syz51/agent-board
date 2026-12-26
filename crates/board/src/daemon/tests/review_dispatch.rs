@@ -297,12 +297,12 @@ async fn pull_dispatch_review_applies_adaptive_thought_level_end_to_end() {
             _project: &'a Path,
             pr: &'a str,
             _head: &'a str,
-        ) -> BoxFuture<'a, Result<()>> {
+        ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
             if let Some(entry) = self.0.lock().unwrap().get_mut(pr) {
                 entry.state = PrState::Merged;
                 entry.merge_commit = Some("9999999999999999999999999999999999999999".to_owned());
             }
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
         }
 
         fn commit_check_status<'a>(
@@ -1238,12 +1238,12 @@ async fn pull_dispatch_patch_id_review_carryover_advances_clean_rebase_and_falls
             _project: &'a Path,
             pr: &'a str,
             _head: &'a str,
-        ) -> BoxFuture<'a, Result<()>> {
+        ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
             if let Some(entry) = self.0.lock().unwrap().get_mut(pr) {
                 entry.state = PrState::Merged;
                 entry.merge_commit = Some("8888888888888888888888888888888888888888".to_owned());
             }
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
         }
         fn commit_check_status<'a>(
             &'a self,
@@ -1964,8 +1964,8 @@ async fn review_dispatch_paths_ignore_unrelated_pr_urls_and_preserve_own_pr() {
             _project: &'a Path,
             _pr: &'a str,
             _head: &'a str,
-        ) -> BoxFuture<'a, Result<()>> {
-            Box::pin(async { Ok(()) })
+        ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+            Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
         }
     }
 

@@ -22,11 +22,12 @@ use serde_json::{Value, json};
 use crate::client::{Client, error_code};
 use crate::daemon::judges::{
     AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE,
-    MERGE_REASON_COMPUTING_MERGEABILITY, Merge, PassedPr, ReviewVerdict, advance_pr,
-    after_merge_checks, after_merge_loop_detected, after_merge_ready_info,
-    check_shared_pr_merge_gate, collect_pass_checks, decision_review_verdict,
-    format_after_merge_ready_note, handle_dispatch_ask_answer, has_after_merge_ready_note_after,
-    invalidates_review_pass, parked_in_review_at, passed_pr, passed_summary, reopen_passed_task,
+    MERGE_REASON_ALREADY_IN_PROGRESS, MERGE_REASON_COMPUTING_MERGEABILITY, Merge, PassedPr,
+    ReviewVerdict, advance_pr, after_merge_checks, after_merge_loop_detected,
+    after_merge_ready_info, check_shared_pr_merge_gate, collect_pass_checks,
+    decision_review_verdict, format_after_merge_ready_note, handle_dispatch_ask_answer,
+    has_after_merge_ready_note_after, invalidates_review_pass, parked_in_review_at, passed_pr,
+    passed_summary, reopen_passed_task,
 };
 use crate::daemon::{Worker, add_note, clip_note, reopen_held_task};
 use crate::gh::{Checks, Gh, PrState, PullRequest};
@@ -1434,6 +1435,7 @@ impl MergeOutcome {
                         reason.as_str(),
                         "checks still pending"
                             | "merge submitted; waiting for GitHub to report merged state"
+                            | MERGE_REASON_ALREADY_IN_PROGRESS
                             | MERGE_REASON_COMPUTING_MERGEABILITY
                     ));
             let sha_changed = match (prev_sha, pr_head_sha.as_deref()) {
@@ -3440,8 +3442,8 @@ mod tests {
                 _project: &'a Path,
                 _pr: &'a str,
                 _head: &'a str,
-            ) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
+            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
             }
 
             fn commit_check_status<'a>(
@@ -4723,8 +4725,8 @@ mod tests {
                 _: &'a Path,
                 _: &'a str,
                 _: &'a str,
-            ) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
+            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
             }
             fn update_branch<'a>(
                 &'a self,
@@ -4982,6 +4984,15 @@ mod tests {
         assert_eq!(unknown_after_update["branch_updated"], json!(true));
         assert_eq!(unknown_after_update["poll_count"], json!(2));
         assert_eq!(unknown_after_update["unknown_polls"], json!(1));
+
+        // Active branch_updated head hitting Merge already in progress preserves
+        // branch_updated=true so it keeps its active-head slot until GitHub finishes merging.
+        let in_progress_after_update = MergeOutcome::Deferred {
+            reason: MERGE_REASON_ALREADY_IN_PROGRESS.to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&unknown_after_update), t2);
+        assert_eq!(in_progress_after_update["branch_updated"], json!(true));
     }
 
     #[tokio::test]
@@ -5279,8 +5290,8 @@ mod tests {
                 _: &'a Path,
                 _: &'a str,
                 _: &'a str,
-            ) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
+            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
             }
             fn commit_check_status<'a>(
                 &'a self,
@@ -5836,8 +5847,8 @@ mod tests {
                 _: &'a Path,
                 _: &'a str,
                 _: &'a str,
-            ) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
+            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
             }
             fn commit_check_status<'a>(
                 &'a self,
@@ -6298,8 +6309,8 @@ mod tests {
                 _project: &'a Path,
                 _pr: &'a str,
                 _head: &'a str,
-            ) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
+            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
             }
 
             fn commit_check_status<'a>(

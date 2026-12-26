@@ -151,8 +151,8 @@ async fn after_merge_deploy_finishes_task_and_run_before_triggering_self_restart
             _project: &'a Path,
             _pr: &'a str,
             _head: &'a str,
-        ) -> BoxFuture<'a, Result<()>> {
-            Box::pin(async { Ok(()) })
+        ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+            Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
         }
 
         fn commit_check_status<'a>(
