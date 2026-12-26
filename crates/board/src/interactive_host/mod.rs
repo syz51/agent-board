@@ -58,6 +58,19 @@ pub struct HostInfo {
     pub capabilities: HostCapabilities,
 }
 
+/// Project registered directly in an [`InteractiveHost`] (such as an Orca repository/folder),
+/// merged with `config.toml`'s `[projects]` and `[board_projects]` for `board host projects`,
+/// `host.projects.list`, and project resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostProject {
+    /// Stable canonical key when known (e.g. `github.com/owner/repo`), else the host's id.
+    pub id: String,
+    /// Human-facing display name (e.g. `orca-plugins`).
+    pub name: String,
+    /// Concrete local filesystem root path.
+    pub path: PathBuf,
+}
+
 /// Point-in-time state of one interactive host session (such as a T3 thread).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -353,6 +366,13 @@ pub trait InteractiveHost: Send + Sync {
     /// Overrides the host's local read-only state DB path (used by tests).
     fn set_state_db_path(&self, _path: Option<PathBuf>) {}
 
+    /// Lists projects registered directly in this interactive host (such as Orca repos/folders).
+    /// Defaults to an empty list for hosts without a project catalog; callers merge these with
+    /// `config.toml`'s `[projects]` and `[board_projects]`.
+    fn list_host_projects(&self) -> BoxFuture<'_, Result<Vec<HostProject>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Lists active sessions in `project` as normalized summaries, or `None` when the host
     /// has no project registered for `project` (used by `daemon/device_rpc`).
     fn list_project_sessions<'a>(
@@ -481,6 +501,10 @@ impl InteractiveHost for NoopHost {
         &'a self,
         _session_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+
+    fn list_host_projects(&self) -> BoxFuture<'_, Result<Vec<HostProject>>> {
         Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
     }
 

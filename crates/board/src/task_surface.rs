@@ -267,7 +267,7 @@ pub(crate) async fn handle_task_surface_rpc_at(
     now: Timestamp,
 ) -> Result<Value> {
     let p: TaskSurfaceParams = serde_json::from_value(params)?;
-    let ws = prepare_surface_workspace(config, home, &p, now).await?;
+    let ws = prepare_surface_workspace(host, config, home, &p, now).await?;
     let brief = build_surface_brief(&p, &ws);
 
     let title = format!("{} — {}", p.task_id, compact_one_line(&p.title, 60));
@@ -355,7 +355,11 @@ pub(crate) async fn handle_task_surface_rpc_at(
     Ok(out)
 }
 
-fn resolve_task_project(config: &Config, p: &TaskSurfaceParams) -> Result<(String, PathBuf)> {
+async fn resolve_task_project(
+    host: &dyn InteractiveHost,
+    config: &Config,
+    p: &TaskSurfaceParams,
+) -> Result<(String, PathBuf)> {
     let mut queries: Vec<&str> = Vec::new();
     if let Some(r) = p.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         queries.push(r);
@@ -372,7 +376,7 @@ fn resolve_task_project(config: &Config, p: &TaskSurfaceParams) -> Result<(Strin
     }
     let mut last_err = None;
     for q in &queries {
-        match device_rpc::resolve_project(config, q) {
+        match device_rpc::resolve_project_with_host(host, config, q).await {
             Ok((label, path)) if path.is_dir() => return Ok((label, path)),
             Ok((label, path)) => {
                 last_err = Some(anyhow::anyhow!(
@@ -421,12 +425,13 @@ fn configured_base_branch<'a>(
 }
 
 async fn prepare_surface_workspace(
+    host: &dyn InteractiveHost,
     config: &Config,
     home: Option<&Home>,
     p: &TaskSurfaceParams,
     now: Timestamp,
 ) -> Result<PreparedWorkspace> {
-    let (project_label, project_path) = resolve_task_project(config, p)?;
+    let (project_label, project_path) = resolve_task_project(host, config, p).await?;
     let transcript_path = resolve_transcript_path(home, p.latest_run.as_ref());
 
     if !worktree::is_repo_top(&project_path).await.unwrap_or(false) {
