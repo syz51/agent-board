@@ -374,7 +374,8 @@ impl Daemon {
     }
 
     /// Observes the latest `usage` reading for quota window resets and nudges any rate-limited
-    /// local interactive sessions on `self.interactive_host` via `InteractiveHost::wake`.
+    /// local interactive sessions across all attached non-noop interactive hosts (primary +
+    /// `extra_interactive_hosts`) via `InteractiveHost::wake`.
     pub async fn check_quota_auto_resume(
         &mut self,
         now: Timestamp,
@@ -383,10 +384,8 @@ impl Daemon {
         if !self.ctx.config.auto_resume_limited_sessions() {
             return Ok(crate::quota_resume::QuotaResumeReport::default());
         }
-        let Some(host) = self.interactive_host.clone() else {
-            return Ok(crate::quota_resume::QuotaResumeReport::default());
-        };
-        if host.kind() == "none" {
+        let attached_hosts = self.reconcile_interactive_hosts_map();
+        if attached_hosts.is_empty() {
             return Ok(crate::quota_resume::QuotaResumeReport::default());
         }
         let quota_still_full = self.usage.as_ref().and_then(|u| u.over(100, now)).is_some();
@@ -430,43 +429,47 @@ impl Daemon {
             .map(|a| a.id.clone())
             .collect();
 
-        let (report, resumed) = crate::quota_resume::auto_resume_limited_sessions(
-            &self.ctx.home,
-            &self.db,
-            host.as_ref(),
-            &self.ctx.device,
-            &candidates,
-            self.usage.as_ref(),
-            refresh_event.as_ref(),
-            |id| managed_ids.contains(id),
-            now,
-        )
-        .await?;
+        let mut report = crate::quota_resume::QuotaResumeReport::default();
+        for host in attached_hosts.into_values() {
+            let (host_report, resumed) = crate::quota_resume::auto_resume_limited_sessions(
+                &self.ctx.home,
+                &self.db,
+                host.as_ref(),
+                &self.ctx.device,
+                &candidates,
+                self.usage.as_ref(),
+                refresh_event.as_ref(),
+                |id| managed_ids.contains(id),
+                now,
+            )
+            .await?;
+            report.merge(&host_report);
 
-        for item in resumed {
-            tracing::info!(
-                "quota auto-resume nudged {} via {}: {}",
-                item.agent_id,
-                host.kind(),
-                item.reason
-            );
-            let update = board_proto::AgentStateUpdate {
-                state: AgentState::Idle,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            };
-            if let Err(err) = self
-                .client()
-                .with_agent(Some(item.agent_id.clone()))
-                .set_state(&item.agent_id, &update)
-                .await
-            {
-                tracing::debug!(
-                    "clearing paused_until on resumed agent {}: {err:#}",
-                    item.agent_id
+            for item in resumed {
+                tracing::info!(
+                    "quota auto-resume nudged {} via {}: {}",
+                    item.agent_id,
+                    host.kind(),
+                    item.reason
                 );
+                let update = board_proto::AgentStateUpdate {
+                    state: AgentState::Idle,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                };
+                if let Err(err) = self
+                    .client()
+                    .with_agent(Some(item.agent_id.clone()))
+                    .set_state(&item.agent_id, &update)
+                    .await
+                {
+                    tracing::debug!(
+                        "clearing paused_until on resumed agent {}: {err:#}",
+                        item.agent_id
+                    );
+                }
             }
         }
         Ok(report)

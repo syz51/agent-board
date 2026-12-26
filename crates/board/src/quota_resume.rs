@@ -102,6 +102,28 @@ pub struct QuotaResumeReport {
     pub errors: usize,
 }
 
+impl QuotaResumeReport {
+    /// Accumulates counters from another pass (e.g. an additional attached [`InteractiveHost`]).
+    pub fn merge(&mut self, other: &Self) {
+        let Self {
+            checked,
+            resumed,
+            skipped_still_full,
+            skipped_already_resumed,
+            skipped_busy,
+            skipped_gone,
+            errors,
+        } = *other;
+        self.checked += checked;
+        self.resumed += resumed;
+        self.skipped_still_full += skipped_still_full;
+        self.skipped_already_resumed += skipped_already_resumed;
+        self.skipped_busy += skipped_busy;
+        self.skipped_gone += skipped_gone;
+        self.errors += errors;
+    }
+}
+
 /// Stateful monitor that tracks successive [`Usage`] readings (from `agy usage --json` /
 /// `antigravity -p /usage --output-format json` / server buckets) and retains the latest
 /// [`QuotaRefreshEvent`] whenever a rate-limited window rolls over or clears (until explicitly

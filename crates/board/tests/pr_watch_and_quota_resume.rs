@@ -2128,3 +2128,418 @@ async fn daemon_quota_auto_resume_retries_paused_and_ended_sessions_after_transi
 
     server.abort();
 }
+
+#[tokio::test]
+async fn daemon_quota_auto_resume_nudges_sessions_across_primary_and_extra_interactive_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("server.db");
+    let dev_name: DeviceName = "mac-dual".parse().unwrap();
+    let token = board_server::create_device(&db_path, &dev_name, false).unwrap();
+    let srv_db = Db::open(&db_path).unwrap();
+    let server_cfg = ServerConfig::new(&db_path);
+    let t_full = ts("2026-12-26T10:00:00Z");
+    let reset_time = ts("2026-12-26T10:30:00Z");
+    let next_reset = ts("2026-12-26T15:30:00Z");
+    let clock = Arc::new(ManualClock::new(t_full));
+    let state = AppState::new(srv_db, &server_cfg, clock.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let cfg = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some(dev_name.clone()),
+        ..Config::default()
+    };
+    cfg.save(&home).unwrap();
+    let client = board::client::Client::new(&format!("http://{addr}"), token, None, None).unwrap();
+
+    // Register sessions across BOTH the primary host (`herder:` / MockHost) and the secondary
+    // host (`t3:` / T3Host attached via `extra_interactive_hosts`).
+    let primary_paused: AgentId = "herder:primary-paused".parse().unwrap();
+    let secondary_paused: AgentId = "t3:secondary-paused".parse().unwrap();
+    let secondary_ended: AgentId = "t3:secondary-ended".parse().unwrap();
+    let secondary_busy: AgentId = "t3:secondary-busy".parse().unwrap();
+    for id in [
+        &primary_paused,
+        &secondary_paused,
+        &secondary_ended,
+        &secondary_busy,
+    ] {
+        client
+            .with_agent(Some(id.clone()))
+            .register(&RegisterAgent {
+                id: id.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev_name.clone(),
+                role: AgentRole::Worker,
+                title: Some("Dual-host quota resume session".into()),
+                repo: None,
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+                parent_agent: None,
+                wakeable: Some(true),
+            })
+            .await
+            .unwrap();
+    }
+
+    for id in [&primary_paused, &secondary_paused] {
+        client
+            .with_agent(Some(id.clone()))
+            .set_state(
+                id,
+                &board_proto::AgentStateUpdate {
+                    state: AgentState::Paused,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    for id in [&secondary_ended, &secondary_busy] {
+        client
+            .with_agent(Some(id.clone()))
+            .set_state(
+                id,
+                &board_proto::AgentStateUpdate {
+                    state: AgentState::Paused,
+                    paused_until: Some(reset_time),
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    client
+        .with_agent(Some(secondary_ended.clone()))
+        .set_state(
+            &secondary_ended,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let primary_host = Arc::new(MockHost::new(true));
+    primary_host.set_session("primary-paused", idle_session(Some(1)));
+
+    let fake_t3 = Arc::new(FakeT3::default());
+    fake_t3.set_thread("secondary-paused", idle_t3_thread(Some(1)));
+    fake_t3.set_thread("secondary-ended", idle_t3_thread(Some(1)));
+    let mut busy_thread = idle_t3_thread(Some(1));
+    busy_thread.busy = true;
+    fake_t3.set_thread("secondary-busy", busy_thread);
+    let secondary_host: Arc<dyn InteractiveHost> = Arc::new(T3Host::new(Arc::clone(&fake_t3)));
+
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg,
+        client: client.clone(),
+        device: dev_name.clone(),
+        repo: board::identity::RepoInfo::default(),
+        known: None,
+    };
+    let mut daemon = Daemon::new_with_interactive_host(
+        ctx,
+        Some(Arc::clone(&primary_host) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_extra_interactive_hosts(vec![
+        Arc::new(NoopHost) as Arc<dyn InteractiveHost>,
+        secondary_host,
+    ])
+    .with_gh(FakeGh::default());
+
+    // 1. Report 100%-full quota so QuotaResetWatcher tracks the full spell; nothing wakes yet.
+    client
+        .report_usage(&ReportUsage {
+            five_hour: Some(UsageWindow {
+                percent: 100.0,
+                resets_at: Some(reset_time),
+            }),
+            seven_day: Some(UsageWindow {
+                percent: 30.0,
+                resets_at: Some(ts("2026-12-31T00:00:00Z")),
+            }),
+            read_at: t_full,
+        })
+        .await
+        .unwrap();
+    daemon.reconcile(t_full).await.unwrap();
+    assert!(primary_host.take_sent().is_empty());
+    assert!(fake_t3.take_sent().is_empty());
+
+    // 2. Quota window resets; reconcile wakes eligible sessions on BOTH primary and secondary hosts.
+    let t_refresh = reset_time + TimeDelta::minutes(1);
+    clock.set(t_refresh);
+    client
+        .report_usage(&ReportUsage {
+            five_hour: Some(UsageWindow {
+                percent: 2.0,
+                resets_at: Some(next_reset),
+            }),
+            seven_day: Some(UsageWindow {
+                percent: 30.0,
+                resets_at: Some(ts("2026-12-31T00:00:00Z")),
+            }),
+            read_at: t_refresh,
+        })
+        .await
+        .unwrap();
+    daemon.reconcile(t_refresh).await.unwrap();
+
+    let primary_sent = primary_host.take_sent();
+    assert_eq!(
+        primary_sent.len(),
+        1,
+        "primary host wakes: {primary_sent:?}"
+    );
+    assert_eq!(primary_sent[0].0, "primary-paused");
+    assert!(
+        primary_sent[0].1.contains("rate limit"),
+        "{}",
+        primary_sent[0].1
+    );
+
+    let mut secondary_sent: Vec<String> = fake_t3
+        .take_sent()
+        .into_iter()
+        .map(|(sid, _, _)| sid)
+        .collect();
+    secondary_sent.sort();
+    assert_eq!(secondary_sent, ["secondary-ended", "secondary-paused"]);
+
+    for id in [&primary_paused, &secondary_paused, &secondary_ended] {
+        let info = client.agent_info(id).await.unwrap();
+        assert_eq!(info.state, AgentState::Idle, "expected {id} to become Idle");
+        assert_eq!(
+            info.paused_until, None,
+            "expected {id} paused_until cleared"
+        );
+    }
+    assert_eq!(
+        client.agent_info(&secondary_busy).await.unwrap().state,
+        AgentState::Paused
+    );
+
+    // 3. Direct check_quota_auto_resume aggregates QuotaResumeReport across both hosts.
+    //    Register an additional primary paused-with-future-paused_until session (then ended before
+    //    its reset time) and un-busy the secondary session so both hosts contribute to one pass.
+    let second_reset = t_refresh + TimeDelta::minutes(1);
+    let primary_ended: AgentId = "herder:primary-ended".parse().unwrap();
+    client
+        .with_agent(Some(primary_ended.clone()))
+        .register(&RegisterAgent {
+            id: primary_ended.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev_name,
+            role: AgentRole::Worker,
+            title: Some("Primary ended session".into()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+        })
+        .await
+        .unwrap();
+    client
+        .with_agent(Some(primary_ended.clone()))
+        .set_state(
+            &primary_ended,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Paused,
+                paused_until: Some(second_reset),
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .with_agent(Some(primary_ended.clone()))
+        .set_state(
+            &primary_ended,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    primary_host.set_session("primary-ended", idle_session(Some(1)));
+    fake_t3.set_thread("secondary-busy", idle_t3_thread(Some(1)));
+
+    let t_second = second_reset + TimeDelta::seconds(30);
+    clock.set(t_second);
+    let report = daemon.check_quota_auto_resume(t_second).await.unwrap();
+    assert_eq!(report.checked, 2);
+    assert_eq!(report.resumed, 2);
+    assert_eq!(report.skipped_busy, 0);
+    assert_eq!(report.errors, 0);
+
+    let primary_sent_2 = primary_host.take_sent();
+    assert_eq!(primary_sent_2.len(), 1);
+    assert_eq!(primary_sent_2[0].0, "primary-ended");
+    let secondary_sent_2 = fake_t3.take_sent();
+    assert_eq!(secondary_sent_2.len(), 1);
+    assert_eq!(secondary_sent_2[0].0, "secondary-busy");
+
+    let trail = std::fs::read_to_string(home.state_dir().join(QUOTA_RESUME_TRAIL_FILE)).unwrap();
+    assert!(trail.contains("\"host_kind\":\"orca\""), "{trail}");
+    assert!(trail.contains("\"host_kind\":\"t3\""), "{trail}");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn daemon_quota_auto_resume_skips_noop_primary_and_uses_extra_interactive_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("server.db");
+    let dev_name: DeviceName = "mac-extra-only".parse().unwrap();
+    let token = board_server::create_device(&db_path, &dev_name, false).unwrap();
+    let srv_db = Db::open(&db_path).unwrap();
+    let server_cfg = ServerConfig::new(&db_path);
+    let t_before = ts("2026-12-26T10:50:00Z");
+    let reset_time = ts("2026-12-26T11:00:00Z");
+    let t_after = reset_time + TimeDelta::minutes(1);
+    let clock = Arc::new(ManualClock::new(t_before));
+    let state = AppState::new(srv_db, &server_cfg, clock.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let cfg = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some(dev_name.clone()),
+        ..Config::default()
+    };
+    cfg.save(&home).unwrap();
+    let client = board::client::Client::new(&format!("http://{addr}"), token, None, None).unwrap();
+
+    let secondary_ended: AgentId = "t3:extra-only-ended".parse().unwrap();
+    client
+        .with_agent(Some(secondary_ended.clone()))
+        .register(&RegisterAgent {
+            id: secondary_ended.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev_name.clone(),
+            role: AgentRole::Worker,
+            title: Some("Extra-only host session".into()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+        })
+        .await
+        .unwrap();
+    client
+        .with_agent(Some(secondary_ended.clone()))
+        .set_state(
+            &secondary_ended,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Paused,
+                paused_until: Some(reset_time),
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .with_agent(Some(secondary_ended.clone()))
+        .set_state(
+            &secondary_ended,
+            &board_proto::AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Primary is NoopHost (`kind == "none"`), while extra_interactive_hosts holds a real T3Host.
+    let fake_t3 = Arc::new(FakeT3::default());
+    fake_t3.set_thread("extra-only-ended", idle_t3_thread(Some(1)));
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg.clone(),
+        client: client.clone(),
+        device: dev_name.clone(),
+        repo: board::identity::RepoInfo::default(),
+        known: None,
+    };
+    let mut daemon = Daemon::new_with_interactive_host(
+        ctx,
+        Some(Arc::new(NoopHost) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_extra_interactive_hosts(vec![Arc::new(T3Host::new(Arc::clone(&fake_t3)))])
+    .with_gh(FakeGh::default());
+
+    clock.set(t_after);
+    let report = daemon.check_quota_auto_resume(t_after).await.unwrap();
+    assert_eq!(report.checked, 1);
+    assert_eq!(report.resumed, 1);
+    let sent = fake_t3.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "extra-only-ended");
+    let info = client.agent_info(&secondary_ended).await.unwrap();
+    assert_eq!(info.state, AgentState::Idle);
+    assert_eq!(info.paused_until, None);
+
+    // When all attached hosts are NoopHost (`kind == "none"`), check_quota_auto_resume is a no-op.
+    let noop_ctx = Ctx {
+        home,
+        config: cfg,
+        client,
+        device: dev_name,
+        repo: board::identity::RepoInfo::default(),
+        known: None,
+    };
+    let mut noop_daemon = Daemon::new_with_interactive_host(
+        noop_ctx,
+        Some(Arc::new(NoopHost) as Arc<dyn InteractiveHost>),
+        None,
+    )
+    .with_extra_interactive_hosts(vec![Arc::new(NoopHost) as Arc<dyn InteractiveHost>])
+    .with_gh(FakeGh::default());
+    let noop_report = noop_daemon.check_quota_auto_resume(t_after).await.unwrap();
+    assert_eq!(noop_report, Default::default());
+
+    server.abort();
+}
