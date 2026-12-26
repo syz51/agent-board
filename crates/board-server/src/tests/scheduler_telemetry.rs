@@ -3360,3 +3360,247 @@ async fn scheduler_holds_endpoint_lists_filters_and_validates() {
     let (status, _) = t.send("GET", "/v1/scheduler/holds", &[], None).await;
     assert_eq!(status, 401);
 }
+
+#[tokio::test]
+async fn cancelled_pre_review_deferrals_skip_run_outcomes_while_keeping_runs_cooldown_and_normal_cancellations()
+ {
+    let t = T::new();
+    let repo = "github.com/example/pre-review-defer";
+    t.register(WORKER, Some(repo), None).await;
+    autopilot_board(&t, "prerev", &[repo], 4).await;
+
+    let tok = create_device(&t, "mac-rev").await;
+    heartbeat_device(&t, &tok, "mac-rev", &["os:macos"], &[repo], 8).await;
+
+    let task_id = t
+        .task(WORKER, "prerev", "Pre-review deferral telemetry")
+        .await;
+    assert_eq!(t.claim(WORKER, &task_id).await.0, 200);
+    assert_eq!(
+        t.patch(WORKER, &task_id, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task_id}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "pr: https://github.com/example/pre-review-defer/pull/42"
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{WORKER}/state"),
+        Some(WORKER),
+        Some(json!({ "state": "idle" })),
+    )
+    .await;
+
+    let claim_review = || {
+        json!({
+            "device": "mac-rev",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [repo],
+            "supported_kinds": ["review"],
+            "max_claims": 1
+        })
+    };
+
+    // 1. Each zero-LLM pre-review deferral status skips `run_outcomes` while preserving
+    //    the `runs` audit row and server-side deferral cooldown (`is_review_in_deferral_cooldown`).
+    for (status, has_cooldown) in [
+        ("review_ci_pending", true),
+        ("review_pr_wait", true),
+        ("review_branch_updated", true),
+        ("noop", false),
+    ] {
+        let (cs, claim_body) = send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/dispatch/claim",
+            None,
+            Some(claim_review()),
+        )
+        .await;
+        assert_eq!(cs, 200, "{status}: {claim_body}");
+        assert_eq!(
+            claim_body["claimed"][0]["task_id"], task_id,
+            "{status}: expected task to be claimable: {claim_body}"
+        );
+        let run_id = claim_body["claimed"][0]["run"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let wait_until = (t.state.now() + TimeDelta::minutes(15)).to_rfc3339();
+        let outcome = if has_cooldown {
+            json!({
+                "status": status,
+                "defer_secs": 60,
+                "wait_until": wait_until,
+                "skipped_llm": true
+            })
+        } else {
+            json!({
+                "status": status,
+                "skipped_llm": true
+            })
+        };
+        let (ps, patch_body) = send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({
+                "state": "cancelled",
+                "reason": format!("pre-review {status}"),
+                "outcome": outcome
+            })),
+        )
+        .await;
+        assert_eq!(ps, 200, "{status}: {patch_body}");
+
+        // `runs` audit row stays intact with cancelled state and outcome.
+        assert_eq!(
+            t.count(&format!(
+                "SELECT COUNT(*) FROM runs WHERE id = '{run_id}' AND kind = 'review' AND state = 'cancelled'"
+            )),
+            1,
+            "{status}: runs audit row must be preserved"
+        );
+        // Zero `run_outcomes` rows written for pre-review deferrals.
+        assert_eq!(
+            t.count(&format!(
+                "SELECT COUNT(*) FROM run_outcomes WHERE run_id = '{run_id}'"
+            )),
+            0,
+            "{status}: cancelled pre-review deferral must not write a run_outcomes row"
+        );
+
+        if has_cooldown {
+            // Deferral cooldown still holds at +0s and +59s, and clears at +60s.
+            let (s_now, r_now) = send_as(
+                &t,
+                &tok,
+                "POST",
+                "/v1/dispatch/claim",
+                None,
+                Some(claim_review()),
+            )
+            .await;
+            assert_eq!(s_now, 200, "{status}: {r_now}");
+            assert!(
+                r_now["claimed"].as_array().unwrap().is_empty(),
+                "{status}: deferral cooldown must hold immediately: {r_now}"
+            );
+
+            t.advance(TimeDelta::seconds(59));
+            let (s_59, r_59) = send_as(
+                &t,
+                &tok,
+                "POST",
+                "/v1/dispatch/claim",
+                None,
+                Some(claim_review()),
+            )
+            .await;
+            assert_eq!(s_59, 200, "{status}: {r_59}");
+            assert!(
+                r_59["claimed"].as_array().unwrap().is_empty(),
+                "{status}: deferral cooldown must still hold at +59s: {r_59}"
+            );
+
+            t.advance(TimeDelta::seconds(1));
+        }
+    }
+
+    // 2. Genuine cancelled review runs (without deferral status) and deterministic bounce
+    //    outcomes (`conflict_rework_bounced`, `failed_checks_bounced`) still record
+    //    `run_outcomes` rows normally.
+    for (label, outcome) in [
+        ("genuine_cancel", None),
+        (
+            "conflict_rework_bounced",
+            Some(json!({ "status": "conflict_rework_bounced", "skipped_llm": true })),
+        ),
+        (
+            "failed_checks_bounced",
+            Some(json!({ "status": "failed_checks_bounced", "skipped_llm": true })),
+        ),
+    ] {
+        let (cs, claim_body) = send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/dispatch/claim",
+            None,
+            Some(claim_review()),
+        )
+        .await;
+        assert_eq!(cs, 200, "{label}: {claim_body}");
+        assert_eq!(claim_body["claimed"][0]["task_id"], task_id);
+        let run_id = claim_body["claimed"][0]["run"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut body = json!({
+            "state": "cancelled",
+            "reason": format!("cancelled ({label})")
+        });
+        if let Some(o) = outcome {
+            body["outcome"] = o;
+        }
+        let (ps, patch_body) = send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(body),
+        )
+        .await;
+        assert_eq!(ps, 200, "{label}: {patch_body}");
+
+        assert_eq!(
+            t.count(&format!(
+                "SELECT COUNT(*) FROM run_outcomes WHERE run_id = '{run_id}' AND kind = 'review' AND terminal_state = 'cancelled'"
+            )),
+            1,
+            "{label}: non-deferral cancelled review run must still record run_outcomes"
+        );
+    }
+
+    // 3. Scheduler stats only count the 3 non-deferral review runs, not the 4 skipped deferrals.
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM runs WHERE kind = 'review' AND state = 'cancelled'"),
+        7
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM run_outcomes WHERE kind = 'review'"),
+        3
+    );
+    let stats: board_proto::SchedulerStats = serde_json::from_value(
+        t.ok("GET", "/v1/stats/scheduler?board=prerev", None, None)
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        stats.runs_total, 3,
+        "scheduler stats must exclude deferred review runs: {stats:?}"
+    );
+    assert_eq!(stats.runs_by_kind.get("review").copied(), Some(3));
+    assert_eq!(
+        stats.runs_by_terminal_state.get("cancelled").copied(),
+        Some(3)
+    );
+}

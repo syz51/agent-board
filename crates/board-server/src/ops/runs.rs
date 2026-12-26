@@ -3511,6 +3511,20 @@ pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
     {
         return Ok(());
     }
+    // Skip writing `run_outcomes` rows for zero-LLM cancelled pre-review deferrals
+    // (`review_ci_pending`, `review_pr_wait`, `review_branch_updated`, `noop`) so
+    // repetitive pre-review polls do not inflate managed run counts, skew
+    // `ready_to_leased_secs`, or dilute autotune orphan-rate denominators. Genuine
+    // cancelled review runs and deterministic bounce outcomes still record normally.
+    if run.kind == RunKind::Review
+        && run.state == RunState::Cancelled
+        && matches!(
+            outcome_status.as_deref(),
+            Some("review_ci_pending" | "review_pr_wait" | "review_branch_updated" | "noop")
+        )
+    {
+        return Ok(());
+    }
     let is_non_merge_outcome = matches!(
         outcome_status.as_deref(),
         Some(
