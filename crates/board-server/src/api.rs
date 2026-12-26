@@ -1446,12 +1446,21 @@ async fn surface_task(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    let runtime = opt_str("runtime")
+        .and_then(|s| {
+            serde_json::from_value::<board_proto::Runtime>(serde_json::Value::String(
+                s.to_ascii_lowercase(),
+            ))
+            .ok()
+        })
+        .filter(|rt| *rt != board_proto::Runtime::Unknown);
     let outcome = tasks::SurfaceLaunchOutcome {
         device,
         host_kind,
         native_id_key,
         session_id,
         agent_id,
+        runtime,
         deep_link: opt_str("deep_link"),
         project: opt_str("project"),
         worktree: opt_str("worktree").or_else(|| opt_str("cwd")),

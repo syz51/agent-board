@@ -14,15 +14,15 @@ const DEVICE_RPC_FEATURE = "device-rpc-v1";
 
 /**
  * True when an open ask is attached to a task and was raised by a headless / ACP worker
- * (rather than an already-interactive T3 thread), so surfacing it into a live cockpit thread
- * is helpful right on `/asks`.
+ * (rather than an already-interactive T3 or Orca session), so surfacing it into a live cockpit
+ * thread is helpful right on `/asks`.
  */
 export function isHeadlessTaskAsk(ask: Ask, agents: ReadonlyMap<string, Agent>): boolean {
   if (ask.status !== "open" || !ask.task) return false;
   if (ask.agent.startsWith("acp:")) return true;
+  if (ask.agent.startsWith("t3:") || ask.agent.startsWith("orca:")) return false;
   const info = agents.get(ask.agent);
   if (info?.runtime === "acp") return true;
-  if (ask.agent.startsWith("t3:")) return false;
   return info?.wakeable !== true;
 }
 

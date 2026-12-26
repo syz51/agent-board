@@ -45,6 +45,18 @@ describe("threadLink", () => {
       label: "Open in T3 Code",
     });
 
+    const orca = sessionLink({
+      ...agents[0]!,
+      id: "orca:3540ecf3-47c3-4876-b825-81bf5d6b3595",
+      runtime: "antigravity",
+      native_ids: { session_link: "https://orca.example/sessions/3540ecf3" },
+    });
+    expect(orca).toEqual({
+      href: "https://orca.example/sessions/3540ecf3",
+      harness: "Orca",
+      label: "Open in Orca",
+    });
+
     const herder = sessionLink({
       ...agents[0]!,
       id: "herder:worker-1",

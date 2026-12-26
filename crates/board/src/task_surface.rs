@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use board_proto::{
-    AgentSource, Ask, AskStatus, BoardSlug, DeviceName, SurfaceTaskRequest, SurfaceTaskResponse,
-    TaskId, Timestamp,
+    AgentSource, Ask, AskStatus, BoardSlug, DeviceName, Runtime, SurfaceTaskRequest,
+    SurfaceTaskResponse, TaskId, Timestamp,
 };
 use chrono::Utc;
 use clap::Subcommand;
@@ -283,6 +283,20 @@ pub(crate) async fn handle_task_surface_rpc_at(
         .await?;
 
     let detail = host.read_session(&session_id, 0).await.ok().flatten();
+    let runtime = match detail
+        .as_ref()
+        .and_then(|d| d.runtime)
+        .filter(|rt| *rt != Runtime::Unknown)
+    {
+        Some(rt) => Some(rt),
+        None => host
+            .session_info(&session_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|info| info.runtime)
+            .filter(|rt| *rt != Runtime::Unknown),
+    };
     let non_empty = |opt: Option<&str>| {
         opt.map(str::trim)
             .filter(|s| !s.is_empty())
@@ -319,6 +333,9 @@ pub(crate) async fn handle_task_surface_rpc_at(
         "project_path": ws.project_path.display().to_string(),
         "title": title,
     });
+    if let Some(rt) = runtime {
+        out["runtime"] = json!(rt);
+    }
     if let Some(link) = deep_link {
         out["deep_link"] = json!(link);
     }

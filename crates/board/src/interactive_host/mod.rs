@@ -202,6 +202,7 @@ pub struct SessionDetail {
     pub archived: bool,
     pub settled: bool,
     pub run_count: Option<u64>,
+    pub runtime: Option<Runtime>,
     pub worktree: Option<String>,
     pub branch: Option<String>,
     pub updated_at: Option<String>,

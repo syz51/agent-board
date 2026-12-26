@@ -425,6 +425,7 @@ impl<T: T3Rpc + 'static> InteractiveHost for T3RpcHost<T> {
                 archived: thread["archived"].as_bool() == Some(true),
                 settled: thread["settled"].as_bool() == Some(true),
                 run_count: thread["runCount"].as_u64(),
+                runtime: Some(t3::parse_thread_info(&raw).runtime),
                 worktree: thread["worktreePath"]
                     .as_str()
                     .filter(|s| !s.is_empty())
