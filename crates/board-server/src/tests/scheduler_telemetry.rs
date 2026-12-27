@@ -4086,3 +4086,663 @@ async fn scheduler_stats_omits_zero_run_control_and_service_host_devices() {
         assert_eq!(row["status"], "online", "{active}: {row}");
     }
 }
+
+#[tokio::test]
+async fn non_worker_managed_runs_on_old_tasks_record_sub_minute_ready_to_leased_secs_via_dispatch()
+{
+    let t = T::new();
+    let repo = "github.com/example/non-worker-r2l";
+    t.register(WORKER, Some(repo), None).await;
+    let tok = create_device(&t, "mac-nonworker").await;
+    heartbeat_device(&t, &tok, "mac-nonworker", &["git:cloneable"], &[repo], 16).await;
+
+    // 1. Setup four boards / tasks at T0 (5 days before becoming eligible for their runs):
+    //    (a) Verdict board: `verdict_judges = false`, `curate_every_secs = 0` initially.
+    t.board("vboard", &[repo]).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/vboard",
+            Some(json!({
+                "autopilot": true,
+                "verdict_judges": false,
+                "curate_every_secs": 0
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let verdict_task = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "vboard",
+                "title": "Proposal: 5-day-old proposal",
+                "body": "Proposal: created while verdict_judges was off",
+                "priority": "p1",
+                "auto": false
+            }),
+        )
+        .await;
+
+    //    (b) Triage board (`board-feedback`): starts off-autopilot.
+    let triage_task = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "board", "text": "Old feedback\nreported 5d ago" })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    //    (c) Goal board: autopilot on with non-empty goal and a task started at T0.
+    t.board("gboard", &[repo]).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/gboard",
+            Some(json!({
+                "autopilot": true,
+                "goal": "Ship accurate scheduler telemetry",
+                "goal_review_every_secs": 60
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let goal_task = t.task(WORKER, "gboard", "5-day-old task to finish").await;
+    assert_eq!(t.claim(WORKER, &goal_task).await.0, 200);
+
+    //    (d) Housekeeping (AnswerGoneAsker) board: old task blocked on an ask from an ended agent.
+    autopilot_board(&t, "hk-ask", &[repo], 2).await;
+    let gone_asker = "t3:gone-asker";
+    t.register(gone_asker, Some(repo), None).await;
+    let hk_ask_task = t
+        .task(gone_asker, "hk-ask", "5-day-old task with ask")
+        .await;
+    assert_eq!(t.claim(gone_asker, &hk_ask_task).await.0, 200);
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(gone_asker),
+            Some(json!({
+                "board": "hk-ask",
+                "task": hk_ask_task,
+                "agent": gone_asker,
+                "kind": "decision",
+                "question": "Proceed with Option A? Reason: design",
+                "options": ["Option A", "Option B"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        t.patch(
+            gone_asker,
+            &hk_ask_task,
+            json!({ "status": "blocked", "blocked_reason": format!("waiting on ask #{ask_id}") })
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{gone_asker}/state"),
+        Some(gone_asker),
+        Some(json!({ "state": "ended", "paused_until": null })),
+    )
+    .await;
+
+    //    (e) Housekeeping (ReleaseAwayOwner) board: old doing task whose owner goes idle later.
+    autopilot_board(&t, "hk-away", &[repo], 2).await;
+    let away_worker = "t3:away-worker";
+    t.register(away_worker, Some(repo), None).await;
+    let hk_away_task = t.task(away_worker, "hk-away", "5-day-old doing task").await;
+    assert_eq!(t.claim(away_worker, &hk_away_task).await.0, 200);
+
+    // 2. Advance 5 full days so every task's `created_at` is 432,000s in the past.
+    t.advance(TimeDelta::days(5));
+    t.register(WORKER, Some(repo), None).await;
+    heartbeat_device(&t, &tok, "mac-nonworker", &["git:cloneable"], &[repo], 16).await;
+
+    let run_r2l = |t: &T, run_id: &str| -> (Option<i64>, Option<i64>) {
+        t.state
+            .db()
+            .read(t.state.now(), t.state.settings(), |cx| {
+                let stored_ready: Option<i64> =
+                    cx.db
+                        .query_row("SELECT ready_at FROM runs WHERE id = ?1", [run_id], |r| {
+                            r.get(0)
+                        })?;
+                let r2l: Option<i64> = cx.db.query_row(
+                    "SELECT ready_to_leased_secs FROM run_outcomes WHERE run_id = ?1",
+                    [run_id],
+                    |r| r.get(0),
+                )?;
+                Ok((stored_ready, r2l))
+            })
+            .unwrap()
+    };
+
+    async fn finish_run(t: &T, tok: &str, run_id: &str) {
+        let (s, v) = send_as(
+            t,
+            tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await;
+        assert_eq!(s, 200, "{v}");
+        let (s, v) = send_as(
+            t,
+            tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await;
+        assert_eq!(s, 200, "{v}");
+    }
+
+    // 3a. Verdict: enable `verdict_judges = true`, wait 15s, claim via pull-dispatch.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/vboard",
+            Some(json!({ "verdict_judges": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    t.advance(TimeDelta::seconds(15));
+    let (s, vc) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/dispatch/claim",
+        None,
+        Some(json!({
+            "device": "mac-nonworker",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["git:cloneable"],
+            "repos": [repo],
+            "supported_kinds": ["verdict"],
+            "max_claims": 1
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{vc}");
+    assert_eq!(vc["claimed"][0]["task_id"], verdict_task, "{vc}");
+    let verdict_run_id = vc["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    finish_run(&t, &tok, &verdict_run_id).await;
+    let (v_stored, v_r2l) = run_r2l(&t, &verdict_run_id);
+    assert!(v_stored.is_some(), "verdict run must persist runs.ready_at");
+    assert_eq!(
+        v_r2l,
+        Some(15),
+        "verdict ready_to_leased_secs must reflect eligibility (15s), not 5-day task age"
+    );
+
+    // 3b. Triage: enable `autopilot = true` on `board-feedback`, wait 20s, claim via pull-dispatch.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/board-feedback",
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    t.advance(TimeDelta::seconds(20));
+    let (s, tc) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/dispatch/claim",
+        None,
+        Some(json!({
+            "device": "mac-nonworker",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["git:cloneable"],
+            "repos": [repo],
+            "supported_kinds": ["triage"],
+            "max_claims": 1
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{tc}");
+    assert_eq!(tc["claimed"][0]["task_id"], triage_task, "{tc}");
+    let triage_run_id = tc["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    finish_run(&t, &tok, &triage_run_id).await;
+    let (t_stored, t_r2l) = run_r2l(&t, &triage_run_id);
+    assert!(t_stored.is_some(), "triage run must persist runs.ready_at");
+    assert_eq!(
+        t_r2l,
+        Some(20),
+        "triage ready_to_leased_secs must reflect board wake (20s), not 5-day task age"
+    );
+
+    // 3c. Goal: mark the 5-day-old task `done`, wait 25s, claim Goal run via pull-dispatch.
+    let (s, v) = t
+        .done(
+            WORKER,
+            &goal_task,
+            json!([{ "kind": "artifact", "value": "shipped" }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    t.advance(TimeDelta::seconds(25));
+    let (s, gc) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/dispatch/claim",
+        None,
+        Some(json!({
+            "device": "mac-nonworker",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["git:cloneable"],
+            "repos": [repo],
+            "supported_kinds": ["goal"],
+            "max_claims": 1
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{gc}");
+    assert_eq!(gc["claimed"][0]["task_id"], goal_task, "{gc}");
+    let goal_run_id = gc["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    finish_run(&t, &tok, &goal_run_id).await;
+    let (g_stored, g_r2l) = run_r2l(&t, &goal_run_id);
+    assert!(g_stored.is_some(), "goal run must persist runs.ready_at");
+    assert_eq!(
+        g_r2l,
+        Some(25),
+        "goal ready_to_leased_secs must reflect task_done (25s), not 5-day task age"
+    );
+
+    // 3d. Housekeeping (AnswerGoneAsker): answer the ask, wait 10s, claim via pull-dispatch.
+    let (s, v) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": "Option A" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    t.advance(TimeDelta::seconds(10));
+    let (s, hkc) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/dispatch/claim",
+        None,
+        Some(json!({
+            "device": "mac-nonworker",
+            "free_units": 8,
+            "runners": ["deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [repo],
+            "supported_kinds": ["housekeeping"],
+            "max_claims": 1
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{hkc}");
+    assert_eq!(hkc["claimed"][0]["task_id"], hk_ask_task, "{hkc}");
+    let hk_ask_run_id = hkc["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    finish_run(&t, &tok, &hk_ask_run_id).await;
+    let (hka_stored, hka_r2l) = run_r2l(&t, &hk_ask_run_id);
+    assert!(
+        hka_stored.is_some(),
+        "housekeeping (ask) run must persist runs.ready_at"
+    );
+    assert_eq!(
+        hka_r2l,
+        Some(10),
+        "housekeeping (ask) ready_to_leased_secs must reflect answered_at (10s), not 5-day task age"
+    );
+    // Mark ask #1 handled (as the deterministic housekeeping runner would) so step 3e claims
+    // `hk_away_task` cleanly.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{hk_ask_task}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "decision",
+            "text": format!("ask #{ask_id} answered: Option A")
+        })),
+    )
+    .await;
+
+    // 3e. Housekeeping (ReleaseAwayOwner): owner goes idle, 2 idle notices + 5m grace + 12s.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{away_worker}/state"),
+        Some(away_worker),
+        Some(json!({ "state": "idle", "paused_until": null })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(31));
+    t.state
+        .db()
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            crate::ops::tasks::announce_idle_doing,
+        )
+        .unwrap();
+    t.advance(TimeDelta::minutes(30));
+    t.state
+        .db()
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            crate::ops::tasks::announce_idle_doing,
+        )
+        .unwrap();
+    // 5m grace + 12s after repeat notice.
+    t.advance(TimeDelta::minutes(5) + TimeDelta::seconds(12));
+    heartbeat_device(&t, &tok, "mac-nonworker", &["git:cloneable"], &[repo], 16).await;
+    let (s, hkc2) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/dispatch/claim",
+        None,
+        Some(json!({
+            "device": "mac-nonworker",
+            "free_units": 8,
+            "runners": ["deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [repo],
+            "supported_kinds": ["housekeeping"],
+            "max_claims": 1
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{hkc2}");
+    // Complete ask #1's note or verify ReleaseAwayOwner was claimed (if hk_ask_task wasn't
+    // transitioned by deterministic runner in this test, it might be claimed first; claim up to 2).
+    let hk_away_run_id = if hkc2["claimed"][0]["task_id"] == hk_away_task {
+        hkc2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned()
+    } else {
+        let (s, hkc3) = send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/dispatch/claim",
+            None,
+            Some(json!({
+                "device": "mac-nonworker",
+                "free_units": 8,
+                "runners": ["deterministic"],
+                "capabilities": ["git:cloneable"],
+                "repos": [repo],
+                "supported_kinds": ["housekeeping"],
+                "max_claims": 1
+            })),
+        )
+        .await;
+        assert_eq!(s, 200, "{hkc3}");
+        assert_eq!(hkc3["claimed"][0]["task_id"], hk_away_task, "{hkc3}");
+        hkc3["claimed"][0]["run"]["id"].as_str().unwrap().to_owned()
+    };
+    finish_run(&t, &tok, &hk_away_run_id).await;
+    let (hk2_stored, hk2_r2l) = run_r2l(&t, &hk_away_run_id);
+    assert!(
+        hk2_stored.is_some(),
+        "housekeeping (away) run must persist runs.ready_at"
+    );
+    assert_eq!(
+        hk2_r2l,
+        Some(12),
+        "housekeeping (away) ready_to_leased_secs must reflect repeat notice + 5m grace (12s)"
+    );
+
+    // 4. Overall scheduler stats must show sub-minute p90 across all recorded non-worker runs.
+    let stats = t.ok("GET", "/v1/stats/scheduler?days=7", None, None).await;
+    let p90 = stats["ready_to_leased_secs"]["p90"].as_f64().unwrap();
+    assert!(
+        p90 < 60.0,
+        "scheduler ready_to_leased_secs p90 must stay sub-minute (<60s), got {p90}: {stats}"
+    );
+}
+
+#[tokio::test]
+async fn last_ready_ms_for_run_handles_verdict_triage_goal_and_housekeeping_without_stored_ready_at()
+ {
+    let t = T::new();
+    let repo = "github.com/example/fallback-r2l";
+    t.register(WORKER, Some(repo), None).await;
+    let tok = create_device(&t, "mac-fallback").await;
+    heartbeat_device(&t, &tok, "mac-fallback", &["git:cloneable"], &[repo], 16).await;
+
+    autopilot_board(&t, "alpha", &[repo], 4).await;
+
+    // Seed multi-day-old tasks at T0.
+    let v_task = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Old task turned into proposal",
+                "auto": false
+            }),
+        )
+        .await;
+    let t_task = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "board", "text": "Old feedback\nblocked then reopened" })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/board-feedback",
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &t_task,
+            json!({ "status": "blocked", "blocked_reason": "waiting" })
+        )
+        .await
+        .0,
+        200
+    );
+    let g_task = t.task(WORKER, "alpha", "Old task completed later").await;
+    assert_eq!(t.claim(WORKER, &g_task).await.0, 200);
+    let hk_task = t.task(WORKER, "alpha", "Old task with answered ask").await;
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(WORKER),
+            Some(json!({
+                "board": "alpha",
+                "task": hk_task,
+                "agent": WORKER,
+                "kind": "decision",
+                "question": "Approve? Reason: design",
+                "options": ["Yes", "No"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+
+    // Advance 6 days so `task.created_at` is 518,400s old.
+    t.advance(TimeDelta::days(6));
+    t.register(WORKER, Some(repo), None).await;
+
+    async fn run_direct(
+        t: &T,
+        tok: &str,
+        task_id: &str,
+        kind: &str,
+        terminal: &str,
+    ) -> Option<i64> {
+        let (s, run) = send_as(
+            t,
+            tok,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_id,
+                "kind": kind,
+                "device": "mac-fallback",
+                "runner": "acp"
+            })),
+        )
+        .await;
+        assert_eq!(s, 200, "{kind}: {run}");
+        let run_id = run["id"].as_str().unwrap().to_owned();
+        // Confirm `runs.ready_at` is NULL for externally created runs.
+        let stored_ready: Option<i64> = t
+            .state
+            .db()
+            .read(t.state.now(), t.state.settings(), |cx| {
+                Ok(cx
+                    .db
+                    .query_row("SELECT ready_at FROM runs WHERE id = ?1", [&run_id], |r| {
+                        r.get(0)
+                    })?)
+            })
+            .unwrap();
+        assert_eq!(
+            stored_ready, None,
+            "POST /v1/runs should exercise last_ready_ms_for_run_inner fallback"
+        );
+        if terminal == "succeeded" {
+            let (s, v) = send_as(
+                t,
+                tok,
+                "PATCH",
+                &format!("/v1/runs/{run_id}"),
+                None,
+                Some(json!({ "state": "running" })),
+            )
+            .await;
+            assert_eq!(s, 200, "{kind}: {v}");
+        }
+        let (s, v) = send_as(
+            t,
+            tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({ "state": terminal })),
+        )
+        .await;
+        assert_eq!(s, 200, "{kind}: {v}");
+        t.state
+            .db()
+            .read(t.state.now(), t.state.settings(), |cx| {
+                Ok(cx.db.query_row(
+                    "SELECT ready_to_leased_secs FROM run_outcomes WHERE run_id = ?1",
+                    [&run_id],
+                    |r| r.get::<_, Option<i64>>(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    // 1. Verdict: mark old task as `proposal = true`, wait 15s -> 15s; then retry after failed
+    //    verdict run 20s later -> 20s.
+    assert_eq!(
+        t.patch(WORKER, &v_task, json!({ "proposal": true }))
+            .await
+            .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(15));
+    assert_eq!(
+        run_direct(&t, &tok, &v_task, "verdict", "failed").await,
+        Some(15)
+    );
+    t.advance(TimeDelta::seconds(20));
+    assert_eq!(
+        run_direct(&t, &tok, &v_task, "verdict", "succeeded").await,
+        Some(20)
+    );
+
+    // 2. Triage: reopen blocked feedback task to `open`, wait 18s -> 18s; then retry after
+    //    failed triage run 22s later -> 22s.
+    assert_eq!(
+        t.patch(WORKER, &t_task, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(18));
+    assert_eq!(
+        run_direct(&t, &tok, &t_task, "triage", "failed").await,
+        Some(18)
+    );
+    t.advance(TimeDelta::seconds(22));
+    assert_eq!(
+        run_direct(&t, &tok, &t_task, "triage", "succeeded").await,
+        Some(22)
+    );
+
+    // 3. Goal: complete old task (`task_done`), wait 14s -> 14s; then retry after failed goal
+    //    run 16s later -> 16s.
+    let (s, v) = t
+        .done(
+            WORKER,
+            &g_task,
+            json!([{ "kind": "artifact", "value": "shipped" }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    t.advance(TimeDelta::seconds(14));
+    assert_eq!(
+        run_direct(&t, &tok, &g_task, "goal", "failed").await,
+        Some(14)
+    );
+    t.advance(TimeDelta::seconds(16));
+    assert_eq!(
+        run_direct(&t, &tok, &g_task, "goal", "succeeded").await,
+        Some(16)
+    );
+
+    // 4. Housekeeping: answer ask on old task (`ask_answered`), wait 11s -> 11s; then retry
+    //    after failed housekeeping run 13s later -> 13s.
+    let (s, v) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": "Yes" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    t.advance(TimeDelta::seconds(11));
+    assert_eq!(
+        run_direct(&t, &tok, &hk_task, "housekeeping", "failed").await,
+        Some(11)
+    );
+    t.advance(TimeDelta::seconds(13));
+    assert_eq!(
+        run_direct(&t, &tok, &hk_task, "housekeeping", "succeeded").await,
+        Some(13)
+    );
+}

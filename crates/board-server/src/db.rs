@@ -76,6 +76,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0058_board_deploy_mode.sql"),
     include_str!("../migrations/0059_agent_parent_wakeable_and_harness_holds.sql"),
     include_str!("../migrations/0060_agents_paused_until_index.sql"),
+    include_str!("../migrations/0061_run_ready_at.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
