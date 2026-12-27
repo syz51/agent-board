@@ -59,7 +59,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::acp_runner::AcpRunner;
-use crate::client::{Client, RelayFailure, ServerError, TaskQuery, error_code, is_unreachable};
+use crate::client::{
+    Client, RelayFailure, ServerError, TaskQuery, error_code, is_transient_unavailable,
+    is_unreachable,
+};
 use crate::config::{ArchiveConfig, Config, DispatchMode, Home};
 use crate::deterministic_runner::{
     DETERMINISTIC_RUNNER_KIND, DeterministicRunner, HousekeepingOutcome, MergeOutcome,
@@ -1621,7 +1624,7 @@ impl Daemon {
         if (!self.state.managed_runs.is_empty() || !self.bg_merges.is_empty())
             && let Err(err) = self.renew_runs(now).await
         {
-            if is_unreachable(&err) && !self.heartbeat_unsupported {
+            if is_transient_unavailable(&err) && !self.heartbeat_unsupported {
                 tracing::debug!("renewing managed run leases during heartbeat: {err:#}");
             } else {
                 tracing::warn!("renewing managed run leases during heartbeat: {err:#}");
@@ -3066,7 +3069,7 @@ impl Daemon {
                     );
                     (delay, (delay * 2).min(RECONNECT_MAX), None)
                 }
-                Err(err) if is_unreachable(&err) => {
+                Err(err) if is_transient_unavailable(&err) => {
                     let decision = self.reachability.record_unreachable_and_log(
                         ReachabilityLoop::EventStream,
                         &err,
@@ -3208,7 +3211,7 @@ impl Daemon {
                         .record_reachable(ReachabilityLoop::Heartbeat, now);
                 }
             }
-            Err(err) if is_unreachable(&err) => {
+            Err(err) if is_transient_unavailable(&err) => {
                 self.reachability.record_unreachable_and_log(
                     ReachabilityLoop::Heartbeat,
                     &err,
@@ -3238,7 +3241,7 @@ impl Daemon {
                 self.reachability
                     .record_reachable(ReachabilityLoop::Reconcile, (self.clock)());
             }
-            Ok(Err(err)) if is_unreachable(&err) => {
+            Ok(Err(err)) if is_transient_unavailable(&err) => {
                 self.reachability.record_unreachable_and_log(
                     ReachabilityLoop::Reconcile,
                     &err,

@@ -4,8 +4,9 @@
 //! All 6 background loops (`daemon::flush` sticky wakes, `daemon::device_rpc`,
 //! `host_report::spawn_periodic`, `daemon::follow` event stream, `daemon` device heartbeat,
 //! and `daemon::reconcile_logged`) share a single [`ServerReachability`] instance:
-//! - On the first [`crate::client::is_unreachable`] failure, transitions to unreachable and
-//!   emits one initial `WARN`.
+//! - On the first [`crate::client::is_transient_unavailable`] failure (transport unreachable
+//!   or transient proxy/gateway HTTP `502`/`503`/`504`), transitions to unreachable and emits
+//!   one initial `WARN`.
 //! - Subsequent unreachable failures across all loops are downgraded to `DEBUG` and counted,
 //!   emitting at most one periodic summary `WARN` every [`UNREACHABLE_SUMMARY_EVERY`] (15m)
 //!   with suppressed counts and a per-loop breakdown.
@@ -13,9 +14,9 @@
 //!   gets a server response, [`ServerReachability::record_reachable`] emits one `INFO`
 //!   recovery log, clears every loop's unreachable backoff, and wakes sleeping loops via a
 //!   watch channel so normal cadence resumes immediately.
-//! - Non-unreachable errors (HTTP 4xx/5xx `ServerError`, auth/decode errors) bypass
-//!   suppression and call [`ServerReachability::clear_loop_backoff`] so they keep logging at
-//!   `WARN` at normal cadence.
+//! - Non-transient errors (HTTP `4xx` and non-gateway `5xx` such as `500` `ServerError`,
+//!   auth/decode errors) bypass suppression and call [`ServerReachability::clear_loop_backoff`]
+//!   so they keep logging at `WARN` at normal cadence.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;

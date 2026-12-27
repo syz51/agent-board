@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::instrument::WithSubscriber as _;
 
-use crate::client::{Client, is_endpoint_unsupported, is_unreachable};
+use crate::client::{Client, is_endpoint_unsupported, is_transient_unavailable};
 use crate::config::{Config, Home, SchedulesConfig, TelemetryConfig};
 use crate::daemon::Shutdown;
 use crate::daemon::reachability::{ReachabilityLoop, ServerReachability, format_compact_duration};
@@ -786,7 +786,7 @@ fn spawn_periodic_with_options(
                             logged_unsupported = true;
                         }
                     }
-                    Err(err) if is_unreachable(&err) => {
+                    Err(err) if is_transient_unavailable(&err) => {
                         let decision = reachability.record_unreachable_and_log(
                             ReachabilityLoop::HostReport,
                             &err,
@@ -3930,6 +3930,105 @@ wait
         assert!(!reach500.is_unreachable());
         stopper500.stop();
         let _ = handle500.await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn spawn_periodic_deduplicates_502_503_504_and_wakes_on_recovery() {
+        use crate::daemon::reachability::{ReachabilityPolicy, test_capture::LogCapture};
+        use axum::{Router, http::StatusCode, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::Level;
+
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let cfg = Config {
+            telemetry: Some(TelemetryConfig {
+                enabled: true,
+                resources: false,
+                tailscale: false,
+                docker: false,
+                ..TelemetryConfig::default()
+            }),
+            ..Config::default()
+        };
+        let (_cfg_tx, cfg_rx) = watch::channel(cfg);
+
+        let seq = Arc::new(AtomicUsize::new(0));
+        let seq_srv = Arc::clone(&seq);
+        let app = Router::new().route(
+            "/v1/hosts/{host}/health",
+            post(move || {
+                let s = Arc::clone(&seq_srv);
+                async move {
+                    let status = match s.fetch_add(1, Ordering::SeqCst) % 3 {
+                        0 => StatusCode::BAD_GATEWAY,
+                        1 => StatusCode::SERVICE_UNAVAILABLE,
+                        _ => StatusCode::GATEWAY_TIMEOUT,
+                    };
+                    (status, "proxy restarting")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let policy = ReachabilityPolicy {
+            summary_every: Duration::from_secs(600),
+            max_backoff: Duration::from_secs(10),
+            event_stream_max_backoff: Duration::from_secs(10),
+        };
+        let reach = Arc::new(ServerReachability::with_policy(policy));
+        let (capture, subscriber) = LogCapture::new();
+        let (stopper, shutdown) = Shutdown::manual();
+        let client = Client::new(&url, "tok".into(), None, Some(Duration::from_secs(2))).unwrap();
+
+        let handle = tracing::subscriber::with_default(subscriber, || {
+            spawn_periodic_with_options(
+                client,
+                device,
+                cfg_rx,
+                shutdown,
+                Arc::clone(&reach),
+                PeriodicReportOptions {
+                    initial_jitter: Duration::ZERO,
+                    interval_override: Some(Duration::from_millis(10)),
+                    ..PeriodicReportOptions::default()
+                },
+            )
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while capture.count_level(Level::DEBUG) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for suppressed host_report 502/503/504 failures: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            capture.count_level(Level::WARN),
+            1,
+            "502/503/504 burst must emit only 1 initial WARN: {:?}",
+            capture.messages_at(Level::WARN)
+        );
+        assert!(reach.is_unreachable());
+
+        assert!(reach.record_reachable(ReachabilityLoop::EventStream, reach.now()));
+        let wake_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while capture.count_level(Level::WARN) < 2 {
+            assert!(
+                tokio::time::Instant::now() < wake_deadline,
+                "host_report did not wake promptly after recovery from 502/503/504: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stopper.stop();
+        let _ = handle.await;
         server_task.abort();
     }
 

@@ -1939,7 +1939,7 @@ impl Daemon {
                     self.reachability
                         .record_reachable(ReachabilityLoop::StickyWakes, now);
                 }
-                Err(err) if is_unreachable(&err) => {
+                Err(err) if is_transient_unavailable(&err) => {
                     self.reachability.record_unreachable_and_log(
                         ReachabilityLoop::StickyWakes,
                         &err,
