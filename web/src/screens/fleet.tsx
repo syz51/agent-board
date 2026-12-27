@@ -439,8 +439,55 @@ export function FleetScreen() {
   );
 }
 
+export function useDeviceDrain() {
+  const queryClient = useQueryClient();
+  return useMutation<DeviceEntry, ApiFailure, { name: string; drain: boolean }>({
+    mutationFn: fetching(({ name, drain }: { name: string; drain: boolean }) =>
+      api.setDeviceDrain(name, drain),
+    ),
+    onSuccess(updated) {
+      queryClient.setQueryData<DeviceEntry[]>(queries.devices().queryKey, (prev) =>
+        prev ? prev.map((d) => (d.name === updated.name ? updated : d)) : prev,
+      );
+      void invalidateTags(queryClient, [tags.devices, tags.scheduler, tags.health]);
+    },
+  });
+}
+
+export function DeviceDrainButton({
+  device,
+  pending,
+  onToggle,
+}: {
+  device: DeviceEntry;
+  pending: boolean;
+  onToggle: () => void;
+}) {
+  const nextDrain = !device.drain;
+  return (
+    <Button
+      type="button"
+      variant={device.drain ? "secondary" : "outline"}
+      size="xs"
+      disabled={pending}
+      aria-busy={pending}
+      aria-pressed={device.drain}
+      aria-label={device.drain ? `Undrain ${device.name}` : `Drain ${device.name}`}
+      title={
+        device.drain
+          ? `Resume scheduling tasks onto ${device.name}`
+          : `Stop scheduling new tasks onto ${device.name}`
+      }
+      onClick={onToggle}
+    >
+      {pending ? (nextDrain ? "Draining…" : "Undraining…") : device.drain ? "Undrain" : "Drain"}
+    </Button>
+  );
+}
+
 export function DeviceCard({ device }: { device: DeviceEntry }) {
   const tokenOnly = isTokenOnlyDevice(device);
+  const drainMutation = useDeviceDrain();
   const effectiveSource: DeviceStatusSource = tokenOnly ? "token_only" : device.status_source;
   const totalUnits = device.capacity?.weight_units ?? null;
   const freeUnits = device.free_units;
@@ -492,26 +539,37 @@ export function DeviceCard({ device }: { device: DeviceEntry }) {
             {device.preference !== 0 ? ` · pref ${device.preference}` : ""}
           </p>
         </div>
-        <span className="text-xs whitespace-nowrap text-muted-foreground">
-          {tokenOnly ? (
-            "API identity"
-          ) : effectiveSource === "telemetry" ? (
-            device.telemetry_at ? (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <span className="text-xs whitespace-nowrap text-muted-foreground">
+            {tokenOnly ? (
+              "API identity"
+            ) : effectiveSource === "telemetry" ? (
+              device.telemetry_at ? (
+                <>
+                  telemetry <RelTime at={device.telemetry_at} />
+                </>
+              ) : (
+                "no telemetry"
+              )
+            ) : device.heartbeat_at ? (
               <>
-                telemetry <RelTime at={device.telemetry_at} />
+                heartbeat <RelTime at={device.heartbeat_at} />
               </>
             ) : (
-              "no telemetry"
-            )
-          ) : device.heartbeat_at ? (
-            <>
-              heartbeat <RelTime at={device.heartbeat_at} />
-            </>
-          ) : (
-            "no heartbeat"
+              "no heartbeat"
+            )}
+          </span>
+          {!tokenOnly && (
+            <DeviceDrainButton
+              device={device}
+              pending={drainMutation.isPending}
+              onToggle={() => drainMutation.mutate({ name: device.name, drain: !device.drain })}
+            />
           )}
-        </span>
+        </div>
       </header>
+
+      {drainMutation.error && <ErrorNotice error={drainMutation.error} compact />}
 
       {totalUnits !== null && (
         <div className="grid gap-1">

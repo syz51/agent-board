@@ -14,26 +14,26 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentState, AgentStateUpdate,
-    AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept,
-    ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug,
-    CancelRunRequest, CancelRunResponse, CancelSecretPrompt, ClaimCoordinator, ClaimTask,
-    ClientError, CreateAsk, CreateBoard, CreateDevice, CreateFeedback, CreateLeases, CreateRun,
-    CreateSecretPrompt, CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry,
-    DeviceHeartbeat, DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
-    DeviceRpcResponse, DeviceToken, DispatchClaimRequest, DispatchClaimResponse, DoneTask,
-    ErrorCode, ErrorLog, EventType, FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure,
-    HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, Lease,
-    LeaseResult, MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy,
-    PutUsageBucket, PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX,
-    RankTasks, RankedTasks, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
-    RunEventRecord, RunFilter, RunId, Said, ScheduleCategory, ScheduleHistoryResponse,
-    ScheduleListResponse, ScheduleSource, ScheduleState, SchedulerEvaluation,
-    SchedulerEvaluationsResponse, SchedulerHoldsResponse, SchedulerPolicy, SchedulerPolicyResponse,
-    SchedulerStats, SecretPromptView, SecretWaitResponse, SeenCursor, Snapshot, SnapshotFormat,
-    SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake, SubmitSecretPrompt,
-    SurfaceTaskRequest, SurfaceTaskResponse, Task, TaskAction, TaskDetail, TaskId, Timestamp,
-    TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket,
-    UsageReserve,
+    AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain,
+    ApprovedProposalAccept, ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, Ask,
+    AskStatus, Board, BoardSlug, CancelRunRequest, CancelRunResponse, CancelSecretPrompt,
+    ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard, CreateDevice, CreateFeedback,
+    CreateLeases, CreateRun, CreateSecretPrompt, CreateTask, CreatedAsk,
+    DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat, DeviceInfo, DeviceName,
+    DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DeviceToken,
+    DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType,
+    FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse,
+    HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, Lease, LeaseResult, MarkSeen, Note,
+    PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket,
+    PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks,
+    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
+    RunId, Said, ScheduleCategory, ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource,
+    ScheduleState, SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerHoldsResponse,
+    SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SecretPromptView, SecretWaitResponse,
+    SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
+    StickyWake, SubmitSecretPrompt, SurfaceTaskRequest, SurfaceTaskResponse, Task, TaskAction,
+    TaskDetail, TaskId, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask,
+    Updates, Usage, UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -189,6 +189,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(
             "/admin/devices/{name}",
             patch(admin_update_device).delete(revoke_device),
+        )
+        .route(
+            "/admin/devices/{name}/approved-drain",
+            post(approved_drain_device),
         )
         .fallback(unknown_api)
         .layer(middleware::from_fn_with_state(state.clone(), record_errors));
@@ -2497,6 +2501,34 @@ async fn admin_update_device(
             .write(move |cx| devices::admin_update(cx, &actor, &name, req))
             .await?,
     ))
+}
+
+/// `POST /v1/admin/devices/{name}/approved-drain`: sets or clears `drain` on a device when
+/// the user explicitly approved it in their own words (`board approved device-drain`).
+async fn approved_drain_device(
+    State(state): State<AppState>,
+    ApprovedCaller(caller): ApprovedCaller,
+    Path(name): Path<String>,
+    Body(req): Body<ApprovedDeviceDrain>,
+) -> Result<Json<DeviceEntry>> {
+    if !caller.can_approve() {
+        return Err(forbidden(
+            "only an approver or user login may apply an approved device drain change",
+            "run `board approved device-drain <name> --drain true|false --said \"<their words>\"` \
+             where the user home holds a login with a token created with --approver (or --user)",
+        ));
+    }
+    let name: DeviceName = parse_path(&name)?;
+    devices::validate_approved_drain(&req)?;
+    let agent = caller.agent()?.clone();
+    let approver_device = caller.device().cloned();
+    let entry = state
+        .write(move |cx| {
+            get_agent(cx, &agent)?;
+            devices::approved_drain(cx, &name, &agent, &req, approver_device.as_ref())
+        })
+        .await?;
+    Ok(Json(entry))
 }
 
 async fn revoke_device(

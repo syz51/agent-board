@@ -480,6 +480,28 @@ export class DevState {
     return this.toBoard(board);
   }
 
+  updateDevice(name: string, body: unknown): DeviceEntry {
+    const device = this.data.devices.find((d) => d.name === name);
+    if (!device) {
+      throw notFound(`device ${name}`, "list devices with GET /v1/devices");
+    }
+    const drain = isRecord(body) ? body.drain : undefined;
+    if (drain !== undefined && typeof drain !== "boolean") {
+      throw new DevApiError(400, "invalid", "drain must be true or false", 'send {"drain": true}');
+    }
+    if (drain !== undefined && device.drain !== drain) {
+      device.drain = drain;
+      this.emit({
+        board: null,
+        actor: "user",
+        type: "device_updated",
+        task: null,
+        payload: { device: name, fields: ["drain"], drain },
+      });
+    }
+    return { ...device };
+  }
+
   answerAsk(id: number, body: unknown): Ask {
     const ask = this.ask(id);
     const answer = isRecord(body) && typeof body.answer === "string" ? body.answer.trim() : "";

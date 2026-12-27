@@ -5406,6 +5406,110 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
         sent.body,
         json!({ "said": "Hold off.", "expedited": false })
     );
+
+    // `board approved device-drain` sets or clears `drain` using the user/approver login
+    // (ignoring `BOARD_TOKEN`) and works whether `BOARD_HOME` points at the regular home or
+    // the user home.
+    let drained_device = json!({
+        "name": "laptop-pro",
+        "role": "runner",
+        "status": "online",
+        "drain": true,
+        "taints": [],
+        "preference": 0,
+        "capabilities": [],
+        "runners": [],
+        "repos": [],
+        "protocol_features": [],
+    });
+    e.stub.on(
+        "POST /v1/admin/devices/laptop-pro/approved-drain",
+        &drained_device,
+    );
+    let out = board(
+        &home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+            ("BOARD_TOKEN", "session-device-token-must-be-ignored"),
+        ],
+        &[
+            "approved",
+            "device-drain",
+            "laptop-pro",
+            "--drain",
+            "true",
+            "--said",
+            "Drain the Pro before sleep.",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("drained device laptop-pro as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/admin/devices/laptop-pro/approved-drain")[0];
+    assert_eq!(
+        sent.body,
+        json!({ "said": "Drain the Pro before sleep.", "drain": true })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    let undrained_device = json!({
+        "name": "laptop-pro",
+        "role": "runner",
+        "status": "online",
+        "drain": false,
+        "taints": [],
+        "preference": 0,
+        "capabilities": [],
+        "runners": [],
+        "repos": [],
+        "protocol_features": [],
+    });
+    e.stub.on(
+        "POST /v1/admin/devices/laptop-pro/approved-drain",
+        &undrained_device,
+    );
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "device-drain",
+            "laptop-pro",
+            "--drain",
+            "false",
+            "--said",
+            "Undrain it now.",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("undrained device laptop-pro as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/admin/devices/laptop-pro/approved-drain")[1];
+    assert_eq!(
+        sent.body,
+        json!({ "said": "Undrain it now.", "drain": false })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
 }
 
 #[test]

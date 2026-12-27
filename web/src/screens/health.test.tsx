@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, test } from "vite-plus/test";
 import { DevState } from "../../dev/state.ts";
 import { renderRoute } from "../../test/render.tsx";
@@ -169,5 +169,95 @@ describe("HealthScreen", () => {
     expect(screen.getByText("host asleep")).toBeTruthy();
     expect(screen.getByText("Asleep")).toBeTruthy();
     expect(screen.queryByText("Degraded cause:")).toBeNull();
+  });
+
+  test("toggles drain on unmerged runner DeviceCard and shows errors inline on failure", async () => {
+    const localState = new DevState(() => now);
+    const baseOverview = localState.healthOverview(new URLSearchParams());
+    const unmergedRunner = {
+      name: "runner-unmerged",
+      role: "runner" as const,
+      status: "online" as const,
+      status_source: "heartbeat" as const,
+      drain: false,
+      sleepable: false,
+      os: "macos",
+      arch: "arm64",
+      capacity: { weight_units: 8, mem_gib: 32, cpu_cores: 10 },
+      free_units: 6,
+      capabilities: ["os:macos"],
+      runners: ["acp"],
+      repos: [],
+      taints: [],
+      preference: 0,
+      protocol_features: ["v1-json"],
+      heartbeat_at: "2026-11-06T11:59:30Z",
+      telemetry_at: null,
+    };
+
+    let failNext = true;
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/v1/admin/devices/runner-unmerged" && init?.method === "PATCH") {
+        if (failNext) {
+          failNext = false;
+          return Response.json(
+            {
+              code: "forbidden",
+              message: "only the user may do this",
+              next: "sign in via Tailscale",
+            },
+            { status: 403 },
+          );
+        }
+        const patch = JSON.parse(typeof init.body === "string" ? init.body : "{}") as {
+          drain?: boolean;
+        };
+        return Response.json({ ...unmergedRunner, drain: Boolean(patch.drain) });
+      }
+      if (url === "/v1/devices") {
+        return Response.json([...localState.devices(), { ...unmergedRunner, drain: true }]);
+      }
+      if (url.startsWith("/v1/health/overview")) {
+        return Response.json(baseOverview);
+      }
+      if (url.startsWith("/v1/stats/scheduler")) {
+        return Response.json(localState.schedulerStats(new URLSearchParams()));
+      }
+      if (url.startsWith("/v1/scheduler/policy")) {
+        return Response.json(localState.schedulerPolicy());
+      }
+      if (url.startsWith("/v1/scheduler/evaluations")) {
+        return Response.json(localState.schedulerEvaluations(new URLSearchParams()));
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const { container } = await renderRoute("/health", {
+        seed(client) {
+          seed(client);
+          client.setQueryData(queries.devices().queryKey, [
+            ...localState.devices(),
+            unmergedRunner,
+          ]);
+        },
+      });
+
+      const drainBtn = screen.getByRole("button", { name: "Drain runner-unmerged" });
+      fireEvent.click(drainBtn);
+      await waitFor(() => {
+        expect(screen.getByText("only the user may do this")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Drain runner-unmerged" }));
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Undrain runner-unmerged" })).toBeTruthy();
+      });
+      expect(container.querySelectorAll("[style]").length).toBe(0);
+    } finally {
+      globalThis.fetch = original;
+    }
   });
 });
