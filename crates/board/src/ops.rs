@@ -2543,6 +2543,13 @@ pub async fn answer(ctx: &Ctx, id: i64, text: &str) -> Result<Output> {
     ))
 }
 
+/// Lists active pending ephemeral secret requests (metadata only; user tokens only).
+pub async fn secrets(ctx: &Ctx) -> Result<Output> {
+    let secrets = ctx.client.list_secrets().await?;
+    let text = render::secret_list(&secrets);
+    Ok(Output::new(text, &secrets))
+}
+
 pub async fn join(ctx: &Ctx, board: Option<BoardSlug>) -> Result<Output> {
     let slug = ctx.resolve_board(board).await?;
     let board = ctx.client.join(&slug).await?;
