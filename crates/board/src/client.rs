@@ -6,22 +6,22 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentStateUpdate, AnswerAsk,
-    ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskExpedite,
-    ApprovedTaskTake, ApprovedUsageReserve, Ask, Board, BoardSlug, CancelRunRequest,
-    CancelRunResponse, CancelSecretPrompt, ClaimCoordinator, ClaimTask, ClientError, CreateAsk,
-    CreateBoard, CreateFeedback, CreateLeases, CreateRun, CreateSecretPrompt, CreateTask,
-    CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry,
-    DeviceHeartbeat, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
-    DeviceRpcResponse, DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DoneTask,
-    ErrorCode, ErrorLog, EventType, EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease,
-    LeaseResult, MarkSeen, Note, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket,
-    PutUsageBucketReserve, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
-    RunEventRecord, RunFilter, RunId, SchedulerHoldsResponse, SchedulerPolicy,
-    SchedulerPolicyResponse, SchedulerStats, SecretPromptView, SecretWaitResponse, SeenCursor,
-    Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake,
-    SubmitSecretPrompt, SurfaceTaskRequest, SurfaceTaskResponse, Task, TaskAction, TaskDetail,
-    TaskId, TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask,
-    Updates, Usage, UsageBucket, UsageReserve,
+    ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain, ApprovedProposalAccept,
+    ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, Ask, Board, BoardSlug,
+    CancelRunRequest, CancelRunResponse, CancelSecretPrompt, ClaimCoordinator, ClaimTask,
+    ClientError, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateRun,
+    CreateSecretPrompt, CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT,
+    DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRpcCall,
+    DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DispatchClaimRequest,
+    DispatchClaimResponse, DispatchHoldReason, DoneTask, ErrorCode, ErrorLog, EventType,
+    EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen, Note,
+    PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
+    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
+    RunId, SchedulerHoldsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
+    SecretPromptView, SecretWaitResponse, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
+    Stats, SteerRunRequest, SteerRunResponse, StickyWake, SubmitSecretPrompt, SurfaceTaskRequest,
+    SurfaceTaskResponse, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult,
+    Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Serialize;
@@ -1399,6 +1399,17 @@ impl Client {
     ) -> Result<DeviceEntry> {
         let path = format!("/v1/admin/devices/{name}");
         self.with_body(Method::PATCH, &path, body).await
+    }
+
+    /// Sets or clears `drain` on a device as the user approved in their own words; takes an
+    /// approver or user token.
+    pub async fn approved_drain_device(
+        &self,
+        name: &DeviceName,
+        body: &ApprovedDeviceDrain,
+    ) -> Result<DeviceEntry> {
+        let path = format!("/v1/admin/devices/{name}/approved-drain");
+        self.with_body(Method::POST, &path, body).await
     }
 
     /// Invokes an in-memory RPC method on `name` (`POST /v1/devices/{name}/rpc`, user only).

@@ -269,6 +269,9 @@ const server = Bun.serve({
       POST: api(async (req) => state.cancelRun(req.params.id ?? "", await body(req))),
     },
     "/v1/devices": api(() => state.devices()),
+    "/v1/admin/devices/:name": {
+      PATCH: api(async (req) => state.updateDevice(req.params.name ?? "", await body(req))),
+    },
     "/v1/usage/buckets": api(() => state.usageBuckets()),
     "/v1/scheduler/policy": api(() => state.schedulerPolicy()),
     "/v1/scheduler/evaluations": api((_, url) => state.schedulerEvaluations(url.searchParams)),

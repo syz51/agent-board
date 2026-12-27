@@ -1,16 +1,17 @@
 use std::collections::HashMap;
 
 use board_proto::{
-    AdminUpdateDevice, AgentId, BoardSlug, DeviceCapacity, DeviceEntry, DeviceHeartbeat,
-    DeviceName, DeviceRole, DeviceStatus, DeviceStatusSource, DeviceToken, EventType,
-    HarnessListHold, T3ListHold, Taint, TaintEffect, TaskId, TaskStatus,
+    AdminUpdateDevice, AgentId, ApprovedDeviceDrain, BoardSlug, DeviceCapacity, DeviceEntry,
+    DeviceHeartbeat, DeviceName, DeviceRole, DeviceStatus, DeviceStatusSource, DeviceToken,
+    EventType, HarnessListHold, T3ListHold, Taint, TaintEffect, TaskId, TaskStatus,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::auth::{DeviceTokenKind, hash_token, new_token};
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Result, invalid, not_found};
-use crate::text::normalize_repo;
+use crate::ops::touch_agent;
+use crate::text::{check_text, normalize_repo};
 
 pub use board_proto::DeviceInfo;
 
@@ -979,6 +980,63 @@ pub(crate) fn admin_update(
         payload["sleepable"] = serde_json::json!(sleepable);
     }
     cx.emit(None, actor, EventType::DeviceUpdated, None, payload)?;
+    let entry = get_active_entry(cx, name)?;
+    if before.drain && !entry.drain && entry.status == DeviceStatus::Online {
+        unpark_tasks_waiting_for_device(cx, name, DeviceStatus::Online)?;
+    }
+    Ok(entry)
+}
+
+/// Checks the user's quoted words on an approved device drain change.
+pub(crate) fn validate_approved_drain(req: &ApprovedDeviceDrain) -> Result<()> {
+    if req.said.trim().is_empty() {
+        return Err(invalid(
+            "said is empty",
+            "quote the user's words that approve draining or undraining this device",
+        ));
+    }
+    check_text("said", &req.said, board_proto::APPROVAL_SAID_CHARS_MAX)
+}
+
+/// Sets or clears `drain` on `name` for `agent` when the user explicitly approved it in
+/// their own words (`POST /v1/admin/devices/{name}/approved-drain`). Emits a durable
+/// `device_updated` event carrying `actor = agent`, target `device`, `approver_device`,
+/// `approved: "said"`, `said`, `drain`, and `drain_from`.
+pub(crate) fn approved_drain(
+    cx: &mut Ctx<'_>,
+    name: &DeviceName,
+    agent: &AgentId,
+    req: &ApprovedDeviceDrain,
+    approver_device: Option<&DeviceName>,
+) -> Result<DeviceEntry> {
+    touch_agent(cx, agent)?;
+    let before = get_active_entry(cx, name)?;
+    let changed = before.drain != req.drain;
+    let fields: Vec<&str> = if changed { vec!["drain"] } else { vec![] };
+    if changed {
+        cx.db.execute(
+            "UPDATE devices SET drain = ?2 WHERE name = ?1 AND revoked_at IS NULL",
+            params![name.as_str(), req.drain],
+        )?;
+    }
+    let mut payload = serde_json::json!({
+        "device": name,
+        "fields": fields,
+        "drain": req.drain,
+        "drain_from": before.drain,
+        "approved": "said",
+        "said": req.said,
+    });
+    if let Some(approver_device) = approver_device {
+        payload["approver_device"] = approver_device.as_str().into();
+    }
+    cx.emit(
+        None,
+        agent.as_str(),
+        EventType::DeviceUpdated,
+        None,
+        payload,
+    )?;
     let entry = get_active_entry(cx, name)?;
     if before.drain && !entry.drain && entry.status == DeviceStatus::Online {
         unpark_tasks_waiting_for_device(cx, name, DeviceStatus::Online)?;

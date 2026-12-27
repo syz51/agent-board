@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, test } from "vite-plus/test";
 import { DevState } from "../../dev/state.ts";
 import { renderRoute } from "../../test/render.tsx";
@@ -345,6 +345,112 @@ describe("Fleet redirect to HealthScreen", () => {
     expect(screen.getByText("laptop-a-user")).toBeTruthy();
     expect(screen.getAllByText("Token-only")).toHaveLength(2);
     expect(screen.queryByText("Offline")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Drain mcp-http" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Drain laptop-a-user" })).toBeNull();
     expect(container.querySelectorAll("[style]").length).toBe(0);
+  });
+
+  test("toggles drain and undrain on both host telemetry cards and unmerged device cards", async () => {
+    const localState = new DevState(() => now);
+    const calls: { url: string; method: string | undefined; body: string | undefined }[] = [];
+    const original = globalThis.fetch;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, body });
+      if (url.startsWith("/v1/admin/devices/") && init?.method === "PATCH") {
+        const name = decodeURIComponent(url.slice("/v1/admin/devices/".length));
+        return Response.json(localState.updateDevice(name, JSON.parse(body ?? "{}")));
+      }
+      if (url === "/v1/devices") {
+        return Response.json(localState.devices());
+      }
+      if (url.startsWith("/v1/health/overview")) {
+        return Response.json(localState.healthOverview(new URLSearchParams()));
+      }
+      if (url.startsWith("/v1/stats/scheduler")) {
+        return Response.json(localState.schedulerStats(new URLSearchParams()));
+      }
+      if (url.startsWith("/v1/scheduler/policy")) {
+        return Response.json(localState.schedulerPolicy());
+      }
+      if (url.startsWith("/v1/scheduler/evaluations")) {
+        return Response.json(localState.schedulerEvaluations(new URLSearchParams()));
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const { container } = await renderRoute("/fleet", {
+        seed(client) {
+          client.setQueryData(queries.boards().queryKey, localState.boards());
+          client.setQueryData(queries.agents().queryKey, localState.agents(new URLSearchParams()));
+          client.setQueryData(
+            queries.openAsks().queryKey,
+            localState.asks(new URLSearchParams({ status: "open" })),
+          );
+          client.setQueryData(
+            queries.activeRuns().queryKey,
+            localState.runs(new URLSearchParams({ active: "true" })),
+          );
+          client.setQueryData(queries.devices().queryKey, localState.devices());
+          client.setQueryData(queries.usageBuckets().queryKey, localState.usageBuckets());
+          client.setQueryData(queries.schedulerPolicy().queryKey, localState.schedulerPolicy());
+          client.setQueryData(
+            queries.schedulerStats(7).queryKey,
+            localState.schedulerStats(new URLSearchParams()),
+          );
+          client.setQueryData(
+            queries.schedulerEvaluations(20).queryKey,
+            localState.schedulerEvaluations(new URLSearchParams()),
+          );
+          client.setQueryData(
+            queries.healthOverview(7).queryKey,
+            localState.healthOverview(new URLSearchParams()),
+          );
+        },
+      });
+
+      const drainMacPro = screen.getByRole("button", { name: "Drain mac-pro" });
+      expect(drainMacPro.getAttribute("aria-pressed")).toBe("false");
+      fireEvent.click(drainMacPro);
+
+      await waitFor(() => {
+        expect(
+          calls.some(
+            (c) =>
+              c.method === "PATCH" &&
+              c.url === "/v1/admin/devices/mac-pro" &&
+              c.body === '{"drain":true}',
+          ),
+        ).toBe(true);
+      });
+
+      const undrainMacPro = await waitFor(() =>
+        screen.getByRole("button", { name: "Undrain mac-pro" }),
+      );
+      expect(undrainMacPro.getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getAllByText("draining").length).toBeGreaterThanOrEqual(1);
+
+      fireEvent.click(undrainMacPro);
+      await waitFor(() => {
+        expect(
+          calls.some(
+            (c) =>
+              c.method === "PATCH" &&
+              c.url === "/v1/admin/devices/mac-pro" &&
+              c.body === '{"drain":false}',
+          ),
+        ).toBe(true);
+      });
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Drain mac-pro" })).toBeTruthy();
+      });
+
+      expect(container.querySelectorAll("[style]").length).toBe(0);
+    } finally {
+      globalThis.fetch = original;
+    }
   });
 });

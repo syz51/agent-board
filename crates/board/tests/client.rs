@@ -303,8 +303,8 @@ async fn other_server_errors_are_not_repeated() {
 #[tokio::test]
 async fn client_calls_device_registry_and_usage_bucket_endpoints() {
     use board_proto::{
-        AdminUpdateDevice, DeviceCapacity, DeviceHeartbeat, DeviceRole, DeviceStatus,
-        PutUsageBucket, PutUsageBucketReserve, Taint, TaintEffect, UsageWindow,
+        AdminUpdateDevice, ApprovedDeviceDrain, DeviceCapacity, DeviceHeartbeat, DeviceRole,
+        DeviceStatus, PutUsageBucket, PutUsageBucketReserve, Taint, TaintEffect, UsageWindow,
     };
     use serde_json::json;
 
@@ -337,7 +337,8 @@ async fn client_calls_device_registry_and_usage_bucket_endpoints() {
     });
     stub.on("PUT /v1/devices/mac-pro/heartbeat", entry.clone())
         .on("GET /v1/devices", json!([entry.clone()]))
-        .on("PATCH /v1/admin/devices/mac-pro", entry)
+        .on("PATCH /v1/admin/devices/mac-pro", entry.clone())
+        .on("POST /v1/admin/devices/mac-pro/approved-drain", entry)
         .on("PUT /v1/usage/antigravity/default", bucket.clone())
         .on("PUT /v1/usage/antigravity/default/reserve", bucket.clone())
         .on(
@@ -391,6 +392,22 @@ async fn client_calls_device_registry_and_usage_bucket_endpoints() {
         .await
         .unwrap();
     assert_eq!(admin.name, dev);
+
+    let drained = c
+        .approved_drain_device(
+            &dev,
+            &ApprovedDeviceDrain {
+                said: "drain mac-pro".into(),
+                drain: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(drained.name, dev);
+    assert_eq!(
+        stub.requests_to("POST /v1/admin/devices/mac-pro/approved-drain")[0].body,
+        json!({ "said": "drain mac-pro", "drain": true })
+    );
 
     let b = c
         .put_usage_bucket(

@@ -1520,3 +1520,213 @@ async fn done_refuses_unowned_tasks_parked_on_wait_for_device() {
         );
     }
 }
+
+#[tokio::test]
+async fn approved_drain_toggles_drain_with_audit_trail_guards_and_unparks_waiting_tasks() {
+    let t = T::new();
+    t.board("dev-drain", &[REPO]).await;
+    t.register(ME, Some(REPO), Some("main")).await;
+
+    // Provision a scoped `--approver` token.
+    let (s, created) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{created}");
+    let approver_bearer = format!("Bearer {}", created["token"].as_str().unwrap());
+    let approver_headers = [
+        ("authorization", approver_bearer.as_str()),
+        ("x-board-agent", ME),
+    ];
+
+    // Heartbeat `mac` online so undraining exercises `unpark_tasks_waiting_for_device`.
+    let hb = t
+        .ok(
+            "PUT",
+            "/v1/devices/mac/heartbeat",
+            None,
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(hb["status"], "online");
+    assert_eq!(hb["drain"], false);
+
+    // 1. Regular device token is refused with 403 forbidden.
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            "/v1/admin/devices/mac/approved-drain",
+            Some(ME),
+            Some(json!({ "said": "drain mac", "drain": true })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+
+    // 2. Empty `said`, missing `X-Board-Agent`, unknown fields, and unknown device are refused.
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-drain",
+            &approver_headers,
+            Some(json!({ "said": "   ", "drain": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-drain",
+            &[("authorization", approver_bearer.as_str())],
+            Some(json!({ "said": "drain mac", "drain": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-drain",
+            &approver_headers,
+            Some(json!({ "said": "drain mac", "drain": true, "role": "control" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/no-such-device/approved-drain",
+            &approver_headers,
+            Some(json!({ "said": "drain ghost", "drain": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (404, Some("not_found")),
+        "{v}"
+    );
+
+    // 3. Approver token drains `mac` and records an audited `device_updated` event.
+    let (s, drained) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-drain",
+            &approver_headers,
+            Some(json!({ "said": "please drain mac now", "drain": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{drained}");
+    assert_eq!(drained["name"], "mac");
+    assert_eq!(drained["drain"], true);
+
+    // 4. Idempotent re-drain still records an audit event with empty `fields`.
+    let (s, again) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-drain",
+            &approver_headers,
+            Some(json!({ "said": "keep mac drained", "drain": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{again}");
+    assert_eq!(again["drain"], true);
+
+    // 5. Park a task waiting for `mac` while it is drained; undraining online `mac` via
+    //    `approved-drain` automatically unparks the task!
+    let waiting = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "dev-drain",
+                "agent": ME,
+                "title": "Needs undrained mac",
+                "wait_for_device": "mac"
+            })),
+        )
+        .await;
+    let waiting_id = waiting["id"].as_str().unwrap().to_owned();
+    assert_eq!(waiting["wait_for_device"], "mac");
+
+    let (s, undrained) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-drain",
+            &approver_headers,
+            Some(json!({ "said": "undrain mac, maintenance done", "drain": false })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{undrained}");
+    assert_eq!(undrained["drain"], false);
+
+    let unparked = t.get_task(&waiting_id).await;
+    assert!(
+        unparked.get("wait_for_device").is_none(),
+        "undraining online device via approved-drain must unpark waiting tasks: {unparked}"
+    );
+
+    // 6. Tailscale user session with X-Board-Agent is also accepted (without approver_device).
+    let (s, ts_drained) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-drain",
+            &[("tailscale-user-login", USER), ("x-board-agent", ME)],
+            Some(json!({ "said": "drain via tailscale", "drain": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ts_drained}");
+    assert_eq!(ts_drained["drain"], true);
+
+    // Verify all 4 durable `device_updated` audit events.
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=200", None, None)
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let drain_events: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "device_updated")
+        .collect();
+    assert_eq!(drain_events.len(), 4, "{drain_events:?}");
+
+    assert_eq!(drain_events[0]["actor"], ME);
+    assert_eq!(drain_events[0]["payload"]["device"], "mac");
+    assert_eq!(
+        drain_events[0]["payload"]["approver_device"],
+        "mac-approver"
+    );
+    assert_eq!(drain_events[0]["payload"]["approved"], "said");
+    assert_eq!(drain_events[0]["payload"]["said"], "please drain mac now");
+    assert_eq!(drain_events[0]["payload"]["drain"], true);
+    assert_eq!(drain_events[0]["payload"]["drain_from"], false);
+    assert_eq!(drain_events[0]["payload"]["fields"], json!(["drain"]));
+
+    assert_eq!(drain_events[1]["payload"]["fields"], json!([]));
+    assert_eq!(drain_events[1]["payload"]["drain"], true);
+    assert_eq!(drain_events[1]["payload"]["drain_from"], true);
+
+    assert_eq!(drain_events[2]["payload"]["drain"], false);
+    assert_eq!(drain_events[2]["payload"]["drain_from"], true);
+    assert_eq!(drain_events[2]["payload"]["fields"], json!(["drain"]));
+
+    assert_eq!(drain_events[3]["payload"]["said"], "drain via tailscale");
+    assert!(drain_events[3]["payload"].get("approver_device").is_none());
+}

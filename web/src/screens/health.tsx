@@ -34,6 +34,7 @@ import { FilterSelect, FilterToggle } from "@/ui/filters.tsx";
 import { Icon } from "@/ui/icons.tsx";
 import {
   DeviceCard,
+  DeviceDrainButton,
   DeviceStatusPill,
   formatPct,
   formatTokens,
@@ -45,6 +46,7 @@ import {
   SchedulerAutotuneView,
   SchedulerTelemetryView,
   TokenIdentitiesPanel,
+  useDeviceDrain,
 } from "./fleet.tsx";
 
 const healthRoute = getRouteApi("/health");
@@ -533,6 +535,8 @@ function HostHealthCard({
   ].filter(Boolean);
 
   const versionEntries = Object.entries(host.versions);
+  const drainableDevice = device && !isTokenOnlyDevice(device) ? device : undefined;
+  const drainMutation = useDeviceDrain();
 
   return (
     <article className="grid content-start gap-3 rounded-lg border bg-card p-4">
@@ -560,16 +564,32 @@ function HostHealthCard({
             {hwSummary.length > 0 ? hwSummary.join(" · ") : "Host telemetry pending"}
           </p>
         </div>
-        <span className="text-xs whitespace-nowrap text-muted-foreground">
-          {host.reported_at ? (
-            <>
-              reported <RelTime at={host.reported_at} />
-            </>
-          ) : (
-            "no report"
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <span className="text-xs whitespace-nowrap text-muted-foreground">
+            {host.reported_at ? (
+              <>
+                reported <RelTime at={host.reported_at} />
+              </>
+            ) : (
+              "no report"
+            )}
+          </span>
+          {drainableDevice && (
+            <DeviceDrainButton
+              device={drainableDevice}
+              pending={drainMutation.isPending}
+              onToggle={() =>
+                drainMutation.mutate({
+                  name: drainableDevice.name,
+                  drain: !drainableDevice.drain,
+                })
+              }
+            />
           )}
-        </span>
+        </div>
       </header>
+
+      {drainMutation.error && <ErrorNotice error={drainMutation.error} compact />}
 
       {/* Connectivity & collector strip */}
       {(net || host.collectors.length > 0) && (

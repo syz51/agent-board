@@ -535,6 +535,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "GET /v1/admin/devices",
     "POST /v1/admin/devices",
     "PATCH /v1/admin/devices/{name}",
+    "POST /v1/admin/devices/{name}/approved-drain",
     "DELETE /v1/admin/devices/{name}",
 ];
 
@@ -1526,6 +1527,20 @@ pub struct AdminUpdateDevice {
     pub drain: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleepable: Option<bool>,
+}
+
+/// `POST /v1/admin/devices/{name}/approved-drain` (approver or user only): sets or clears
+/// `drain` on a device when the user explicitly approved it in their own words. The event
+/// records the calling agent, target device, approver device (when applicable), `said`, and
+/// drain transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedDeviceDrain {
+    /// The user's words approving draining or undraining this device, quoted; at most
+    /// [`crate::APPROVAL_SAID_CHARS_MAX`] characters.
+    pub said: String,
+    /// Whether to drain (`true`) or undrain (`false`) the device.
+    pub drain: bool,
 }
 
 /// `POST /v1/devices/{name}/rpc` (user only): invoke an in-memory RPC method on an online
