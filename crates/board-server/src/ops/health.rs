@@ -545,6 +545,12 @@ fn is_pure_launchd_calendar(schedule_raw: &str) -> bool {
     schedule_raw.contains("StartCalendarInterval=") && !schedule_raw.contains("StartInterval=")
 }
 
+fn is_single_slot_pure_launchd_calendar(schedule_raw: &str) -> bool {
+    is_pure_launchd_calendar(schedule_raw)
+        && !schedule_raw.contains("StartCalendarInterval=[")
+        && (!schedule_raw.contains("StartCalendarInterval={") || schedule_raw.contains("\"Hour\""))
+}
+
 fn is_pure_launchd_interval(schedule_raw: &str) -> bool {
     schedule_raw.contains("StartInterval=") && !schedule_raw.contains("StartCalendarInterval=")
 }
@@ -650,6 +656,25 @@ fn resolve_schedule_timestamps(
         .map(|s| s.saturating_mul(1_000));
     let pure_calendar = is_pure_launchd_calendar(schedule_raw);
     let pure_interval = is_pure_launchd_interval(schedule_raw);
+    // For single-slot pure `StartCalendarInterval` jobs with daily-or-longer cadence, reject an
+    // `incoming_next_run_ms` less than half an interval after `last_run_ms`. Older host binaries
+    // compute a duplicate local slot ~1h after a clean run when launchd and `chrono::Local`
+    // disagree on timezone offset (travel or DST fallback); falling back to `last_run_ms +
+    // interval_ms` prevents false overdue alerts without affecting multi-slot arrays.
+    let premature_calendar_min_gap_ms = if is_single_slot_pure_launchd_calendar(schedule_raw) {
+        expected_secs
+            .filter(|&s| s >= 86_400)
+            .map(|s| s.saturating_mul(1_000) / 2)
+    } else {
+        None
+    };
+    let is_premature_calendar_next = |next_ms: i64, anchor_last_run_ms: Option<i64>| -> bool {
+        let (Some(min_gap_ms), Some(last_ms)) = (premature_calendar_min_gap_ms, anchor_last_run_ms)
+        else {
+            return false;
+        };
+        next_ms < last_ms.saturating_add(min_gap_ms)
+    };
 
     // A job that has never run (or was reloaded/rebooted back to runs=0).
     // When `prev` already recorded a prior run (or a persisted log proves one), preserve
@@ -679,19 +704,27 @@ fn resolve_schedule_timestamps(
                         || matches!(p.state.as_str(), "ok" | "failing"))
             });
         let next_run_ms = if had_prior_run {
-            let interval_next = interval_ms.map(|iv| observed.saturating_add(iv));
+            let interval_next = interval_ms.map(|iv| {
+                let anchor = last_run_ms
+                    .filter(|&l| {
+                        incoming_next_run_ms.is_some_and(|n| is_premature_calendar_next(n, Some(l)))
+                    })
+                    .unwrap_or(observed);
+                anchor.saturating_add(iv)
+            });
             if pure_interval {
                 // Pure `StartInterval` timers restart from boot/load when `runs == 0`: anchor to
                 // the post-boot observation window instead of any pre-reboot deadline still carried
                 // by `prev.next_run_at` or an older collector's `log_mtime + StartInterval`.
                 interval_next.or(incoming_next_run_ms)
             } else {
-                let incoming_future = incoming_next_run_ms.filter(|&n| n > observed);
+                let incoming_future = incoming_next_run_ms
+                    .filter(|&n| n > observed && !is_premature_calendar_next(n, last_run_ms));
                 let prev_reboot_reset = prev.is_some_and(|p| p.run_count.unwrap_or(0) > 0);
                 let prev_future = if schedule_unchanged && (pure_calendar || !prev_reboot_reset) {
                     prev.filter(|p| p.enabled)
                         .and_then(|p| p.next_run_at)
-                        .filter(|&n| n > observed)
+                        .filter(|&n| n > observed && !is_premature_calendar_next(n, last_run_ms))
                 } else {
                     None
                 };
@@ -723,8 +756,17 @@ fn resolve_schedule_timestamps(
         // interval observation window instead of falsely marking it overdue immediately.
         let healthy_ok = state == ScheduleState::Ok && last_exit_code == Some(0);
         let next_run_ms = if healthy_ok {
-            let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
-            let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
+            let incoming_future = incoming_next_run_ms.filter(|&n| {
+                n > reported_ms && !is_premature_calendar_next(n, incoming_last_run_ms)
+            });
+            let interval_next = interval_ms.map(|iv| {
+                let anchor = incoming_last_run_ms
+                    .filter(|&l| {
+                        incoming_next_run_ms.is_some_and(|n| is_premature_calendar_next(n, Some(l)))
+                    })
+                    .unwrap_or(reported_ms);
+                anchor.saturating_add(iv)
+            });
             bound_launchd_next_run(
                 pure_calendar,
                 incoming_future,
@@ -773,8 +815,9 @@ fn resolve_schedule_timestamps(
             Some(reported_ms)
         };
         let next_run_ms = if incoming_fresh_mtime {
-            let incoming_after_last =
-                incoming_next_run_ms.filter(|&n| last_run_ms.is_none_or(|l| n > l));
+            let incoming_after_last = incoming_next_run_ms.filter(|&n| {
+                last_run_ms.is_none_or(|l| n > l) && !is_premature_calendar_next(n, last_run_ms)
+            });
             let interval_next = last_run_ms
                 .zip(interval_ms)
                 .map(|(l, iv)| l.saturating_add(iv));
@@ -785,7 +828,8 @@ fn resolve_schedule_timestamps(
                 incoming_next_run_ms,
             )
         } else {
-            let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
+            let incoming_future = incoming_next_run_ms
+                .filter(|&n| n > reported_ms && !is_premature_calendar_next(n, last_run_ms));
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
             bound_launchd_next_run(
                 pure_calendar,
@@ -808,8 +852,9 @@ fn resolve_schedule_timestamps(
         // Log output arrived for a run whose `runs` counter already incremented on an earlier poll
         // (e.g. a long-running job that printed after starting).
         let last_run_ms = incoming_last_run_ms;
-        let incoming_after_last =
-            incoming_next_run_ms.filter(|&n| last_run_ms.is_none_or(|l| n > l));
+        let incoming_after_last = incoming_next_run_ms.filter(|&n| {
+            last_run_ms.is_none_or(|l| n > l) && !is_premature_calendar_next(n, last_run_ms)
+        });
         let interval_next = last_run_ms
             .zip(interval_ms)
             .map(|(l, iv)| l.saturating_add(iv));
@@ -843,8 +888,16 @@ fn resolve_schedule_timestamps(
     let Some(obs) = p.run_count_observed_at.filter(|_| p.enabled) else {
         let healthy_ok = state == ScheduleState::Ok && last_exit_code == Some(0);
         if healthy_ok {
-            let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
-            let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
+            let incoming_future = incoming_next_run_ms
+                .filter(|&n| n > reported_ms && !is_premature_calendar_next(n, last_run_ms));
+            let interval_next = interval_ms.map(|iv| {
+                let anchor = last_run_ms
+                    .filter(|&l| {
+                        incoming_next_run_ms.is_some_and(|n| is_premature_calendar_next(n, Some(l)))
+                    })
+                    .unwrap_or(reported_ms);
+                anchor.saturating_add(iv)
+            });
             let next_run_ms = bound_launchd_next_run(
                 pure_calendar,
                 incoming_future,
@@ -875,13 +928,23 @@ fn resolve_schedule_timestamps(
     let schedule_unchanged =
         p.expected_interval_secs == expected_secs && p.schedule_raw == schedule_raw;
     let obs = if schedule_unchanged { obs } else { reported_ms };
-    let next_run_ms = if schedule_unchanged && let Some(prev_next) = p.next_run_at {
+    let valid_prev_next = p
+        .next_run_at
+        .filter(|&pn| !is_premature_calendar_next(pn, last_run_ms));
+    let next_run_ms = if schedule_unchanged && let Some(prev_next) = valid_prev_next {
         match incoming_next_run_ms {
-            Some(n) if n > reported_ms && n < prev_next => Some(n),
+            Some(n)
+                if n > reported_ms
+                    && n < prev_next
+                    && !is_premature_calendar_next(n, last_run_ms) =>
+            {
+                Some(n)
+            }
             _ => Some(prev_next),
         }
     } else {
-        let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
+        let incoming_future = incoming_next_run_ms
+            .filter(|&n| n > reported_ms && !is_premature_calendar_next(n, last_run_ms));
         let interval_next = interval_ms.map(|iv| {
             let anchor = last_run_ms
                 .filter(|&l| l >= obs.saturating_sub(iv))
