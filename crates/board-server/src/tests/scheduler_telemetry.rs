@@ -3944,3 +3944,145 @@ async fn cancelled_pre_review_deferrals_skip_run_outcomes_while_keeping_runs_coo
         Some(3)
     );
 }
+
+#[tokio::test]
+async fn scheduler_stats_omits_zero_run_control_and_service_host_devices() {
+    let t = T::new();
+    t.board("ops-board", &[REPO]).await;
+
+    let runner_idle_tok = create_device(&t, "runner-idle").await;
+    let runner_active_tok = create_device(&t, "runner-active").await;
+    let ctrl_idle_tok = create_device(&t, "ctrl-idle").await;
+    let ctrl_active_tok = create_device(&t, "ctrl-active").await;
+    let svc_idle_tok = create_device(&t, "svc-idle").await;
+    let svc_active_tok = create_device(&t, "svc-active").await;
+    let _ = (&runner_idle_tok, &ctrl_idle_tok, &svc_idle_tok);
+
+    for (name, role) in [
+        ("ctrl-idle", "control"),
+        ("ctrl-active", "control"),
+        ("svc-idle", "service_host"),
+        ("svc-active", "service_host"),
+    ] {
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/admin/devices/{name}"),
+                Some(json!({ "role": role })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{name}: {v}");
+    }
+
+    // Record one completed run in the window for each of the three active devices
+    // (`runner-active`, `ctrl-active`, `svc-active`).
+    for (device, tok) in [
+        ("runner-active", &runner_active_tok),
+        ("ctrl-active", &ctrl_active_tok),
+        ("svc-active", &svc_active_tok),
+    ] {
+        let (s, run) = send_as(
+            &t,
+            tok,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "board": "ops-board",
+                "kind": "command",
+                "device": device,
+                "runner": "deterministic"
+            })),
+        )
+        .await;
+        assert_eq!(s, 200, "{device}: {run}");
+        let run_id = run["id"].as_str().unwrap();
+
+        t.advance(TimeDelta::seconds(2));
+        let (s, v) = send_as(
+            &t,
+            tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await;
+        assert_eq!(s, 200, "{device}: {v}");
+
+        t.advance(TimeDelta::seconds(30));
+        let (s, v) = send_as(
+            &t,
+            tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await;
+        assert_eq!(s, 200, "{device}: {v}");
+    }
+
+    // Mark active runner online via heartbeat (after the runs advance the clock); keep
+    // `runner-idle` offline.
+    heartbeat_device(&t, &runner_active_tok, "runner-active", &[], &[REPO], 8).await;
+
+    // Push fresh host telemetry for `ctrl-idle`, `ctrl-active`, and `svc-active` so their live
+    // status resolves to `online`; leave `svc-idle` token-only (`offline`).
+    for host in ["ctrl-idle", "ctrl-active", "svc-active"] {
+        let (s, v) = t
+            .as_user(
+                "POST",
+                &format!("/v1/hosts/{host}/health"),
+                Some(json!({ "collector": "host", "ttl_secs": 300 })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{host}: {v}");
+    }
+
+    // Unfiltered query: zero-run Control and ServiceHost devices are omitted, zero-run Runner
+    // devices remain seeded, and any device with runs in the window is included with live status.
+    let stats = t.ok("GET", "/v1/stats/scheduler?days=7", None, None).await;
+    let devs = stats["per_device"].as_array().unwrap();
+    let find = |name: &str| devs.iter().find(|d| d["device"] == name);
+
+    assert!(
+        find("ctrl-idle").is_none(),
+        "zero-run control device must be omitted from per_device: {devs:?}"
+    );
+    assert!(
+        find("svc-idle").is_none(),
+        "zero-run service_host device must be omitted from per_device: {devs:?}"
+    );
+
+    let runner_idle = find("runner-idle").expect("zero-run runner must be included");
+    assert_eq!(runner_idle["runs"], 0);
+    assert_eq!(runner_idle["status"], "offline");
+
+    for active in ["runner-active", "ctrl-active", "svc-active"] {
+        let row = find(active).unwrap_or_else(|| panic!("active {active} missing: {devs:?}"));
+        assert_eq!(row["runs"], 1, "{active}: {row}");
+        assert_eq!(row["succeeded"], 1, "{active}: {row}");
+        assert_eq!(row["status"], "online", "{active}: {row}");
+    }
+
+    // Board-filtered query: only devices with matching runs appear, still keeping live status.
+    let filtered = t
+        .ok(
+            "GET",
+            "/v1/stats/scheduler?days=7&board=ops-board",
+            None,
+            None,
+        )
+        .await;
+    let fdevs = filtered["per_device"].as_array().unwrap();
+    assert_eq!(fdevs.len(), 3, "{fdevs:?}");
+    for active in ["runner-active", "ctrl-active", "svc-active"] {
+        let row = fdevs
+            .iter()
+            .find(|d| d["device"] == active)
+            .unwrap_or_else(|| panic!("filtered active {active} missing: {fdevs:?}"));
+        assert_eq!(row["runs"], 1, "{active}: {row}");
+        assert_eq!(row["status"], "online", "{active}: {row}");
+    }
+}

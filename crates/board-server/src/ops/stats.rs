@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use board_proto::{
-    AgentState, BoardSchedulerStats, BoardSlug, BoardStats, DeviceName, DeviceSchedulerStats,
-    DeviceStatus, DispatchHoldReason, EvidenceKind, KindTokenStats, LatencyPercentiles,
-    NewEvidence, PolicyVersionStats, SCHEDULER_HOLDS_LIMIT_DEFAULT, SCHEDULER_HOLDS_LIMIT_MAX,
-    SCHEDULER_HOLDS_WINDOW_HOURS_DEFAULT, SchedulerHold, SchedulerHoldsResponse, SchedulerStats,
-    Stats, TaskId, Timestamp,
+    AgentState, BoardSchedulerStats, BoardSlug, BoardStats, DeviceName, DeviceRole,
+    DeviceSchedulerStats, DeviceStatus, DispatchHoldReason, EvidenceKind, KindTokenStats,
+    LatencyPercentiles, NewEvidence, PolicyVersionStats, SCHEDULER_HOLDS_LIMIT_DEFAULT,
+    SCHEDULER_HOLDS_LIMIT_MAX, SCHEDULER_HOLDS_WINDOW_HOURS_DEFAULT, SchedulerHold,
+    SchedulerHoldsResponse, SchedulerStats, Stats, TaskId, Timestamp,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, params};
@@ -765,12 +765,14 @@ pub(crate) fn scheduler_stats(
         }
     }
 
-    // Build `per_device` with live status from `devices`.
+    // Build `per_device` with live status from `devices`. Keep `device_statuses` for every
+    // device so non-runner devices with historical runs in the window keep their live status,
+    // but only seed zero-run rows for `DeviceRole::Runner` devices.
     let live_devices = list_device_entries(cx)?;
     let mut device_statuses: BTreeMap<DeviceName, DeviceStatus> = BTreeMap::new();
     for dev in live_devices {
         device_statuses.insert(dev.name.clone(), dev.status);
-        if board.is_none() && policy_version.is_none() {
+        if board.is_none() && policy_version.is_none() && dev.role == DeviceRole::Runner {
             by_device.entry(dev.name).or_default();
         }
     }
