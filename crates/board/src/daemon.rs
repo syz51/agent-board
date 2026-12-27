@@ -61,6 +61,7 @@ use sha2::{Digest as _, Sha256};
 use crate::acp_runner::AcpRunner;
 use crate::client::{
     Client, RelayFailure, ServerError, TaskQuery, error_code, is_transient_unavailable,
+    is_unreachable,
 };
 use crate::config::{ArchiveConfig, Config, DispatchMode, Home};
 use crate::deterministic_runner::{
@@ -2449,7 +2450,7 @@ impl Daemon {
                     true
                 }
                 Err(err) if is_transient(&err) => {
-                    if is_transient_unavailable(&err) {
+                    if is_unreachable(&err) {
                         tracing::warn!("event #{}: {err:#}; retrying the rest later", event.seq);
                         break;
                     }
