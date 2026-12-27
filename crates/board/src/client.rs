@@ -58,7 +58,9 @@ impl std::error::Error for ServerError {}
 
 /// The server's error code, if `err` is an answer from the server.
 pub fn error_code(err: &anyhow::Error) -> Option<ErrorCode> {
-    err.downcast_ref::<ServerError>().map(ServerError::code)
+    err.chain()
+        .find_map(|c| c.downcast_ref::<ServerError>())
+        .map(ServerError::code)
 }
 
 /// Whether an HTTP error indicates an older server that does not implement the endpoint
@@ -407,6 +409,61 @@ pub fn is_unreachable(err: &anyhow::Error) -> bool {
                 .downcast_ref::<reqwest::Error>()
                 .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request())
     })
+}
+
+/// Transient HTTP gateway/proxy error (`502 Bad Gateway`, `503 Service Unavailable`,
+/// `504 Gateway Timeout`) indicating the board server may be restarting or momentarily
+/// unavailable behind a reverse proxy.
+#[derive(Debug)]
+struct TransientGatewayError {
+    status: StatusCode,
+    times: usize,
+    advice: &'static str,
+    source: anyhow::Error,
+}
+
+impl TransientGatewayError {
+    fn new(status: StatusCode, times: usize, advice: &'static str, source: anyhow::Error) -> Self {
+        Self {
+            status,
+            times,
+            advice,
+            source,
+        }
+    }
+}
+
+impl fmt::Display for TransientGatewayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.times > 1 {
+            write!(
+                f,
+                "the board server may be restarting (it answered {} {} times): {}",
+                self.status, self.times, self.advice
+            )
+        } else {
+            write!(
+                f,
+                "the board server may be restarting (it answered {}): {}",
+                self.status, self.advice
+            )
+        }
+    }
+}
+
+impl std::error::Error for TransientGatewayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// Whether `err` indicates the board server is momentarily unavailable — either unreachable
+/// at the transport layer ([`is_unreachable`]) or answered with a transient proxy/gateway
+/// status (`502`, `503`, `504` via [`TransientGatewayError`]).
+///
+/// Genuine server errors (`500`) and client errors (`4xx`) return `false`.
+pub fn is_transient_unavailable(err: &anyhow::Error) -> bool {
+    is_unreachable(err) || err.chain().any(|cause| cause.is::<TransientGatewayError>())
 }
 
 /// Whether `err` is a fast connection failure (`is_connect() && !is_timeout()`, e.g. TLS
@@ -1015,22 +1072,23 @@ impl Client {
         if !Retry::Unanswered.covers(status) {
             return Err(err);
         }
-        let times = if status_tries > 1 {
-            format!(" {status_tries} times")
-        } else {
-            String::new()
+        let (times, advice) = match retry {
+            Retry::Never => (
+                1,
+                "check with a read whether this change took effect before you repeat it",
+            ),
+            Retry::Idempotent => (
+                status_tries,
+                "this call is idempotent, so it is safe to repeat in a few seconds",
+            ),
+            Retry::Unreached | Retry::Unanswered => (
+                status_tries,
+                "no change was sent, so it is safe to repeat in a few seconds",
+            ),
         };
-        Err(err.context(match retry {
-            Retry::Never => format!(
-                "the board server may be restarting (it answered {status}): check with a read whether this change took effect before you repeat it"
-            ),
-            Retry::Idempotent => format!(
-                "the board server may be restarting (it answered {status}{times}): this call is idempotent, so it is safe to repeat in a few seconds"
-            ),
-            Retry::Unreached | Retry::Unanswered => format!(
-                "the board server may be restarting (it answered {status}{times}): no change was sent, so it is safe to repeat in a few seconds"
-            ),
-        }))
+        Err(anyhow::Error::new(TransientGatewayError::new(
+            status, times, advice, err,
+        )))
     }
 
     /// Sends `req` once: the answer's status and body.
@@ -1556,10 +1614,19 @@ impl Client {
         if !resp.status().is_success() {
             let status = resp.status();
             let bytes = resp.bytes().await.unwrap_or_default();
-            return Err(match serde_json::from_slice::<ApiError>(&bytes) {
+            let err: anyhow::Error = match serde_json::from_slice::<ApiError>(&bytes) {
                 Ok(error) => ServerError { status, error }.into(),
                 Err(_) => anyhow::anyhow!("run event stream refused: {status}"),
-            });
+            };
+            if Retry::Unanswered.covers(status) {
+                return Err(anyhow::Error::new(TransientGatewayError::new(
+                    status,
+                    1,
+                    "run event stream refused",
+                    err,
+                )));
+            }
+            return Err(err);
         }
         Ok(resp)
     }
@@ -2034,10 +2101,19 @@ impl Client {
         if !resp.status().is_success() {
             let status = resp.status();
             let bytes = resp.bytes().await.unwrap_or_default();
-            return Err(match serde_json::from_slice::<ApiError>(&bytes) {
+            let err: anyhow::Error = match serde_json::from_slice::<ApiError>(&bytes) {
                 Ok(error) => ServerError { status, error }.into(),
                 Err(_) => anyhow::anyhow!("event stream refused: {status}"),
-            });
+            };
+            if Retry::Unanswered.covers(status) {
+                return Err(anyhow::Error::new(TransientGatewayError::new(
+                    status,
+                    1,
+                    "event stream refused",
+                    err,
+                )));
+            }
+            return Err(err);
         }
         Ok(resp)
     }
@@ -2793,6 +2869,149 @@ mod tests {
             .expect("surface_task must override short default timeout with SURFACE_TASK_TIMEOUT");
         assert_eq!(resp.session_id, "sess-1");
         assert_eq!(resp.worktree_id.as_deref(), Some("repo-1::/tmp/wt-app-1"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn is_transient_unavailable_classifies_gateway_502_503_504_and_transport_only() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let status_code = Arc::new(AtomicU16::new(502));
+        let send_json_api_error = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let status_srv = Arc::clone(&status_code);
+        let json_srv = Arc::clone(&send_json_api_error);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let status_srv = Arc::clone(&status_srv);
+                let json_srv = Arc::clone(&json_srv);
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if socket.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if read_http_request(&mut socket, first[0]).await.is_err() {
+                        return;
+                    }
+                    let code = status_srv.load(Ordering::SeqCst);
+                    let status = StatusCode::from_u16(code).unwrap();
+                    let reason = status.canonical_reason().unwrap_or("Error");
+                    let (ct, body) = if json_srv.load(Ordering::SeqCst) {
+                        (
+                            "application/json",
+                            r#"{"code":"internal","message":"upstream restarting"}"#.to_owned(),
+                        )
+                    } else {
+                        ("text/plain", format!("proxy {code} {reason}"))
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} {reason}\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Client::new(&url, "tok".into(), None, Some(Duration::from_secs(2))).unwrap();
+        let run_id: RunId = "run-1".parse().unwrap();
+
+        // 502, 503, 504 -> is_transient_unavailable == true, is_unreachable == false,
+        // across normal send(), event_stream(), and stream_run_events(), with plain proxy
+        // bodies or JSON ApiError bodies, and even when wrapped with outer context.
+        for code in [502u16, 503, 504] {
+            status_code.store(code, Ordering::SeqCst);
+            for as_json in [false, true] {
+                send_json_api_error.store(as_json, Ordering::SeqCst);
+
+                let err = client.boards().await.unwrap_err();
+                assert!(
+                    is_transient_unavailable(&err),
+                    "boards() HTTP {code} (json={as_json}) must be transient unavailable: {err:#}"
+                );
+                assert!(
+                    !is_unreachable(&err),
+                    "boards() HTTP {code} (json={as_json}) must not be transport unreachable: {err:#}"
+                );
+                if as_json {
+                    assert_eq!(error_code(&err), Some(ErrorCode::Internal));
+                }
+                let wrapped = err.context("outer caller context");
+                assert!(
+                    is_transient_unavailable(&wrapped),
+                    "wrapped HTTP {code} must stay transient unavailable: {wrapped:#}"
+                );
+
+                let sse_err = client.event_stream(None).await.unwrap_err();
+                assert!(
+                    is_transient_unavailable(&sse_err),
+                    "event_stream() HTTP {code} (json={as_json}) must be transient unavailable: {sse_err:#}"
+                );
+                assert!(!is_unreachable(&sse_err));
+
+                let run_sse_err = client.stream_run_events(&run_id, None).await.unwrap_err();
+                assert!(
+                    is_transient_unavailable(&run_sse_err),
+                    "stream_run_events() HTTP {code} (json={as_json}) must be transient unavailable: {run_sse_err:#}"
+                );
+                assert!(!is_unreachable(&run_sse_err));
+            }
+        }
+
+        // 500 and 4xx -> is_transient_unavailable == false across all paths.
+        for code in [500u16, 400, 401, 404] {
+            status_code.store(code, Ordering::SeqCst);
+            for as_json in [false, true] {
+                send_json_api_error.store(as_json, Ordering::SeqCst);
+
+                let err = client.boards().await.unwrap_err();
+                assert!(
+                    !is_transient_unavailable(&err),
+                    "boards() HTTP {code} (json={as_json}) must NOT be transient unavailable: {err:#}"
+                );
+
+                let sse_err = client.event_stream(None).await.unwrap_err();
+                assert!(
+                    !is_transient_unavailable(&sse_err),
+                    "event_stream() HTTP {code} (json={as_json}) must NOT be transient unavailable: {sse_err:#}"
+                );
+
+                let run_sse_err = client.stream_run_events(&run_id, None).await.unwrap_err();
+                assert!(
+                    !is_transient_unavailable(&run_sse_err),
+                    "stream_run_events() HTTP {code} (json={as_json}) must NOT be transient unavailable: {run_sse_err:#}"
+                );
+            }
+        }
+
+        // Transport unreachable (closed port) -> both is_unreachable and is_transient_unavailable.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let closed_client = Client::new(
+            &closed_url,
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let conn_err = closed_client.boards().await.unwrap_err();
+        assert!(is_unreachable(&conn_err));
+        assert!(is_transient_unavailable(&conn_err));
+
+        // Decode error -> false.
+        let decode_err: anyhow::Error = serde_json::from_str::<serde_json::Value>("{bad")
+            .unwrap_err()
+            .into();
+        assert!(!is_transient_unavailable(&decode_err));
 
         srv.abort();
     }

@@ -1598,6 +1598,339 @@ async fn follow_event_stream_deduplicates_unreachable_warns_wakes_on_recovery_an
 }
 
 #[tokio::test]
+async fn gateway_502_503_504_back_off_deduplicate_and_recover_across_flush_heartbeat_reconcile_while_500_4xx_unsuppressed()
+ {
+    use axum::{
+        Router,
+        routing::{get, put},
+    };
+    use reachability::test_capture::LogCapture;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use tracing::Level;
+    use tracing::instrument::WithSubscriber as _;
+
+    // Server mode: 0 = cycle 502/503/504, 1 = 200 OK, 2 = 500/401 non-transient errors.
+    let mode = Arc::new(AtomicU8::new(0));
+    let gateway_seq = Arc::new(AtomicUsize::new(0));
+    let wakes_hits = Arc::new(AtomicUsize::new(0));
+    let hb_hits = Arc::new(AtomicUsize::new(0));
+    let boards_hits = Arc::new(AtomicUsize::new(0));
+
+    let next_gateway_status = |seq: &AtomicUsize| match seq.fetch_add(1, Ordering::SeqCst) % 3 {
+        0 => StatusCode::BAD_GATEWAY,
+        1 => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::GATEWAY_TIMEOUT,
+    };
+
+    let m_wakes = Arc::clone(&mode);
+    let g_wakes = Arc::clone(&gateway_seq);
+    let c_wakes = Arc::clone(&wakes_hits);
+    let m_hb = Arc::clone(&mode);
+    let g_hb = Arc::clone(&gateway_seq);
+    let c_hb = Arc::clone(&hb_hits);
+    let m_boards = Arc::clone(&mode);
+    let g_boards = Arc::clone(&gateway_seq);
+    let c_boards = Arc::clone(&boards_hits);
+
+    let app = Router::new()
+        .route(
+            "/v1/devices/{device}/wakes",
+            get(move || {
+                let m = Arc::clone(&m_wakes);
+                let g = Arc::clone(&g_wakes);
+                let c = Arc::clone(&c_wakes);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    match m.load(Ordering::SeqCst) {
+                        0 => (next_gateway_status(&g), "proxy restarting".to_owned()),
+                        1 => (StatusCode::OK, "[]".to_owned()),
+                        _ => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({"code": "internal", "message": "wakes db error"})
+                                .to_string(),
+                        ),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/devices/{device}/heartbeat",
+            put(move || {
+                let m = Arc::clone(&m_hb);
+                let g = Arc::clone(&g_hb);
+                let c = Arc::clone(&c_hb);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    match m.load(Ordering::SeqCst) {
+                        0 => (next_gateway_status(&g), "proxy restarting".to_owned()),
+                        1 => (
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "name": "test-mac",
+                                "online": true,
+                                "status": "online",
+                                "last_seen": "2026-12-24T00:00:00Z",
+                                "role": "worker"
+                            })
+                            .to_string(),
+                        ),
+                        _ => (
+                            StatusCode::UNAUTHORIZED,
+                            serde_json::json!({"code": "unauthorized", "message": "bad token"})
+                                .to_string(),
+                        ),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/boards",
+            get(move || {
+                let m = Arc::clone(&m_boards);
+                let g = Arc::clone(&g_boards);
+                let c = Arc::clone(&c_boards);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    match m.load(Ordering::SeqCst) {
+                        0 => (next_gateway_status(&g), "proxy restarting".to_owned()),
+                        1 => (StatusCode::OK, "[]".to_owned()),
+                        _ => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({"code": "internal", "message": "boards failed"})
+                                .to_string(),
+                        ),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let cfg = Config {
+        server: Some(url.clone()),
+        device: Some("test-mac".parse().unwrap()),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+
+    let t0: Timestamp = "2026-12-24T00:00:00Z".parse().unwrap();
+    let fake_now = Arc::new(std::sync::Mutex::new(t0));
+    let clock_ref = Arc::clone(&fake_now);
+    let clock: Clock = Arc::new(move || *clock_ref.lock().unwrap());
+
+    let client = Client::new(&url, "tok".into(), None, Some(Duration::from_secs(2))).unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let reach = Arc::new(ServerReachability::new().with_clock(Arc::clone(&clock)));
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+        .with_clock(Arc::clone(&clock))
+        .with_reachability(Arc::clone(&reach));
+    daemon.runners = RunnerRegistry::new();
+
+    // 1. 35 minutes of 502/503/504 gateway errors across StickyWakes, Heartbeat, Reconcile:
+    //    shared exponential backoff cuts request volume and emits 1 initial + 2 summary WARNs.
+    let (capture, subscriber) = LogCapture::new();
+    async {
+        for sec in (0..=2_100i64).step_by(3) {
+            let now = t0 + TimeDelta::seconds(sec);
+            *fake_now.lock().unwrap() = now;
+            daemon.flush(now).await;
+            if sec % 30 == 0 {
+                daemon.heartbeat_logged(now).await;
+            }
+            if sec % 60 == 0 {
+                daemon.reconcile_logged().await;
+            }
+        }
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let warns = capture.messages_at(Level::WARN);
+    assert_eq!(
+        warns.len(),
+        3,
+        "35m 502/503/504 burst across 3 loops must emit 1 initial + 2 summary WARNs, got {}: {warns:?}",
+        warns.len()
+    );
+    assert!(reach.is_unreachable());
+    let total_gateway_hits = wakes_hits.load(Ordering::SeqCst)
+        + hb_hits.load(Ordering::SeqCst)
+        + boards_hits.load(Ordering::SeqCst);
+    assert!(
+        total_gateway_hits < 60,
+        "backoff must cap 502/503/504 request storm across 805 ticks, got {total_gateway_hits}"
+    );
+
+    // 2. Server recovers (200 OK): 1 recovery INFO and immediate normal cadence on all 3 loops.
+    mode.store(1, Ordering::SeqCst);
+    wakes_hits.store(0, Ordering::SeqCst);
+    hb_hits.store(0, Ordering::SeqCst);
+    boards_hits.store(0, Ordering::SeqCst);
+    let t_recover = t0 + TimeDelta::seconds(2_400);
+    *fake_now.lock().unwrap() = t_recover;
+
+    let (rec_capture, rec_subscriber) = LogCapture::new();
+    async {
+        daemon.reconcile_logged().await;
+        daemon.flush(t_recover).await;
+        daemon.heartbeat_logged(t_recover).await;
+    }
+    .with_subscriber(rec_subscriber)
+    .await;
+
+    assert!(!reach.is_unreachable());
+    let rec_infos = rec_capture.messages_at(Level::INFO);
+    assert_eq!(
+        rec_infos.len(),
+        1,
+        "expected 1 recovery INFO: {rec_infos:?}"
+    );
+    assert_eq!(boards_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(wakes_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(hb_hits.load(Ordering::SeqCst), 1);
+
+    // 3. HTTP 500 / 401 errors bypass suppression and backoff completely.
+    mode.store(2, Ordering::SeqCst);
+    let (err_capture, err_subscriber) = LogCapture::new();
+    async {
+        for i in 1..=3i64 {
+            let now = t_recover + TimeDelta::seconds(10 + i * 3);
+            *fake_now.lock().unwrap() = now;
+            daemon.flush(now).await;
+            daemon.heartbeat_logged(now).await;
+            daemon.reconcile_logged().await;
+        }
+    }
+    .with_subscriber(err_subscriber)
+    .await;
+
+    assert!(!reach.is_unreachable());
+    let err_warns = err_capture.messages_at(Level::WARN);
+    assert_eq!(
+        err_warns.len(),
+        9,
+        "HTTP 500/401 must emit all 9 WARNs unsuppressed: {err_warns:?}"
+    );
+
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn follow_event_stream_deduplicates_502_503_504_and_wakes_on_recovery() {
+    use axum::Router;
+    use reachability::{ReachabilityPolicy, test_capture::LogCapture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::Level;
+    use tracing::instrument::WithSubscriber as _;
+
+    let seq = Arc::new(AtomicUsize::new(0));
+    let seq_srv = Arc::clone(&seq);
+    // Simulate a reverse proxy (Caddy) answering 502/503/504 across all endpoints during a
+    // board-server restart.
+    let app = Router::new().fallback(move || {
+        let s = Arc::clone(&seq_srv);
+        async move {
+            let status = match s.fetch_add(1, Ordering::SeqCst) % 3 {
+                0 => StatusCode::BAD_GATEWAY,
+                1 => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::GATEWAY_TIMEOUT,
+            };
+            (status, "upstream restarting")
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let cfg = Config {
+        server: Some(url.clone()),
+        device: Some("test-mac".parse().unwrap()),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    let policy = ReachabilityPolicy {
+        summary_every: Duration::from_secs(600),
+        max_backoff: Duration::from_secs(10),
+        event_stream_max_backoff: Duration::from_secs(10),
+    };
+    let reach = Arc::new(ServerReachability::with_policy(policy));
+    let client = Client::new(&url, "tok".into(), None, Some(Duration::from_secs(2))).unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None)).with_reachability(Arc::clone(&reach));
+    daemon.runners = RunnerRegistry::new();
+    daemon.timing = Timing {
+        reconcile_every: Duration::from_secs(60),
+        local_interactive_sync_every: Duration::from_secs(60),
+        flush_every: Duration::from_secs(60),
+        heartbeat_every: Duration::from_secs(60),
+        reconnect_first: Duration::from_millis(15),
+        stop_budget: Duration::from_millis(200),
+        ..Timing::default()
+    };
+
+    let (capture, subscriber) = LogCapture::new();
+    let (stopper, mut shutdown) = Shutdown::manual();
+    let follow_fut = async { daemon.follow(&mut shutdown).await }.with_subscriber(subscriber);
+    let driver_fut = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while capture.count_level(Level::DEBUG) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for suppressed follow 502/503/504 events: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            capture.count_level(Level::WARN),
+            1,
+            "follow 502/503/504 burst must emit only 1 initial WARN: {:?}",
+            capture.messages_at(Level::WARN)
+        );
+        assert!(reach.is_unreachable());
+
+        // Recovery signaled by another loop wakes follow promptly.
+        assert!(reach.record_reachable(ReachabilityLoop::Heartbeat, reach.now()));
+        let wake_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while capture.count_level(Level::WARN) < 2 {
+            assert!(
+                tokio::time::Instant::now() < wake_deadline,
+                "follow did not wake promptly after recovery from 502/503/504: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stopper.stop();
+    };
+    let (follow_res, ()) = tokio::join!(follow_fut, driver_fut);
+    follow_res.unwrap();
+    srv_task.abort();
+}
+
+#[tokio::test]
 async fn worker_redispatch_resumes_orphaned_branch_and_unnoted_draft_pr_while_clean_task_unchanged()
 {
     use crate::gh::{
