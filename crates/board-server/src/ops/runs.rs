@@ -3441,9 +3441,19 @@ pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
     let ready_ms = if is_interactive {
         None
     } else {
-        match &run.task_id {
-            Some(tid) => last_ready_ms_for_run(cx, tid, run.kind, created_ms, Some(&run.id))?,
-            None => None,
+        let stored_ready_ms: Option<i64> = cx
+            .db
+            .prepare_cached("SELECT ready_at FROM runs WHERE id = ?1")?
+            .query_row([run.id.as_str()], |r| r.get(0))
+            .optional()?
+            .flatten()
+            .map(|r: i64| r.min(created_ms));
+        match stored_ready_ms {
+            Some(r) => Some(r),
+            None => match &run.task_id {
+                Some(tid) => last_ready_ms_for_run(cx, tid, run.kind, created_ms, Some(&run.id))?,
+                None => None,
+            },
         }
     };
     let (ready_to_leased_secs, leased_to_running_secs, running_secs, weight_unit_minutes) =
@@ -3735,7 +3745,7 @@ pub(crate) fn board_worker_wake_ms_by_board(
     Ok(out)
 }
 
-fn board_worker_wake_ms(cx: &Ctx<'_>, board: &str, at_ms: i64) -> Result<Option<i64>> {
+pub(crate) fn board_worker_wake_ms(cx: &Ctx<'_>, board: &str, at_ms: i64) -> Result<Option<i64>> {
     Ok(cx
         .db
         .prepare_cached(
@@ -3753,6 +3763,56 @@ fn board_worker_wake_ms(cx: &Ctx<'_>, board: &str, at_ms: i64) -> Result<Option<
                )",
         )?
         .query_row(params![at_ms, board], |r| r.get(0))?)
+}
+
+fn board_verdict_wake_ms(cx: &Ctx<'_>, board: &str, at_ms: i64) -> Result<Option<i64>> {
+    Ok(cx
+        .db
+        .prepare_cached(
+            "SELECT MAX(at) FROM events \
+             WHERE type = 'board_updated' AND at <= ?1 AND board = ?2 \
+               AND json_type(payload, '$.fields') = 'array' \
+               AND EXISTS ( \
+                   SELECT 1 FROM json_each(payload, '$.fields') \
+                   WHERE (value = 'autopilot' \
+                          AND (json_extract(payload, '$.autopilot') IS NULL \
+                               OR json_extract(payload, '$.autopilot') = 1)) \
+                      OR (value = 'status' \
+                          AND (json_extract(payload, '$.status') IS NULL \
+                               OR json_extract(payload, '$.status') = 'active')) \
+                      OR (value = 'verdict_judges' \
+                          AND (json_extract(payload, '$.verdict_judges') IS NULL \
+                               OR json_extract(payload, '$.verdict_judges') = 1)) \
+               )",
+        )?
+        .query_row(params![at_ms, board], |r| r.get(0))?)
+}
+
+pub(crate) fn prior_terminal_run_ended_ms(
+    cx: &Ctx<'_>,
+    task_id: &TaskId,
+    kind: RunKind,
+    at_ms: i64,
+    exclude_run_id: Option<&RunId>,
+) -> Result<Option<i64>> {
+    Ok(cx
+        .db
+        .prepare_cached(
+            "SELECT MAX(COALESCE(ended_at, updated_at)) FROM runs \
+             WHERE task_id = ?1 AND kind = ?2 \
+               AND state IN ('succeeded', 'orphaned', 'failed', 'preempted', 'cancelled') \
+               AND COALESCE(ended_at, updated_at) <= ?3 \
+               AND (?4 IS NULL OR id != ?4)",
+        )?
+        .query_row(
+            params![
+                task_id.as_str(),
+                enum_str(&kind),
+                at_ms,
+                exclude_run_id.map(RunId::as_str)
+            ],
+            |r| r.get(0),
+        )?)
 }
 
 /// Computes the latest time `task_id` became ready for `kind` at or before `leased_ms`.
@@ -3793,14 +3853,14 @@ fn last_ready_ms_for_run_inner(
     exclude_run_id: Option<&RunId>,
     board_woke_override: Option<Option<i64>>,
 ) -> Result<Option<i64>> {
-    let row: Option<(String, i64, Option<i64>)> = cx
+    let row: Option<(String, i64, Option<i64>, Option<i64>)> = cx
         .db
-        .prepare_cached("SELECT board, created_at, not_before FROM tasks WHERE id = ?1")?
+        .prepare_cached("SELECT board, created_at, not_before, ready_at FROM tasks WHERE id = ?1")?
         .query_row([task_id.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .optional()?;
-    let Some((board, created_at, not_before)) = row else {
+    let Some((board, created_at, not_before, task_ready_at)) = row else {
         return Ok(None);
     };
     let ready = match kind {
@@ -3891,7 +3951,263 @@ fn last_ready_ms_for_run_inner(
             .max()
             .unwrap_or(created_at)
         }
-        _ => created_at,
+        RunKind::Verdict => {
+            let reset: Option<i64> = cx
+                .db
+                .prepare_cached(
+                    "SELECT MAX(at) FROM events \
+                     WHERE task = ?1 AND at <= ?2 \
+                       AND (type = 'task_released' \
+                            OR (type = 'task_updated' \
+                                AND (json_extract(payload, '$.to') = 'open' \
+                                     OR (json_type(payload, '$.fields') = 'array' \
+                                         AND EXISTS ( \
+                                             SELECT 1 FROM json_each(payload, '$.fields') \
+                                             WHERE (value = 'proposal' \
+                                                    AND (json_extract(payload, '$.proposal') IS NULL \
+                                                         OR json_extract(payload, '$.proposal') = 1)) \
+                                                OR (value = 'auto' \
+                                                    AND json_extract(payload, '$.auto') = 0) \
+                                                OR (value = 'cooled_at' \
+                                                    AND json_extract(payload, '$.cooled_at') IS NULL) \
+                                                OR (value = 'not_before' \
+                                                    AND json_extract(payload, '$.not_before') IS NULL) \
+                                                OR (value = 'expedited' \
+                                                    AND json_extract(payload, '$.expedited') = 1) \
+                                                OR value = 'priority' \
+                                         )))))",
+                )?
+                .query_row(params![task_id.as_str(), leased_ms], |r| r.get(0))?;
+            let board_woke = match board_woke_override {
+                Some(precomputed) => precomputed,
+                None => board_verdict_wake_ms(cx, &board, leased_ms)?,
+            };
+            let prior_ended = prior_terminal_run_ended_ms(
+                cx,
+                task_id,
+                RunKind::Verdict,
+                leased_ms,
+                exclude_run_id,
+            )?;
+            let waking_after_prior = if let Some(prior_end) = prior_ended {
+                let note_or_update: Option<i64> = cx
+                    .db
+                    .prepare_cached(
+                        "SELECT MAX(at) FROM events \
+                         WHERE task = ?1 AND at > ?2 AND at <= ?3 \
+                           AND ((type = 'note_added' \
+                                 AND json_extract(payload, '$.verdict_hold_run') IS NULL) \
+                                OR (type = 'task_updated' \
+                                    AND COALESCE(json_extract(payload, '$.fields'), '') != '[\"rank\"]'))",
+                    )?
+                    .query_row(params![task_id.as_str(), prior_end, leased_ms], |r| {
+                        r.get(0)
+                    })?;
+                let blocker_done: Option<i64> = cx
+                    .db
+                    .prepare_cached(
+                        "SELECT MAX(e.at) FROM task_blockers b \
+                         JOIN events e ON e.task = b.blocker \
+                         WHERE b.task = ?1 AND e.at > ?2 AND e.at <= ?3 \
+                           AND (e.type = 'task_done' \
+                                OR (e.type = 'task_updated' AND json_extract(e.payload, '$.to') = 'dropped'))",
+                    )?
+                    .query_row(params![task_id.as_str(), prior_end, leased_ms], |r| {
+                        r.get(0)
+                    })?;
+                note_or_update.max(blocker_done)
+            } else {
+                None
+            };
+            let nb = not_before.filter(|&t| t <= leased_ms);
+            [
+                Some(created_at),
+                reset,
+                board_woke,
+                prior_ended,
+                waking_after_prior,
+                nb,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(created_at)
+        }
+        RunKind::Triage => {
+            let reset: Option<i64> = cx
+                .db
+                .prepare_cached(
+                    "SELECT MAX(at) FROM events \
+                     WHERE task = ?1 AND at <= ?2 \
+                       AND (type = 'task_released' \
+                            OR (type = 'task_updated' \
+                                AND (json_extract(payload, '$.to') = 'open' \
+                                     OR (json_type(payload, '$.fields') = 'array' \
+                                         AND EXISTS ( \
+                                             SELECT 1 FROM json_each(payload, '$.fields') \
+                                             WHERE (value = 'cooled_at' \
+                                                    AND json_extract(payload, '$.cooled_at') IS NULL) \
+                                                OR (value = 'not_before' \
+                                                    AND json_extract(payload, '$.not_before') IS NULL) \
+                                                OR (value = 'wait_for_device' \
+                                                    AND json_extract(payload, '$.wait_for_device') IS NULL) \
+                                         )))))",
+                )?
+                .query_row(params![task_id.as_str(), leased_ms], |r| r.get(0))?;
+            let board_woke = match board_woke_override {
+                Some(precomputed) => precomputed,
+                None => board_worker_wake_ms(cx, &board, leased_ms)?,
+            };
+            let blocker_done: Option<i64> = cx
+                .db
+                .prepare_cached(
+                    "SELECT MAX(e.at) FROM task_blockers b \
+                     JOIN events e ON e.task = b.blocker AND e.type = 'task_done' \
+                     WHERE b.task = ?1 AND e.at <= ?2",
+                )?
+                .query_row(params![task_id.as_str(), leased_ms], |r| r.get(0))?;
+            let prior_ended = prior_terminal_run_ended_ms(
+                cx,
+                task_id,
+                RunKind::Triage,
+                leased_ms,
+                exclude_run_id,
+            )?;
+            let waking_after_prior = if let Some(prior_end) = prior_ended {
+                let event_wake: Option<i64> = cx
+                    .db
+                    .prepare_cached(
+                        "SELECT MAX(at) FROM events \
+                         WHERE task = ?1 AND at > ?2 AND at <= ?3 \
+                           AND ((type = 'note_added' \
+                                 AND json_extract(payload, '$.triage_hold_run') IS NULL) \
+                                OR type IN ('evidence_added', 'ask_answered') \
+                                OR (type = 'task_updated' \
+                                    AND COALESCE(json_extract(payload, '$.fields'), '') != '[\"rank\"]'))",
+                    )?
+                    .query_row(params![task_id.as_str(), prior_end, leased_ms], |r| {
+                        r.get(0)
+                    })?;
+                let reported_wake: Option<i64> = cx
+                    .db
+                    .prepare_cached(
+                        "SELECT last_reported_at FROM feedback \
+                         WHERE task = ?1 AND last_reported_at > ?2 AND last_reported_at <= ?3",
+                    )?
+                    .query_row(params![task_id.as_str(), prior_end, leased_ms], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                event_wake.max(reported_wake)
+            } else {
+                None
+            };
+            let nb = not_before.filter(|&t| t <= leased_ms);
+            let task_ready = task_ready_at.filter(|&t| t <= leased_ms);
+            [
+                Some(created_at),
+                task_ready,
+                reset,
+                board_woke,
+                blocker_done,
+                prior_ended,
+                waking_after_prior,
+                nb,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(created_at)
+        }
+        RunKind::Goal => {
+            let task_done_at: Option<i64> = cx
+                .db
+                .prepare_cached(
+                    "SELECT MAX(at) FROM events \
+                     WHERE task = ?1 AND type = 'task_done' AND at <= ?2",
+                )?
+                .query_row(params![task_id.as_str(), leased_ms], |r| r.get(0))?;
+            let board_woke = match board_woke_override {
+                Some(precomputed) => precomputed,
+                None => board_worker_wake_ms(cx, &board, leased_ms)?,
+            };
+            let prior_ended: Option<i64> = cx
+                .db
+                .prepare_cached(
+                    "SELECT MAX(COALESCE(ended_at, updated_at)) FROM runs \
+                     WHERE (task_id = ?1 OR board = ?2) AND kind = 'goal' \
+                       AND state IN ('succeeded', 'orphaned', 'failed', 'preempted', 'cancelled') \
+                       AND COALESCE(ended_at, updated_at) <= ?3 \
+                       AND (?4 IS NULL OR id != ?4)",
+                )?
+                .query_row(
+                    params![
+                        task_id.as_str(),
+                        board.as_str(),
+                        leased_ms,
+                        exclude_run_id.map(RunId::as_str)
+                    ],
+                    |r| r.get(0),
+                )?;
+            [
+                Some(task_done_at.unwrap_or(created_at)),
+                board_woke,
+                prior_ended,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(created_at)
+        }
+        RunKind::Housekeeping => {
+            let latest_event: Option<i64> = cx
+                .db
+                .prepare_cached(
+                    "SELECT MAX(at) FROM events \
+                     WHERE task = ?1 AND at <= ?2 \
+                       AND type IN ('ask_answered', 'task_updated', 'task_claimed')",
+                )?
+                .query_row(params![task_id.as_str(), leased_ms], |r| r.get(0))?;
+            let idle_grace_ready: Option<i64> = cx
+                .db
+                .prepare_cached(
+                    "SELECT MAX(at) + ?3 FROM events \
+                     WHERE task = ?1 AND type = 'task_updated' \
+                       AND json_extract(payload, '$.idle_doing') IS NOT NULL \
+                       AND at + ?3 <= ?2",
+                )?
+                .query_row(
+                    params![
+                        task_id.as_str(),
+                        leased_ms,
+                        crate::ops::dispatch::RELEASE_GRACE_MS
+                    ],
+                    |r| r.get(0),
+                )?;
+            let board_woke = match board_woke_override {
+                Some(precomputed) => precomputed,
+                None => board_worker_wake_ms(cx, &board, leased_ms)?,
+            };
+            let prior_ended = prior_terminal_run_ended_ms(
+                cx,
+                task_id,
+                RunKind::Housekeeping,
+                leased_ms,
+                exclude_run_id,
+            )?;
+            [
+                Some(created_at),
+                latest_event,
+                idle_grace_ready,
+                board_woke,
+                prior_ended,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(created_at)
+        }
+        RunKind::Curate | RunKind::Command | RunKind::Interactive | RunKind::Unknown => created_at,
     };
     Ok(Some(ready.min(leased_ms)))
 }

@@ -53,7 +53,7 @@ const TRIAGE_NOOP_BACKOFF_MS: [i64; 3] = [5 * 60 * 1000, 15 * 60 * 1000, 60 * 60
 /// the feedback task and writes a single Trail Rule note (initial run + 3 backoff retries).
 const TRIAGE_NOOP_MAX_CONSECUTIVE: usize = TRIAGE_NOOP_BACKOFF_MS.len() + 1;
 /// Grace period after the server's repeat `idle_doing` notice before housekeeping releases.
-const RELEASE_GRACE_MS: i64 = 5 * 60 * 1000;
+pub(crate) const RELEASE_GRACE_MS: i64 = 5 * 60 * 1000;
 /// Per-task merge cooldown floor after a deferred merge run whose checks failed (5 minutes).
 const MERGE_COOLDOWN_CHECKS_FAILED_MS: i64 = 300 * 1000;
 /// Exponential per-task merge backoff for consecutive generic `deferred`/`noop` polls:
@@ -5624,6 +5624,21 @@ fn enumerate_candidates(
                     || p.origin == Some(TaskOrigin::User)
                     || p.report_count >= VERDICT_FAST_LANE_REPORTS
             });
+            let ready_at = crate::ops::runs::last_ready_ms_for_run(
+                cx,
+                &first.id,
+                RunKind::Verdict,
+                now_ms,
+                None,
+            )?
+            .map(|derived| {
+                let fallback = first
+                    .ready_at
+                    .unwrap_or(first.created_at)
+                    .timestamp_millis();
+                ts(derived.max(fallback).min(now_ms))
+            })
+            .unwrap_or_else(|| first.ready_at.unwrap_or(first.created_at));
             out.push(Candidate {
                 key,
                 kind: RunKind::Verdict,
@@ -5639,7 +5654,7 @@ fn enumerate_candidates(
                 report_count: max_report_count,
                 blocker_fanout: 0,
                 created_at: first.created_at,
-                ready_at: first.ready_at.unwrap_or(first.created_at),
+                ready_at,
                 cost_units: 1,
                 weight_tier: ResourceWeight::Light,
                 repo,
@@ -5736,6 +5751,18 @@ fn enumerate_candidates(
                 .clone()
                 .or_else(|| fb_board.repos.first().cloned());
             let lock_key = format!("triage:{}", item.id);
+            let ready_at = crate::ops::runs::last_ready_ms_for_run(
+                cx,
+                &item.id,
+                RunKind::Triage,
+                now_ms,
+                None,
+            )?
+            .map(|derived| {
+                let fallback = item.ready_at.unwrap_or(item.created_at).timestamp_millis();
+                ts(derived.max(fallback).min(now_ms))
+            })
+            .unwrap_or_else(|| item.ready_at.unwrap_or(item.created_at));
             out.push(Candidate {
                 key: lock_key.clone(),
                 kind: RunKind::Triage,
@@ -5751,7 +5778,7 @@ fn enumerate_candidates(
                 report_count: item.report_count,
                 blocker_fanout: 0,
                 created_at: item.created_at,
-                ready_at: item.ready_at.unwrap_or(item.created_at),
+                ready_at,
                 cost_units: 1,
                 weight_tier: ResourceWeight::Light,
                 repo,
@@ -5816,6 +5843,21 @@ fn enumerate_candidates(
                     max: 1,
                 })
                 .collect();
+            let ready_at = crate::ops::runs::last_ready_ms_for_run(
+                cx,
+                &first.id,
+                RunKind::Triage,
+                now_ms,
+                None,
+            )?
+            .map(|derived| {
+                let fallback = first
+                    .ready_at
+                    .unwrap_or(first.created_at)
+                    .timestamp_millis();
+                ts(derived.max(fallback).min(now_ms))
+            })
+            .unwrap_or_else(|| first.ready_at.unwrap_or(first.created_at));
             out.push(Candidate {
                 key: format!("triage:{}", first.id),
                 kind: RunKind::Triage,
@@ -5831,7 +5873,7 @@ fn enumerate_candidates(
                 report_count: max_report_count,
                 blocker_fanout: 0,
                 created_at: first.created_at,
-                ready_at: first.ready_at.unwrap_or(first.created_at),
+                ready_at,
                 cost_units: 1,
                 weight_tier: ResourceWeight::Light,
                 repo,
@@ -5893,6 +5935,7 @@ fn enumerate_candidates(
         if last_goal_started_at.is_some_and(|g| g >= last_done_at) {
             continue;
         }
+        let mut goal_ready_at_ms = last_done_at;
         if let Some(interval_secs) = crate::ops::boards::effective_goal_review_every_secs(
             board,
             &cx.s.feedback_board,
@@ -5903,11 +5946,24 @@ fn enumerate_candidates(
             if cx.now_ms().saturating_sub(last_at) < interval_ms {
                 continue;
             }
+            goal_ready_at_ms = goal_ready_at_ms.max(last_at.saturating_add(interval_ms));
         }
         let lock_key = format!("goal:{slug}");
         if conflict_locks.contains_key(&lock_key) {
             continue;
         }
+        if let Some(ref tid) = last_done_task {
+            if let Some(derived) =
+                crate::ops::runs::last_ready_ms_for_run(cx, tid, RunKind::Goal, now_ms, None)?
+            {
+                goal_ready_at_ms = goal_ready_at_ms.max(derived);
+            }
+        } else if let Some(woke) =
+            crate::ops::runs::board_worker_wake_ms(cx, slug.as_str(), now_ms)?
+        {
+            goal_ready_at_ms = goal_ready_at_ms.max(woke);
+        }
+        goal_ready_at_ms = goal_ready_at_ms.min(now_ms);
         out.push(Candidate {
             key: lock_key.clone(),
             kind: RunKind::Goal,
@@ -5923,7 +5979,7 @@ fn enumerate_candidates(
             report_count: 0,
             blocker_fanout: 0,
             created_at: ts(last_done_at),
-            ready_at: ts(last_done_at),
+            ready_at: ts(goal_ready_at_ms),
             cost_units: 1,
             weight_tier: ResourceWeight::Light,
             repo: board.repos.first().cloned(),
@@ -6249,10 +6305,23 @@ fn enumerate_housekeeping(
     // (a) Answered asks on active autopilot boards whose asking agent is gone/unreachable
     //     while the task is still held (`doing | blocked | review`) and no live managed run
     //     or pending sticky wake is actively handling wake-up for that agent.
-    let gone_asks: Vec<(i64, BoardSlug, TaskId, AgentId, Priority, i64, bool)> = cx
+    struct GoneAskRow {
+        ask_id: i64,
+        board: BoardSlug,
+        task_id: TaskId,
+        asker: AgentId,
+        priority: Priority,
+        answered_at: i64,
+        expedited: bool,
+        agent_state: Option<String>,
+        agent_last_seen: Option<i64>,
+        agent_paused_until: Option<i64>,
+    }
+    let gone_asks: Vec<GoneAskRow> = cx
         .db
         .prepare_cached(&format!(
-            "SELECT a.id, a.board, a.task, a.agent, t.priority, COALESCE(a.answered_at, a.created_at), t.expedited \
+            "SELECT a.id, a.board, a.task, a.agent, t.priority, COALESCE(a.answered_at, a.created_at), \
+                    t.expedited, ag.state, ag.last_seen, ag.paused_until \
              FROM asks a \
              JOIN boards b ON b.slug = a.board \
              JOIN tasks t ON t.id = a.task \
@@ -6297,19 +6366,34 @@ fn enumerate_housekeeping(
             live = live_sql("a.agent"),
         ))?
         .query_map(named_params! { ":now": now, ":cutoff": cutoff }, |r| {
-            Ok((
-                r.get(0)?,
-                parse_id(&r.get::<_, String>(1)?)?,
-                parse_id(&r.get::<_, String>(2)?)?,
-                parse_id(&r.get::<_, String>(3)?)?,
-                parse_enum(&r.get::<_, String>(4)?)?,
-                r.get(5)?,
-                r.get::<_, i64>(6)? != 0,
-            ))
+            Ok(GoneAskRow {
+                ask_id: r.get(0)?,
+                board: parse_id(&r.get::<_, String>(1)?)?,
+                task_id: parse_id(&r.get::<_, String>(2)?)?,
+                asker: parse_id(&r.get::<_, String>(3)?)?,
+                priority: parse_enum(&r.get::<_, String>(4)?)?,
+                answered_at: r.get(5)?,
+                expedited: r.get::<_, i64>(6)? != 0,
+                agent_state: r.get(7)?,
+                agent_last_seen: r.get(8)?,
+                agent_paused_until: r.get(9)?,
+            })
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    for (ask_id, board, task_id, asker, priority, answered_at, expedited) in gone_asks {
+    for row in gone_asks {
+        let GoneAskRow {
+            ask_id,
+            board,
+            task_id,
+            asker,
+            priority,
+            answered_at,
+            expedited,
+            agent_state,
+            agent_last_seen,
+            agent_paused_until,
+        } = row;
         let lock_key = format!("housekeeping:ask:{ask_id}");
         if conflict_locks.contains_key(&lock_key)
             || active_task_kinds.contains(&(task_id.clone(), RunKind::Housekeeping))
@@ -6335,6 +6419,33 @@ fn enumerate_housekeeping(
                 continue;
             }
         }
+        let agent_gone_at = if asker.source() == board_proto::AgentSource::Dispatch {
+            None
+        } else if agent_state.as_deref() == Some("ended") {
+            agent_last_seen.map(|ls| {
+                agent_paused_until
+                    .filter(|&p| p <= now)
+                    .map_or(ls, |p| ls.max(p))
+            })
+        } else {
+            agent_last_seen
+                .map(|ls| ls.saturating_add(now.saturating_sub(cutoff)))
+                .filter(|&t| t <= now)
+        };
+        let board_woke = crate::ops::runs::board_worker_wake_ms(cx, board.as_str(), now)?;
+        let prior_ended = crate::ops::runs::prior_terminal_run_ended_ms(
+            cx,
+            &task_id,
+            RunKind::Housekeeping,
+            now,
+            None,
+        )?;
+        let hk_ready_at = [Some(answered_at), agent_gone_at, board_woke, prior_ended]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(answered_at)
+            .min(now);
         out.push(Candidate {
             key: lock_key.clone(),
             kind: RunKind::Housekeeping,
@@ -6350,7 +6461,7 @@ fn enumerate_housekeeping(
             report_count: 0,
             blocker_fanout: 0,
             created_at: ts(answered_at),
-            ready_at: ts(answered_at),
+            ready_at: ts(hk_ready_at),
             cost_units: 1,
             weight_tier: ResourceWeight::Light,
             repo: None,
@@ -6483,6 +6594,21 @@ fn enumerate_housekeeping(
         if delegate_at_work(cx, owner)? {
             continue;
         }
+        let grace_ready = noticed_at.saturating_add(RELEASE_GRACE_MS);
+        let board_woke = crate::ops::runs::board_worker_wake_ms(cx, task.board.as_str(), now)?;
+        let prior_ended = crate::ops::runs::prior_terminal_run_ended_ms(
+            cx,
+            &task.id,
+            RunKind::Housekeeping,
+            now,
+            None,
+        )?;
+        let hk_ready_at = [Some(grace_ready), board_woke, prior_ended]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(grace_ready)
+            .min(now);
         out.push(Candidate {
             key: lock_key.clone(),
             kind: RunKind::Housekeeping,
@@ -6498,7 +6624,7 @@ fn enumerate_housekeeping(
             report_count: 0,
             blocker_fanout: 0,
             created_at: ts(noticed_at),
-            ready_at: ts(noticed_at),
+            ready_at: ts(hk_ready_at),
             cost_units: 1,
             weight_tier: ResourceWeight::Light,
             repo: None,
@@ -9599,6 +9725,49 @@ fn compute_base_score(
     breakdown
 }
 
+/// Computes the eligibility timestamp (`runs.ready_at`) persisted at lease time for
+/// `ready_to_leased_secs` telemetry.
+fn persisted_ready_at_ms(cx: &Ctx<'_>, cand: &Candidate, now: i64) -> Result<Option<i64>> {
+    let cand_ready_ms = cand.ready_at.timestamp_millis().min(now);
+    let ready_ms = match cand.kind {
+        // Board-level `Curate` runs carry `task_id = None` and use `last_succeeded_ms` as an
+        // age tie-breaker rather than a queue-eligibility timestamp.
+        RunKind::Curate => return Ok(None),
+        RunKind::Worker => {
+            let derived = cand
+                .task_id
+                .as_ref()
+                .map(|tid| {
+                    crate::ops::runs::last_ready_ms_for_run(cx, tid, RunKind::Worker, now, None)
+                })
+                .transpose()?
+                .flatten();
+            if cand.rework {
+                derived.unwrap_or(cand_ready_ms)
+            } else {
+                derived.map_or(cand_ready_ms, |d| d.max(cand_ready_ms))
+            }
+        }
+        RunKind::Review | RunKind::Merge if !cand.is_after_merge => cand
+            .task_id
+            .as_ref()
+            .map(|tid| crate::ops::runs::last_ready_ms_for_run(cx, tid, cand.kind, now, None))
+            .transpose()?
+            .flatten()
+            .unwrap_or(cand_ready_ms),
+        RunKind::Review
+        | RunKind::Merge
+        | RunKind::Verdict
+        | RunKind::Triage
+        | RunKind::Goal
+        | RunKind::Housekeeping
+        | RunKind::Command
+        | RunKind::Interactive
+        | RunKind::Unknown => cand_ready_ms,
+    };
+    Ok(Some(ready_ms.min(now)))
+}
+
 /// Stage 5 — Atomic Grant: inserts or updates the `Run` in `leased` state, acquires all
 /// `conflict_locks`, and emits a Trail Rule event with score breakdown and cause.
 #[allow(clippy::too_many_arguments)]
@@ -9616,6 +9785,7 @@ fn grant_candidate(
     let lease_expires_at = expires(cx, crate::ops::policy::effective_lease_ms(cx, policy));
     let score = breakdown.total();
     let policy_version = policy.version.as_str();
+    let run_ready_at = persisted_ready_at_ms(cx, cand, now)?;
 
     let (run_id, event_type, cleared_agent) =
         if let Some((ref existing_id, expected_state)) = cand.existing_run {
@@ -9637,7 +9807,7 @@ fn grant_candidate(
                 "UPDATE runs SET state = 'leased', device = ?2, runner = ?3, \
              agent_id = CASE WHEN ?4 THEN NULL ELSE agent_id END, \
              lease_expires_at = ?5, policy_version = ?6, title = ?7, \
-             task_id = COALESCE(?8, task_id), updated_at = ?9 \
+             task_id = COALESCE(?8, task_id), ready_at = COALESCE(ready_at, ?11), updated_at = ?9 \
              WHERE id = ?1 AND state = ?10",
                 params![
                     existing_id.as_str(),
@@ -9650,6 +9820,7 @@ fn grant_candidate(
                     cand.task_id.as_ref().map(TaskId::as_str),
                     now,
                     &expected_str,
+                    run_ready_at,
                 ],
             )?;
             if updated == 0 {
@@ -9671,11 +9842,11 @@ fn grant_candidate(
                 "INSERT INTO runs ( \
                  id, task_id, board, kind, origin, device, runner, agent_id, state, \
                  lease_expires_at, worktree_branch, cwd, title, attach_hint, cost_units, \
-                 policy_version, created_at, started_at, ended_at, updated_at \
+                 policy_version, ready_at, created_at, started_at, ended_at, updated_at \
              ) VALUES ( \
                  ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'leased', \
                  ?8, NULL, NULL, ?9, NULL, ?10, \
-                 ?11, ?12, NULL, NULL, ?12 \
+                 ?11, ?13, ?12, NULL, NULL, ?12 \
              )",
                 params![
                     id.as_str(),
@@ -9690,6 +9861,7 @@ fn grant_candidate(
                     cand.cost_units,
                     policy_version,
                     now,
+                    run_ready_at,
                 ],
             )?;
             (id, EventType::RunCreated, false)
