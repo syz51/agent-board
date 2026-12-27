@@ -3552,6 +3552,7 @@ pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
                 | "deferred"
                 | "noop"
                 | "unclear"
+                | "re_review_requested"
                 | "reopened"
                 | "blocked_for_review"
         )

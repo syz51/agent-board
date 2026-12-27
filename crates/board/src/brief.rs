@@ -266,6 +266,20 @@ pub fn append_review_deploy_mode_assignment(brief: &mut String, deploy_mode: Dep
     }
 }
 
+/// Appends this board's configured repositories to a pre-merge review judge brief's
+/// `## Assignment` section so the judge knows which PR URLs the dispatcher can auto-merge
+/// (no-op when `repos` is empty).
+pub fn append_review_board_repos_assignment(brief: &mut String, repos: &[String]) {
+    if !repos.is_empty() {
+        brief.push_str(&format!(
+            "Board repos (dispatcher auto-merge scope): {}. Only put a PR URL in these \
+             repos on the `pr:` line; for PRs in other repos, verify/merge them yourself, \
+             cite their URLs in the summary, and end with `pr: none`.\n",
+            repos.join(", ")
+        ));
+    }
+}
+
 /// Like [`worker_brief_for_task`], naming an explicit `base_branch` in `## Assignment` when
 /// the repository's managed work targets a branch other than `origin/HEAD`.
 pub fn worker_brief_for_task_with_base(
@@ -1400,6 +1414,37 @@ mod tests {
                 && fallback.contains("started on the default base")
                 && fallback.contains("fetch and continue from `origin/task/factory-1040`"),
             "{fallback}"
+        );
+    }
+
+    #[test]
+    fn append_review_board_repos_assignment_preserves_prefix_and_names_repos() {
+        let base = judge_brief(JudgeKind::Review, &board(), &[task(7)]);
+        let mut noop = base.clone();
+        append_review_board_repos_assignment(&mut noop, &[]);
+        assert_eq!(noop, base, "empty repos must leave review brief unchanged");
+
+        let mut with_repos = base.clone();
+        append_review_board_repos_assignment(
+            &mut with_repos,
+            &[
+                "github.com/example/factory".to_owned(),
+                "github.com/example/tools".to_owned(),
+            ],
+        );
+        assert!(
+            with_repos.starts_with(&base),
+            "board repos guidance must append at tail to preserve static KV cache prefix"
+        );
+        assert!(
+            with_repos.contains("Board repos (dispatcher auto-merge scope):")
+                && with_repos.contains("github.com/example/factory, github.com/example/tools")
+                && with_repos.contains("`pr: none`"),
+            "{with_repos}"
+        );
+        assert!(
+            flat(&base).contains("For PRs outside this board's repos, merge when unblocked"),
+            "review prompt must explain out-of-board PR handling: {base}"
         );
     }
 }

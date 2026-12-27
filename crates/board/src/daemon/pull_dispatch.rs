@@ -1291,7 +1291,9 @@ impl Daemon {
                 if outcome.is_deferred()
                     || matches!(
                         outcome,
-                        MergeOutcome::Noop { .. } | MergeOutcome::Unclear { .. }
+                        MergeOutcome::Noop { .. }
+                            | MergeOutcome::Unclear { .. }
+                            | MergeOutcome::ReReviewRequested { .. }
                     )
                 {
                     let stamp = self.client().task(task_id).await.ok().map(|d| {

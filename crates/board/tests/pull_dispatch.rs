@@ -7907,3 +7907,558 @@ async fn pull_review_defers_billing_refused_gha_checks_during_fallback_window_an
         TaskStatus::Review
     );
 }
+
+#[tokio::test]
+async fn shared_pr_stale_head_voids_in_place_dispatches_fresh_review_and_merges() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("alpha-shared", 3).await;
+    let user = server.user_client();
+
+    let shared_pr = format!("https://{REPO}/pull/278");
+    let head_1 = "08897bb9e98788c1ce733bdb92dc09a3244b907a";
+    let head_2 = "b54d6d571bdb4001ada79b45d18d79df7070406f";
+    let shared_gh = FakeGh::default();
+    shared_gh.put(open_pr(
+        &shared_pr,
+        head_2,
+        MergeState::Clean,
+        Checks::Passed,
+    ));
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, Some(shared_gh.clone()));
+    mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
+
+    // Task A passed on old head_1; Task B is still in Doing (working on head_2 fix).
+    let task_a = make_reviewed_task(
+        &server,
+        &board,
+        "Shared PR stale-pass Task A",
+        &format!("review: pass. Verified A.\ncheck: pytest => 0\nhead: {head_1}\npr: {shared_pr}"),
+        "mac-pro",
+        &mac_pro.token,
+    )
+    .await;
+
+    let worker_b: AgentId = "antigravity:worker-b-mac-pro".parse().unwrap();
+    let worker_b_client = server.device_client(&mac_pro.token, Some(worker_b.clone()));
+    worker_b_client
+        .register(&RegisterAgent {
+            id: worker_b.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac-pro".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("worker-b".into()),
+            repo: Some(REPO.into()),
+            branch: Some("task/shared-b".into()),
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+    let task_b = user
+        .create_task(&CreateTask {
+            agent: "t3:admin".parse().unwrap(),
+            board: board.clone(),
+            title: "Shared PR rework Task B".into(),
+            body: "Fix shared PR".into(),
+            acceptance: "pytest".into(),
+            priority: Priority::P1,
+            parent: None,
+            blockers: Vec::new(),
+            auto: Some(true),
+            not_before: None,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            conflict_keys: Vec::new(),
+            affinity: None,
+            preferred_runner: None,
+            size: None,
+            proposal: None,
+            origin: None,
+            rank: None,
+            rank_top: false,
+            claim: false,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let claimed_b = worker_b_client
+        .claim_task(&task_b, false, None, false)
+        .await
+        .unwrap();
+    worker_b_client
+        .add_note(
+            &task_b,
+            &AddNote {
+                agent: worker_b.clone(),
+                kind: NoteKind::Note,
+                text: format!("Working on fix commit {head_2} in {shared_pr}."),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Negative control: while Task B is still in Doing, reconciling Task A MUST hold without
+    // prematurely voiding Task A's standing pass!
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let task_a_while_doing = user.task(&task_a).await.unwrap();
+    assert_eq!(task_a_while_doing.task.status, TaskStatus::Review);
+    assert!(
+        !task_a_while_doing
+            .notes
+            .iter()
+            .any(|n| n.text.starts_with("decision: review: void (re-review).")),
+        "must not prematurely void Task A while sibling Task B is still in Doing: {:?}",
+        task_a_while_doing.notes
+    );
+    let waiting_merges_a = user
+        .list_runs(&RunFilter {
+            task: Some(task_a.clone()),
+            kind: Some(RunKind::Merge),
+            active: Some(true),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting_merges_a.len(),
+        1,
+        "Task A merge should be parked in waiting_external while Task B is Doing: {waiting_merges_a:?}"
+    );
+    assert_eq!(waiting_merges_a[0].state, RunState::WaitingExternal);
+
+    // Now Task B finishes work, moves to Review, and passes review on head_2!
+    worker_b_client
+        .update_task(
+            &task_b,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_b.clone(), claimed_b.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_b_client
+        .set_state(
+            &worker_b,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    let rev_b: AgentId = "antigravity:reviewer-b-mac-pro".parse().unwrap();
+    let rev_b_client = server.device_client(&mac_pro.token, Some(rev_b.clone()));
+    rev_b_client
+        .register(&RegisterAgent {
+            id: rev_b.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac-pro".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("reviewer-b".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+    let dispatch_client =
+        server.device_client(&mac_pro.token, Some("dispatch:mac-pro".parse().unwrap()));
+    let rev_b_run = dispatch_client
+        .create_run(&CreateRun {
+            task_id: Some(task_b.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Review,
+            origin: RunOrigin::Managed,
+            device: "mac-pro".parse().unwrap(),
+            runner: "acp".into(),
+            agent_id: Some(rev_b.clone()),
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(180),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some(format!("review {task_b}")),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+    rev_b_client
+        .add_note(
+            &task_b,
+            &AddNote {
+                agent: rev_b.clone(),
+                kind: NoteKind::Decision,
+                text: format!(
+                    "review: pass. Verified B on new head.\ncheck: pytest => 0\nhead: {head_2}\npr: {shared_pr}"
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    dispatch_client
+        .update_run(
+            &rev_b_run.id,
+            &UpdateRun {
+                state: Some(RunState::Succeeded),
+                ..UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Tick 1 after Task B passes on head_2: Task B's merge runs, sees Task A's stale pass
+    // on head_1 while all sharing tasks are in Review, and voids Task A in place for
+    // re-review (keeping Task A in Review, NOT Open).
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let task_a_voided = user.task(&task_a).await.unwrap();
+    assert_eq!(
+        task_a_voided.task.status,
+        TaskStatus::Review,
+        "stale shared-PR task must stay in Review (never released to Open)"
+    );
+    assert!(
+        task_a_voided
+            .notes
+            .iter()
+            .any(|n| n.text.starts_with("decision: review: void (re-review).")),
+        "stale shared-PR task A must receive an in-place re-review void note: {:?}",
+        task_a_voided.notes
+    );
+    assert!(
+        !shared_gh
+            .calls()
+            .iter()
+            .any(|c| c.starts_with(&format!("merge {shared_pr}"))),
+        "must not merge before Task A re-verifies on head_2"
+    );
+
+    // Sweeper + next tick: board-server automatically cancels Task A's obsolete waiting_external
+    // merge run and dispatches a fresh RunKind::Review for Task A!
+    server.advance(TimeDelta::seconds(5));
+    server.run_sweeper_once().await;
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let review_runs_a = user
+        .list_runs(&RunFilter {
+            task: Some(task_a.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        review_runs_a.len() >= 2,
+        "expected board-server to automatically dispatch a fresh RunKind::Review for Task A after in-place re-review void: {review_runs_a:?}"
+    );
+    let fresh_rev = review_runs_a
+        .iter()
+        .find(|r| r.state == RunState::Running || r.state == RunState::Starting)
+        .expect("fresh review run for Task A should be active");
+    let fresh_rev_agent = fresh_rev
+        .agent_id
+        .clone()
+        .expect("fresh review run should have an agent_id");
+    let fresh_rev_client = server.device_client(&mac_pro.token, Some(fresh_rev_agent.clone()));
+    fresh_rev_client
+        .register(&RegisterAgent {
+            id: fresh_rev_agent.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac-pro".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("fresh-reviewer-a".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+    fresh_rev_client
+        .add_note(
+            &task_a,
+            &AddNote {
+                agent: fresh_rev_agent,
+                kind: NoteKind::Decision,
+                text: format!(
+                    "review: pass. Re-verified A on head_2.\ncheck: pytest => 0\nhead: {head_2}\npr: {shared_pr}"
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    dispatch_client
+        .update_run(
+            &fresh_rev.id,
+            &UpdateRun {
+                state: Some(RunState::Succeeded),
+                ..UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Next reconcile: Task A's fresh pass merges the shared PR ONCE and closes Task A;
+    // advancing past Task B's merge backoff closes Task B Done as well!
+    server.advance(TimeDelta::seconds(5));
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.task(&task_a).await.unwrap().task.status,
+        TaskStatus::Done,
+        "Task A must merge shared PR and close Done once re-reviewed on head_2"
+    );
+    let merge_calls: Vec<_> = shared_gh
+        .calls()
+        .into_iter()
+        .filter(|c| c == &format!("merge {shared_pr} {head_2}"))
+        .collect();
+    assert_eq!(
+        merge_calls.len(),
+        1,
+        "shared PR must be merged exactly once"
+    );
+
+    server.advance(TimeDelta::minutes(2));
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.task(&task_b).await.unwrap().task.status,
+        TaskStatus::Done,
+        "Task B must observe merged shared PR and close Done"
+    );
+}
+
+#[tokio::test]
+async fn unclear_pr_auto_bounces_once_for_rereview_then_blocks_with_ask_on_repeat() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("beta-unclear", 2).await;
+    let user = server.user_client();
+
+    let shared_gh = FakeGh::default();
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, Some(shared_gh.clone()));
+    mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
+
+    // Attempt 1: review judge writes an out-of-board PR URL.
+    let task_id = make_reviewed_task(
+        &server,
+        &board,
+        "Cross-repo PR task",
+        "review: pass. Verified cross-repo change.\ncheck: true => 0\npr: https://github.com/other/external/pull/7",
+        "mac-pro",
+        &mac_pro.token,
+    )
+    .await;
+
+    // Tick 1: Merge hits PassedPr::Unclear, posts finding + in-place re-review void (keeping
+    // task in Review), and finishes RunState::Succeeded with status "unclear" (zero Failed).
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let detail_1 = user.task(&task_id).await.unwrap();
+    assert_eq!(detail_1.task.status, TaskStatus::Review);
+    assert!(
+        detail_1
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Finding && n.text.contains("unclear pr:")),
+        "expected unclear PR finding note: {:?}",
+        detail_1.notes
+    );
+    assert!(
+        detail_1
+            .notes
+            .iter()
+            .any(|n| n.text.starts_with("decision: review: void (re-review).")),
+        "expected automatic in-place re-review void on first unclear PR: {:?}",
+        detail_1.notes
+    );
+    let failed_runs = user
+        .list_runs(&RunFilter {
+            state: Some(RunState::Failed),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert!(failed_runs.is_empty(), "must never record Failed runs");
+
+    // Tick 2: board-server automatically dispatches a fresh RunKind::Review (NOT another
+    // Merge) whose brief names `Board repos (dispatcher auto-merge scope):`!
+    server.advance(TimeDelta::seconds(5));
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let merge_runs_after_bounce = user
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Merge),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        merge_runs_after_bounce.len(),
+        1,
+        "must not re-run Merge while fresh review is pending"
+    );
+    let review_spawns: Vec<_> = mac_pro
+        .runner
+        .spawns()
+        .into_iter()
+        .filter(|s| s.spec.title.starts_with("review "))
+        .collect();
+    assert_eq!(
+        review_spawns.len(),
+        1,
+        "expected automatic fresh review spawn after first unclear PR: {review_spawns:?}"
+    );
+    assert!(
+        review_spawns[0]
+            .spec
+            .prompt
+            .contains("Board repos (dispatcher auto-merge scope):"),
+        "review brief must include board repos auto-merge scope: {}",
+        review_spawns[0].spec.prompt
+    );
+
+    // Attempt 2 (repeat unclear PR): the re-review judge STILL outputs an out-of-board PR URL.
+    let review_runs = user
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    let bounce_run = review_runs
+        .iter()
+        .find(|r| r.state == RunState::Running || r.state == RunState::Starting)
+        .expect("re-review run should be active");
+    let bounce_agent = bounce_run
+        .agent_id
+        .clone()
+        .expect("re-review run should have agent_id");
+    let bounce_client = server.device_client(&mac_pro.token, Some(bounce_agent.clone()));
+    bounce_client
+        .register(&RegisterAgent {
+            id: bounce_agent.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac-pro".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("reviewer-bounce".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+    bounce_client
+        .add_note(
+            &task_id,
+            &AddNote {
+                agent: bounce_agent,
+                kind: NoteKind::Decision,
+                text: "review: pass. Still naming foreign PR.\ncheck: true => 0\npr: https://github.com/other/external/pull/8".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let dispatch_client =
+        server.device_client(&mac_pro.token, Some("dispatch:mac-pro".parse().unwrap()));
+    dispatch_client
+        .update_run(
+            &bounce_run.id,
+            &UpdateRun {
+                state: Some(RunState::Succeeded),
+                ..UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Tick 3: Merge detects repeated unclear PR in the same review round -> does NOT loop
+    // re-reviews; instead creates an action ask and blocks the task!
+    server.advance(TimeDelta::seconds(5));
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let detail_blocked = user.task(&task_id).await.unwrap();
+    assert_eq!(
+        detail_blocked.task.status,
+        TaskStatus::Blocked,
+        "repeated unclear PR must move task to Blocked with an ask instead of stranding in Review: {detail_blocked:?}"
+    );
+    assert!(
+        detail_blocked
+            .task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("unclear PR")),
+        "blocked_reason must cite unclear PR ask: {:?}",
+        detail_blocked.task.blocked_reason
+    );
+    let open_asks = user.asks(Some("open"), Some(&board), None).await.unwrap();
+    let ask = open_asks
+        .iter()
+        .find(|a| a.task.as_ref() == Some(&task_id))
+        .expect("expected open action ask for repeated unclear PR");
+    assert!(
+        ask.question.contains("Reason: only-me"),
+        "ask must cite policy reason: {}",
+        ask.question
+    );
+
+    // User answers "Re-run review judge": housekeeping delivers the answer, voids the stale
+    // pass in place, and returns the task to Review; a judge then posts `pr: none` and the
+    // task closes Done!
+    user.answer(ask.id, "Re-run review judge").await.unwrap();
+    server.advance(TimeDelta::seconds(5));
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let detail_resumed = user.task(&task_id).await.unwrap();
+    assert_eq!(
+        detail_resumed.task.status,
+        TaskStatus::Review,
+        "answering 'Re-run review judge' must return task to Review: {detail_resumed:?}"
+    );
+    let reviewer_id: AgentId = "antigravity:reviewer-1-mac-pro".parse().unwrap();
+    let reviewer_client = server.device_client(&mac_pro.token, Some(reviewer_id.clone()));
+    reviewer_client
+        .add_note(
+            &task_id,
+            &AddNote {
+                agent: reviewer_id,
+                kind: NoteKind::Decision,
+                text:
+                    "review: pass. Merged out-of-board PR and verified.\ncheck: true => 0\npr: none"
+                        .into(),
+            },
+        )
+        .await
+        .unwrap();
+    server.advance(TimeDelta::seconds(5));
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.task(&task_id).await.unwrap().task.status,
+        TaskStatus::Done,
+        "corrected pr: none pass must close the task Done"
+    );
+}

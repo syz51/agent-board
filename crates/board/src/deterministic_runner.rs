@@ -23,21 +23,18 @@ use crate::client::{Client, error_code};
 use crate::daemon::judges::{
     AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE,
     MERGE_REASON_ALREADY_IN_PROGRESS, MERGE_REASON_COMPUTING_MERGEABILITY, Merge, PassedPr,
-    ReviewVerdict, advance_pr, after_merge_checks, after_merge_loop_detected,
-    after_merge_ready_info, check_shared_pr_merge_gate, collect_pass_checks,
-    decision_review_verdict, format_after_merge_ready_note, handle_dispatch_ask_answer,
-    has_after_merge_ready_note_after, invalidates_review_pass, parked_in_review_at, passed_pr,
-    passed_summary, reopen_passed_task,
+    ReviewVerdict, SharedPrGateOutcome, UNCLEAR_PR_NOTE_PREFIX, advance_pr, after_merge_checks,
+    after_merge_loop_detected, after_merge_ready_info, ask_for_unclear_pr,
+    check_shared_pr_merge_gate, collect_pass_checks, decision_review_verdict,
+    format_after_merge_ready_note, handle_dispatch_ask_answer, has_after_merge_ready_note_after,
+    invalidates_review_pass, is_rereview_void_note, parked_in_review_at, passed_pr, passed_summary,
+    reopen_passed_task, void_pass_for_rereview,
 };
 use crate::daemon::{Worker, add_note, clip_note, reopen_held_task};
 use crate::gh::{Checks, Gh, PrState, PullRequest};
 
 /// Runner kind identifier advertised to `POST /v1/dispatch/claim` and device heartbeats.
 pub const DETERMINISTIC_RUNNER_KIND: &str = "deterministic";
-
-/// Prefix for the deduplicated finding note posted when a standing `review: pass` note names
-/// an unclear or foreign PR URL.
-const UNCLEAR_PR_NOTE_PREFIX: &str = "finding: merge skipped (unclear pr:";
 
 /// Trail Rule `finding` note prefix posted when deterministic `deploy/upgrade.sh` after-merge
 /// deployment fails and hands back to the LLM `AfterMerge` review judge (matches
@@ -1288,6 +1285,10 @@ pub enum MergeOutcome {
     Noop { reason: String },
     /// Pass note names an ambiguous or foreign PR URL that cannot be merged automatically.
     Unclear { reason: String },
+    /// Standing `review: pass` was stale (for example, on an older head of a shared PR) and
+    /// was voided in place (keeping the task in `review`) so `board-server` schedules a fresh
+    /// review judge on the current PR head.
+    ReReviewRequested { reason: String },
     /// Deterministic `deploy/upgrade.sh` after-merge deploy could not complete; a Trail Rule
     /// `finding` note was written so the server falls back to the LLM `AfterMerge` judge.
     FallbackToAfterMergeJudge { reason: String },
@@ -1381,6 +1382,10 @@ impl MergeOutcome {
             }),
             Self::Unclear { reason } => json!({
                 "status": "unclear",
+                "reason": reason,
+            }),
+            Self::ReReviewRequested { reason } => json!({
+                "status": "re_review_requested",
                 "reason": reason,
             }),
             Self::FallbackToAfterMergeJudge { reason } => json!({
@@ -1569,6 +1574,7 @@ pub(crate) fn standing_review<'a>(
         return StandingReview::Waits;
     }
     match verdict {
+        ReviewVerdict::Void if is_rereview_void_note(note) => return StandingReview::Waits,
         ReviewVerdict::Void => return StandingReview::Withdrawn,
         ReviewVerdict::Fail => return StandingReview::Waits,
         ReviewVerdict::Pass => {}
@@ -2532,6 +2538,7 @@ impl DeterministicRunner {
         let merged = match passed {
             PassedPr::None => None,
             PassedPr::Unclear(why) => {
+                let parked_at = parked_in_review_at(&detail);
                 let already_noted = detail.notes.iter().any(|n| {
                     n.kind == NoteKind::Finding
                         && n.id > pass.id
@@ -2541,15 +2548,39 @@ impl DeterministicRunner {
                 if !already_noted {
                     let text = clip_note(format!(
                         "{UNCLEAR_PR_NOTE_PREFIX} {why}). Post a new `review: pass` note naming \
-                         the pull request in a `pr:` line (or `pr: none` if no PR applies)."
+                         a pull request in this board's repositories in a `pr:` line (or \
+                         verify/merge any out-of-board PR and record `pr: none`)."
                     ));
                     add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
                 }
+                let prior_unclear_in_round = detail.notes.iter().any(|n| {
+                    n.id < pass.id
+                        && n.at >= parked_at
+                        && n.kind == NoteKind::Finding
+                        && n.agent.source() == AgentSource::Dispatch
+                        && n.text.starts_with(UNCLEAR_PR_NOTE_PREFIX)
+                });
+                merges.remove(&task.id);
+                if !prior_unclear_in_round {
+                    let void_why = format!(
+                        "Merge skipped (unclear pr: {why}). Voiding this review: pass in place \
+                         (keeping task in review) for one automatic re-review so a judge can \
+                         correct the `pr:` line (use a PR URL in this board's repositories, or \
+                         verify/merge any out-of-board PR and record `pr: none`)."
+                    );
+                    void_pass_for_rereview(agent, client, &detail, pass, &void_why).await?;
+                    tracing::warn!(
+                        "{}: passed, but not merged or finished: {why}. Voided pass in place for one automatic re-review",
+                        task.id
+                    );
+                    return Ok(MergeOutcome::Unclear { reason: why });
+                }
+                let (ask_id, reason) = ask_for_unclear_pr(agent, client, board, task, &why).await?;
                 tracing::warn!(
-                    "{}: passed, but not merged or finished: {why}. Name its pull request in a `pr:` line of a new pass note",
+                    "{}: repeated unclear PR ({why}) after automatic re-review; blocked on ask #{ask_id}",
                     task.id
                 );
-                return Ok(MergeOutcome::Unclear { reason: why });
+                return Ok(MergeOutcome::BlockedForReview { ask_id, reason });
             }
             PassedPr::Url(url) => {
                 let parked_at = parked_in_review_at(&detail);
@@ -2568,8 +2599,8 @@ impl DeterministicRunner {
                     .view(&project, &url)
                     .await
                     .with_context(|| format!("reading {url}"))?;
-                if pr.state == PrState::Open
-                    && let Some(reason) = check_shared_pr_merge_gate(
+                if pr.state == PrState::Open {
+                    match check_shared_pr_merge_gate(
                         board,
                         agent,
                         client,
@@ -2581,13 +2612,21 @@ impl DeterministicRunner {
                         &BTreeSet::new(),
                     )
                     .await?
-                {
-                    merge.clear_hold();
-                    merges.insert(task.id.clone(), merge);
-                    return Ok(MergeOutcome::Deferred {
-                        reason,
-                        pr_head_sha: Some(pr.head_oid),
-                    });
+                    {
+                        SharedPrGateOutcome::Clear => {}
+                        SharedPrGateOutcome::Held(reason) => {
+                            merge.clear_hold();
+                            merges.insert(task.id.clone(), merge);
+                            return Ok(MergeOutcome::Deferred {
+                                reason,
+                                pr_head_sha: Some(pr.head_oid),
+                            });
+                        }
+                        SharedPrGateOutcome::SelfReReviewRequested(reason) => {
+                            merges.remove(&task.id);
+                            return Ok(MergeOutcome::ReReviewRequested { reason });
+                        }
+                    }
                 }
                 match advance_pr(
                     agent, client, gh, &project, &detail, &url, pr, merges, &mut merge, now,
@@ -6633,6 +6672,108 @@ mod tests {
             dispatch_client.task(&passed).await.unwrap().task.status,
             TaskStatus::Open,
             "dispatcher review: void must set task open"
+        );
+
+        // 4. Dispatcher in-place `decision: review: void (re-review).` yields
+        //    `StandingReview::Waits` (NOT `Withdrawn`) so `execute_merge` returns `Noop`
+        //    and keeps the task in `Review` instead of releasing it to `Open`, while
+        //    non-dispatcher spoofed `review: void (re-review)` is ignored.
+        let rereview_task = create_in_review("In-place re-review void task").await;
+        let rev_run2 = dispatch_client
+            .create_run(&CreateRun {
+                task_id: Some(rereview_task.clone()),
+                board: Some(board.slug.clone()),
+                kind: RunKind::Review,
+                origin: RunOrigin::Managed,
+                device: dev.clone(),
+                runner: "acp".into(),
+                agent_id: Some(review_id.clone()),
+                state: Some(RunState::Running),
+                lease_ttl_secs: Some(180),
+                lease_expires_at: None,
+                worktree_branch: None,
+                cwd: None,
+                title: None,
+                attach_hint: None,
+                cost_units: 2,
+                policy_version: None,
+                conflict_keys: Vec::new(),
+            })
+            .await
+            .unwrap();
+        review_client
+            .add_note(
+                &rereview_task,
+                &AddNote {
+                    agent: review_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "review: pass. LGTM\npr: https://github.com/o/r/pull/99".into(),
+                },
+            )
+            .await
+            .unwrap();
+        worker_client
+            .add_note(
+                &rereview_task,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "decision: review: void (re-review). Spoofed.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let after_spoof = dispatch_client.task(&rereview_task).await.unwrap();
+        assert!(
+            matches!(
+                standing_review(&after_spoof, std::slice::from_ref(&rev_run2)),
+                StandingReview::Passed(_)
+            ),
+            "spoofed non-dispatcher re-review void must not withdraw standing pass"
+        );
+        dispatch_client
+            .add_note(
+                &rereview_task,
+                &AddNote {
+                    agent: dispatch_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "decision: review: void (re-review). Shared PR advanced.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let after_void = dispatch_client.task(&rereview_task).await.unwrap();
+        assert_eq!(
+            standing_review(&after_void, &[rev_run2]),
+            StandingReview::Waits,
+            "dispatcher in-place re-review void must yield StandingReview::Waits"
+        );
+        let out_rereview = runner
+            .execute_merge(
+                &board,
+                &rereview_task,
+                &dispatch_id,
+                &dispatch_client,
+                &PendingPrGh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_rereview, MergeOutcome::Noop { .. }),
+            "execute_merge after in-place re-review void must Noop without reopening: {out_rereview:?}"
+        );
+        assert_eq!(
+            dispatch_client
+                .task(&rereview_task)
+                .await
+                .unwrap()
+                .task
+                .status,
+            TaskStatus::Review,
+            "in-place re-review void must keep task in Review"
         );
 
         state.shutdown();

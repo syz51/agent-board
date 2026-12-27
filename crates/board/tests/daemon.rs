@@ -5370,16 +5370,15 @@ async fn a_task_moved_to_review_gets_one_review_judge() {
 
     // One judge thread with the review brief, registered as a judge of the board.
     let id: board_proto::TaskId = "factory-4".parse().unwrap();
+    let mut expected_brief = board::brief::judge_brief(
+        board::brief::JudgeKind::Review,
+        &factory(),
+        std::slice::from_ref(&id),
+    );
+    board::brief::append_review_board_repos_assignment(&mut expected_brief, &[REPO.to_owned()]);
     assert_eq!(
         worker_starts(&e.t3),
-        [(
-            "review factory-4 Task factory-4".to_owned(),
-            board::brief::judge_brief(
-                board::brief::JudgeKind::Review,
-                &factory(),
-                std::slice::from_ref(&id)
-            )
-        )]
+        [("review factory-4 Task factory-4".to_owned(), expected_brief)]
     );
     // Its worktree starts on the head of the task's pull request.
     assert_eq!(e.t3.gh.calls(), [format!("view {PR}")]);
