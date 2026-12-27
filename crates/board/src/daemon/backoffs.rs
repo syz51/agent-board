@@ -1505,6 +1505,7 @@ impl Daemon {
     /// Advertised runner kinds for device heartbeats excluding any runner currently in
     /// device-wide authentication backoff at `now`.
     pub(super) fn available_advertised_runners(&self, now: Timestamp) -> Vec<String> {
+        self.warn_unregistered_runners_once();
         device::advertised_runners(&self.ctx.config, &self.runners.kinds())
             .into_iter()
             .filter(|r| !self.runner_auth_backoffs.is_backed_off(r, now))
@@ -1514,6 +1515,7 @@ impl Daemon {
     /// Runner kinds for `POST /v1/dispatch/claim` excluding any runner currently in
     /// device-wide authentication backoff at `now`.
     pub(super) fn available_claim_runners(&self, now: Timestamp) -> Vec<String> {
+        self.warn_unregistered_runners_once();
         device::claim_runners(&self.ctx.config, &self.runners.kinds())
             .into_iter()
             .filter(|r| !self.runner_auth_backoffs.is_backed_off(r, now))
