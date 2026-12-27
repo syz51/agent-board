@@ -17,7 +17,7 @@ use board_proto::{
     PostHostSchedules, SCHEDULE_COMMAND_CHARS_MAX, SCHEDULE_ERROR_BYTES_MAX, ScheduleCategory,
     ScheduleSource, ScheduleState, ScheduledJobReport, ServiceState, ServiceStatus, Timestamp,
 };
-use chrono::{DateTime, Datelike as _, Local, TimeDelta, TimeZone as _, Timelike as _, Utc};
+use chrono::{DateTime, Datelike as _, Local, TimeDelta, TimeZone, Timelike as _, Utc};
 use futures_util::stream::{self, StreamExt as _};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -1984,12 +1984,28 @@ fn weekday_name(wd: u64) -> &'static str {
     }
 }
 
+/// Minimum gap after an observed `last_run_at` before a single-slot daily/weekly/monthly/yearly
+/// pure `StartCalendarInterval` job can select its next local wall-clock slot. Prevents a
+/// timezone offset shift or DST fallback from selecting a duplicate slot ~1h after a clean run.
+const SINGLE_SLOT_CALENDAR_MIN_GAP: TimeDelta = TimeDelta::hours(12);
+
 fn compute_launchd_next_run(
     interval: Option<u64>,
     calendar: Option<&serde_json::Value>,
     last_run_at: Option<Timestamp>,
     runs: Option<u64>,
     now: Timestamp,
+) -> Option<Timestamp> {
+    compute_launchd_next_run_in_tz(interval, calendar, last_run_at, runs, now, &Local)
+}
+
+fn compute_launchd_next_run_in_tz<Tz: TimeZone>(
+    interval: Option<u64>,
+    calendar: Option<&serde_json::Value>,
+    last_run_at: Option<Timestamp>,
+    runs: Option<u64>,
+    now: Timestamp,
+    tz: &Tz,
 ) -> Option<Timestamp> {
     let mut earliest: Option<Timestamp> = None;
     if let Some(cal) = calendar {
@@ -2001,7 +2017,9 @@ fn compute_launchd_next_run(
             } else {
                 Vec::new()
             };
-        let local_now = now.with_timezone(&Local);
+        let is_single_slot_pure_calendar =
+            interval.is_none() && slots.len() == 1 && cal.as_array().is_none_or(|a| a.len() == 1);
+        let local_now = now.with_timezone(tz);
         for obj in slots {
             let minute = obj.get("Minute").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let hour = obj.get("Hour").and_then(|v| v.as_u64()).map(|v| v as u32);
@@ -2011,8 +2029,13 @@ fn compute_launchd_next_run(
                 .get("Weekday")
                 .and_then(|v| v.as_u64())
                 .map(|v| (v % 7) as u32);
+            let min_next = if is_single_slot_pure_calendar && hour.is_some() {
+                last_run_at.map(|last| last + SINGLE_SLOT_CALENDAR_MIN_GAP)
+            } else {
+                None
+            };
             let max_days = if month.is_some() {
-                366
+                367
             } else if day.is_some() {
                 62
             } else {
@@ -2050,10 +2073,10 @@ fn compute_launchd_next_run(
                     None => 0,
                 };
                 if let Some(naive_dt) = candidate_date.and_hms_opt(h, minute, 0)
-                    && let Some(local_dt) = Local.from_local_datetime(&naive_dt).earliest()
+                    && let Some(local_dt) = tz.from_local_datetime(&naive_dt).earliest()
                 {
                     let utc_dt = local_dt.with_timezone(&Utc);
-                    if utc_dt > now {
+                    if utc_dt > now && min_next.is_none_or(|min| utc_dt >= min) {
                         if earliest.is_none_or(|prev| utc_dt < prev) {
                             earliest = Some(utc_dt);
                         }
@@ -3396,7 +3419,7 @@ ExecMainStatus=0
         let cal_only = compute_launchd_next_run(
             None,
             combo_plist.get("StartCalendarInterval"),
-            Some(log_mtime),
+            None,
             Some(70),
             now_recent,
         )
@@ -3408,7 +3431,7 @@ ExecMainStatus=0
         let cal_after = compute_launchd_next_run(
             None,
             combo_plist.get("StartCalendarInterval"),
-            Some(log_mtime),
+            None,
             Some(70),
             now_after,
         );
@@ -3500,7 +3523,7 @@ gui/501/dev.agent-board.watch = {\n\
         let expected_cal = compute_launchd_next_run(
             None,
             plist_combo.get("StartCalendarInterval"),
-            Some(log_mtime),
+            None,
             Some(0),
             now,
         );
@@ -3516,6 +3539,188 @@ gui/501/dev.agent-board.watch = {\n\
         let fresh = build_launchd_job(&plist_fresh, Some(&lc_zero), &cfg, now).unwrap();
         assert_eq!(fresh.state, ScheduleState::NeverRun);
         assert_eq!(fresh.last_run_at, None);
+    }
+
+    #[test]
+    fn compute_launchd_next_run_skips_timezone_shifted_duplicate_slot() {
+        let plus8 = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        // Exact board-feedback-1815 repro: Daily 04:30 ran at 04:30:14+09:00 (2026-12-27T19:30:14.493Z),
+        // while chrono sees +08:00 where 04:30:00+08:00 is 2026-12-27T20:30:00Z (only 59m46s later).
+        let last_run = DateTime::parse_from_rfc3339("2026-12-27T19:30:14.493Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-12-27T19:35:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next_day_slot = DateTime::parse_from_rfc3339("2026-12-28T20:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let dup_slot = DateTime::parse_from_rfc3339("2026-12-27T20:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // 1. Single-slot Daily 04:30 skips the +08:00 duplicate 59m46s later and advances to next day.
+        let daily = serde_json::json!({ "Hour": 4, "Minute": 30 });
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&daily),
+                Some(last_run),
+                Some(2),
+                now,
+                &plus8
+            ),
+            Some(next_day_slot)
+        );
+        // Single-element array form behaves the same as a single dict.
+        let single_arr = serde_json::json!([{ "Hour": 4, "Minute": 30 }]);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&single_arr),
+                Some(last_run),
+                Some(2),
+                now,
+                &plus8
+            ),
+            Some(next_day_slot)
+        );
+
+        // 2. Normal next-day run (last_run > 12h ago) returns today's upcoming 04:30 slot unchanged.
+        let prev_day_run = last_run - TimeDelta::hours(24);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&daily),
+                Some(prev_day_run),
+                Some(1),
+                now,
+                &plus8
+            ),
+            Some(dup_slot)
+        );
+
+        // 3. Weekly single-slot (Monday 04:30, since 2026-12-28T04:30+08:00 is Monday) skips the
+        //    duplicate slot and advances 7 days to 2027-01-04 04:30+08:00 (2027-01-03T20:30:00Z).
+        let weekly = serde_json::json!({ "Weekday": 1, "Hour": 4, "Minute": 30 });
+        let next_week_slot = DateTime::parse_from_rfc3339("2027-01-03T20:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&weekly),
+                Some(last_run),
+                Some(2),
+                now,
+                &plus8
+            ),
+            Some(next_week_slot)
+        );
+
+        // 4. Monthly single-slot (Day 28 04:30) skips the duplicate slot and advances to next month.
+        let monthly = serde_json::json!({ "Day": 28, "Hour": 4, "Minute": 30 });
+        let next_month_slot = DateTime::parse_from_rfc3339("2027-01-27T20:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&monthly),
+                Some(last_run),
+                Some(2),
+                now,
+                &plus8
+            ),
+            Some(next_month_slot)
+        );
+
+        // 5. Yearly single-slot on a leap year (2028-01-01 -> 2029-01-01 is 366 days) advances cleanly.
+        let yearly = serde_json::json!({ "Month": 1, "Day": 1, "Hour": 4, "Minute": 30 });
+        let leap_last = DateTime::parse_from_rfc3339("2027-12-31T19:30:14Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let leap_now = DateTime::parse_from_rfc3339("2027-12-31T19:35:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next_year_slot = DateTime::parse_from_rfc3339("2028-12-31T20:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&yearly),
+                Some(leap_last),
+                Some(2),
+                leap_now,
+                &plus8
+            ),
+            Some(next_year_slot)
+        );
+
+        // 6. Hourly single-slot (`Hour` omitted) is untouched so hourly runs never skip 12 hours.
+        let hourly = serde_json::json!({ "Minute": 30 });
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&hourly),
+                Some(last_run),
+                Some(2),
+                now,
+                &plus8
+            ),
+            Some(dup_slot)
+        );
+
+        // 7. Multi-slot StartCalendarInterval=[...] arrays remain untouched so close slots still alert.
+        let multi = serde_json::json!([
+            { "Hour": 4, "Minute": 30 },
+            { "Hour": 6, "Minute": 30 }
+        ]);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&multi),
+                Some(last_run),
+                Some(2),
+                now,
+                &plus8
+            ),
+            Some(dup_slot)
+        );
+        let after_first_slot = DateTime::parse_from_rfc3339("2026-12-27T20:30:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now_after_first = DateTime::parse_from_rfc3339("2026-12-27T20:35:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let second_slot = DateTime::parse_from_rfc3339("2026-12-27T22:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&multi),
+                Some(after_first_slot),
+                Some(2),
+                now_after_first,
+                &plus8
+            ),
+            Some(second_slot)
+        );
+
+        // 8. Combined StartInterval + StartCalendarInterval does not suppress the calendar slot.
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                Some(7_200),
+                Some(&daily),
+                Some(last_run),
+                Some(2),
+                now,
+                &plus8
+            ),
+            Some(dup_slot)
+        );
     }
 
     #[test]

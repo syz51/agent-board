@@ -4688,3 +4688,317 @@ async fn launchd_reboot_before_preboot_next_run_anchors_start_interval_to_post_b
         iso(t_heal_base + TimeDelta::hours(1))
     );
 }
+
+#[tokio::test]
+async fn launchd_single_slot_calendar_rejects_premature_timezone_shifted_next_run() {
+    let t = T::new();
+    let by_id = |body: &serde_json::Value, id: &str| -> serde_json::Value {
+        body["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("job {id} not found in {body}"))
+    };
+
+    // Baseline poll before the Daily 04:30 run (runs=1).
+    let t0 = t.clock.now();
+    let prev_day_run = t0 - TimeDelta::hours(23);
+    let expected_today = t0 + TimeDelta::hours(1);
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "com.example.disk-space-daily",
+                    "name": "com.example.disk-space-daily",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Daily 04:30",
+                    "schedule_raw": "StartCalendarInterval={\"Hour\":4,\"Minute\":30}",
+                    "expected_interval_secs": 86_400,
+                    "state": "ok",
+                    "last_run_at": iso(prev_day_run),
+                    "next_run_at": iso(expected_today),
+                    "last_exit_code": 0,
+                    "run_count": 1
+                },
+                {
+                    "id": "com.example.multi-slot",
+                    "name": "com.example.multi-slot",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Calendar (2 slots)",
+                    "schedule_raw": "StartCalendarInterval=[{\"Hour\":4,\"Minute\":30},{\"Hour\":6,\"Minute\":30}]",
+                    "expected_interval_secs": 86_400,
+                    "state": "ok",
+                    "last_run_at": iso(prev_day_run),
+                    "next_run_at": iso(expected_today),
+                    "last_exit_code": 0,
+                    "run_count": 1
+                }
+            ]
+        })),
+    )
+    .await;
+
+    // 1. Exact board-feedback-1815 repro: Daily 04:30 fires cleanly at +09:00 (`run_at`), while an
+    //    older host binary shifted to +08:00 reports `next_run_at` only 59m46s later.
+    //    Multi-slot `StartCalendarInterval=[...]` legitimately has its next slot 2h later.
+    t.advance(TimeDelta::hours(1) + TimeDelta::minutes(5));
+    let run_at = expected_today + TimeDelta::seconds(14);
+    let premature_tz_next = expected_today + TimeDelta::hours(1); // 59m46s after run_at
+    let multi_second_slot = expected_today + TimeDelta::hours(2); // legitimate 06:30 slot
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "com.example.disk-space-daily",
+                    "name": "com.example.disk-space-daily",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Daily 04:30",
+                    "schedule_raw": "StartCalendarInterval={\"Hour\":4,\"Minute\":30}",
+                    "expected_interval_secs": 86_400,
+                    "state": "ok",
+                    "last_run_at": iso(run_at),
+                    "next_run_at": iso(premature_tz_next),
+                    "last_exit_code": 0,
+                    "run_count": 2
+                },
+                {
+                    "id": "com.example.multi-slot",
+                    "name": "com.example.multi-slot",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Calendar (2 slots)",
+                    "schedule_raw": "StartCalendarInterval=[{\"Hour\":4,\"Minute\":30},{\"Hour\":6,\"Minute\":30}]",
+                    "expected_interval_secs": 86_400,
+                    "state": "ok",
+                    "last_run_at": iso(run_at),
+                    "next_run_at": iso(multi_second_slot),
+                    "last_exit_code": 0,
+                    "run_count": 2
+                }
+            ]
+        })),
+    )
+    .await;
+
+    let expected_fallback_next = run_at + TimeDelta::hours(24);
+    let after_run = t.ok("GET", "/v1/schedules", None, None).await;
+    let daily = by_id(&after_run, "com.example.disk-space-daily");
+    assert_eq!(daily["state"], "ok");
+    assert_eq!(
+        daily["next_run_at"],
+        iso(expected_fallback_next),
+        "single-slot daily job must reject premature TZ-shifted next_run_at and fall back to last_run_at + 24h"
+    );
+    let multi = by_id(&after_run, "com.example.multi-slot");
+    assert_eq!(multi["state"], "ok");
+    assert_eq!(
+        multi["next_run_at"],
+        iso(multi_second_slot),
+        "multi-slot array must keep its close second slot"
+    );
+
+    // 2. Subsequent poll 5m later from the same older collector (runs unchanged, still sending the
+    //    premature 59m46s slot) must NOT pull the pinned next_run_at backwards.
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "com.example.disk-space-daily",
+                    "name": "com.example.disk-space-daily",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Daily 04:30",
+                    "schedule_raw": "StartCalendarInterval={\"Hour\":4,\"Minute\":30}",
+                    "expected_interval_secs": 86_400,
+                    "state": "ok",
+                    "last_run_at": iso(run_at),
+                    "next_run_at": iso(premature_tz_next),
+                    "last_exit_code": 0,
+                    "run_count": 2
+                },
+                {
+                    "id": "com.example.multi-slot",
+                    "name": "com.example.multi-slot",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Calendar (2 slots)",
+                    "schedule_raw": "StartCalendarInterval=[{\"Hour\":4,\"Minute\":30},{\"Hour\":6,\"Minute\":30}]",
+                    "expected_interval_secs": 86_400,
+                    "state": "ok",
+                    "last_run_at": iso(run_at),
+                    "next_run_at": iso(multi_second_slot),
+                    "last_exit_code": 0,
+                    "run_count": 2
+                }
+            ]
+        })),
+    )
+    .await;
+
+    // 3. Advance to +2h06m after run_at (past premature_tz_next + 1h grace): daily job must stay
+    //    `ok` (no false overdue alert!).
+    t.advance(TimeDelta::hours(1) + TimeDelta::minutes(56));
+    let at_2h06m = t.ok("GET", "/v1/schedules", None, None).await;
+    let daily_2h06m = by_id(&at_2h06m, "com.example.disk-space-daily");
+    assert_eq!(
+        daily_2h06m["state"], "ok",
+        "healthy daily job must not be flagged overdue 2h06m after exit 0: {daily_2h06m:?}"
+    );
+    assert_eq!(daily_2h06m["next_run_at"], iso(expected_fallback_next));
+
+    // 4. Advance past multi-slot second slot + 1h grace (+3h05m after run_at): multi-slot job
+    //    MUST flag overdue when its close second slot is missed, while daily job stays ok.
+    t.advance(TimeDelta::hours(1));
+    let at_3h06m = t.ok("GET", "/v1/schedules", None, None).await;
+    assert_eq!(
+        by_id(&at_3h06m, "com.example.disk-space-daily")["state"],
+        "ok"
+    );
+    assert_eq!(
+        by_id(&at_3h06m, "com.example.multi-slot")["state"],
+        "overdue",
+        "missed close slot on multi-slot StartCalendarInterval array must flag overdue"
+    );
+
+    // 5. Advance past next-day deadline + 1h grace (+25h06m after run_at) without `runs` advancing:
+    //    genuinely missed next-day run on the daily job MUST flag overdue.
+    t.advance(TimeDelta::hours(22));
+    let next_day_missed = t.ok("GET", "/v1/schedules", None, None).await;
+    assert_eq!(
+        by_id(&next_day_missed, "com.example.disk-space-daily")["state"],
+        "overdue",
+        "genuinely missed next-day run must flag overdue"
+    );
+
+    // 6. Self-healing an already-poisoned DB row (where premature next_run_at was stored before
+    //    server deploy) on the next normal poll, plus `incoming_fresh_mtime` without runs delta.
+    let heal_run = t.clock.now() - TimeDelta::minutes(5);
+    let heal_premature = heal_run + TimeDelta::minutes(59);
+    let heal_next_day = heal_run + TimeDelta::hours(25);
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.disk-space-daily",
+                "name": "com.example.disk-space-daily",
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "Daily 04:30",
+                "schedule_raw": "StartCalendarInterval={\"Hour\":4,\"Minute\":30}",
+                "expected_interval_secs": 86_400,
+                "state": "ok",
+                "last_run_at": iso(heal_run),
+                "next_run_at": iso(heal_premature),
+                "last_exit_code": 0,
+                "run_count": 2
+            }]
+        })),
+    )
+    .await;
+    let after_fresh_mtime = t
+        .ok("GET", "/v1/schedules?q=disk-space-daily", None, None)
+        .await;
+    assert_eq!(after_fresh_mtime["jobs"][0]["state"], "ok");
+    assert_eq!(
+        after_fresh_mtime["jobs"][0]["next_run_at"],
+        iso(heal_run + TimeDelta::hours(24)),
+        "incoming_fresh_mtime with unchanged runs must also reject premature next_run_at"
+    );
+
+    let poisoned_ms = heal_premature.timestamp_millis();
+    t.exec(&format!(
+        "UPDATE scheduled_jobs SET next_run_at = {poisoned_ms} \
+         WHERE job_key = 'mac:launchd:com.example.disk-space-daily'"
+    ));
+    t.advance(TimeDelta::hours(2));
+    let before_heal = t
+        .ok("GET", "/v1/schedules?q=disk-space-daily", None, None)
+        .await;
+    assert_eq!(before_heal["jobs"][0]["state"], "overdue");
+
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.disk-space-daily",
+                "name": "com.example.disk-space-daily",
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "Daily 04:30",
+                "schedule_raw": "StartCalendarInterval={\"Hour\":4,\"Minute\":30}",
+                "expected_interval_secs": 86_400,
+                "state": "ok",
+                "last_run_at": iso(heal_run),
+                "next_run_at": iso(heal_next_day),
+                "last_exit_code": 0,
+                "run_count": 2
+            }]
+        })),
+    )
+    .await;
+    let after_heal = t
+        .ok("GET", "/v1/schedules?q=disk-space-daily", None, None)
+        .await;
+    assert_eq!(after_heal["jobs"][0]["state"], "ok");
+    assert_eq!(after_heal["jobs"][0]["next_run_at"], iso(heal_next_day));
+
+    // 7. Silent run (`runs` increments without fresh log mtime) also rejects premature next_run_at
+    //    and falls back to reported_at + 24h.
+    t.advance(TimeDelta::hours(24));
+    let silent_report = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.disk-space-daily",
+                "name": "com.example.disk-space-daily",
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "Daily 04:30",
+                "schedule_raw": "StartCalendarInterval={\"Hour\":4,\"Minute\":30}",
+                "expected_interval_secs": 86_400,
+                "state": "ok",
+                "last_run_at": iso(heal_run),
+                "next_run_at": iso(silent_report + TimeDelta::minutes(55)),
+                "last_exit_code": 0,
+                "run_count": 3
+            }]
+        })),
+    )
+    .await;
+    let after_silent = t
+        .ok("GET", "/v1/schedules?q=disk-space-daily", None, None)
+        .await;
+    assert_eq!(after_silent["jobs"][0]["state"], "ok");
+    assert_eq!(
+        after_silent["jobs"][0]["next_run_at"],
+        iso(silent_report + TimeDelta::hours(24))
+    );
+}
