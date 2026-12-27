@@ -5892,3 +5892,210 @@ async fn pause_interrupts_multiple_interruptible_hosts_fetches_board_state_once(
     assert_eq!(task_gets, 1);
     assert_eq!(agent_gets, 1);
 }
+
+#[tokio::test]
+async fn unregistered_config_runners_align_heartbeat_and_claim_and_warn_once_per_daemon() {
+    use reachability::test_capture::LogCapture;
+    use tracing::Level;
+    use tracing::instrument::WithSubscriber as _;
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let repo_key = "github.com/org/demo".to_owned();
+    let board_slug: BoardSlug = "factory".parse().unwrap();
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-27T03:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        resps.insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        resps.insert(
+            (
+                "PUT".to_owned(),
+                "/v1/devices/test-mac/heartbeat".to_owned(),
+            ),
+            (
+                StatusCode::OK,
+                serde_json::json!({"name": "test-mac", "status": "online"}),
+            ),
+        );
+        resps.insert(
+            ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+            (StatusCode::OK, serde_json::json!({"claimed": []})),
+        );
+    }
+
+    let mut cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some("test-mac".parse().unwrap()),
+        dispatch_mode: DispatchMode::Pull,
+        runners: vec!["acp".into(), "t3".into(), "bogus".into()],
+        ..Config::default()
+    };
+    cfg.projects.insert(repo_key.clone(), repo_dir.clone());
+    std::fs::write(
+        home.config_path(),
+        format!(
+            "server = \"http://{}\"\ndevice = \"test-mac\"\ndispatch_mode = \"pull\"\nrunners = [\"acp\", \"t3\", \"bogus\"]\n\n[projects]\n\"{}\" = {:?}\n",
+            srv.addr,
+            repo_key,
+            repo_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    let make_daemon = |cfg: Config| {
+        let client = Client::new(
+            cfg.server.as_deref().unwrap(),
+            "test-token".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = Ctx {
+            home: home.clone(),
+            config: cfg,
+            device: "test-mac".parse().unwrap(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client,
+        };
+        let mut d = Daemon::new_headless(ctx)
+            .with_runner(crate::runner::FakeRunner::new("acp"))
+            .with_clock(Arc::new(move || now));
+        d.set_dispatch_claim_supported(true);
+        d
+    };
+
+    let (capture, subscriber) = LogCapture::new();
+    let mut daemon = make_daemon(cfg.clone());
+    async {
+        // Heartbeats and dispatch/claim advertise the exact same intersected runner set.
+        let hb = daemon.build_heartbeat_at(now);
+        assert_eq!(hb.runners, vec!["acp", "deterministic"]);
+        assert_eq!(
+            daemon.available_claim_runners(now),
+            vec!["acp", "deterministic"]
+        );
+
+        // Multiple heartbeats, claim polls, and active_acp_auth_backoff checks must not repeat WARNs.
+        for i in 0..4 {
+            let t = now + TimeDelta::seconds(i);
+            assert!(daemon.send_heartbeat(t).await.unwrap());
+            daemon.reconcile(t).await.unwrap();
+            let _ = daemon.active_acp_auth_backoff(t);
+        }
+
+        // Even with an active ACP auth backoff, repeated active_acp_auth_backoff checks emit no new WARNs.
+        let _ = daemon.record_runner_auth_backoff(
+            &board_slug,
+            None,
+            None,
+            "acp",
+            "-32000: Authentication required",
+            now,
+        );
+        for i in 1..=3 {
+            assert!(
+                daemon
+                    .active_acp_auth_backoff(now + TimeDelta::seconds(i))
+                    .is_some()
+            );
+        }
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    // Verify wire payloads sent to /heartbeat and /dispatch/claim match and omit unregistered runners.
+    {
+        let bodies = srv.bodies.lock().unwrap();
+        let hb_runners: Vec<serde_json::Value> = bodies
+            .iter()
+            .filter(|(m, p, _)| m == "PUT" && p == "/v1/devices/test-mac/heartbeat")
+            .map(|(_, _, b)| b["runners"].clone())
+            .collect();
+        let claim_runners: Vec<serde_json::Value> = bodies
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/v1/dispatch/claim")
+            .map(|(_, _, b)| b["runners"].clone())
+            .collect();
+        assert_eq!(hb_runners.len(), 4);
+        assert_eq!(claim_runners.len(), 4);
+        for r in hb_runners.iter().chain(claim_runners.iter()) {
+            assert_eq!(*r, serde_json::json!(["acp", "deterministic"]));
+        }
+    }
+
+    let runner_warns: Vec<String> = capture
+        .messages_at(Level::WARN)
+        .into_iter()
+        .filter(|m| m.contains("config.toml lists runner"))
+        .collect();
+    assert_eq!(
+        runner_warns.len(),
+        2,
+        "expected exactly one WARN per unregistered runner (t3, bogus): {runner_warns:?}"
+    );
+    assert!(runner_warns.iter().any(|m| m.contains("\"t3\"")));
+    assert!(runner_warns.iter().any(|m| m.contains("\"bogus\"")));
+
+    // Editing config.toml to add a new unregistered runner warns once for the new runner only.
+    std::fs::write(
+        home.config_path(),
+        format!(
+            "server = \"http://{}\"\ndevice = \"test-mac\"\ndispatch_mode = \"pull\"\nrunners = [\"acp\", \"t3\", \"bogus\", \"extra\"]\n\n[projects]\n\"{}\" = {:?}\n",
+            srv.addr,
+            repo_key,
+            repo_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let (reload_capture, reload_sub) = LogCapture::new();
+    tracing::subscriber::with_default(reload_sub, || {
+        daemon.reload_config();
+        let _ = daemon.build_heartbeat_at(now);
+        let _ = daemon.available_claim_runners(now);
+    });
+    let reload_warns: Vec<String> = reload_capture
+        .messages_at(Level::WARN)
+        .into_iter()
+        .filter(|m| m.contains("config.toml lists runner"))
+        .collect();
+    assert_eq!(
+        reload_warns.len(),
+        1,
+        "reload should warn once for newly added runner only: {reload_warns:?}"
+    );
+    assert!(reload_warns[0].contains("\"extra\""));
+
+    // A separate Daemon instance maintains its own deduplication state and warns once too.
+    let (second_capture, second_sub) = LogCapture::new();
+    let second_daemon = make_daemon(cfg);
+    tracing::subscriber::with_default(second_sub, || {
+        let _ = second_daemon.build_heartbeat_at(now);
+        let _ = second_daemon.available_claim_runners(now);
+        let _ = second_daemon.build_heartbeat_at(now);
+    });
+    let second_warns: Vec<String> = second_capture
+        .messages_at(Level::WARN)
+        .into_iter()
+        .filter(|m| m.contains("config.toml lists runner"))
+        .collect();
+    assert_eq!(
+        second_warns.len(),
+        2,
+        "separate daemon instance should warn once per unregistered runner: {second_warns:?}"
+    );
+}

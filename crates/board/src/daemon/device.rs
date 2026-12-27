@@ -362,13 +362,20 @@ pub fn effective_runners(config: &Config, active_runner: &str) -> Vec<String> {
     out
 }
 
-/// Advertised runner kinds for device heartbeats: explicit `config.runners` when non-empty,
-/// else all registered runners in `registered` plus `"deterministic"` (deduplicated).
+/// Advertised runner kinds for device heartbeats: intersects explicit `config.runners`
+/// with runners actually registered in the daemon's `RunnerRegistry` plus the built-in
+/// `"deterministic"` runner (falling back to all `registered` runners when none of
+/// `config.runners` are runnable), and always ensures `"deterministic"` is present.
 pub fn advertised_runners(config: &Config, registered: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for runner in &config.runners {
         let trimmed = runner.trim();
-        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_runnable =
+            trimmed == "deterministic" || registered.iter().any(|r| r.trim() == trimmed);
+        if is_runnable && !out.iter().any(|existing| existing == trimmed) {
             out.push(trimmed.to_owned());
         }
     }
@@ -379,32 +386,33 @@ pub fn advertised_runners(config: &Config, registered: &[String]) -> Vec<String>
                 out.push(trimmed.to_owned());
             }
         }
-        if !out.iter().any(|existing| existing == "deterministic") {
-            out.push("deterministic".to_owned());
-        }
+    }
+    if !out.iter().any(|existing| existing == "deterministic") {
+        out.push("deterministic".to_owned());
     }
     out
 }
 
-/// Runner kinds sent in `POST /v1/dispatch/claim`: intersects explicit `config.runners`
-/// with runners actually registered in the daemon's `RunnerRegistry` (plus the built-in
-/// `"deterministic"` runner) so the scheduler never assigns an unconfigured runner kind.
+/// Runner kinds sent in `POST /v1/dispatch/claim`: matches [`advertised_runners`] so
+/// device heartbeats and claim polls always advertise the exact same runnable runner set.
 pub fn claim_runners(config: &Config, registered: &[String]) -> Vec<String> {
+    advertised_runners(config, registered)
+}
+
+/// Configured `config.runners` entries that are neither `"deterministic"` nor present in
+/// `registered`, trimmed and deduplicated preserving order.
+pub fn unregistered_runners(config: &Config, registered: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    let advertised = advertised_runners(config, registered);
-    for runner in advertised {
-        if runner == "deterministic" || registered.iter().any(|r| r == &runner) {
-            if !out.iter().any(|existing| existing == &runner) {
-                out.push(runner);
-            }
-        } else {
-            tracing::warn!(
-                "config.toml lists runner {runner:?}, which is not configured/registered in this daemon; omitting from dispatch/claim"
-            );
+    for runner in &config.runners {
+        let trimmed = runner.trim();
+        if trimmed.is_empty() || trimmed == "deterministic" {
+            continue;
         }
-    }
-    if !out.iter().any(|existing| existing == "deterministic") {
-        out.push("deterministic".to_owned());
+        if !registered.iter().any(|r| r.trim() == trimmed)
+            && !out.iter().any(|existing| existing == trimmed)
+        {
+            out.push(trimmed.to_owned());
+        }
     }
     out
 }
@@ -1973,7 +1981,8 @@ mod tests {
         assert!(!with_device.contains(&"device:other-host".to_owned()));
         config.device = None;
 
-        // Runners and protocol features default cleanly and honor overrides.
+        // Runners and protocol features default cleanly and honor overrides while
+        // intersecting `config.runners` with registered runners + `"deterministic"`.
         assert_eq!(effective_runners(&config, "t3"), vec!["t3"]);
         assert_eq!(
             advertised_runners(&config, &["acp".into(), "t3".into()]),
@@ -1987,17 +1996,25 @@ mod tests {
         assert_eq!(effective_runners(&config, "t3"), vec!["acp", "t3"]);
         assert_eq!(
             advertised_runners(&config, &["t3".into()]),
-            vec!["acp", "t3"]
+            vec!["t3", "deterministic"]
         );
         assert_eq!(
             claim_runners(&config, &["t3".into()]),
             vec!["t3", "deterministic"]
         );
         assert_eq!(
+            advertised_runners(&config, &["acp".into(), "t3".into()]),
+            vec!["acp", "t3", "deterministic"]
+        );
+        assert_eq!(
             claim_runners(&config, &["acp".into(), "t3".into()]),
             vec!["acp", "t3", "deterministic"]
         );
         config.runners = vec!["t3".into(), "acp".into(), "deterministic".into()];
+        assert_eq!(
+            advertised_runners(&config, &["acp".into(), "t3".into()]),
+            vec!["t3", "acp", "deterministic"]
+        );
         assert_eq!(
             claim_runners(&config, &["acp".into(), "t3".into()]),
             vec!["t3", "acp", "deterministic"]
@@ -2039,6 +2056,80 @@ mod tests {
         assert_eq!(cost_units_for_judge(JudgeKind::Verdict), 1);
         assert_eq!(cost_units_for_judge(JudgeKind::Triage), 1);
         assert_eq!(cost_units_for_judge(JudgeKind::Goal), 1);
+    }
+
+    #[test]
+    fn advertised_and_claim_runners_align_filter_unregistered_and_emit_no_warns() {
+        use crate::daemon::reachability::test_capture::LogCapture;
+        use tracing::Level;
+
+        let (capture, subscriber) = LogCapture::new();
+        tracing::subscriber::with_default(subscriber, || {
+            // Partial overlap: unregistered "t3" is omitted from both heartbeat and claim.
+            let cfg = Config {
+                runners: vec!["acp".into(), " t3 ".into(), "t3".into(), String::new()],
+                ..Default::default()
+            };
+            let registered = vec!["acp".to_owned()];
+            assert_eq!(
+                advertised_runners(&cfg, &registered),
+                vec!["acp", "deterministic"]
+            );
+            assert_eq!(
+                claim_runners(&cfg, &registered),
+                vec!["acp", "deterministic"]
+            );
+            assert_eq!(unregistered_runners(&cfg, &registered), vec!["t3"]);
+
+            // No overlap: falls back to registered + "deterministic" on both paths.
+            let all_unregistered = Config {
+                runners: vec!["t3".into(), "bogus".into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                advertised_runners(&all_unregistered, &registered),
+                vec!["acp", "deterministic"]
+            );
+            assert_eq!(
+                claim_runners(&all_unregistered, &registered),
+                vec!["acp", "deterministic"]
+            );
+            assert_eq!(
+                unregistered_runners(&all_unregistered, &registered),
+                vec!["t3", "bogus"]
+            );
+
+            // No overlap and empty registry: still advertises and claims "deterministic".
+            assert_eq!(
+                advertised_runners(&all_unregistered, &[]),
+                vec!["deterministic"]
+            );
+            assert_eq!(claim_runners(&all_unregistered, &[]), vec!["deterministic"]);
+
+            // Explicit deterministic-only config does not re-add registered LLM runners.
+            let det_only = Config {
+                runners: vec!["deterministic".into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                advertised_runners(&det_only, &registered),
+                vec!["deterministic"]
+            );
+            assert_eq!(claim_runners(&det_only, &registered), vec!["deterministic"]);
+            assert!(unregistered_runners(&det_only, &registered).is_empty());
+
+            // Repeated calls remain pure and emit zero WARN logs.
+            for _ in 0..5 {
+                let _ = advertised_runners(&cfg, &registered);
+                let _ = claim_runners(&cfg, &registered);
+            }
+        });
+        assert_eq!(
+            capture.count_level(Level::WARN),
+            0,
+            "pure runner helpers must not emit per-call WARNs: {:?}",
+            capture.messages_at(Level::WARN)
+        );
     }
 
     #[test]

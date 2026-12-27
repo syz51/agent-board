@@ -10076,7 +10076,7 @@ async fn periodic_device_heartbeat_reports_capacity_free_units_and_degrades_on_4
         sent.capabilities
             .contains(&format!("os:{}", board::daemon::device::host_os()))
     );
-    assert_eq!(sent.runners, vec!["t3"]);
+    assert_eq!(sent.runners, vec!["t3", "deterministic"]);
     assert_eq!(sent.repos, vec![REPO]);
     assert_eq!(sent.protocol_features, vec!["v1-json", "sse-v1"]);
 
