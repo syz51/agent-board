@@ -2034,12 +2034,17 @@ fn compute_launchd_next_run_in_tz<Tz: TimeZone>(
             } else {
                 None
             };
+            // Account for skipping a duplicate slot at `day_offset == 1` when a backward TZ/DST
+            // shift crosses local midnight:
+            // - yearly (leap year): 1 + 366 = 367 -> 368
+            // - monthly (day 31 across a 30-day month, e.g. Aug 31 -> Oct 31): 1 + 61 = 62 -> 63
+            // - weekly: 1 + 7 = 8 -> 9
             let max_days = if month.is_some() {
-                367
+                368
             } else if day.is_some() {
-                62
+                63
             } else {
-                8
+                9
             };
             for day_offset in 0..max_days {
                 let candidate_date = local_now.date_naive() + TimeDelta::days(day_offset);
@@ -3720,6 +3725,88 @@ gui/501/dev.agent-board.watch = {\n\
                 &plus8
             ),
             Some(dup_slot)
+        );
+    }
+
+    #[test]
+    fn compute_launchd_next_run_handles_midnight_crossing_timezone_shifts() {
+        let plus8 = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+
+        // 1. Weekly {Weekday: 1, Hour: 0, Minute: 30}: ran at 2026-12-28 00:30:14+09:00
+        //    (2026-12-27T15:30:14Z). At 2026-12-27T15:35:00Z in +08:00 (Sunday 23:35, day_offset=0),
+        //    Monday 00:30+08:00 is at day_offset=1 (skipped), so next Monday is day_offset=8.
+        let weekly = serde_json::json!({ "Weekday": 1, "Hour": 0, "Minute": 30 });
+        let weekly_last = DateTime::parse_from_rfc3339("2026-12-27T15:30:14Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let weekly_now = DateTime::parse_from_rfc3339("2026-12-27T15:35:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let weekly_expected = DateTime::parse_from_rfc3339("2027-01-03T16:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&weekly),
+                Some(weekly_last),
+                Some(2),
+                weekly_now,
+                &plus8
+            ),
+            Some(weekly_expected)
+        );
+
+        // 2. Monthly {Day: 31, Hour: 0, Minute: 30} across a 30-day month (Sep): ran at
+        //    2026-08-31 00:30:14+09:00 (2026-08-30T15:30:14Z). At 2026-08-30T15:35:00Z in +08:00
+        //    (Aug 30 23:35, day_offset=0), Aug 31 00:30+08:00 is at day_offset=1 (skipped), and
+        //    Oct 31 00:30+08:00 is at day_offset=62.
+        let monthly = serde_json::json!({ "Day": 31, "Hour": 0, "Minute": 30 });
+        let monthly_last = DateTime::parse_from_rfc3339("2026-08-30T15:30:14Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let monthly_now = DateTime::parse_from_rfc3339("2026-08-30T15:35:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let monthly_expected = DateTime::parse_from_rfc3339("2026-10-30T16:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&monthly),
+                Some(monthly_last),
+                Some(2),
+                monthly_now,
+                &plus8
+            ),
+            Some(monthly_expected)
+        );
+
+        // 3. Yearly {Month: 1, Day: 1, Hour: 0, Minute: 30} on a leap year (2028): ran at
+        //    2028-01-01 00:30:14+09:00 (2027-12-31T15:30:14Z). At 2027-12-31T15:35:00Z in +08:00
+        //    (Dec 31 2027 23:35, day_offset=0), Jan 1 2028 00:30+08:00 is at day_offset=1 (skipped),
+        //    and Jan 1 2029 00:30+08:00 is at day_offset=367.
+        let yearly = serde_json::json!({ "Month": 1, "Day": 1, "Hour": 0, "Minute": 30 });
+        let yearly_last = DateTime::parse_from_rfc3339("2027-12-31T15:30:14Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let yearly_now = DateTime::parse_from_rfc3339("2027-12-31T15:35:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let yearly_expected = DateTime::parse_from_rfc3339("2028-12-31T16:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            compute_launchd_next_run_in_tz(
+                None,
+                Some(&yearly),
+                Some(yearly_last),
+                Some(2),
+                yearly_now,
+                &plus8
+            ),
+            Some(yearly_expected)
         );
     }
 
