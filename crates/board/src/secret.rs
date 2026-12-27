@@ -42,6 +42,9 @@ use crate::interactive_host::{InteractiveHost, resolve_local_host};
 pub const SECRET_DIR_ENV: &str = "BOARD_SECRET_DIR";
 /// Environment variable overriding the `agent-desktop` UDS socket path (matches `agent-desktop`).
 pub const DESKTOP_SOCKET_ENV: &str = "DESKTOP_SOCKET";
+/// Environment variable set by `orcad` (`orca serve`) when serving interactive Orca clients
+/// remotely from a headless/separate host.
+pub const ORCA_SERVE_RUNTIME_ENV: &str = "ORCA_SERVE_RUNTIME";
 /// Minimum remaining lifetime required before reusing an existing cached secret file.
 const REUSE_MIN_MARGIN_SECS: i64 = 5;
 /// Grace window before Telegram pings when a local native macOS card is already open.
@@ -530,6 +533,67 @@ pub fn default_desktop_socket_path() -> Option<PathBuf> {
     }
 }
 
+/// Maximum `agent_id` length accepted by `agent-desktop`'s `request_secret_prompt`.
+const DESKTOP_AGENT_ID_CHARS_MAX: usize = 128;
+
+/// Detects whether this process runs under a remotely-served Orca host (`ORCA_SERVE_RUNTIME`
+/// non-empty, e.g. `"orcad"`), where the user's Orca UI may live on another Mac or mobile device.
+pub fn detect_remote_serve_runtime() -> Option<String> {
+    std::env::var(ORCA_SERVE_RUNTIME_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn sanitize_desktop_agent_id(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(DESKTOP_AGENT_ID_CHARS_MAX)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn sanitize_desktop_reason(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let clean: String = normalized
+        .chars()
+        .filter_map(|c| match c {
+            '\t' => Some(' '),
+            '\n' => Some('\n'),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        "Secret requested".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Computes the non-empty `agent_id` required by `agent-desktop`'s `request_secret_prompt` RPC.
+///
+/// `desktop-proto::RequestSecretPromptParams` requires a non-empty `agent_id` string (1..=128
+/// printable chars without control chars); omitting it causes `desktopd` to reject the RPC with
+/// `invalid_input: missing field agent_id`.
+pub fn resolve_desktop_agent_id(agent: Option<&AgentId>, device: Option<&DeviceName>) -> String {
+    if let Some(a) = agent
+        && let Some(clean) = sanitize_desktop_agent_id(&a.to_string())
+    {
+        return clean;
+    }
+    if let Some(d) = device
+        && let Some(clean) = sanitize_desktop_agent_id(&format!("device:{d}"))
+    {
+        return clean;
+    }
+    "agent-board".to_owned()
+}
+
 /// Outcome of calling local `agent-desktop` UDS `request_secret_prompt`.
 pub enum DesktopOutcome {
     Saved(BTreeMap<String, String>),
@@ -566,10 +630,15 @@ pub async fn desktop_request_secret_prompt(
         Err(_) => return DesktopOutcome::Unavailable("uds connect timed out".to_owned()),
     };
 
+    let effective_agent_id = agent_id
+        .and_then(sanitize_desktop_agent_id)
+        .unwrap_or_else(|| "agent-board".to_owned());
+    let clean_reason = sanitize_desktop_reason(reason);
     let mut params = json!({
         "request_id": request_id,
         "label": label,
-        "reason": reason,
+        "reason": clean_reason,
+        "agent_id": effective_agent_id,
         "expires_at": expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
     if !fields.is_empty() {
@@ -577,9 +646,6 @@ pub async fn desktop_request_secret_prompt(
     }
     if let Some(u) = url {
         params["url"] = json!(u);
-    }
-    if let Some(a) = agent_id {
-        params["agent_id"] = json!(a);
     }
     let req = json!({
         "id": 1,
@@ -883,6 +949,20 @@ impl RequestSecretParams {
     }
 }
 
+/// Non-secret status of local `agent-desktop` UDS secret-card dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalPromptState {
+    /// Local native macOS card opened via this host's `desktopd` UDS socket.
+    Opened,
+    /// Local `desktopd` socket existed, but dispatch failed or was rejected (for example
+    /// `screen_locked`, `backend_error`, `invalid_input`, or connection failure).
+    Unavailable,
+    /// Local native card was skipped (socket unconfigured/absent or deduplicated against an
+    /// existing in-flight server prompt).
+    Skipped,
+}
+
 /// Terminal or pending response returned to the `request_secret` MCP tool caller.
 /// NEVER carries plaintext secret bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -897,6 +977,12 @@ pub enum SecretToolOutcome {
         note: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         web_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_prompt: Option<LocalPromptState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_prompt_reason: Option<String>,
     },
     Declined,
     TimedOut,
@@ -915,6 +1001,9 @@ pub struct SecretRuntime {
     pub sync_wait: Duration,
     pub telegram_delay_secs: u64,
     pub prompt_ttl_secs: u64,
+    /// Non-empty remote host runtime name (e.g. `"orcad"` from `ORCA_SERVE_RUNTIME`) when the
+    /// interactive client is connected remotely rather than viewing this host's display.
+    pub remote_serve_runtime: Option<String>,
 }
 
 impl SecretRuntime {
@@ -925,6 +1014,12 @@ impl SecretRuntime {
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_millis)
             .unwrap_or_else(|| Duration::from_secs(SECRET_SYNC_WAIT_SECS_DEFAULT));
+        let remote_serve_runtime = detect_remote_serve_runtime();
+        let telegram_delay_secs = if remote_serve_runtime.is_some() {
+            0
+        } else {
+            LOCAL_UDS_TELEGRAM_DELAY_SECS
+        };
         Ok(Self {
             vault,
             desktop_socket: default_desktop_socket_path(),
@@ -934,8 +1029,9 @@ impl SecretRuntime {
             config: ctx.config.clone(),
             host: None,
             sync_wait,
-            telegram_delay_secs: LOCAL_UDS_TELEGRAM_DELAY_SECS,
+            telegram_delay_secs,
             prompt_ttl_secs: board_proto::SECRET_PROMPT_TTL_SECS_DEFAULT,
+            remote_serve_runtime,
         })
     }
 }
@@ -1079,41 +1175,87 @@ pub async fn execute_request_secret(
 
     let mut request_id = format!("sec-{}", random_hex_12());
     let mut prompt_expires_at = now + TimeDelta::seconds(runtime.prompt_ttl_secs as i64);
+    let device_name = runtime.device.as_ref().map(ToString::to_string);
+    let desktop_agent_id =
+        resolve_desktop_agent_id(runtime.agent.as_ref(), runtime.device.as_ref());
 
     // 1. Start local macOS `agent-desktop` UDS prompt when a socket path exists.
-    let mut uds_handle = runtime.desktop_socket.clone().and_then(|sock| {
-        if !sock.exists() {
-            return None;
-        }
-        let req_id = request_id.clone();
-        let label = params.label.clone();
-        let reason = params.reason.clone();
-        let fields = params.fields.clone();
-        let url = params.url.clone();
-        let agent_str = runtime.agent.as_ref().map(|a| a.to_string());
-        Some(tokio::spawn(async move {
-            desktop_request_secret_prompt(
-                &sock,
-                &req_id,
-                &label,
-                &reason,
-                &fields,
-                url.as_deref(),
-                agent_str.as_deref(),
-                prompt_expires_at,
-            )
-            .await
-        }))
-    });
+    let (mut uds_handle, mut local_prompt_state, mut local_prompt_reason) =
+        match runtime.desktop_socket.clone() {
+            None => {
+                let reason = "local desktop socket not configured".to_owned();
+                tracing::info!(
+                    request_id = %request_id,
+                    device = ?device_name,
+                    reason = %reason,
+                    "request_secret: local desktop UDS skipped"
+                );
+                (None, LocalPromptState::Skipped, Some(reason))
+            }
+            Some(sock) if !sock.exists() => {
+                let reason = format!("desktopd socket not found at {}", sock.display());
+                tracing::info!(
+                    request_id = %request_id,
+                    device = ?device_name,
+                    socket = %sock.display(),
+                    "request_secret: local desktop UDS skipped"
+                );
+                (None, LocalPromptState::Skipped, Some(reason))
+            }
+            Some(sock) => {
+                let req_id = request_id.clone();
+                let label = params.label.clone();
+                let reason = params.reason.clone();
+                let fields = params.fields.clone();
+                let url = params.url.clone();
+                let agent_str = desktop_agent_id.clone();
+                let handle = tokio::spawn(async move {
+                    desktop_request_secret_prompt(
+                        &sock,
+                        &req_id,
+                        &label,
+                        &reason,
+                        &fields,
+                        url.as_deref(),
+                        Some(&agent_str),
+                        prompt_expires_at,
+                    )
+                    .await
+                });
+                (Some(handle), LocalPromptState::Opened, None)
+            }
+        };
 
-    // Give local UDS a brief moment to report fast refusal / `--headless` `backend_error`
-    // (or fast answer in tests) so headless hosts ping Telegram immediately without delay.
+    // Give local UDS a brief moment to report fast refusal / `--headless` `backend_error` /
+    // `screen_locked` (or fast answer in tests) so headless or locked hosts ping Telegram
+    // immediately without delay.
     let mut uds_active = uds_handle.is_some();
     if let Some(handle) = uds_handle.as_mut() {
         match tokio::time::timeout(Duration::from_millis(UDS_FAST_PROBE_MS), handle).await {
-            Ok(Ok(DesktopOutcome::Unavailable(_))) | Ok(Err(_)) => {
+            Ok(Ok(DesktopOutcome::Unavailable(reason))) => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    device = ?device_name,
+                    reason = %reason,
+                    "request_secret: local desktop UDS unavailable; falling back to Web UI"
+                );
                 uds_handle = None;
                 uds_active = false;
+                local_prompt_state = LocalPromptState::Unavailable;
+                local_prompt_reason = Some(reason);
+            }
+            Ok(Err(join_err)) => {
+                let reason = format!("uds task failed: {join_err}");
+                tracing::warn!(
+                    request_id = %request_id,
+                    device = ?device_name,
+                    reason = %reason,
+                    "request_secret: local desktop UDS task failed; falling back to Web UI"
+                );
+                uds_handle = None;
+                uds_active = false;
+                local_prompt_state = LocalPromptState::Unavailable;
+                local_prompt_reason = Some(reason);
             }
             Ok(Ok(DesktopOutcome::Saved(mut values))) => {
                 let saved = runtime.vault.write_secret(
@@ -1136,13 +1278,35 @@ pub async fn execute_request_secret(
             Ok(Ok(DesktopOutcome::Cancelled)) => return Ok(SecretToolOutcome::Cancelled),
             Ok(Ok(DesktopOutcome::TimedOut)) => return Ok(SecretToolOutcome::TimedOut),
             Err(_) => {
-                // Still open and waiting on the user at the Mac!
+                // Still open and waiting on the user at this host's Mac display.
+                if let Some(rt) = runtime.remote_serve_runtime.as_deref() {
+                    let host_label = device_name.as_deref().unwrap_or("this host");
+                    let note = format!(
+                        "opened on remote host {host_label} ({ORCA_SERVE_RUNTIME_ENV}={rt}); \
+                         users on another device should open web_url or Orca Agent Fleet"
+                    );
+                    tracing::info!(
+                        request_id = %request_id,
+                        device = ?device_name,
+                        remote_serve_runtime = %rt,
+                        "request_secret: local desktop UDS card opened on remote-served host; \
+                         immediate Web/Telegram notification enabled"
+                    );
+                    local_prompt_reason = Some(note);
+                } else {
+                    tracing::info!(
+                        request_id = %request_id,
+                        device = ?device_name,
+                        "request_secret: local desktop UDS card opened"
+                    );
+                }
             }
         }
     }
 
     // 2. Open Tailscale Web fallback card on `board-server` (immediately notifies Telegram when
-    //    local UDS is unavailable, or after `telegram_delay_secs` when local UDS is active).
+    //    local UDS is unavailable OR when running under a remote-served host like `orcad`;
+    //    otherwise delays by `telegram_delay_secs` while the local native card is open).
     let mut web_url: Option<String> = None;
     let mut web_open = false;
     if let (Some(client), Some(device)) = (runtime.client.as_ref(), runtime.device.as_ref()) {
@@ -1159,11 +1323,13 @@ pub async fn execute_request_secret(
             idempotency_key: params.idempotency_key.clone(),
             ttl_secs: Some(params.ttl_secs),
             prompt_ttl_secs: Some(runtime.prompt_ttl_secs),
-            notify_telegram_after_secs: Some(if uds_active {
-                runtime.telegram_delay_secs
-            } else {
-                0
-            }),
+            notify_telegram_after_secs: Some(
+                if uds_active && runtime.remote_serve_runtime.is_none() {
+                    runtime.telegram_delay_secs
+                } else {
+                    0
+                },
+            ),
         };
         match client.create_secret(&create).await {
             Ok(view) => {
@@ -1181,6 +1347,10 @@ pub async fn execute_request_secret(
                     }
                     if uds_active {
                         uds_active = false;
+                        local_prompt_state = LocalPromptState::Skipped;
+                        local_prompt_reason = Some(
+                            "deduplicated against existing in-flight secret request".to_owned(),
+                        );
                         if let Some(sock) = runtime.desktop_socket.as_deref() {
                             desktop_cancel_secret_prompt(sock, &discarded_local_id).await;
                         }
@@ -1190,8 +1360,9 @@ pub async fn execute_request_secret(
             Err(err) => {
                 if !uds_active {
                     bail!(
-                        "no local desktop secret card is available and opening the Tailscale Web \
-                         fallback card failed: {err:#}"
+                        "no local desktop secret card is available ({}) and opening the Tailscale \
+                         Web fallback card failed: {err:#}",
+                        local_prompt_reason.as_deref().unwrap_or("unavailable")
                     );
                 }
                 tracing::debug!(
@@ -1201,11 +1372,13 @@ pub async fn execute_request_secret(
         }
     } else if !uds_active {
         bail!(
-            "no local desktop secret card is available and no board server/device is configured \
-             for Tailscale Web fallback"
+            "no local desktop secret card is available ({}) and no board server/device is \
+             configured for Tailscale Web fallback",
+            local_prompt_reason.as_deref().unwrap_or("unavailable")
         );
     }
 
+    let uds_diag = Arc::new(Mutex::new((local_prompt_state, local_prompt_reason)));
     let uds_abort_handle = uds_handle.as_ref().map(|h| h.abort_handle());
     let (sync_tx, sync_rx) = oneshot::channel::<SecretToolOutcome>();
     let resolved_notify = Arc::new(Notify::new());
@@ -1220,6 +1393,7 @@ pub async fn execute_request_secret(
     //    the 45s sync detach so an answer at any later point writes the 0600 file and wakes
     //    the session via `InteractiveHost::wake`.
     let bg_gate = Arc::clone(&gate);
+    let bg_uds_diag = Arc::clone(&uds_diag);
     let bg_resolved_notify = Arc::clone(&resolved_notify);
     let bg_state_notify = Arc::clone(&state_notify);
     let bg_vault = runtime.vault.clone();
@@ -1243,6 +1417,7 @@ pub async fn execute_request_secret(
             &bg_request_id,
             &bg_params,
             prompt_expires_at,
+            &bg_uds_diag,
         )
         .await;
 
@@ -1416,10 +1591,17 @@ pub async fn execute_request_secret(
             if let Some(outcome) = detach_guard.finish_detached_or_take_resolved() {
                 return Ok(outcome);
             }
+            let (local_prompt, local_prompt_reason) = {
+                let g = uds_diag.lock().unwrap_or_else(PoisonError::into_inner);
+                (Some(g.0), g.1.clone())
+            };
             Ok(SecretToolOutcome::Pending {
                 request_id,
                 note: PENDING_DETACH_NOTE.to_owned(),
                 web_url,
+                device: device_name,
+                local_prompt,
+                local_prompt_reason,
             })
         }
     }
@@ -1438,6 +1620,7 @@ async fn coordinate_ui_surfaces(
     request_id: &str,
     params: &RequestSecretParams,
     prompt_expires_at: Timestamp,
+    uds_diag: &Mutex<(LocalPromptState, Option<String>)>,
 ) -> (SecretToolOutcome, bool) {
     let wait_client = web_open.then_some(client).flatten().cloned();
     let web_req_id = request_id.to_owned();
@@ -1489,7 +1672,30 @@ async fn coordinate_ui_surfaces(
                 uds_res = handle => {
                     uds_handle = None;
                     match uds_res {
-                        Ok(DesktopOutcome::Unavailable(_)) | Err(_) => {
+                        Ok(DesktopOutcome::Unavailable(reason)) => {
+                            tracing::warn!(
+                                request_id = %request_id,
+                                reason = %reason,
+                                "request_secret: local desktop UDS became unavailable while waiting"
+                            );
+                            let mut g = uds_diag.lock().unwrap_or_else(PoisonError::into_inner);
+                            *g = (LocalPromptState::Unavailable, Some(reason));
+                            drop(g);
+                            if !web_open {
+                                return (SecretToolOutcome::Cancelled, false);
+                            }
+                            continue;
+                        }
+                        Err(join_err) => {
+                            let reason = format!("uds task failed: {join_err}");
+                            tracing::warn!(
+                                request_id = %request_id,
+                                reason = %reason,
+                                "request_secret: local desktop UDS task failed while waiting"
+                            );
+                            let mut g = uds_diag.lock().unwrap_or_else(PoisonError::into_inner);
+                            *g = (LocalPromptState::Unavailable, Some(reason));
+                            drop(g);
                             if !web_open {
                                 return (SecretToolOutcome::Cancelled, false);
                             }

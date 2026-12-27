@@ -92,6 +92,10 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "the ask object {id, status, question, ..., warning?}",
     ),
     ("asks", "a JSON array of asks"),
+    (
+        "secrets",
+        "a JSON array of pending secret prompt metadata [{request_id, device, agent?, label, reason, fields, url?, sudo_scope?, ttl_secs, status, created_at, expires_at, web_url?}] (never carries secret bytes)",
+    ),
     ("withdraw", "the ask object {id, status, question, ...}"),
     ("answer", "the ask object {id, status, question, ...}"),
     ("join", "the board object {slug, title, status, ...}"),
@@ -726,6 +730,8 @@ pub enum Command {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..).map(|n| n as usize))]
         limit: Option<usize>,
     },
+    /// List active pending ephemeral secret requests (metadata only, user tokens only).
+    Secrets,
     /// Withdraw an open ask you made, such as a duplicate or one you no longer need.
     Withdraw { id: i64 },
     /// Answer an ask (user tokens only).
@@ -2832,6 +2838,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let status = (status != "all").then_some(status.as_str());
             ops::asks(&ctx()?, status, board.as_ref(), limit).await?
         }
+        Command::Secrets => ops::secrets(&ctx()?).await?,
         Command::Withdraw { id } => ops::ask_withdraw(&ctx()?, id).await?,
         Command::Answer { id, answer } => ops::answer(&ctx()?, id, &answer).await?,
         Command::Join { board } => ops::join(&ctx()?, board).await?,

@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use board_proto::{
     Agent, AgentState, Ask, Board, DeviceEntry, DeviceStatus, DeviceStatusSource, ErrorLog, Event,
     EventType, Evidence, Handoff, Lease, LeaseResult, Note, NoteKind, Run, RunEventRecord,
-    SchedulerEvaluation, Stats, Task, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult,
-    Usage, UsageReserve,
+    SchedulerEvaluation, SecretPromptView, Stats, Task, TaskDetail, TaskId, TaskStatus, Timestamp,
+    TouchResult, Usage, UsageReserve,
 };
 use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
@@ -1516,6 +1516,57 @@ pub fn ask_list(asks: &[Ask]) -> String {
             }
             if let Some(answer) = &a.answer {
                 v["answer"] = json!(answer);
+            }
+            v
+        })
+        .collect();
+    format!("{}\n{}", lines.join("\n"), peer_block(&peer))
+}
+
+pub fn secret_line(secret: &SecretPromptView) -> String {
+    let mut line = format!(
+        "secret {} {} on {}",
+        secret.request_id,
+        enum_str(&secret.status),
+        secret.device
+    );
+    if let Some(agent) = &secret.agent {
+        let _ = write!(line, " by {agent}");
+    }
+    let _ = write!(
+        line,
+        " expires {}",
+        secret
+            .expires_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    if let Some(url) = &secret.web_url {
+        let _ = write!(line, " {url}");
+    }
+    line
+}
+
+/// Active pending ephemeral secret prompts with agent-authored labels/reasons as peer text.
+/// Never carries secret bytes.
+pub fn secret_list(secrets: &[SecretPromptView]) -> String {
+    if secrets.is_empty() {
+        return "no pending secret requests".into();
+    }
+    let lines: Vec<String> = secrets.iter().map(secret_line).collect();
+    let peer: Vec<Value> = secrets
+        .iter()
+        .map(|s| {
+            let mut v = json!({
+                "request_id": s.request_id,
+                "device": s.device,
+                "label": s.label,
+                "reason": s.reason,
+            });
+            if let Some(agent) = &s.agent {
+                v["by"] = json!(agent);
+            }
+            if let Some(url) = &s.web_url {
+                v["web_url"] = json!(url);
             }
             v
         })

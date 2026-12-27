@@ -23,8 +23,8 @@ use board::config::Config;
 use board::daemon::{Shutdown, device_rpc};
 use board::interactive_host::{InteractiveHost, RecentMessages, SessionInfo};
 use board::secret::{
-    PENDING_DETACH_NOTE, RequestSecretParams, SecretRuntime, SecretToolOutcome, SecretVault,
-    execute_request_secret,
+    LocalPromptState, PENDING_DETACH_NOTE, RequestSecretParams, SecretRuntime, SecretToolOutcome,
+    SecretVault, execute_request_secret, resolve_desktop_agent_id,
 };
 use board::t3::SendMode;
 use board_proto::{
@@ -304,6 +304,7 @@ async fn uds_local_card_saves_0600_file_and_detaches_with_wake_when_slow() {
         sync_wait: Duration::from_millis(50),
         telegram_delay_secs: 0,
         prompt_ttl_secs: 900,
+        remote_serve_runtime: None,
     };
 
     let outcome = execute_request_secret(params.clone(), runtime)
@@ -353,6 +354,7 @@ async fn uds_local_card_saves_0600_file_and_detaches_with_wake_when_slow() {
         sync_wait: Duration::from_millis(50),
         telegram_delay_secs: 0,
         prompt_ttl_secs: 900,
+        remote_serve_runtime: None,
     };
     let reused = execute_request_secret(params, runtime2).await.unwrap();
     match reused {
@@ -434,6 +436,7 @@ async fn headless_uds_falls_back_to_tailscale_web_and_daemon_delivers_without_sq
         sync_wait: Duration::from_millis(300),
         telegram_delay_secs: 0,
         prompt_ttl_secs: 900,
+        remote_serve_runtime: None,
     };
 
     // Start `execute_request_secret` -> detaches at 300ms -> user submits on Web UI -> wakes!
@@ -443,11 +446,22 @@ async fn headless_uds_falls_back_to_tailscale_web_and_daemon_delivers_without_sq
             request_id,
             note,
             web_url,
+            device,
+            local_prompt,
+            local_prompt_reason,
         } => {
             assert_eq!(note, PENDING_DETACH_NOTE);
             assert_eq!(
                 web_url.as_deref(),
                 Some(format!("https://board.example.ts.net/secrets/{request_id}").as_str())
+            );
+            assert_eq!(device.as_deref(), Some("laptop-a"));
+            assert_eq!(local_prompt, Some(LocalPromptState::Unavailable));
+            assert!(
+                local_prompt_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("backend_error") && r.contains("headless mode")),
+                "expected backend_error reason, got {local_prompt_reason:?}"
             );
             request_id
         }
@@ -872,6 +886,7 @@ async fn detach_boundary_direct_submit_writes_0600_file_cancels_uds_and_does_not
         sync_wait: Duration::from_millis(80),
         telegram_delay_secs: 15,
         prompt_ttl_secs: 900,
+        remote_serve_runtime: None,
     };
 
     let outcome = execute_request_secret(params, runtime).await.unwrap();
@@ -968,6 +983,7 @@ async fn detach_boundary_daemon_submit_returns_sync_cancels_uds_and_does_not_wak
         sync_wait: Duration::from_millis(80),
         telegram_delay_secs: 15,
         prompt_ttl_secs: 900,
+        remote_serve_runtime: None,
     };
 
     let outcome = execute_request_secret(params, runtime).await.unwrap();
@@ -1052,6 +1068,7 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
         sync_wait: Duration::from_millis(80),
         telegram_delay_secs: 15,
         prompt_ttl_secs: 900,
+        remote_serve_runtime: None,
     };
     let (id1, web_url1) = match execute_request_secret(params.clone(), runtime1)
         .await
@@ -1083,6 +1100,7 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
         sync_wait: Duration::from_millis(80),
         telegram_delay_secs: 15,
         prompt_ttl_secs: 900,
+        remote_serve_runtime: None,
     };
     let (id2, web_url2) = match execute_request_secret(params.clone(), runtime2)
         .await
@@ -1140,6 +1158,7 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
         sync_wait: Duration::from_secs(5),
         telegram_delay_secs: 0,
         prompt_ttl_secs: 900,
+        remote_serve_runtime: None,
     };
     let join_task = tokio::spawn(execute_request_secret(params, runtime3));
 
@@ -1223,6 +1242,7 @@ async fn detached_web_decline_wakes_once_when_both_board_watch_and_board_mcp_are
         sync_wait: Duration::from_millis(80),
         telegram_delay_secs: 0,
         prompt_ttl_secs: 300,
+        remote_serve_runtime: None,
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
@@ -1341,6 +1361,7 @@ async fn detached_web_decline_falls_back_to_board_mcp_wake_when_daemon_does_not_
         sync_wait: Duration::from_millis(80),
         telegram_delay_secs: 0,
         prompt_ttl_secs: 300,
+        remote_serve_runtime: None,
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
@@ -1564,6 +1585,7 @@ async fn detached_web_decline_with_open_uds_card_wakes_once_and_preserves_declin
         sync_wait: Duration::from_millis(80),
         telegram_delay_secs: 15,
         prompt_ttl_secs: 300,
+        remote_serve_runtime: None,
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
@@ -1705,6 +1727,7 @@ async fn detached_web_submit_with_open_uds_card_resolves_saved_without_409_and_w
         sync_wait: Duration::from_millis(80),
         telegram_delay_secs: 15,
         prompt_ttl_secs: 300,
+        remote_serve_runtime: None,
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
@@ -1834,6 +1857,7 @@ async fn sync_web_submit_with_open_uds_card_returns_saved_not_cancelled() {
         sync_wait: Duration::from_secs(5),
         telegram_delay_secs: 15,
         prompt_ttl_secs: 300,
+        remote_serve_runtime: None,
     };
     let mcp_task = tokio::spawn(execute_request_secret(params, runtime));
 
@@ -2037,4 +2061,650 @@ async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retr
     );
 
     poller.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn desktop_uds_always_sends_non_empty_agent_id_when_agent_is_none() {
+    assert_eq!(
+        resolve_desktop_agent_id(None, Some(&"laptop-air".parse().unwrap())),
+        "device:laptop-air"
+    );
+    assert_eq!(resolve_desktop_agent_id(None, None), "agent-board");
+    let long_agent: AgentId = format!("orca:{}", "a".repeat(200)).parse().unwrap();
+    assert_eq!(
+        resolve_desktop_agent_id(Some(&long_agent), None)
+            .chars()
+            .count(),
+        128
+    );
+
+    let dir = TempDir::new().unwrap();
+    let sock_path = dir.path().join("desktopd.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let seen_agent_id = Arc::new(Mutex::new(None::<String>));
+    let seen_bg = Arc::clone(&seen_agent_id);
+
+    let uds_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut buf = BufReader::new(reader);
+        let mut line = String::new();
+        buf.read_line(&mut line).await.unwrap();
+        let req: Value = serde_json::from_str(line.trim()).unwrap();
+        let reason_wire = req["method"]["params"]["reason"].as_str().unwrap();
+        assert!(
+            !reason_wire.contains('\t') && !reason_wire.contains('\r'),
+            "UDS reason must scrub tabs/CR for desktop-proto validation, got {reason_wire:?}"
+        );
+        let agent_id = req["method"]["params"]["agent_id"]
+            .as_str()
+            .expect("agent_id must always be serialized as a non-empty string for desktopd")
+            .to_owned();
+        *seen_bg.lock().unwrap() = Some(agent_id);
+        let req_id = req["method"]["params"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let resp = json!({
+            "id": 1,
+            "ok": "ok",
+            "result": {
+                "kind": "secret_prompt",
+                "request_id": req_id,
+                "status": "saved",
+                "values": { "value": "no-agent-secret" }
+            }
+        });
+        writer
+            .write_all(format!("{resp}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+    });
+
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let params = RequestSecretParams::validate(
+        "SSH password".to_owned(),
+        "Verify agent_id fallback\tand CRLF\r\nover desktopd UDS".to_owned(),
+        vec![],
+        None,
+        Some(300),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = SecretRuntime {
+        vault,
+        desktop_socket: Some(sock_path),
+        client: None,
+        device: Some("laptop-air".parse().unwrap()),
+        agent: None,
+        config: Config::default(),
+        host: None,
+        sync_wait: Duration::from_secs(2),
+        telegram_delay_secs: 0,
+        prompt_ttl_secs: 300,
+        remote_serve_runtime: None,
+    };
+
+    let outcome = execute_request_secret(params, runtime).await.unwrap();
+    uds_server.await.unwrap();
+    assert_eq!(
+        seen_agent_id.lock().unwrap().as_deref(),
+        Some("device:laptop-air")
+    );
+    match outcome {
+        SecretToolOutcome::Saved { file, .. } => {
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "no-agent-secret");
+        }
+        other => panic!("expected Saved, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegram_delay() {
+    #[derive(Clone, Default)]
+    struct MockCreateState {
+        notify_delays: Arc<Mutex<Vec<Option<u64>>>>,
+    }
+
+    async fn mock_create(
+        AxumState(st): AxumState<MockCreateState>,
+        Json(req): Json<CreateSecretPrompt>,
+    ) -> Json<SecretPromptView> {
+        st.notify_delays
+            .lock()
+            .unwrap()
+            .push(req.notify_telegram_after_secs);
+        let now = board_server::Clock::now(&SystemClock);
+        let req_id = req.request_id.unwrap_or_else(|| "sec-mock-obs".to_owned());
+        Json(SecretPromptView {
+            request_id: req_id.clone(),
+            device: req.device,
+            agent: req.agent,
+            label: req.label,
+            reason: req.reason,
+            fields: req.fields,
+            url: req.url,
+            sudo_scope: req.sudo_scope,
+            ttl_secs: req.ttl_secs.unwrap_or(900),
+            status: SecretPromptStatus::Pending,
+            created_at: now,
+            expires_at: now + TimeDelta::seconds(900),
+            web_url: Some(format!("https://board.example.ts.net/secrets/{req_id}")),
+        })
+    }
+
+    async fn mock_wait(AxumPath(id): AxumPath<String>) -> Json<SecretWaitResponse> {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        Json(SecretWaitResponse {
+            request_id: id,
+            status: SecretPromptStatus::Pending,
+            file: None,
+            expires_at: None,
+            delivered_by_daemon: false,
+            woken: false,
+            values: None,
+        })
+    }
+
+    async fn mock_detach(AxumPath(id): AxumPath<String>) -> Json<SecretWaitResponse> {
+        Json(SecretWaitResponse {
+            request_id: id,
+            status: SecretPromptStatus::Pending,
+            file: None,
+            expires_at: None,
+            delivered_by_daemon: false,
+            woken: false,
+            values: None,
+        })
+    }
+
+    let mock_state = MockCreateState::default();
+    let router = Router::new()
+        .route("/v1/secrets", post(mock_create))
+        .route("/v1/secrets/{id}/wait", get(mock_wait))
+        .route("/v1/secrets/{id}/detach", post(mock_detach))
+        .with_state(mock_state.clone());
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(tcp, router).await;
+    });
+    let base_url = format!("http://{addr}");
+    let dev: DeviceName = "laptop-air".parse().unwrap();
+    let agent: AgentId = "orca:session-test-1".parse().unwrap();
+    let client = Client::new(&base_url, "tok".into(), Some(agent.clone()), None).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let params = RequestSecretParams::validate(
+        "SSH password".to_owned(),
+        "Verify UDS observability across local, skipped, remote orcad, and late failure".to_owned(),
+        vec![],
+        None,
+        Some(300),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 1. Remote-served `orcad` with open local UDS card:
+    //    `local_prompt = opened`, `local_prompt_reason` warns about remote host, and
+    //    `notify_telegram_after_secs == Some(0)` (no 15s delay!).
+    let hold_sock = dir.path().join("hold.sock");
+    let _hold_recorder = spawn_holding_uds_server(&hold_sock);
+    let out_remote = execute_request_secret(
+        params.clone(),
+        SecretRuntime {
+            vault: vault.clone(),
+            desktop_socket: Some(hold_sock.clone()),
+            client: Some(client.clone()),
+            device: Some(dev.clone()),
+            agent: Some(agent.clone()),
+            config: Config::default(),
+            host: None,
+            sync_wait: Duration::from_millis(60),
+            telegram_delay_secs: 15,
+            prompt_ttl_secs: 900,
+            remote_serve_runtime: Some("orcad".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    match out_remote {
+        SecretToolOutcome::Pending {
+            device,
+            local_prompt,
+            local_prompt_reason,
+            ..
+        } => {
+            assert_eq!(device.as_deref(), Some("laptop-air"));
+            assert_eq!(local_prompt, Some(LocalPromptState::Opened));
+            assert!(
+                local_prompt_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("laptop-air") && r.contains("orcad")),
+                "expected remote host diagnostic, got {local_prompt_reason:?}"
+            );
+        }
+        other => panic!("expected Pending for remote orcad, got {other:?}"),
+    }
+
+    // 2. Missing socket path: `local_prompt = skipped`, `notify_telegram_after_secs == Some(0)`.
+    let missing_sock = dir.path().join("does-not-exist.sock");
+    let out_skipped = execute_request_secret(
+        params.clone(),
+        SecretRuntime {
+            vault: vault.clone(),
+            desktop_socket: Some(missing_sock),
+            client: Some(client.clone()),
+            device: Some(dev.clone()),
+            agent: Some(agent.clone()),
+            config: Config::default(),
+            host: None,
+            sync_wait: Duration::from_millis(60),
+            telegram_delay_secs: 15,
+            prompt_ttl_secs: 900,
+            remote_serve_runtime: None,
+        },
+    )
+    .await
+    .unwrap();
+    match out_skipped {
+        SecretToolOutcome::Pending {
+            local_prompt,
+            local_prompt_reason,
+            ..
+        } => {
+            assert_eq!(local_prompt, Some(LocalPromptState::Skipped));
+            assert!(
+                local_prompt_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("not found")),
+                "expected missing socket reason, got {local_prompt_reason:?}"
+            );
+        }
+        other => panic!("expected Pending for skipped UDS, got {other:?}"),
+    }
+
+    // 3. Delayed UDS rejection (after 150ms fast probe, before sync_wait detach):
+    //    `local_prompt` dynamically updates to `unavailable` with the late error reason.
+    let late_sock = dir.path().join("late-fail.sock");
+    let late_listener = tokio::net::UnixListener::bind(&late_sock).unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = late_listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut buf = BufReader::new(reader);
+            let mut line = String::new();
+            let _ = buf.read_line(&mut line).await;
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            let err = json!({
+                "id": 1,
+                "ok": "err",
+                "error": { "code": "screen_locked", "message": "screen locked" }
+            });
+            let _ = writer.write_all(format!("{err}\n").as_bytes()).await;
+            let _ = writer.flush().await;
+        }
+    });
+    let out_late = execute_request_secret(
+        params,
+        SecretRuntime {
+            vault,
+            desktop_socket: Some(late_sock),
+            client: Some(client),
+            device: Some(dev),
+            agent: Some(agent),
+            config: Config::default(),
+            host: None,
+            sync_wait: Duration::from_millis(320),
+            telegram_delay_secs: 15,
+            prompt_ttl_secs: 900,
+            remote_serve_runtime: None,
+        },
+    )
+    .await
+    .unwrap();
+    match out_late {
+        SecretToolOutcome::Pending {
+            local_prompt,
+            local_prompt_reason,
+            ..
+        } => {
+            assert_eq!(local_prompt, Some(LocalPromptState::Unavailable));
+            assert!(
+                local_prompt_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("screen_locked")),
+                "expected late screen_locked reason, got {local_prompt_reason:?}"
+            );
+        }
+        other => panic!("expected Pending for late UDS failure, got {other:?}"),
+    }
+
+    let delays = mock_state.notify_delays.lock().unwrap().clone();
+    assert_eq!(
+        delays,
+        vec![Some(0), Some(0), Some(15)],
+        "remote orcad and skipped UDS must notify immediately (0s); non-remote open UDS keeps 15s"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn cli_board_secrets_lists_pending_metadata_for_user_and_refuses_device_tokens() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "laptop-air".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent: AgentId = "orca:session-test-1".parse().unwrap();
+    let agent_client =
+        Client::new(&base_url, dev_token.clone(), Some(agent.clone()), None).unwrap();
+
+    let user_home = TempDir::new().unwrap();
+    let dev_home = TempDir::new().unwrap();
+    for (home, token, dev) in [
+        (&user_home, &user_token, &user_name),
+        (&dev_home, &dev_token, &dev_name),
+    ] {
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!("server = \"{base_url}\"\ndevice = \"{dev}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(home.path().join("token"), token).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_board");
+    let run_board = |home: &std::path::Path, args: &[&str]| {
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.env("BOARD_HOME", home)
+            .env_remove("BOARD_AGENT")
+            .env_remove("T3CODE_THREAD_ID")
+            .env_remove("ORCA_AGENT_SESSION_ID")
+            .args(args);
+        cmd
+    };
+
+    // 1. Empty state: human text and `--json` return empty list cleanly.
+    let empty_text = run_board(user_home.path(), &["secrets"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        empty_text.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty_text.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&empty_text.stdout).trim(),
+        "no pending secret requests"
+    );
+
+    let empty_json = run_board(user_home.path(), &["secrets", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(empty_json.status.success());
+    let parsed_empty: Vec<SecretPromptView> = serde_json::from_slice(&empty_json.stdout).unwrap();
+    assert!(parsed_empty.is_empty());
+
+    // 2. Pending secret prompt: user token sees metadata + web_url (zero secret bytes).
+    let created = agent_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-cli-list-1".to_owned()),
+            device: dev_name.clone(),
+            agent: Some(agent.clone()),
+            session: "orca_session-test-1".to_owned(),
+            label: "SSH password for root@198.51.100.10".to_owned(),
+            reason: "Test VPS SSH connectivity".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: None,
+            ttl_secs: Some(900),
+            prompt_ttl_secs: Some(900),
+            notify_telegram_after_secs: Some(0),
+        })
+        .await
+        .unwrap();
+
+    let json_out = run_board(user_home.path(), &["secrets", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let listed: Vec<SecretPromptView> = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].request_id, created.request_id);
+    assert_eq!(listed[0].device, dev_name);
+    assert_eq!(listed[0].label, "SSH password for root@198.51.100.10");
+    assert_eq!(
+        listed[0].web_url.as_deref(),
+        Some("https://board.example.ts.net/secrets/sec-cli-list-1")
+    );
+
+    let text_out = run_board(user_home.path(), &["secrets"])
+        .output()
+        .await
+        .unwrap();
+    assert!(text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("secret sec-cli-list-1 pending on laptop-air"));
+    assert!(text.contains("https://board.example.ts.net/secrets/sec-cli-list-1"));
+    assert!(text.contains("written by other agents."));
+
+    // 3. Non-user device token is refused with 403 forbidden.
+    let dev_out = run_board(dev_home.path(), &["secrets", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !dev_out.status.success(),
+        "device token must be refused by GET /v1/secrets"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_orca_mcp_request_secret_surfaces_diagnostics_and_web_delivery_without_plaintext() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "laptop-air".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+    let user_client = Client::new(&base_url, user_token.clone(), None, None).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let dev_home = dir.path().join("dev-home");
+    let user_home = dir.path().join("user-home");
+    let secret_dir = dir.path().join("secrets");
+    std::fs::create_dir_all(&dev_home).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::write(
+        dev_home.join("config.toml"),
+        format!("server = \"{base_url}\"\ndevice = \"{dev_name}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(dev_home.join("token"), &dev_token).unwrap();
+    std::fs::write(
+        user_home.join("config.toml"),
+        format!("server = \"{base_url}\"\ndevice = \"{user_name}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(user_home.join("token"), &user_token).unwrap();
+
+    let sock_path = dir.path().join("desktopd.sock");
+    let uds_recorder = spawn_holding_uds_server(&sock_path);
+
+    let bin = env!("CARGO_BIN_EXE_board");
+    let mut mcp = tokio::process::Command::new(bin)
+        .arg("mcp")
+        .env("BOARD_HOME", &dev_home)
+        .env("BOARD_SECRET_DIR", &secret_dir)
+        .env("DESKTOP_SOCKET", &sock_path)
+        .env("BOARD_SECRET_SYNC_WAIT_MS", "250")
+        .env(
+            "ORCA_AGENT_SESSION_ID",
+            "00000000-0000-4000-8000-000000000001",
+        )
+        .env("ORCA_SERVE_RUNTIME", "orcad")
+        .env_remove("BOARD_AGENT")
+        .env_remove("T3CODE_THREAD_ID")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "orca-e2e-test", "version": "1.0" }
+        }
+    });
+    stdin
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).await.unwrap();
+    assert!(line.contains("\"id\":1"), "init response: {line}");
+
+    let initialized = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    stdin
+        .write_all(format!("{initialized}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "request_secret",
+            "arguments": {
+                "label": "SSH password for root@198.51.100.10",
+                "reason": "Inspect test host over SSH",
+                "delivery": "file",
+                "idempotency_key": "ssh-password-e2e-orca"
+            }
+        }
+    });
+    stdin
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let rpc_resp: Value = serde_json::from_str(line.trim()).unwrap();
+    let tool_text = rpc_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("MCP tools/call text payload");
+    let tool_outcome: Value = serde_json::from_str(tool_text).unwrap();
+    assert_eq!(tool_outcome["status"], "pending");
+    assert_eq!(tool_outcome["device"], "laptop-air");
+    assert_eq!(tool_outcome["local_prompt"], "opened");
+    assert!(
+        tool_outcome["local_prompt_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("laptop-air") && r.contains("orcad")),
+        "expected remote orcad diagnostic in MCP response, got {tool_outcome}"
+    );
+    let request_id = tool_outcome["request_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        tool_outcome["web_url"].as_str(),
+        Some(format!("https://board.example.ts.net/secrets/{request_id}").as_str())
+    );
+    assert_eq!(
+        *uds_recorder.prompted.lock().unwrap(),
+        vec![request_id.clone()]
+    );
+
+    // User-facing `board secrets --json` (used by Orca Agent Fleet) sees the pending card immediately.
+    let cli_out = tokio::process::Command::new(bin)
+        .args(["secrets", "--json"])
+        .env("BOARD_HOME", &user_home)
+        .env_remove("BOARD_AGENT")
+        .env_remove("T3CODE_THREAD_ID")
+        .env_remove("ORCA_AGENT_SESSION_ID")
+        .output()
+        .await
+        .unwrap();
+    assert!(cli_out.status.success());
+    let listed: Vec<SecretPromptView> = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].request_id, request_id);
+    assert_eq!(
+        listed[0].agent.as_ref().map(ToString::to_string).as_deref(),
+        Some("orca:00000000-0000-4000-8000-000000000001")
+    );
+
+    // Submitting via Tailscale Web UI delivers the secret to the 0600 vault file directly
+    // through `board mcp`'s background waiter without plaintext ever entering chat/MCP output.
+    let secret_value = "orca-e2e-never-in-chat-secret";
+    let submitted = user_client
+        .submit_secret(
+            &request_id,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), secret_value.to_owned())]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted.status, SecretPromptStatus::Saved);
+    assert!(!tool_text.contains(secret_value));
+
+    let expected_file = secret_dir
+        .join("orca_00000000-0000-4000-8000-000000000001")
+        .join(&request_id);
+    for _ in 0..40 {
+        if expected_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&expected_file).unwrap(),
+        secret_value
+    );
+    assert_eq!(
+        std::fs::metadata(&expected_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(2), mcp.wait()).await;
+    let _ = mcp.kill().await;
 }
