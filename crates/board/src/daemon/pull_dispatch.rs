@@ -569,6 +569,11 @@ impl Daemon {
             let resp = match self.client().dispatch_claim(&req).await {
                 Ok(resp) => {
                     self.dispatch_claim_supported = Some(true);
+                    let claim_draining = resp
+                        .holds_summary
+                        .iter()
+                        .any(|h| h.reason == board_proto::DispatchHoldReason::Drain);
+                    self.set_server_device_draining(claim_draining);
                     resp
                 }
                 Err(err)
@@ -631,7 +636,8 @@ impl Daemon {
                     .device_heartbeat(&self.ctx.device, &body)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(entry) => {
+                        self.set_server_device_draining(entry.drain);
                         heartbeat_dirty = false;
                         if let Some(holds) = body.t3_list_holds {
                             self.last_reported_t3_holds = Some(holds);
@@ -657,7 +663,8 @@ impl Daemon {
                 .device_heartbeat(&self.ctx.device, &body)
                 .await
             {
-                Ok(_) => {
+                Ok(entry) => {
+                    self.set_server_device_draining(entry.drain);
                     if let Some(holds) = body.t3_list_holds {
                         self.last_reported_t3_holds = Some(holds);
                     }

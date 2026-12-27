@@ -482,6 +482,10 @@ pub struct Daemon {
     /// Set once the server answers 404/405 to `PUT /v1/devices/{name}/heartbeat`, so older
     /// servers are never spammed.
     heartbeat_unsupported: bool,
+    /// Whether the server currently reports this device as draining (`device.drain = true`),
+    /// synced from `PUT /v1/devices/{name}/heartbeat`, `POST /v1/dispatch/claim`, and
+    /// `EventType::DeviceUpdated` events (`agent-board-1112`).
+    server_device_draining: bool,
     /// The boards that wait for one of the device's worker slots, and for a judge slot.
     worker_turns: device::Turns,
     judge_turns: device::Turns,
@@ -671,6 +675,7 @@ impl Daemon {
             host_memory: None,
             upgrade_conf_override: None,
             heartbeat_unsupported: false,
+            server_device_draining: false,
             worker_turns: device::Turns::default(),
             judge_turns: device::Turns::default(),
             verdict_turns: device::Turns::default(),
@@ -1650,7 +1655,8 @@ impl Daemon {
             .device_heartbeat(&self.ctx.device, &body)
             .await
         {
-            Ok(_) => {
+            Ok(entry) => {
+                self.set_server_device_draining(entry.drain);
                 if let Some(holds) = body.t3_list_holds {
                     self.last_reported_t3_holds = Some(holds);
                 }
@@ -1665,6 +1671,30 @@ impl Daemon {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Records the server-reported `drain` flag for this device, logging transitions.
+    pub(super) fn set_server_device_draining(&mut self, draining: bool) {
+        if self.server_device_draining != draining {
+            if draining {
+                tracing::info!(
+                    "device {} is draining on server; pausing local Antigravity usage CLI probes",
+                    self.ctx.device
+                );
+            } else {
+                tracing::info!(
+                    "device {} is no longer draining on server; resuming local Antigravity usage CLI probes",
+                    self.ctx.device
+                );
+            }
+            self.server_device_draining = draining;
+        }
+    }
+
+    /// Whether this device is currently draining either on the server (`device.drain = true`)
+    /// or locally for a graceful self-restart / external deploy drain.
+    pub(super) fn device_draining(&mut self, now: Timestamp) -> bool {
+        self.server_device_draining || self.self_restart_draining(now)
     }
 
     fn client(&self) -> &Client {
@@ -2170,6 +2200,13 @@ impl Daemon {
         let cleared_merge_backoff = self.merge_backoffs.on_event(event);
         let cleared_review_wait = self.review_waits.on_event(event);
         let cleared_llm_spawn_backoff = self.llm_spawn_backoffs.on_event(event);
+        if event.event_type == EventType::DeviceUpdated
+            && event.payload.get("device").and_then(|v| v.as_str())
+                == Some(self.ctx.device.as_str())
+            && let Some(drain) = event.payload.get("drain").and_then(|v| v.as_bool())
+        {
+            self.set_server_device_draining(drain);
+        }
         if event.event_type == EventType::BoardUpdated
             && let Some(slug) = event.board.as_ref()
             && let Some(status_str) = event.payload.get("status").and_then(|v| v.as_str())
@@ -2814,6 +2851,9 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     }
     if once {
         let once_res: Result<()> = async {
+            if let Err(err) = daemon.send_heartbeat(Utc::now()).await {
+                tracing::warn!("device heartbeat: {err:#}");
+            }
             daemon.reconcile(Utc::now()).await?;
             let mut reconcile = daemon.retry_failed(Utc::now()).await;
             reconcile |= daemon.catch_up(Utc::now()).await?;
@@ -2977,13 +3017,13 @@ impl Daemon {
         let mut was_draining = false;
         let mut reconcile_needed = false;
         if self
-            .run_step(Step::Reconcile, &mut reconcile_needed, shutdown)
+            .run_step(Step::Heartbeat, &mut reconcile_needed, shutdown)
             .await?
         {
             return self.stop().await;
         }
         if self
-            .run_step(Step::Heartbeat, &mut reconcile_needed, shutdown)
+            .run_step(Step::Reconcile, &mut reconcile_needed, shutdown)
             .await?
         {
             return self.stop().await;

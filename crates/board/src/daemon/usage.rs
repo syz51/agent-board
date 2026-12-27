@@ -181,11 +181,21 @@ impl Daemon {
                 let every = self.usage_poll_every(now);
                 let waited = self.usage_polled.is_none_or(|at| now - at >= every);
                 // Avoid redundant CLI invocations when another device (or a recent read)
-                // already reported a fresh reading within this poll interval, or while the
-                // `acp` runner is already known unauthenticated on this device.
+                // already reported a fresh reading within this poll interval, while this
+                // device is draining, or while the `acp` runner is already known
+                // unauthenticated on this device.
                 let fresh_known = own_known.is_some_and(|k| now - k.read_at < every);
                 let acp_auth_backed_off = self.runner_auth_backoffs.is_backed_off("acp", now);
-                let due = !acp_auth_backed_off
+                let draining = self.device_draining(now);
+                if draining {
+                    tracing::debug!(
+                        "usage: skipping local Antigravity CLI probe ({}) while device {} is draining",
+                        bin.display(),
+                        self.ctx.device,
+                    );
+                }
+                let due = !draining
+                    && !acp_auth_backed_off
                     && match self.usage_retry_at {
                         Some(at) => now >= at && !fresh_known,
                         None => waited && !fresh_known,

@@ -316,6 +316,8 @@ fn is_interactive_oauth_launch(text: &str) -> bool {
         || lower.contains("starting oauth flow")
         || lower.contains("open this url in your browser")
         || lower.contains("opening browser for authentication")
+        || lower.contains("if your browser didn't open, visit:")
+        || lower.contains("failed to open browser:")
 }
 
 fn is_antigravity_auth_error(text: &str) -> bool {
@@ -389,6 +391,73 @@ pub fn resolve_antigravity_cli_bin(configured_bin: Option<PathBuf>) -> Option<Pa
     None
 }
 
+#[cfg(unix)]
+struct BrowserBlockShimDir {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl BrowserBlockShimDir {
+    /// Creates an owner-only (`0o700`) temporary directory containing `open`, `xdg-open`, and
+    /// `termux-open-url` shims that fail immediately instead of launching a desktop browser.
+    ///
+    /// First-party `agy` (`auth.browserCommand`) ignores `$NO_BROWSER` and `$BROWSER` and
+    /// launches URLs via `os/exec.Command("open", url)` on macOS (`xdg-open` on Linux), so
+    /// prepending this directory to the child's `PATH` prevents background usage probes from
+    /// popping up interactive Google sign-in tabs (`agent-board-1112`).
+    fn create() -> std::io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        let mut dir_path = None;
+        for _ in 0..16 {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let nonce: u64 = rand::random();
+            let candidate = base.join(format!("board-no-browser-{pid}-{seq}-{nonce:016x}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    dir_path = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let path = dir_path.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not create unique browser-block shim directory",
+            )
+        })?;
+        let guard = Self { path };
+        const SHIM_BODY: &str = "#!/bin/sh\necho 'opening browser for authentication blocked by board watch' >&2\nexit 1\n";
+        for name in ["open", "xdg-open", "termux-open-url"] {
+            let shim = guard.path.join(name);
+            std::fs::write(&shim, SHIM_BODY)?;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(guard)
+    }
+
+    fn prepended_path(&self) -> Option<std::ffi::OsString> {
+        let mut entries = vec![self.path.clone()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            entries.extend(std::env::split_paths(&existing));
+        }
+        std::env::join_paths(entries).ok()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BrowserBlockShimDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 async fn kill_usage_child(child: &mut tokio::process::Child, pgid: Option<u32>) {
     #[cfg(unix)]
     if let Some(raw) = pgid.and_then(|g| i32::try_from(g).ok()).filter(|&p| p > 0)
@@ -443,6 +512,19 @@ pub async fn read_antigravity_cli_with_timeout(
     .env_remove("CLAUDECODE")
     .env_remove("ELECTRON_RUN_AS_NODE")
     .kill_on_drop(true);
+    #[cfg(unix)]
+    let _browser_block_dir = match BrowserBlockShimDir::create() {
+        Ok(dir) => {
+            if let Some(path) = dir.prepended_path() {
+                cmd.env("PATH", path);
+            }
+            Some(dir)
+        }
+        Err(err) => {
+            tracing::debug!("creating browser-block PATH shim dir for usage probe: {err}");
+            None
+        }
+    };
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -1242,6 +1324,55 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             started.elapsed() < Duration::from_secs(3),
             "timeout cleanup took too long: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_antigravity_cli_blocks_open_and_xdg_open_browser_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = at("2026-12-27T18:30:00Z");
+        let browser_opened = dir.path().join("browser-opened.txt");
+        let shim_dir_record = dir.path().join("shim-dir.txt");
+
+        // Fake `agy` ignores NO_BROWSER/BROWSER and invokes `open` via PATH (matching
+        // `agy`'s `auth.browserCommand` on macOS). Our PATH shim must intercept `open` so no
+        // browser launches, abort immediately as Ok(None), and clean up the shim directory.
+        let fake_agy = dir.path().join("agy");
+        crate::test_script::write_script(
+            &fake_agy,
+            &format!(
+                r#"#!/bin/sh
+dirname "$(command -v open)" > '{}'
+if open "https://accounts.google.com/o/oauth2/v2/auth"; then
+  echo opened > '{}'
+fi
+sleep 30
+"#,
+                shim_dir_record.display(),
+                browser_opened.display(),
+            ),
+        );
+
+        let started = std::time::Instant::now();
+        let res = read_antigravity_cli_with_timeout(&fake_agy, now, Duration::from_secs(10))
+            .await
+            .expect("blocked browser launch returns Ok(None)");
+        assert_eq!(res, None);
+        assert!(
+            !browser_opened.exists(),
+            "PATH shim must prevent `open` from succeeding"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "blocked browser launch should abort promptly, took {:?}",
+            started.elapsed()
+        );
+        let shim_dir = PathBuf::from(std::fs::read_to_string(&shim_dir_record).unwrap().trim());
+        assert!(
+            !shim_dir.exists(),
+            "temporary browser-block shim dir {} must be cleaned up on drop",
+            shim_dir.display()
         );
     }
 }
