@@ -353,6 +353,15 @@ pub(crate) fn answer_requests_reopen(answer: &str) -> bool {
     answer.trim().to_ascii_lowercase().starts_with("reopen")
 }
 
+/// Whether the user's answer to a dispatcher review ask requests re-running a review judge
+/// in place (voiding the standing pass while keeping the task in `review`).
+pub(crate) fn answer_requests_rereview(answer: &str) -> bool {
+    let lower = answer.trim().to_ascii_lowercase();
+    lower.starts_with("re-run review")
+        || lower.starts_with("rerun review")
+        || lower.starts_with("re-review")
+}
+
 /// Judge runs read one by one; those this version cannot read are skipped.
 pub(super) fn lenient_judges<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -418,6 +427,9 @@ enum ReviewMode {
         worker_branch: Option<String>,
         /// When the task last moved to `review`.
         parked_at: Timestamp,
+        /// Whether this review round already has an in-place re-review void, so
+        /// `REVIEW_PR_WAIT` should be bypassed immediately.
+        skip_pr_wait: bool,
     },
     AfterMerge {
         /// The pull request URL recorded on the task, if any.
@@ -587,9 +599,156 @@ pub(crate) const AFTER_MERGE_READY_NOTE: &str = "note: merged; waiting for after
 pub(crate) const MANUAL_DEPLOY_SKIP_NOTE_PREFIX: &str =
     "note: board deploy_mode=manual; skipped post-merge checks";
 
+/// Prefix for the Trail Rule `decision` note the dispatcher writes to void a standing
+/// `review: pass` in place (keeping the task in `review`, never releasing it to `open`)
+/// so `board-server` schedules a fresh review judge.
+pub(crate) const REVIEW_VOID_REREVIEW_PREFIX: &str = "decision: review: void (re-review).";
+
+/// Whether `note` is an authoritative dispatcher in-place re-review void
+/// (`decision: review: void (re-review)…`), which invalidates a standing `review: pass`
+/// while keeping the task in `review` instead of releasing it to `open`.
+pub(crate) fn is_rereview_void_note(note: &Note) -> bool {
+    if note.kind != NoteKind::Decision || note.agent.source() != AgentSource::Dispatch {
+        return false;
+    }
+    after_review(&note.text)
+        .is_some_and(|rest| rest.to_ascii_lowercase().starts_with("void (re-review)"))
+}
+
+/// Whether `detail` has a dispatcher in-place re-review void note at or after `since`.
+pub(crate) fn has_rereview_void_since(detail: &TaskDetail, since: Timestamp) -> bool {
+    detail
+        .notes
+        .iter()
+        .any(|n| n.at >= since && is_rereview_void_note(n))
+}
+
+/// Whether `detail` already received a dispatcher in-place re-review void mentioning
+/// `short_head` during the current review round (bounding stale-head re-reviews to at most
+/// one per target PR head per round so a misbehaving judge can never loop indefinitely).
+fn has_rereview_void_for_head(detail: &TaskDetail, short_head: &str) -> bool {
+    if short_head.is_empty() {
+        return false;
+    }
+    let round_start = review_round_started_at(detail);
+    detail
+        .notes
+        .iter()
+        .any(|n| n.at >= round_start && is_rereview_void_note(n) && n.text.contains(short_head))
+}
+
+/// Action taken by [`handle_unclear_pr`] when a standing `review: pass` names an unclear or
+/// out-of-board PR URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnclearPrAction {
+    /// First unclear PR in this review round: posted finding and voided the standing pass in
+    /// place (keeping task in `review`) for one automatic re-review.
+    VoidedForReReview,
+    /// Repeated unclear PR in the same review round: created (or reused) an action ask and
+    /// moved the task to `blocked`.
+    BlockedForAsk { ask_id: i64, reason: String },
+}
+
+/// Handles `PassedPr::Unclear(why)` uniformly across `DeterministicRunner` and the legacy
+/// daemon: records a deduplicated Trail Rule finding note, voids the standing pass in place
+/// for one automatic re-review on the first unclear PR in the current review round, and
+/// escalates to `blocked` + `ask_user` on any repeat within the same review round.
+pub(crate) async fn handle_unclear_pr(
+    board: &Board,
+    agent: &AgentId,
+    client: &Client,
+    detail: &TaskDetail,
+    pass: &Note,
+    why: &str,
+) -> Result<UnclearPrAction> {
+    let task = &detail.task;
+    let round_start = review_round_started_at(detail);
+    let already_noted = detail.notes.iter().any(|n| {
+        n.kind == NoteKind::Finding
+            && n.id > pass.id
+            && n.at >= pass.at
+            && n.text.starts_with(UNCLEAR_PR_NOTE_PREFIX)
+    });
+    if !already_noted {
+        let text = clip_note(format!(
+            "{UNCLEAR_PR_NOTE_PREFIX} {why}). Post a new `review: pass` note naming \
+             a pull request in this board's repositories in a `pr:` line (or \
+             verify/merge any out-of-board PR and record `pr: none`)."
+        ));
+        add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
+    }
+    let prior_unclear_in_round = detail.notes.iter().any(|n| {
+        n.id < pass.id
+            && n.at >= round_start
+            && n.kind == NoteKind::Finding
+            && n.agent.source() == AgentSource::Dispatch
+            && n.text.starts_with(UNCLEAR_PR_NOTE_PREFIX)
+    });
+    if !prior_unclear_in_round {
+        let void_why = format!(
+            "Merge skipped (unclear pr: {why}). Voiding this review: pass in place \
+             (keeping task in review) for one automatic re-review so a judge can \
+             correct the `pr:` line (use a PR URL in this board's repositories, or \
+             verify/merge any out-of-board PR and record `pr: none`)."
+        );
+        void_pass_for_rereview(agent, client, detail, pass, &void_why).await?;
+        tracing::warn!(
+            "{}: passed, but not merged or finished: {why}. Voided pass in place for one automatic re-review",
+            task.id
+        );
+        return Ok(UnclearPrAction::VoidedForReReview);
+    }
+    let (ask_id, reason) = ask_for_unclear_pr(agent, client, board, task, why).await?;
+    tracing::warn!(
+        "{}: repeated unclear PR ({why}) after automatic re-review; blocked on ask #{ask_id}",
+        task.id
+    );
+    Ok(UnclearPrAction::BlockedForAsk { ask_id, reason })
+}
+
+/// Voids a standing `review: pass` in place (keeping the task in `review`, never releasing
+/// it to `open`) by writing a deduplicated Trail Rule `decision: review: void (re-review).`
+/// note so `board-server` schedules a fresh review judge. Returns `Ok(true)` if a new note
+/// was written or `Ok(false)` if `pass` was already voided for re-review.
+pub(crate) async fn void_pass_for_rereview(
+    agent: &AgentId,
+    client: &Client,
+    detail: &TaskDetail,
+    pass: &Note,
+    why: &str,
+) -> Result<bool> {
+    let already_voided = detail
+        .notes
+        .iter()
+        .any(|n| n.id > pass.id && is_rereview_void_note(n));
+    if already_voided {
+        return Ok(false);
+    }
+    let text = clip_note(format!("{REVIEW_VOID_REREVIEW_PREFIX} {why}"));
+    add_note(client, &detail.task.id, agent, NoteKind::Decision, text).await?;
+    tracing::info!(
+        "{}: voided standing pass #{} for in-place re-review: {why}",
+        detail.task.id,
+        pass.id
+    );
+    Ok(true)
+}
+
 /// The start of the Trail Rule note the dispatcher adds when a shared pull request's merge
 /// is held waiting on one or more other tasks sharing that PR.
 pub(crate) const SHARED_PR_HOLD_NOTE: &str = "note: merge held for shared PR";
+
+/// Result of [`check_shared_pr_merge_gate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SharedPrGateOutcome {
+    /// No other sharing task holds the merge; proceed to `advance_pr`.
+    Clear,
+    /// Held waiting on one or more sibling tasks (deduplicated Trail Rule hold note recorded).
+    Held(String),
+    /// `detail`'s own standing `review: pass` was stale relative to the open PR's current
+    /// head and was voided in place for re-review (keeping `detail` in `review`).
+    SelfReReviewRequested(String),
+}
 
 /// Structured metadata parsed from an [`AFTER_MERGE_READY_NOTE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -635,6 +794,7 @@ fn reviewed<'a>(detail: &'a TaskDetail, dispatcher: &AgentId) -> Reviewed<'a> {
                 Reviewed::Passed(note)
             }
         }
+        ReviewVerdict::Void if is_rereview_void_note(note) => Reviewed::Waits,
         ReviewVerdict::Void => Reviewed::Withdrawn,
         ReviewVerdict::Pass | ReviewVerdict::Fail => Reviewed::Waits,
     }
@@ -950,7 +1110,9 @@ pub(crate) fn task_shares_pr(
     }
     let mut in_no_commit_round = false;
     for note in detail.notes.iter().rev() {
-        if decision_review_verdict(note) == Some(ReviewVerdict::Void) {
+        if decision_review_verdict(note) == Some(ReviewVerdict::Void)
+            && !is_rereview_void_note(note)
+        {
             break;
         }
         if note.agent.source() == AgentSource::Dispatch {
@@ -1071,10 +1233,17 @@ fn is_active_review_run(state: RunState) -> bool {
 /// Checks whether any other non-closed task on `board` shares open pull request `url` (at
 /// `pr.head_oid`) and does not yet have a standing `review: pass` on the same head.
 ///
+/// When all sharing tasks are parked in `review` (no sibling in `open`/`doing`/`blocked` or
+/// running worker) and one or more have a standing `review: pass` on a stale head differing
+/// from `pr.head_oid` (not a clean base merge), voids each stale pass in place via
+/// [`void_pass_for_rereview`] (keeping the task in `review`) so `board-server` immediately
+/// schedules a fresh review judge instead of deadlocking.
+///
 /// When held, records a deduplicated Trail Rule note (`SHARED_PR_HOLD_NOTE`) on
-/// `detail.task.id` naming each holding task and its cause, and returns `Ok(Some(reason))`.
-/// Returns `Ok(None)` when no other task holds the merge. Propagates server read errors
-/// (fail-closed) so a transient failure never merges a shared PR prematurely.
+/// `detail.task.id` naming each holding task and its cause, and returns
+/// `Ok(SharedPrGateOutcome::Held(reason))`. Returns `Ok(SharedPrGateOutcome::Clear)` when no
+/// other task holds the merge. Propagates server read errors (fail-closed) so a transient
+/// failure never merges a shared PR prematurely.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_shared_pr_merge_gate(
     board: &Board,
@@ -1086,7 +1255,7 @@ pub(crate) async fn check_shared_pr_merge_gate(
     pr: &PullRequest,
     git_dir: Option<&Path>,
     extra_running_reviews: &BTreeSet<TaskId>,
-) -> Result<Option<String>> {
+) -> Result<SharedPrGateOutcome> {
     let slug = &board.slug;
     let norm_url = pull_request_url(url).unwrap_or_else(|| url.to_owned());
     let head_query = normalize_hex_sha(&pr.head_oid).map(|h| h[..7].to_owned());
@@ -1190,7 +1359,7 @@ pub(crate) async fn check_shared_pr_merge_gate(
         candidate_ids.insert(task.id);
     }
     if candidate_ids.is_empty() {
-        return Ok(None);
+        return Ok(SharedPrGateOutcome::Clear);
     }
 
     let mut running_reviews = extra_running_reviews.clone();
@@ -1271,6 +1440,9 @@ pub(crate) async fn check_shared_pr_merge_gate(
     let self_head = passed_head(pass);
     let short_head: String = pr.head_oid.chars().take(12).collect();
     let mut holds: Vec<(TaskId, String)> = Vec::new();
+    let mut has_non_review_or_working_sibling = false;
+    let mut stale_others: Vec<(usize, TaskDetail, Note, String)> = Vec::new();
+    let mut self_stale_reason: Option<String> = None;
 
     for (other, runs_res) in details.into_iter().zip(review_run_results) {
         let other_runs = runs_res?;
@@ -1304,6 +1476,7 @@ pub(crate) async fn check_shared_pr_merge_gate(
         }
         match other.task.status {
             TaskStatus::Open => {
+                has_non_review_or_working_sibling = true;
                 let reason = match latest_review_verdict(&other) {
                     Some(ReviewVerdict::Fail) => "review: fail (reopened)",
                     Some(ReviewVerdict::Void) => "review: void (reopened)",
@@ -1312,6 +1485,7 @@ pub(crate) async fn check_shared_pr_merge_gate(
                 holds.push((other.task.id, reason.to_owned()));
             }
             TaskStatus::Doing => {
+                has_non_review_or_working_sibling = true;
                 let reason = match latest_review_verdict(&other) {
                     Some(ReviewVerdict::Fail) => "review: fail (in doing)",
                     _ => "in doing",
@@ -1319,100 +1493,177 @@ pub(crate) async fn check_shared_pr_merge_gate(
                 holds.push((other.task.id, reason.to_owned()));
             }
             TaskStatus::Blocked => {
+                has_non_review_or_working_sibling = true;
                 holds.push((other.task.id, "blocked".to_owned()));
             }
-            TaskStatus::Review => match standing {
-                StandingReview::Withdrawn => {
-                    holds.push((other.task.id, "review: void".to_owned()));
-                }
-                StandingReview::Waits => {
-                    let reason = match latest_review_verdict_in_round(&other) {
-                        Some(ReviewVerdict::Fail) => "review: fail",
-                        _ => "no review: pass yet",
+            TaskStatus::Review => {
+                if let Some(owner) = other.task.owner.as_ref().filter(|o| *o != agent) {
+                    let running = match client.agent_info(owner).await {
+                        Ok(info) => info.state == AgentState::Running,
+                        Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => false,
+                        Err(err) => {
+                            return Err(err.context(format!(
+                                "reading owner {owner} of {} for shared-PR merge gate",
+                                other.task.id
+                            )));
+                        }
                     };
-                    holds.push((other.task.id, reason.to_owned()));
-                }
-                StandingReview::Passed(other_pass) => {
-                    if let Some(owner) = other.task.owner.as_ref().filter(|o| *o != agent) {
-                        let running = match client.agent_info(owner).await {
-                            Ok(info) => info.state == AgentState::Running,
-                            Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => false,
-                            Err(err) => {
-                                return Err(err.context(format!(
-                                    "reading owner {owner} of {} for shared-PR merge gate",
-                                    other.task.id
-                                )));
-                            }
-                        };
-                        if running {
-                            holds.push((other.task.id, format!("worker {owner} running")));
-                            continue;
-                        }
+                    if running {
+                        has_non_review_or_working_sibling = true;
+                        holds.push((other.task.id, format!("worker {owner} running")));
+                        continue;
                     }
-                    let other_head = passed_head(other_pass);
-                    match (&self_head, &other_head) {
-                        (Some(sh), Some(oh))
-                            if !Box::pin(shared_heads_match_or_clean_rebase(
-                                git_dir,
-                                &pr.base_ref,
-                                sh,
-                                oh,
-                            ))
-                            .await =>
-                        {
-                            holds.push((
-                                other.task.id,
-                                format!(
-                                    "review: pass on head {oh} differs from {} head {sh}",
-                                    detail.task.id
-                                ),
-                            ));
-                        }
-                        (Some(sh), None)
-                            if !pr.head_oid.is_empty()
-                                && !Box::pin(shared_heads_match_or_clean_rebase(
+                }
+                match standing {
+                    StandingReview::Withdrawn => {
+                        has_non_review_or_working_sibling = true;
+                        holds.push((other.task.id, "review: void".to_owned()));
+                    }
+                    StandingReview::Waits => {
+                        let reason = match latest_review_verdict_in_round(&other) {
+                            Some(ReviewVerdict::Fail) => {
+                                has_non_review_or_working_sibling = true;
+                                "review: fail"
+                            }
+                            Some(ReviewVerdict::Void) => "re-review pending on new head",
+                            _ => "no review: pass yet",
+                        };
+                        holds.push((other.task.id, reason.to_owned()));
+                    }
+                    StandingReview::Passed(other_pass) => {
+                        let other_pass_cloned = other_pass.clone();
+                        let other_head = passed_head(&other_pass_cloned);
+                        match (&self_head, &other_head) {
+                            (Some(sh), Some(oh))
+                                if !Box::pin(shared_heads_match_or_clean_rebase(
                                     git_dir,
                                     &pr.base_ref,
                                     sh,
-                                    &pr.head_oid,
-                                ))
-                                .await =>
-                        {
-                            holds.push((
-                                other.task.id,
-                                format!(
-                                    "{} review: pass on head {sh} differs from PR head {short_head}",
-                                    detail.task.id
-                                ),
-                            ));
-                        }
-                        (None, Some(oh))
-                            if !pr.head_oid.is_empty()
-                                && !Box::pin(shared_heads_match_or_clean_rebase(
-                                    git_dir,
-                                    &pr.base_ref,
                                     oh,
-                                    &pr.head_oid,
                                 ))
                                 .await =>
-                        {
-                            holds.push((
-                                other.task.id,
-                                format!(
-                                    "review: pass on head {oh} differs from PR head {short_head}"
-                                ),
-                            ));
+                            {
+                                let hold_idx = holds.len();
+                                let other_id = other.task.id.clone();
+                                holds.push((
+                                    other_id.clone(),
+                                    format!(
+                                        "review: pass on head {oh} differs from {} head {sh}",
+                                        detail.task.id
+                                    ),
+                                ));
+                                if !pr.head_oid.is_empty() {
+                                    let self_matches_pr =
+                                        Box::pin(shared_heads_match_or_clean_rebase(
+                                            git_dir,
+                                            &pr.base_ref,
+                                            sh,
+                                            &pr.head_oid,
+                                        ))
+                                        .await;
+                                    let other_matches_pr =
+                                        Box::pin(shared_heads_match_or_clean_rebase(
+                                            git_dir,
+                                            &pr.base_ref,
+                                            oh,
+                                            &pr.head_oid,
+                                        ))
+                                        .await;
+                                    if !self_matches_pr && self_stale_reason.is_none() {
+                                        self_stale_reason = Some(format!(
+                                            "Shared PR {norm_url} is now at commit {short_head} while {} passed on {sh} (differs from sibling {other_id} head {oh}). Voiding this stale review: pass in place (keeping task in review) so a review judge re-verifies {} on {short_head}.",
+                                            detail.task.id, detail.task.id
+                                        ));
+                                    }
+                                    if !other_matches_pr {
+                                        stale_others.push((
+                                            hold_idx,
+                                            other,
+                                            other_pass_cloned,
+                                            oh.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                            (Some(sh), None)
+                                if !pr.head_oid.is_empty()
+                                    && !Box::pin(shared_heads_match_or_clean_rebase(
+                                        git_dir,
+                                        &pr.base_ref,
+                                        sh,
+                                        &pr.head_oid,
+                                    ))
+                                    .await =>
+                            {
+                                holds.push((
+                                    other.task.id,
+                                    format!(
+                                        "{} review: pass on head {sh} differs from PR head {short_head}",
+                                        detail.task.id
+                                    ),
+                                ));
+                                if self_stale_reason.is_none() {
+                                    self_stale_reason = Some(format!(
+                                        "Shared PR {norm_url} is now at commit {short_head} while {} passed on {sh}. Voiding this stale review: pass in place (keeping task in review) so a review judge re-verifies {} on {short_head}.",
+                                        detail.task.id, detail.task.id
+                                    ));
+                                }
+                            }
+                            (None, Some(oh))
+                                if !pr.head_oid.is_empty()
+                                    && !Box::pin(shared_heads_match_or_clean_rebase(
+                                        git_dir,
+                                        &pr.base_ref,
+                                        oh,
+                                        &pr.head_oid,
+                                    ))
+                                    .await =>
+                            {
+                                let hold_idx = holds.len();
+                                holds.push((
+                                    other.task.id.clone(),
+                                    format!(
+                                        "review: pass on head {oh} differs from PR head {short_head}"
+                                    ),
+                                ));
+                                stale_others.push((hold_idx, other, other_pass_cloned, oh.clone()));
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
-            },
+            }
             TaskStatus::Done | TaskStatus::Dropped => {}
         }
     }
 
     if holds.is_empty() {
-        return Ok(None);
+        return Ok(SharedPrGateOutcome::Clear);
+    }
+
+    if !has_non_review_or_working_sibling {
+        for (hold_idx, other_detail, other_pass, other_head) in stale_others {
+            if has_rereview_void_for_head(&other_detail, &short_head) {
+                holds[hold_idx].1.push_str(&format!(
+                    "; stale head persisted after re-review on {short_head}"
+                ));
+                continue;
+            }
+            let why = format!(
+                "Shared PR {norm_url} is now at commit {short_head} while {} passed on {other_head}. Voiding this stale review: pass in place (keeping task in review) so a review judge re-verifies {} on {short_head}.",
+                other_detail.task.id, other_detail.task.id
+            );
+            void_pass_for_rereview(agent, client, &other_detail, &other_pass, &why).await?;
+            holds[hold_idx]
+                .1
+                .push_str(&format!("; voided for re-review on {short_head}"));
+        }
+        if let Some(self_why) = self_stale_reason
+            && !has_rereview_void_for_head(detail, &short_head)
+        {
+            void_pass_for_rereview(agent, client, detail, pass, &self_why).await?;
+            return Ok(SharedPrGateOutcome::SelfReReviewRequested(self_why));
+        }
     }
 
     let summary = holds
@@ -1440,7 +1691,7 @@ pub(crate) async fn check_shared_pr_merge_gate(
         .await?;
     }
     tracing::info!("{}: {note_text}", detail.task.id);
-    Ok(Some(note_text))
+    Ok(SharedPrGateOutcome::Held(note_text))
 }
 
 /// An `after merge: <check>` (or `after-merge: <check>`) tag line, case-insensitive on the
@@ -1576,7 +1827,8 @@ fn prior_after_merge_ready_notes(detail: &TaskDetail, pass_id: i64) -> Vec<&Note
         if matches!(
             decision_review_verdict(note),
             Some(ReviewVerdict::Fail | ReviewVerdict::Void)
-        ) {
+        ) && !is_rereview_void_note(note)
+        {
             break;
         }
         if note.agent.source() == AgentSource::Dispatch
@@ -2069,6 +2321,22 @@ pub(crate) fn parked_in_review_at(detail: &TaskDetail) -> Timestamp {
         .map_or(detail.task.updated_at, |e| e.at)
 }
 
+/// When `detail`'s current review round started: the newest `task_updated` event moving to
+/// `review` that was NOT a dispatcher `blocked -> review` resume (matching
+/// [`invalidates_review_pass`]), else `task.updated_at`.
+pub(crate) fn review_round_started_at(detail: &TaskDetail) -> Timestamp {
+    detail
+        .history
+        .iter()
+        .rev()
+        .find(|e| {
+            e.event_type == EventType::TaskUpdated
+                && e.payload["to"] == "review"
+                && invalidates_review_pass(e)
+        })
+        .map_or(detail.task.updated_at, |e| e.at)
+}
+
 /// Whether `now` is still inside the bounded [`REVIEW_PR_WAIT`] window after `parked_at`.
 /// Allows up to 5 minutes of forward server-clock skew without starving wildly future times.
 pub(crate) fn within_pr_wait(parked_at: Timestamp, now: Timestamp) -> bool {
@@ -2374,6 +2642,10 @@ impl Daemon {
                                 no_code,
                                 worker_branch,
                                 parked_at: parked_in_review_at(&detail),
+                                skip_pr_wait: has_rereview_void_since(
+                                    &detail,
+                                    review_round_started_at(&detail),
+                                ),
                             },
                         }),
                     });
@@ -3001,6 +3273,7 @@ impl Daemon {
             );
             if run.run_brief_kind() == crate::brief::JudgeKind::Review {
                 crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
+                crate::brief::append_review_board_repos_assignment(&mut brief, &board.repos);
             }
             let sent = if self.runner.kind() == host.kind() {
                 self.runner
@@ -3322,6 +3595,7 @@ impl Daemon {
                             no_code,
                             worker_branch,
                             parked_at,
+                            skip_pr_wait,
                         },
                 }),
             ) => {
@@ -3542,6 +3816,7 @@ impl Daemon {
                 };
                 let waiting_without_target = !has_pr
                     && !*no_code
+                    && !*skip_pr_wait
                     && matches!(target, ReviewTarget::None)
                     && within_pr_wait(*parked_at, now);
                 if waiting_without_target
@@ -3582,7 +3857,11 @@ impl Daemon {
                             (Some(prepared.worktree), Some(note))
                         }
                         ReviewBase::DefaultBase => {
-                            if !has_pr && !*no_code && within_pr_wait(*parked_at, now) {
+                            if !has_pr
+                                && !*no_code
+                                && !*skip_pr_wait
+                                && within_pr_wait(*parked_at, now)
+                            {
                                 let until = *parked_at + REVIEW_PR_WAIT;
                                 let branch_desc = worker_branch
                                     .as_deref()
@@ -3645,6 +3924,7 @@ impl Daemon {
         );
         if want_brief_kind == crate::brief::JudgeKind::Review {
             crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
+            crate::brief::append_review_board_repos_assignment(&mut brief, &board.repos);
         }
         let run_label = want
             .tasks
@@ -3976,10 +4256,8 @@ impl Daemon {
             let url = match passed {
                 PassedPr::Url(url) => url,
                 PassedPr::Unclear(why) => {
-                    tracing::warn!(
-                        "{}: passed, but not merged or finished: {why}. Name its pull request in a `pr:` line of a new pass note",
-                        task.id
-                    );
+                    let _ = handle_unclear_pr(board, agent, client, detail, pass, &why).await?;
+                    self.state.merges.remove(&task.id);
                     return Ok(None);
                 }
                 PassedPr::None => unreachable!("checked above"),
@@ -3989,8 +4267,8 @@ impl Daemon {
                 .view(project, &url)
                 .await
                 .with_context(|| format!("reading {url}"))?;
-            if pr.state == PrState::Open
-                && check_shared_pr_merge_gate(
+            if pr.state == PrState::Open {
+                match check_shared_pr_merge_gate(
                     board,
                     agent,
                     client,
@@ -4002,11 +4280,18 @@ impl Daemon {
                     running_reviews,
                 )
                 .await?
-                .is_some()
-            {
-                merge.clear_hold();
-                self.state.merges.insert(task.id.clone(), merge);
-                return Ok(None);
+                {
+                    SharedPrGateOutcome::Clear => {}
+                    SharedPrGateOutcome::Held(_) => {
+                        merge.clear_hold();
+                        self.state.merges.insert(task.id.clone(), merge);
+                        return Ok(None);
+                    }
+                    SharedPrGateOutcome::SelfReReviewRequested(_) => {
+                        self.state.merges.remove(&task.id);
+                        return Ok(None);
+                    }
+                }
             }
             match advance_pr(
                 agent,
@@ -5698,13 +5983,132 @@ async fn ask_for_human_review(
     Ok((ask_id, reason))
 }
 
-/// Handles an answered `dispatch:*` human-review ask on `task`, shared by both pull-mode
-/// [`crate::deterministic_runner::DeterministicRunner`] and legacy [`Daemon`].
+/// Prefix for the deduplicated finding note posted when a standing `review: pass` note names
+/// an unclear or foreign PR URL.
+pub(crate) const UNCLEAR_PR_NOTE_PREFIX: &str = "finding: merge skipped (unclear pr:";
+
+/// Creates (or reuses an existing open) action ask waking the user when a standing
+/// `review: pass` still names an unclear or out-of-board PR URL after an automatic re-review,
+/// then moves `task` from `review` to `blocked` naming that ask so it never strands in
+/// `review` or loops review judges indefinitely.
+pub(crate) async fn ask_for_unclear_pr(
+    agent: &AgentId,
+    client: &Client,
+    board: &Board,
+    task: &Task,
+    why: &str,
+) -> Result<(i64, String)> {
+    let existing = match client.asks(Some("open"), Some(&task.board), None).await {
+        Ok(asks) => asks
+            .into_iter()
+            .find(|a| {
+                a.task.as_ref() == Some(&task.id)
+                    && a.agent.source() == AgentSource::Dispatch
+                    && (a.question.contains(why) || a.question.contains("unclear PR"))
+            })
+            .map(|a| a.id),
+        Err(err) => {
+            tracing::debug!(
+                "checking open asks on {} before asking about unclear PR: {err:#}",
+                task.board
+            );
+            None
+        }
+    };
+    let ask_id = match existing {
+        Some(id) => id,
+        None => {
+            let repos_summary = if board.repos.is_empty() {
+                "(none configured)".to_owned()
+            } else {
+                board.repos.join(", ")
+            };
+            let question = format!(
+                "Merge skipped for {} because its standing `review: pass` still names an unclear \
+                 PR ({why}) even after an automatic re-review.\n\
+                 Board `{}` configured repositories: {repos_summary}.\n\n\
+                 Why it waits on you: Reason: only-me (the dispatcher refuses to auto-merge PRs \
+                 outside the board's configured repositories; only you can add the repository to \
+                 `{}`, merge/close the outside PR directly, or pick the next step).\n\n\
+                 Options:\n\
+                 - Retry merge — fixed board repos or PR (Recommended): after adding the repo to \
+                 `{}` (or fixing the PR), return {} to review and retry the merge.\n\
+                 - Re-run review judge: void this pass in place and run another review judge on {}.\n\
+                 - Reopen for a worker: void the review pass and set {} open for a new worker.",
+                task.id, board.slug, board.slug, board.slug, task.id, task.id, task.id
+            );
+            let created = client
+                .create_ask(&CreateAsk {
+                    agent: agent.clone(),
+                    board: task.board.clone(),
+                    task: Some(task.id.clone()),
+                    kind: AskKind::Action,
+                    question,
+                    options: vec![
+                        "Retry merge — fixed board repos or PR".to_owned(),
+                        "Re-run review judge".to_owned(),
+                        "Reopen for a worker".to_owned(),
+                    ],
+                    change: None,
+                })
+                .await
+                .with_context(|| format!("asking the user about unclear PR for {}", task.id))?;
+            created.ask.id
+        }
+    };
+    let reason = clip_note(format!("waiting on ask #{ask_id}: unclear PR ({why})"));
+    client
+        .update_task(
+            &task.id,
+            &UpdateTask {
+                agent: Some(agent.clone().into()),
+                version: task.version,
+                status: Some(TaskStatus::Blocked),
+                title: None,
+                body: None,
+                acceptance: None,
+                priority: None,
+                blockers: None,
+                blocked_reason: Some(reason.clone()),
+                auto: None,
+                not_before: None,
+                rank: None,
+                owner: None,
+                reason: None,
+                repo: None,
+                weight: None,
+                resource_units: None,
+                requires: None,
+                tolerations: None,
+                conflict_keys: None,
+                affinity: None,
+                preferred_runner: None,
+                size: None,
+                cooled: None,
+                before: None,
+                after: None,
+                expedited: None,
+                wait_for_device: None,
+                proposal: None,
+            },
+        )
+        .await
+        .with_context(|| format!("blocking {} on ask #{ask_id} for unclear PR", task.id))?;
+    tracing::info!(
+        "{}: blocked on ask #{ask_id} after repeated unclear PR ({why})",
+        task.id
+    );
+    Ok((ask_id, reason))
+}
+
+/// Handles an answered `dispatch:*` human-review or unclear-PR ask on `task`, shared by both
+/// pull-mode [`crate::deterministic_runner::DeterministicRunner`] and legacy [`Daemon`].
 ///
 /// Acts only when `task` is still `blocked` on `ask #<ask_id>:` and has no other open ask.
 /// Records the decision note first (unless `noted` is already true), then moves the task
-/// via `update_task` to `open` (when reopening or when unowned) or back to `review` (when
-/// approved and owned, preserving the standing `review: pass`).
+/// via `update_task` to `open` (when reopening or when unowned) or back to `review` (either
+/// preserving the standing `review: pass` for merge retry, or voiding it in place for a fresh
+/// review judge when the answer requests re-running review).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_dispatch_ask_answer(
     client: &Client,
@@ -5736,10 +6140,15 @@ pub(crate) async fn handle_dispatch_ask_answer(
         )));
     }
     let reopen_for_worker = answer_requests_reopen(answer) || task.owner.is_none();
+    let rereview = !reopen_for_worker && answer_requests_rereview(answer);
     if !*noted {
         let text = if reopen_for_worker {
             clip_note(format!(
                 "decision: review: void. The user answered ask #{ask_id} from {asker_id}: {answer}. Setting task open for a new worker."
+            ))
+        } else if rereview {
+            clip_note(format!(
+                "{REVIEW_VOID_REREVIEW_PREFIX} The user answered ask #{ask_id} from {asker_id}: {answer}. Returning task to review for a fresh review judge."
             ))
         } else {
             clip_note(format!(
@@ -9248,12 +9657,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            hold, None,
+            hold,
+            SharedPrGateOutcome::Clear,
             "shared PR merge gate must allow clean base merge with identical patch-id"
         );
 
-        // Task C passed on H3 (extra non-merge commit) -> MUST HOLD!
-        let (_t3, _pass3) = make_passed_task("Task C on H3", &h3).await;
+        // Task C passed on H3 (extra non-merge commit) -> MUST NOT merge; since all
+        // sharing tasks are in review and t1/t2 have stale passes relative to H3, the gate
+        // voids t1 and t2 in place for re-review on H3!
+        let (t3, _pass3) = make_passed_task("Task C on H3", &h3).await;
         let pr_h3 = PullRequest {
             head_oid: h3.clone(),
             ..pr_h2
@@ -9273,8 +9685,21 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            hold_changed.is_some(),
-            "shared PR merge gate must still hold when another task's pass head has new commits"
+            matches!(hold_changed, SharedPrGateOutcome::SelfReReviewRequested(_)),
+            "shared PR merge gate must void stale pass on H1 for re-review when PR advanced to H3: {hold_changed:?}"
+        );
+        let d1_after = dispatch_client.task(&t1).await.unwrap();
+        assert_eq!(d1_after.task.status, TaskStatus::Review);
+        assert!(
+            d1_after.notes.iter().any(is_rereview_void_note),
+            "stale task t1 must receive in-place re-review void note: {:?}",
+            d1_after.notes
+        );
+        let d3_after = dispatch_client.task(&t3).await.unwrap();
+        assert!(
+            !d3_after.notes.iter().any(is_rereview_void_note),
+            "current-head task t3 must keep its standing review: pass: {:?}",
+            d3_after.notes
         );
 
         state.shutdown();
@@ -9628,7 +10053,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            hold, None,
+            hold,
+            SharedPrGateOutcome::Clear,
             "blocked and no-commit yield tasks must NOT hold A's merge: {hold:?}"
         );
 
@@ -9672,9 +10098,10 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            hold_alongside
-                .as_deref()
-                .is_some_and(|r| r.contains(task_e.id.as_str())),
+            matches!(
+                hold_alongside,
+                SharedPrGateOutcome::Held(ref r) if r.contains(task_e.id.as_str())
+            ),
             "sibling task parked in review alongside A must still hold A's merge: {hold_alongside:?}"
         );
 

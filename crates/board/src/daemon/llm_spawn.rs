@@ -1038,6 +1038,7 @@ impl Daemon {
                         &mut brief,
                         board.deploy_mode,
                     );
+                    crate::brief::append_review_board_repos_assignment(&mut brief, &board.repos);
                     let prepacked = prepack::build_review_context_with_files(
                         detail,
                         pr_view.as_deref(),
@@ -2336,7 +2337,12 @@ impl Daemon {
                 }
                 ReviewBase::DefaultBase => {
                     let parked_at = judges::parked_in_review_at(detail);
-                    if !no_code && !has_pr && judges::within_pr_wait(parked_at, now) {
+                    let round_start = judges::review_round_started_at(detail);
+                    if !no_code
+                        && !has_pr
+                        && !judges::has_rereview_void_since(detail, round_start)
+                        && judges::within_pr_wait(parked_at, now)
+                    {
                         return Ok(ReviewPrep::WaitForPr(parked_at + judges::REVIEW_PR_WAIT));
                     }
                     let note =
