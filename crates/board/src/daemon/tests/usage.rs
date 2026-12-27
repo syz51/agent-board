@@ -698,3 +698,416 @@ async fn antigravity_usage_cli_timeouts_and_auth_failures_back_off_exponentially
     assert_eq!(daemon.usage_retry_at, None);
     assert!((daemon.usage.as_ref().unwrap().five_hour.unwrap().percent - 15.0).abs() < 1e-6);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refresh_usage_skips_antigravity_cli_probes_while_device_is_draining() {
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let t0: Timestamp = "2026-12-27T18:00:00Z".parse().unwrap();
+
+    let counter_file = dir.path().join("agy-calls.txt");
+    let fake_bin = dir.path().join("agy");
+    crate::test_script::write_script(
+        &fake_bin,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+printf 'call\n' >> '{}'
+printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"buckets":[{{"id":"gemini-5h","remaining_fraction":0.8,"reset_time":"2026-12-27T22:00:00Z"}},{{"id":"gemini-weekly","remaining_fraction":0.9,"reset_time":"2027-01-03T18:00:00Z"}}]}}]}}}}}}'
+"#,
+            counter_file.display()
+        ),
+    );
+    let count_calls = |path: &Path| {
+        std::fs::read_to_string(path)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    let heartbeat_entry = |drain: bool| {
+        serde_json::json!({
+            "name": "test-mac",
+            "online": true,
+            "status": "online",
+            "last_seen": t0.to_rfc3339(),
+            "role": "worker",
+            "drain": drain,
+        })
+    };
+    srv.responses.lock().unwrap().insert(
+        (
+            "PUT".to_owned(),
+            "/v1/devices/test-mac/heartbeat".to_owned(),
+        ),
+        (StatusCode::OK, heartbeat_entry(true)),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/usage/buckets".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!([{
+                "provider": "antigravity",
+                "account": "default",
+                "five_hour": { "percent": 33.0, "resets_at": "2026-12-27T22:00:00Z" },
+                "seven_day": { "percent": 12.0, "resets_at": "2027-01-03T18:00:00Z" },
+                "read_at": (t0 - TimeDelta::minutes(10)).to_rfc3339(),
+                "device": "peer-mac",
+                "reserve": 5.0
+            }]),
+        ),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("PUT".to_owned(), "/v1/usage/antigravity/default".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "provider": "antigravity",
+                "account": "default",
+                "five_hour": { "percent": 20.0, "resets_at": "2026-12-27T22:00:00Z" },
+                "seven_day": { "percent": 10.0, "resets_at": "2027-01-03T18:00:00Z" },
+                "read_at": (t0 + TimeDelta::minutes(10)).to_rfc3339(),
+                "device": "test-mac",
+                "reserve": 5.0
+            }),
+        ),
+    );
+
+    let ag_cfg = Config {
+        thread_model: Some(crate::config::ThreadModel {
+            provider: "antigravity".to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            options: BTreeMap::new(),
+        }),
+        ..Config::default()
+    };
+    let mut daemon = srv.make_daemon_with_t3(
+        &home,
+        ag_cfg,
+        UsageSource::Antigravity {
+            cli_bin: Some(fake_bin),
+            snapshots: Vec::new(),
+        },
+        NoopT3,
+    );
+
+    // 1. Heartbeat surfaces `drain: true`; refresh_usage skips local CLI probing while still
+    //    reading server usage buckets from peer devices.
+    assert!(daemon.send_heartbeat(t0).await.unwrap());
+    assert!(daemon.server_device_draining);
+    daemon.refresh_usage(t0).await;
+    assert_eq!(
+        count_calls(&counter_file),
+        0,
+        "local agy CLI must not be invoked while device is draining"
+    );
+    assert_eq!(
+        daemon.usage.as_ref().unwrap().five_hour.unwrap().percent,
+        33.0,
+        "drained device should still pull server-reported usage buckets"
+    );
+
+    // 2. Heartbeat clears `drain: false`; next due refresh_usage resumes local CLI probing.
+    srv.responses.lock().unwrap().insert(
+        (
+            "PUT".to_owned(),
+            "/v1/devices/test-mac/heartbeat".to_owned(),
+        ),
+        (StatusCode::OK, heartbeat_entry(false)),
+    );
+    assert!(
+        daemon
+            .send_heartbeat(t0 + TimeDelta::minutes(1))
+            .await
+            .unwrap()
+    );
+    assert!(!daemon.server_device_draining);
+    daemon.refresh_usage(t0 + TimeDelta::minutes(10)).await;
+    assert_eq!(
+        count_calls(&counter_file),
+        1,
+        "local agy CLI should resume once device is no longer draining"
+    );
+    assert_eq!(
+        daemon.usage.as_ref().unwrap().five_hour.unwrap().percent,
+        20.0
+    );
+
+    // 3. `device_updated` SSE event for another device does not flip this device's drain flag,
+    //    while `device_updated` for this device toggles it immediately.
+    let other_dev_event = Event {
+        seq: 1,
+        at: t0 + TimeDelta::minutes(11),
+        board: None,
+        actor: "admin".to_owned(),
+        event_type: EventType::DeviceUpdated,
+        task: None,
+        payload: serde_json::json!({
+            "device": "other-mac",
+            "fields": ["drain"],
+            "drain": true,
+        }),
+    };
+    daemon
+        .on_event(&other_dev_event, t0 + TimeDelta::minutes(11))
+        .await
+        .unwrap();
+    assert!(!daemon.server_device_draining);
+
+    let self_drain_event = Event {
+        seq: 2,
+        at: t0 + TimeDelta::minutes(12),
+        board: None,
+        actor: "admin".to_owned(),
+        event_type: EventType::DeviceUpdated,
+        task: None,
+        payload: serde_json::json!({
+            "device": "test-mac",
+            "fields": ["drain"],
+            "drain": true,
+        }),
+    };
+    daemon
+        .on_event(&self_drain_event, t0 + TimeDelta::minutes(12))
+        .await
+        .unwrap();
+    assert!(daemon.server_device_draining);
+    daemon.refresh_usage(t0 + TimeDelta::minutes(20)).await;
+    assert_eq!(
+        count_calls(&counter_file),
+        1,
+        "local agy CLI must skip after device_updated sets drain=true"
+    );
+
+    let self_undrain_event = Event {
+        seq: 3,
+        at: t0 + TimeDelta::minutes(21),
+        board: None,
+        actor: "admin".to_owned(),
+        event_type: EventType::DeviceUpdated,
+        task: None,
+        payload: serde_json::json!({
+            "device": "test-mac",
+            "fields": ["drain"],
+            "drain": false,
+        }),
+    };
+    daemon
+        .on_event(&self_undrain_event, t0 + TimeDelta::minutes(21))
+        .await
+        .unwrap();
+    assert!(!daemon.server_device_draining);
+
+    // 4. `POST /v1/dispatch/claim` returning `holds_summary: [{ reason: "drain" }]` also marks
+    //    this device draining and skips subsequent CLI probes until cleared.
+    srv.responses.lock().unwrap().insert(
+        ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "claimed": [],
+                "holds_summary": [{
+                    "reason": "drain",
+                    "count": 1,
+                    "detail": "device test-mac is draining"
+                }]
+            }),
+        ),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/devices/test-mac/wakes".to_owned()),
+        (StatusCode::OK, serde_json::json!([])),
+    );
+    daemon.set_dispatch_claim_supported(true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    assert!(
+        daemon
+            .reconcile_pull(&[], t0 + TimeDelta::minutes(22), deadline)
+            .await
+            .unwrap()
+    );
+    assert!(daemon.server_device_draining);
+    daemon.refresh_usage(t0 + TimeDelta::minutes(30)).await;
+    assert_eq!(
+        count_calls(&counter_file),
+        1,
+        "local agy CLI must skip after dispatch/claim reports drain hold"
+    );
+
+    // Clearing the drain hold on a subsequent claim clears `server_device_draining`.
+    srv.responses.lock().unwrap().insert(
+        ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "claimed": [],
+                "holds_summary": []
+            }),
+        ),
+    );
+    assert!(
+        daemon
+            .reconcile_pull(&[], t0 + TimeDelta::minutes(31), deadline)
+            .await
+            .unwrap()
+    );
+    assert!(!daemon.server_device_draining);
+
+    // 5. Local self-restart drain also skips local agy CLI probes.
+    daemon.self_restart_drain_started_at = Some(t0 + TimeDelta::minutes(35));
+    daemon.refresh_usage(t0 + TimeDelta::minutes(40)).await;
+    assert_eq!(
+        count_calls(&counter_file),
+        1,
+        "local agy CLI must skip during local self-restart drain"
+    );
+    daemon.self_restart_drain_started_at = None;
+
+    // Once undrained, probing resumes.
+    daemon.refresh_usage(t0 + TimeDelta::minutes(41)).await;
+    assert_eq!(
+        count_calls(&counter_file),
+        2,
+        "local agy CLI should run again once all drains clear"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn follow_learns_server_drain_from_initial_heartbeat_before_first_usage_probe() {
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let t0: Timestamp = "2026-12-27T18:10:00Z".parse().unwrap();
+
+    let counter_file = dir.path().join("agy-startup-calls.txt");
+    let fake_bin = dir.path().join("agy");
+    crate::test_script::write_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\nprintf 'call\\n' >> '{}'\nexit 1\n",
+            counter_file.display()
+        ),
+    );
+
+    srv.responses.lock().unwrap().insert(
+        (
+            "PUT".to_owned(),
+            "/v1/devices/test-mac/heartbeat".to_owned(),
+        ),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "name": "test-mac",
+                "online": true,
+                "status": "online",
+                "last_seen": t0.to_rfc3339(),
+                "role": "worker",
+                "drain": true,
+            }),
+        ),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/boards".to_owned()),
+        (StatusCode::OK, serde_json::json!([])),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/usage/buckets".to_owned()),
+        (StatusCode::OK, serde_json::json!([])),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "claimed": [],
+                "holds_summary": [{
+                    "reason": "drain",
+                    "count": 1,
+                    "detail": "device test-mac is draining"
+                }]
+            }),
+        ),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/devices/test-mac/wakes".to_owned()),
+        (StatusCode::OK, serde_json::json!([])),
+    );
+
+    let ag_cfg = Config {
+        thread_model: Some(crate::config::ThreadModel {
+            provider: "antigravity".to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            options: BTreeMap::new(),
+        }),
+        ..Config::default()
+    };
+    let mut daemon = srv.make_daemon_with_t3(
+        &home,
+        ag_cfg,
+        UsageSource::Antigravity {
+            cli_bin: Some(fake_bin),
+            snapshots: Vec::new(),
+        },
+        NoopT3,
+    );
+    daemon.set_dispatch_claim_supported(true);
+    daemon.timing = Timing {
+        reconcile_every: Duration::from_secs(60),
+        local_interactive_sync_every: Duration::from_secs(60),
+        flush_every: Duration::from_secs(60),
+        heartbeat_every: Duration::from_secs(60),
+        reconnect_first: Duration::from_secs(60),
+        stop_budget: Duration::from_millis(200),
+        ..Timing::default()
+    };
+
+    let (stopper, mut shutdown) = Shutdown::manual();
+    let follow_fut = daemon.follow(&mut shutdown);
+    let requests = Arc::clone(&srv.requests);
+    let driver_fut = async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if requests
+                .lock()
+                .unwrap()
+                .contains(&("GET".to_owned(), "/v1/usage/buckets".to_owned()))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for initial follow reconcile: {:?}",
+                requests.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stopper.stop();
+    };
+    let (follow_res, ()) = tokio::join!(follow_fut, driver_fut);
+    follow_res.unwrap();
+
+    let reqs = srv.requests.lock().unwrap().clone();
+    let hb_pos = reqs
+        .iter()
+        .position(|r| {
+            r == &(
+                "PUT".to_owned(),
+                "/v1/devices/test-mac/heartbeat".to_owned(),
+            )
+        })
+        .expect("initial heartbeat must run");
+    let boards_pos = reqs
+        .iter()
+        .position(|r| r == &("GET".to_owned(), "/v1/boards".to_owned()))
+        .expect("initial reconcile must run");
+    assert!(
+        hb_pos < boards_pos,
+        "initial heartbeat must run before initial reconcile so drain=true is known first: {reqs:?}"
+    );
+    assert!(
+        !counter_file.exists(),
+        "already-drained device must not invoke local agy CLI on startup reconcile"
+    );
+}
