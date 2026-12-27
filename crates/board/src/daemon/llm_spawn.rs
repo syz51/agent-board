@@ -2337,9 +2337,10 @@ impl Daemon {
                 }
                 ReviewBase::DefaultBase => {
                     let parked_at = judges::parked_in_review_at(detail);
+                    let round_start = judges::review_round_started_at(detail);
                     if !no_code
                         && !has_pr
-                        && !judges::has_rereview_void_since(detail, parked_at)
+                        && !judges::has_rereview_void_since(detail, round_start)
                         && judges::within_pr_wait(parked_at, now)
                     {
                         return Ok(ReviewPrep::WaitForPr(parked_at + judges::REVIEW_PR_WAIT));

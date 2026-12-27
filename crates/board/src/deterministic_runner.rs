@@ -23,12 +23,12 @@ use crate::client::{Client, error_code};
 use crate::daemon::judges::{
     AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE,
     MERGE_REASON_ALREADY_IN_PROGRESS, MERGE_REASON_COMPUTING_MERGEABILITY, Merge, PassedPr,
-    ReviewVerdict, SharedPrGateOutcome, UNCLEAR_PR_NOTE_PREFIX, advance_pr, after_merge_checks,
-    after_merge_loop_detected, after_merge_ready_info, ask_for_unclear_pr,
-    check_shared_pr_merge_gate, collect_pass_checks, decision_review_verdict,
-    format_after_merge_ready_note, handle_dispatch_ask_answer, has_after_merge_ready_note_after,
+    ReviewVerdict, SharedPrGateOutcome, UnclearPrAction, advance_pr, after_merge_checks,
+    after_merge_loop_detected, after_merge_ready_info, check_shared_pr_merge_gate,
+    collect_pass_checks, decision_review_verdict, format_after_merge_ready_note,
+    handle_dispatch_ask_answer, handle_unclear_pr, has_after_merge_ready_note_after,
     invalidates_review_pass, is_rereview_void_note, parked_in_review_at, passed_pr, passed_summary,
-    reopen_passed_task, void_pass_for_rereview,
+    reopen_passed_task,
 };
 use crate::daemon::{Worker, add_note, clip_note, reopen_held_task};
 use crate::gh::{Checks, Gh, PrState, PullRequest};
@@ -2538,49 +2538,13 @@ impl DeterministicRunner {
         let merged = match passed {
             PassedPr::None => None,
             PassedPr::Unclear(why) => {
-                let parked_at = parked_in_review_at(&detail);
-                let already_noted = detail.notes.iter().any(|n| {
-                    n.kind == NoteKind::Finding
-                        && n.id > pass.id
-                        && n.at >= pass.at
-                        && n.text.starts_with(UNCLEAR_PR_NOTE_PREFIX)
-                });
-                if !already_noted {
-                    let text = clip_note(format!(
-                        "{UNCLEAR_PR_NOTE_PREFIX} {why}). Post a new `review: pass` note naming \
-                         a pull request in this board's repositories in a `pr:` line (or \
-                         verify/merge any out-of-board PR and record `pr: none`)."
-                    ));
-                    add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
-                }
-                let prior_unclear_in_round = detail.notes.iter().any(|n| {
-                    n.id < pass.id
-                        && n.at >= parked_at
-                        && n.kind == NoteKind::Finding
-                        && n.agent.source() == AgentSource::Dispatch
-                        && n.text.starts_with(UNCLEAR_PR_NOTE_PREFIX)
-                });
                 merges.remove(&task.id);
-                if !prior_unclear_in_round {
-                    let void_why = format!(
-                        "Merge skipped (unclear pr: {why}). Voiding this review: pass in place \
-                         (keeping task in review) for one automatic re-review so a judge can \
-                         correct the `pr:` line (use a PR URL in this board's repositories, or \
-                         verify/merge any out-of-board PR and record `pr: none`)."
-                    );
-                    void_pass_for_rereview(agent, client, &detail, pass, &void_why).await?;
-                    tracing::warn!(
-                        "{}: passed, but not merged or finished: {why}. Voided pass in place for one automatic re-review",
-                        task.id
-                    );
-                    return Ok(MergeOutcome::Unclear { reason: why });
-                }
-                let (ask_id, reason) = ask_for_unclear_pr(agent, client, board, task, &why).await?;
-                tracing::warn!(
-                    "{}: repeated unclear PR ({why}) after automatic re-review; blocked on ask #{ask_id}",
-                    task.id
-                );
-                return Ok(MergeOutcome::BlockedForReview { ask_id, reason });
+                return match handle_unclear_pr(board, agent, client, &detail, pass, &why).await? {
+                    UnclearPrAction::VoidedForReReview => Ok(MergeOutcome::Unclear { reason: why }),
+                    UnclearPrAction::BlockedForAsk { ask_id, reason } => {
+                        Ok(MergeOutcome::BlockedForReview { ask_id, reason })
+                    }
+                };
             }
             PassedPr::Url(url) => {
                 let parked_at = parked_in_review_at(&detail);
