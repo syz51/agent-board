@@ -504,6 +504,9 @@ pub struct Daemon {
     /// in this daemon process: deduplicates replays while allowing bounded retries on transient
     /// failures.
     auto_surfaced_asks: Arc<std::sync::Mutex<BTreeMap<i64, AutoSurfaceAskState>>>,
+    /// Unregistered `config.runners` names already logged with `WARN` in this daemon instance
+    /// so misconfiguration warns once instead of on every heartbeat or claim poll.
+    warned_unregistered_runners: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl Daemon {
@@ -673,6 +676,28 @@ impl Daemon {
             running: None,
             local_interactive_idle_non_owner_cursor: None,
             auto_surfaced_asks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            warned_unregistered_runners: std::sync::Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// Logs a one-time `WARN` per unregistered runner listed in `config.runners` for this
+    /// daemon instance.
+    pub(crate) fn warn_unregistered_runners_once(&self) {
+        let registered = self.runners.kinds();
+        let unregistered = device::unregistered_runners(&self.ctx.config, &registered);
+        if unregistered.is_empty() {
+            return;
+        }
+        let mut warned = self
+            .warned_unregistered_runners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for runner in unregistered {
+            if warned.insert(runner.clone()) {
+                tracing::warn!(
+                    "config.toml lists runner {runner:?}, which is not configured/registered in this daemon; omitting from heartbeats and dispatch/claim"
+                );
+            }
         }
     }
 
@@ -1272,6 +1297,7 @@ impl Daemon {
             current.adaptive_review_effort = new.adaptive_review_effort;
             tracing::info!("re-read {}: adaptive_review_effort updated", path.display());
         }
+        let mut runners_changed = false;
         if (
             new.weight_units,
             &new.capabilities,
@@ -1283,6 +1309,7 @@ impl Daemon {
             &current.runners,
             &current.protocol_features,
         ) {
+            runners_changed = new.runners != current.runners;
             current.weight_units = new.weight_units;
             current.capabilities = new.capabilities;
             current.runners = new.runners;
@@ -1338,6 +1365,9 @@ impl Daemon {
         }
         if let Some(tx) = &self.config_tx {
             tx.send_replace(self.ctx.config.clone());
+        }
+        if runners_changed {
+            self.warn_unregistered_runners_once();
         }
     }
 
@@ -2760,6 +2790,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             .with_reachability(reachability);
     daemon.config_tx = config_tx;
     daemon.usage_source = usage_source;
+    daemon.warn_unregistered_runners_once();
     // Probe `/healthz` for initial cursor (when missing) and `dispatch-claim-v1` capability.
     match daemon.client().health().await {
         Ok(health) => {
