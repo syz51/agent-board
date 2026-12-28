@@ -453,38 +453,59 @@ run_docker_pull() {
 }
 # Atomically installs a staged board binary at $2, verifies its --version matches $3, and
 # drains + restarts board watch when $4 is `yes` and the running daemon is not already at $3.
-install_staged_bin() {
+install_staged_bin() (
     staged=$1 bin=$2 short=$3 watch=$4 drain_secs=${5:-300}
     [ -s "$staged" ] || fail "staged board binary $staged is missing or empty"
-    dir=$(dirname "$bin")
+    dst_dir=$(dirname "$bin")
     base=$(basename "$bin")
+    tmp_dst_local=""
+    signed_tmp=""
+    trap '[ -z "$signed_tmp" ] || rm -f "$signed_tmp"; [ -z "$tmp_dst_local" ] || rm -f "$tmp_dst_local"' EXIT
+    trap 'exit 1' HUP INT TERM
     # Stage into the target directory, sign on macOS, and verify --version there before
     # moving into place, so hosts with a `noexec` /tmp mount still verify and replace
     # atomically on a fresh signed inode.
-    if [ -d "$dir" ] && [ -w "$dir" ]; then
-        tmp_dst=$(mktemp "$dir/.${base}.new.XXXXXX") ||
-            fail "could not create temp file in $dir for $bin"
+    if [ -d "$dst_dir" ] && [ -w "$dst_dir" ]; then
+        tmp_dst=$(mktemp "$dst_dir/.${base}.new.XXXXXX") ||
+            fail "could not create temp file in $dst_dir for $bin"
+        tmp_dst_local=$tmp_dst
         if ! cp "$staged" "$tmp_dst" || ! chmod 0755 "$tmp_dst"; then
-            rm -f "$tmp_dst"
-            fail "could not stage $bin in $dir"
+            fail "could not stage $bin in $dst_dir"
         fi
         if [ "$(uname -s)" = Darwin ] && ! sign_binary "$tmp_dst" >&2; then
             echo "upgrade: could not sign board with a lasting identity (see above), so macOS may ask again for folder access" >&2
         fi
         got=$(installed_bin "$tmp_dst")
         if [ "$got" != "$short" ]; then
-            rm -f "$tmp_dst"
             fail "staged binary reported '${got:-nothing}', not '$short' (check target OS/arch matches the server image)"
         fi
         if ! mv -f "$tmp_dst" "$bin"; then
-            rm -f "$tmp_dst"
             fail "could not replace $bin"
         fi
+        tmp_dst_local=""
     else
-        tmp_dst="$dir/.${base}.new.$$"
-        if ! sudo -n install -m 0755 -o root -g root "$staged" "$tmp_dst"; then
+        install_src=$staged
+        root_group=root
+        if [ "$(uname -s)" = Darwin ]; then
+            root_group=wheel
+            signed_tmp=$(mktemp "${TMPDIR:-/tmp}/agent-board-sign.XXXXXX") ||
+                fail "could not create temp file to sign $bin"
+            if ! cp "$staged" "$signed_tmp" || ! chmod 0700 "$signed_tmp"; then
+                fail "could not stage writable copy to sign $bin"
+            fi
+            if ! sign_binary "$signed_tmp" >&2; then
+                echo "upgrade: could not sign board with a lasting identity (see above), so macOS may ask again for folder access" >&2
+            fi
+            install_src=$signed_tmp
+        fi
+        tmp_dst="$dst_dir/.${base}.new.$$"
+        if ! sudo -n install -m 0755 -o root -g "$root_group" "$install_src" "$tmp_dst"; then
             sudo -n rm -f "$tmp_dst" 2>/dev/null || true
-            fail "could not stage $bin in $dir (needs write access to $dir or passwordless sudo)"
+            fail "could not stage $bin in $dst_dir (needs write access to $dst_dir or passwordless sudo)"
+        fi
+        if [ -n "$signed_tmp" ]; then
+            rm -f "$signed_tmp"
+            signed_tmp=""
         fi
         got=$(installed_bin "$tmp_dst")
         if [ "$got" != "$short" ]; then
@@ -493,7 +514,7 @@ install_staged_bin() {
         fi
         if ! sudo -n mv -f "$tmp_dst" "$bin"; then
             sudo -n rm -f "$tmp_dst" 2>/dev/null || true
-            fail "could not replace $bin (needs write access to $dir or passwordless sudo)"
+            fail "could not replace $bin (needs write access to $dst_dir or passwordless sudo)"
         fi
     fi
     if [ "$watch" = yes ] && [ "$(watch_running_commit)" != "$short" ]; then
@@ -503,7 +524,7 @@ install_staged_bin() {
     rev=$(installed_bin "$bin")
     [ "$rev" = "$short" ] || fail "$bin reports ${rev:-nothing}, not $short"
     echo "$rev"
-}
+)
 action=$1
 shift
 case "$action" in
