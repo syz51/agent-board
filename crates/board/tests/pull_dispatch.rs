@@ -7780,8 +7780,9 @@ async fn pull_review_defers_billing_refused_gha_checks_during_fallback_window_an
         "expected failed_checks_bounced once CircleCI fallback failed: {fb_fail_runs:?}"
     );
 
-    // Tick 3 (t0 + 130s): both CircleCI fallback statuses pass -> t_pass spawns LLM Review
-    // with `ci_verified_head` in pre-packed context!
+    // Tick 3 (t0 + 190s, past the 2nd-step 120s adaptive deferral backoff): both CircleCI
+    // fallback statuses pass -> t_pass spawns LLM Review with `ci_verified_head` in pre-packed
+    // context!
     let mut pr_passed = open_pr(
         &pr_fallback_pass_url,
         pass_oid,
@@ -7795,7 +7796,7 @@ async fn pull_review_defers_billing_refused_gha_checks_during_fallback_window_an
     pr_passed.billing_refused_checks = vec!["rust-controllers".to_owned(), "validate".to_owned()];
     shared_gh.put(pr_passed);
 
-    server.advance(TimeDelta::seconds(65));
+    server.advance(TimeDelta::seconds(125));
     assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
 

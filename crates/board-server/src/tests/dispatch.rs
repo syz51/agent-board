@@ -21099,6 +21099,373 @@ async fn dispatch_claim_review_deferral_cooldown_ignores_pre_cancel_activity_and
 }
 
 #[tokio::test]
+async fn dispatch_claim_review_deferral_adaptive_backoff_escalates_and_clamps_to_wait_until() {
+    let t = T::new();
+    const CI_REPO: &str = "github.com/example/ci-backoff";
+    t.register(WORKER, Some(CI_REPO), None).await;
+    autopilot_board(&t, "cibackoff", &[CI_REPO], 4).await;
+
+    let tok = create_device(&t, "mac-cibackoff").await;
+    let (hs, hv) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-cibackoff/heartbeat",
+        None,
+        Some(json!({
+            "role": "runner",
+            "os": "macos",
+            "arch": "aarch64",
+            "capacity": { "weight_units": 8 },
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "protocol_features": ["v1-json", "dispatch-claim-v1"]
+        })),
+    )
+    .await;
+    assert_eq!(hs, 200, "{hv}");
+
+    let t1 = make_reviewed_task(&t, "cibackoff", "Long CI task", None).await;
+    let claim_review = || {
+        json!({
+            "device": "mac-cibackoff",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "supported_kinds": ["review"],
+            "max_claims": 1
+        })
+    };
+
+    const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let far_wait_until = (t.state.now() + TimeDelta::minutes(30)).to_rfc3339();
+
+    // Consecutive $0 `review_ci_pending` deferrals on the same `(task_id, head_oid)` must
+    // escalate 60s -> 120s -> 180s -> 300s and stay capped at 300s on subsequent deferrals.
+    for (step_idx, expected_secs) in [60_i64, 120, 180, 300, 300].into_iter().enumerate() {
+        let (s, r) = claim_as(&t, &tok, claim_review()).await;
+        assert_eq!(s, 200, "step {step_idx}: {r}");
+        assert_eq!(
+            r["claimed"][0]["task_id"], t1,
+            "step {step_idx} should claim t1: {r}"
+        );
+        let run_id = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{run_id}"),
+                None,
+                Some(json!({
+                    "state": "cancelled",
+                    "reason": "deferring LLM review while PR checks are pending",
+                    "outcome": {
+                        "status": "review_ci_pending",
+                        "head_oid": HEAD_A,
+                        "defer_secs": 60,
+                        "wait_until": far_wait_until,
+                        "skipped_llm": true
+                    }
+                })),
+            )
+            .await
+            .0,
+            200
+        );
+
+        t.advance(TimeDelta::seconds(expected_secs - 1));
+        let (sc, rc) = claim_as(&t, &tok, claim_review()).await;
+        assert_eq!(sc, 200, "{rc}");
+        assert!(
+            rc["claimed"].as_array().unwrap().is_empty(),
+            "step {step_idx} must stay in {expected_secs}s cooldown at +{}s: {rc}",
+            expected_secs - 1
+        );
+        t.advance(TimeDelta::seconds(1));
+    }
+
+    // Even at the 300s backoff cap, cooldown must clamp to `wait_until` so the CI-wait cap
+    // is never overshot.
+    let (s_cap, r_cap) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s_cap, 200, "{r_cap}");
+    assert_eq!(r_cap["claimed"][0]["task_id"], t1);
+    let run_cap = r_cap["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tight_wait_until = (t.state.now() + TimeDelta::seconds(45)).to_rfc3339();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_cap}"),
+            None,
+            Some(json!({
+                "state": "cancelled",
+                "reason": "deferring LLM review near CI wait cap",
+                "outcome": {
+                    "status": "review_ci_pending",
+                    "head_oid": HEAD_A,
+                    "defer_secs": 45,
+                    "wait_until": tight_wait_until,
+                    "skipped_llm": true
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    t.advance(TimeDelta::seconds(44));
+    let (s44, r44) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s44, 200, "{r44}");
+    assert!(
+        r44["claimed"].as_array().unwrap().is_empty(),
+        "must stay in cooldown at +44s before wait_until: {r44}"
+    );
+    t.advance(TimeDelta::seconds(1));
+    let (s45, r45) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s45, 200, "{r45}");
+    assert_eq!(
+        r45["claimed"][0]["task_id"], t1,
+        "wait_until must clamp 300s backoff and release at +45s: {r45}"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_claim_review_deferral_backoff_resets_on_head_note_mutation_and_ignores_rank() {
+    let t = T::new();
+    const CI_REPO: &str = "github.com/example/ci-backoff-reset";
+    t.register(WORKER, Some(CI_REPO), None).await;
+    autopilot_board(&t, "cireset", &[CI_REPO], 4).await;
+
+    let tok = create_device(&t, "mac-cireset").await;
+    let (hs, hv) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-cireset/heartbeat",
+        None,
+        Some(json!({
+            "role": "runner",
+            "os": "macos",
+            "arch": "aarch64",
+            "capacity": { "weight_units": 8 },
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "protocol_features": ["v1-json", "dispatch-claim-v1"]
+        })),
+    )
+    .await;
+    assert_eq!(hs, 200, "{hv}");
+
+    let t1 = make_reviewed_task(&t, "cireset", "Reset backoff task", None).await;
+    let claim_review = || {
+        json!({
+            "device": "mac-cireset",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "supported_kinds": ["review"],
+            "max_claims": 1
+        })
+    };
+
+    const HEAD_A: &str = "1111111111111111111111111111111111111111";
+    const HEAD_B: &str = "2222222222222222222222222222222222222222";
+    let wait_until = (t.state.now() + TimeDelta::minutes(30)).to_rfc3339();
+
+    let defer_once = |head_oid: &'static str, defer_secs: i64| {
+        let tok = tok.clone();
+        let wait_until = wait_until.clone();
+        let t1 = t1.clone();
+        let t_ref = &t;
+        async move {
+            let (s, r) = claim_as(t_ref, &tok, claim_review()).await;
+            assert_eq!(s, 200, "{r}");
+            assert_eq!(
+                r["claimed"][0]["task_id"], t1,
+                "expected claim for {t1}: {r}"
+            );
+            let run_id = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                send_as(
+                    t_ref,
+                    &tok,
+                    "PATCH",
+                    &format!("/v1/runs/{run_id}"),
+                    None,
+                    Some(json!({
+                        "state": "cancelled",
+                        "reason": "deferring LLM review while PR checks are pending",
+                        "outcome": {
+                            "status": "review_ci_pending",
+                            "head_oid": head_oid,
+                            "defer_secs": defer_secs,
+                            "wait_until": wait_until,
+                            "skipped_llm": true
+                        }
+                    })),
+                )
+                .await
+                .0,
+                200
+            );
+            run_id
+        }
+    };
+
+    // 1. Build a 2-run streak on HEAD_A (60s -> 120s), then perform a pure `rank` update.
+    //    Rank-only updates must NOT clear the 120s cooldown or reset the streak.
+    defer_once(HEAD_A, 60).await;
+    t.advance(TimeDelta::seconds(60));
+    defer_once(HEAD_A, 60).await;
+
+    let t1_ver = t.ok("GET", &format!("/v1/tasks/{t1}"), None, None).await["task"]["version"]
+        .as_i64()
+        .unwrap();
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{t1}"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "version": t1_ver, "rank": 2 })),
+    )
+    .await;
+    t.advance(TimeDelta::seconds(119));
+    let (sr1, rr1) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(sr1, 200, "{rr1}");
+    assert!(
+        rr1["claimed"].as_array().unwrap().is_empty(),
+        "pure rank shift must not clear or shorten 120s deferral cooldown: {rr1}"
+    );
+    t.advance(TimeDelta::seconds(1));
+
+    // 3rd deferral on HEAD_A escalates to 180s (streak survived the pure rank shift).
+    defer_once(HEAD_A, 60).await;
+    t.advance(TimeDelta::seconds(179));
+    let (sr2, rr2) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(sr2, 200, "{rr2}");
+    assert!(
+        rr2["claimed"].as_array().unwrap().is_empty(),
+        "streak must escalate to 180s across pure rank shift: {rr2}"
+    );
+    t.advance(TimeDelta::seconds(1));
+
+    // 2. Changed `head_oid` (HEAD_A -> HEAD_B) resets the streak back to 60s.
+    defer_once(HEAD_B, 60).await;
+    t.advance(TimeDelta::seconds(59));
+    let (sh1, rh1) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(sh1, 200, "{rh1}");
+    assert!(rh1["claimed"].as_array().unwrap().is_empty());
+    t.advance(TimeDelta::seconds(1));
+
+    // 2nd deferral on HEAD_B escalates to 120s.
+    defer_once(HEAD_B, 60).await;
+    t.advance(TimeDelta::seconds(60));
+    let (sh2, rh2) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(sh2, 200, "{rh2}");
+    assert!(
+        rh2["claimed"].as_array().unwrap().is_empty(),
+        "2nd deferral on HEAD_B must hold at +60s (120s cooldown): {rh2}"
+    );
+
+    // 3. A newer note clears the 120s cooldown immediately AND resets the streak back to 60s
+    //    even if the next deferral still reports HEAD_B.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t1}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "retriggered CI workflow"
+        })),
+    )
+    .await;
+    defer_once(HEAD_B, 60).await;
+    t.advance(TimeDelta::seconds(59));
+    let (sn1, rn1) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(sn1, 200, "{rn1}");
+    assert!(rn1["claimed"].as_array().unwrap().is_empty());
+    t.advance(TimeDelta::seconds(1));
+
+    // Escalate back to streak 2 (120s), then apply a non-rank task mutation (title update).
+    defer_once(HEAD_B, 60).await;
+    t.advance(TimeDelta::seconds(30));
+    let t1_ver2 = t.ok("GET", &format!("/v1/tasks/{t1}"), None, None).await["task"]["version"]
+        .as_i64()
+        .unwrap();
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{t1}"),
+        Some(WORKER),
+        Some(
+            json!({ "agent": WORKER, "version": t1_ver2, "title": "Reset backoff task (edited)" }),
+        ),
+    )
+    .await;
+
+    // 4. Non-rank task mutation clears cooldown immediately AND resets streak back to 60s
+    //    (also verify a higher `defer_secs` hint floors the 60s ladder step).
+    defer_once(HEAD_B, 90).await;
+    t.advance(TimeDelta::seconds(89));
+    let (sm1, rm1) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(sm1, 200, "{rm1}");
+    assert!(
+        rm1["claimed"].as_array().unwrap().is_empty(),
+        "defer_secs=90 must floor the reset 60s step: {rm1}"
+    );
+    t.advance(TimeDelta::seconds(1));
+    let (sm2, rm2) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(sm2, 200, "{rm2}");
+    assert_eq!(
+        rm2["claimed"][0]["task_id"], t1,
+        "reset streak with defer_secs=90 must release at +90s (not 180s): {rm2}"
+    );
+
+    // 5. A non-deferral terminal review run (`noop`) breaks any prior streak back to 60s.
+    let noop_run = rm2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{noop_run}"),
+            None,
+            Some(json!({
+                "state": "cancelled",
+                "reason": "non-deferral cancellation",
+                "outcome": { "status": "noop", "skipped_llm": true }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    defer_once(HEAD_B, 60).await;
+    t.advance(TimeDelta::seconds(59));
+    let (sf1, rf1) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(sf1, 200, "{rf1}");
+    assert!(rf1["claimed"].as_array().unwrap().is_empty());
+    t.advance(TimeDelta::seconds(1));
+    let (sf2, rf2) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(sf2, 200, "{rf2}");
+    assert_eq!(
+        rf2["claimed"][0]["task_id"], t1,
+        "non-deferral review run must break streak back to 60s: {rf2}"
+    );
+}
+
+#[tokio::test]
 async fn coalesced_merge_adaptive_backoff_bounds_long_ci_and_24h_stall_with_lease_headroom() {
     let t = T::new();
     let tok = create_device(&t, "mac-pro").await;
