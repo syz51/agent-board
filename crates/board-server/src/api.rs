@@ -1327,11 +1327,32 @@ fn is_surface_fallback_error(msg: &str) -> bool {
         || lower.contains("did not answer rpc")
 }
 
+/// Resolves the audit actor for `POST /v1/tasks/{id}/surface`:
+/// - When `X-Board-Agent` is present, uses that agent id (e.g. `dispatch:<own>`).
+/// - When `X-Board-Agent` is absent for a non-user device token, uses `device:<own>` rather
+///   than falling back to `"user"`.
+/// - Returns `"user"` strictly for authenticated user callers (`--user` token or Tailscale
+///   browser session) without `X-Board-Agent`.
+fn surface_actor(caller: &Caller) -> String {
+    if let Some(agent) = &caller.agent {
+        return agent.to_string();
+    }
+    if !caller.is_user()
+        && let Some(device) = caller.device()
+    {
+        return format!("device:{device}");
+    }
+    "user".to_owned()
+}
+
 /// `POST /v1/tasks/{id}/surface`: surface a task into an interactive host cockpit session on
 /// an online device (`task.surface` device RPC) and atomically transfer ownership to it.
 ///
 /// Authorized for browser/CLI user callers (targeting any online device) or a device's own
-/// `board watch` daemon (for `[interactive_host] auto_surface_ask_reasons` targeting itself).
+/// token targeting itself (`req.device == Some(own)`), either with `X-Board-Agent: dispatch:<own>`
+/// (daemon auto-surface) or without `X-Board-Agent` (local CLI self-surfacing, attributed to
+/// `device:<own>` and scoped so non-user tokens cannot cancel another device's active managed
+/// runs or hijack a live `doing` task on another device).
 async fn surface_task(
     State(state): State<AppState>,
     caller: Caller,
@@ -1339,7 +1360,7 @@ async fn surface_task(
     Body(req): Body<SurfaceTaskRequest>,
 ) -> Result<Json<SurfaceTaskResponse>> {
     let id = parse_task_id(&id)?;
-    let own_daemon_self = caller.device().is_some_and(|own| {
+    let own_device_self = caller.device().is_some_and(|own| {
         req.device.as_ref() == Some(own)
             && (caller.agent.is_none()
                 || caller
@@ -1349,17 +1370,31 @@ async fn surface_task(
                     .as_ref()
                     == Some(own))
     });
-    if !caller.is_user() && !own_daemon_self {
+    if !caller.is_user() && !own_device_self {
         caller.require_user()?;
     }
 
-    let actor = caller.actor();
+    let actor = surface_actor(&caller);
+    let non_user_device = if caller.is_user() {
+        None
+    } else {
+        caller.device().cloned()
+    };
     let _surface_guard = state.try_begin_surface(&id, actor.clone(), req.device.clone())?;
     let explicit_device = req.device.clone();
     let ask_id = req.ask_id;
     let id_for_read = id.clone();
+    let non_user_device_for_read = non_user_device.clone();
     let prepared = state
-        .read(move |cx| tasks::prepare_surface(cx, &id_for_read, explicit_device.as_ref(), ask_id))
+        .read(move |cx| {
+            tasks::prepare_surface(
+                cx,
+                &id_for_read,
+                explicit_device.as_ref(),
+                ask_id,
+                non_user_device_for_read.as_ref(),
+            )
+        })
         .await?;
 
     let mut last_error: Option<String> = None;
@@ -1478,7 +1513,7 @@ async fn surface_task(
         expected_owner: prepared.expected_owner,
     };
     let resp = state
-        .write(move |cx| tasks::commit_surface(cx, &id, &actor, outcome))
+        .write(move |cx| tasks::commit_surface(cx, &id, &actor, non_user_device.as_ref(), outcome))
         .await?;
     Ok(Json(resp))
 }
