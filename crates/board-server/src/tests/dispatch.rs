@@ -22883,3 +22883,717 @@ async fn revalidate_merge_rejects_stale_candidate_when_review_starts_concurrentl
         "expected deterministic after-merge deploy after concurrent Review ends: {res_det_ok:?}"
     );
 }
+
+#[tokio::test]
+async fn review_dispatch_is_gated_while_merge_run_is_active() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-rev-gate").await;
+    const DISPATCH: &str = "dispatch:mac-rev-gate";
+
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(DISPATCH),
+            Some(json!({
+                "id": DISPATCH,
+                "device": "mac-rev-gate",
+                "runtime": "claude",
+                "role": "coordinator",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "revgate", &[REPO], 4).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/boards/revgate/coordinator",
+            Some(DISPATCH),
+            Some(json!({ "device": "mac-rev-gate", "agent": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let claim_review = json!({
+        "device": "mac-rev-gate",
+        "free_units": 4,
+        "runners": ["acp", "deterministic"],
+        "capabilities": ["git:cloneable", "deploy:upgrade-conf"],
+        "repos": [REPO],
+        "supported_kinds": ["review"],
+        "max_claims": 1,
+    });
+    let claim_merge = json!({
+        "device": "mac-rev-gate",
+        "free_units": 4,
+        "runners": ["acp", "deterministic"],
+        "capabilities": ["git:cloneable", "deploy:upgrade-conf"],
+        "repos": [REPO],
+        "supported_kinds": ["merge"],
+        "max_claims": 1,
+    });
+
+    // 1. Pre-merge Review must NOT dispatch while a deterministic RunKind::Merge run is
+    //    still active (`running`) after posting `review: void (re-review).`, and must
+    //    dispatch immediately once that Merge run reaches a terminal state (`succeeded`).
+    let t_pre = make_reviewed_task(
+        &t,
+        "revgate",
+        "Pre-merge review gated by active Merge",
+        Some("review: pass. Clean diff.\npr: https://github.com/example/repo/pull/920"),
+    )
+    .await;
+
+    let (s, m_claim) = claim_as(&t, &tok, claim_merge.clone()).await;
+    assert_eq!(s, 200, "{m_claim}");
+    assert_eq!(m_claim["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(m_claim["claimed"][0]["run"]["kind"], "merge");
+    assert_eq!(m_claim["claimed"][0]["task_id"], t_pre);
+    let m_pre_id = m_claim["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_pre_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Simulate Merge voiding a stale/unclear pass before the Merge run finishes.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{t_pre}/notes"),
+            Some(DISPATCH),
+            Some(json!({
+                "agent": DISPATCH,
+                "kind": "decision",
+                "text": "review: void (re-review). Head moved after pass.",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert!(
+        t.standing_review_pass(&t_pre).is_none(),
+        "void note must clear the standing review pass"
+    );
+
+    let (s, r_while_merge) = claim_as(&t, &tok, claim_review.clone()).await;
+    assert_eq!(s, 200, "{r_while_merge}");
+    assert!(
+        r_while_merge["claimed"].as_array().unwrap().is_empty(),
+        "pre-merge Review must be withheld while RunKind::Merge is active: {r_while_merge}"
+    );
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_pre_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, r_after_merge) = claim_as(&t, &tok, claim_review.clone()).await;
+    assert_eq!(s, 200, "{r_after_merge}");
+    assert_eq!(r_after_merge["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(r_after_merge["claimed"][0]["run"]["kind"], "review");
+    assert_eq!(r_after_merge["claimed"][0]["task_id"], t_pre);
+    let r_pre_id = r_after_merge["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r_pre_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r_pre_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, done_pre) = t
+        .done(
+            WORKER,
+            &t_pre,
+            json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{done_pre}");
+
+    // 2. After-merge LLM Review (custom `after merge:` checks) must NOT dispatch while
+    //    the pre-merge `RunKind::Merge` run (which holds `repo:<repo>:merge`, not
+    //    `deploy:<task>`) is still active after posting AFTER_MERGE_READY_NOTE, and must
+    //    dispatch immediately once that Merge run reaches a terminal state (`succeeded`).
+    let t_after = make_reviewed_task(
+        &t,
+        "revgate",
+        "After-merge LLM review gated by active Merge",
+        Some(
+            "review: pass. Clean diff.\ncheck: cargo test => 0\nafter merge: verify live /healthz returns 200\npr: https://github.com/example/repo/pull/921",
+        ),
+    )
+    .await;
+
+    let (s, m_after_claim) = claim_as(&t, &tok, claim_merge.clone()).await;
+    assert_eq!(s, 200, "{m_after_claim}");
+    assert_eq!(m_after_claim["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(m_after_claim["claimed"][0]["run"]["kind"], "merge");
+    assert_eq!(m_after_claim["claimed"][0]["task_id"], t_after);
+    let m_after_id = m_after_claim["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_after_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Simulate pre-merge Merge posting AFTER_MERGE_READY_NOTE before finishing.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{t_after}/notes"),
+            Some(DISPATCH),
+            Some(json!({
+                "agent": DISPATCH,
+                "kind": "note",
+                "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/921\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify live /healthz returns 200",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, r_after_while_merge) = claim_as(&t, &tok, claim_review.clone()).await;
+    assert_eq!(s, 200, "{r_after_while_merge}");
+    assert!(
+        r_after_while_merge["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "after-merge LLM Review must be withheld while RunKind::Merge is active: {r_after_while_merge}"
+    );
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_after_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, r_after_ready) = claim_as(&t, &tok, claim_review.clone()).await;
+    assert_eq!(s, 200, "{r_after_ready}");
+    assert_eq!(r_after_ready["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(r_after_ready["claimed"][0]["run"]["kind"], "review");
+    assert_eq!(r_after_ready["claimed"][0]["task_id"], t_after);
+    assert!(
+        r_after_ready["claimed"][0]["run"]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("after-merge "),
+        "expected after-merge LLM Review once Merge finishes: {r_after_ready}"
+    );
+    let r_after_id = r_after_ready["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r_after_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r_after_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, done_after) = t
+        .done(
+            WORKER,
+            &t_after,
+            json!([{ "kind": "check", "value": "curl /healthz", "exit_code": 0 }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{done_after}");
+
+    // 3. A parked `waiting_external` Merge run is NOT active on any host and must NOT block
+    //    pre-merge Review when a pass is voided while CI is pending.
+    let t_wait = make_reviewed_task(
+        &t,
+        "revgate",
+        "Waiting external merge does not deadlock review",
+        Some("review: pass. Clean diff.\npr: https://github.com/example/repo/pull/922"),
+    )
+    .await;
+
+    let (s, m_wait_claim) = claim_as(&t, &tok, claim_merge).await;
+    assert_eq!(s, 200, "{m_wait_claim}");
+    let m_wait_id = m_wait_claim["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_wait_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_wait_id}"),
+            None,
+            Some(json!({ "state": "waiting_external" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{t_wait}/notes"),
+            Some(DISPATCH),
+            Some(json!({
+                "agent": DISPATCH,
+                "kind": "decision",
+                "text": "review: void (re-review). PR updated while CI waited.",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, r_while_waiting) = claim_as(&t, &tok, claim_review).await;
+    assert_eq!(s, 200, "{r_while_waiting}");
+    assert_eq!(
+        r_while_waiting["claimed"].as_array().unwrap().len(),
+        1,
+        "waiting_external Merge must not block pre-merge Review: {r_while_waiting}"
+    );
+    assert_eq!(r_while_waiting["claimed"][0]["run"]["kind"], "review");
+    assert_eq!(r_while_waiting["claimed"][0]["task_id"], t_wait);
+}
+
+#[tokio::test]
+async fn revalidate_review_rejects_stale_candidate_when_merge_starts_concurrently() {
+    use board_proto::{DispatchClaimRequest, RunKind};
+
+    let t = T::new();
+    let tok = create_device(&t, "runner-review").await;
+    const DISPATCH: &str = "dispatch:runner-review";
+
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(DISPATCH),
+            Some(json!({
+                "id": DISPATCH,
+                "device": "runner-review",
+                "runtime": "claude",
+                "role": "coordinator",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "revreval", &[REPO], 4).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/boards/revreval/coordinator",
+            Some(DISPATCH),
+            Some(json!({ "device": "runner-review", "agent": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let make_review_req = || {
+        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+            device: "runner-review".parse().unwrap(),
+            free_units: 4,
+            runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+            capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
+            repos: vec![REPO.to_owned()],
+            supported_kinds: vec![RunKind::Review],
+            quota_bucket: None,
+            max_claims: Some(1),
+        })
+        .unwrap()
+    };
+
+    let db = t.state.db();
+
+    // 1. Pre-merge Review prepared before a concurrent `RunKind::Merge` run starts on the task.
+    let t_pre = t
+        .task(
+            WORKER,
+            "revreval",
+            "Pre-merge concurrent merge revalidation",
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &t_pre).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_pre}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "PR: https://github.com/example/repo/pull/930",
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &t_pre, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{WORKER}/state"),
+        Some(WORKER),
+        Some(json!({ "state": "ended" })),
+    )
+    .await;
+
+    let prep_pre = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_review_req())
+        })
+        .unwrap();
+
+    let (s, merge_pre) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "revreval",
+            "task_id": t_pre,
+            "kind": "merge",
+            "device": "runner-review",
+            "runner": "deterministic",
+            "state": "running",
+            "agent_id": DISPATCH,
+            "title": format!("merge {t_pre}"),
+            "cost_units": 1,
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{merge_pre}");
+    let merge_pre_id = merge_pre["id"].as_str().unwrap().to_owned();
+
+    let res_pre = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre),
+        )
+        .unwrap();
+    assert!(
+        res_pre.claimed.is_empty(),
+        "stale pre-merge Review candidate must be rejected when RunKind::Merge starts concurrently: {res_pre:?}"
+    );
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{merge_pre_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let prep_pre_ok = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_review_req())
+        })
+        .unwrap();
+    let res_pre_ok = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_ok),
+        )
+        .unwrap();
+    assert_eq!(res_pre_ok.claimed.len(), 1, "{res_pre_ok:?}");
+    assert_eq!(res_pre_ok.claimed[0].run.kind, RunKind::Review);
+    assert_eq!(
+        res_pre_ok.claimed[0].task_id.as_ref().map(|id| id.as_str()),
+        Some(t_pre.as_str())
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{}", res_pre_ok.claimed[0].run.id),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{}", res_pre_ok.claimed[0].run.id),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, done_pre) = t
+        .done(
+            WORKER,
+            &t_pre,
+            json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{done_pre}");
+
+    // 2. Multi-task after-merge LLM Review train prepared before a concurrent `RunKind::Merge`
+    //    starts on the second task in `cand.tasks` must be rejected during commit_claim
+    //    revalidation (`for tid in &cand.tasks`).
+    let t_after_1 = make_reviewed_task(
+        &t,
+        "revreval",
+        "After-merge train task 1",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify endpoint A returns 200\npr: https://github.com/example/repo/pull/931",
+        ),
+    )
+    .await;
+    let t_after_2 = make_reviewed_task(
+        &t,
+        "revreval",
+        "After-merge train task 2",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify endpoint B returns 200\npr: https://github.com/example/repo/pull/932",
+        ),
+    )
+    .await;
+    for (tid, pr_num, endpoint) in [
+        (&t_after_1, 931, "endpoint A"),
+        (&t_after_2, 932, "endpoint B"),
+    ] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "POST",
+                &format!("/v1/tasks/{tid}/notes"),
+                Some(DISPATCH),
+                Some(json!({
+                    "agent": DISPATCH,
+                    "kind": "note",
+                    "text": format!(
+                        "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/{pr_num}\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify {endpoint} returns 200"
+                    ),
+                })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    let prep_after = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_review_req())
+        })
+        .unwrap();
+
+    // Start an active RunKind::Merge on the second task in the train (not the primary task_id).
+    let (s, merge_after_2) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "revreval",
+            "task_id": t_after_2,
+            "kind": "merge",
+            "device": "runner-review",
+            "runner": "deterministic",
+            "state": "running",
+            "agent_id": DISPATCH,
+            "title": format!("merge {t_after_2}"),
+            "cost_units": 1,
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{merge_after_2}");
+    let merge_after_2_id = merge_after_2["id"].as_str().unwrap().to_owned();
+
+    let res_after = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_after),
+        )
+        .unwrap();
+    assert!(
+        res_after.claimed.is_empty(),
+        "stale after-merge Review candidate must be rejected when RunKind::Merge starts concurrently on any task in cand.tasks: {res_after:?}"
+    );
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{merge_after_2_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let prep_after_ok = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_review_req())
+        })
+        .unwrap();
+    let res_after_ok = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_after_ok),
+        )
+        .unwrap();
+    assert_eq!(res_after_ok.claimed.len(), 1, "{res_after_ok:?}");
+    assert_eq!(res_after_ok.claimed[0].run.kind, RunKind::Review);
+    assert!(
+        res_after_ok.claimed[0]
+            .run
+            .title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("after-merge ")),
+        "expected after-merge LLM Review after concurrent Merge ends: {res_after_ok:?}"
+    );
+    assert_eq!(
+        res_after_ok.claimed[0].tasks.len(),
+        2,
+        "expected both tasks in after-merge Review train: {res_after_ok:?}"
+    );
+}
