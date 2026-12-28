@@ -1744,6 +1744,7 @@ async fn diff_review_edge_cases_wakes_auth_goal_retry_spells_locks_and_cross_dev
     }
 
     t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
     t.register(ASKER, Some(REPO), None).await;
     autopilot_board(&t, "edge", &[REPO], 2).await;
 
@@ -24629,4 +24630,732 @@ async fn revalidate_after_merge_review_rejects_stale_candidate_on_concurrent_eve
             .is_some_and(|title| title.starts_with("after-merge ")),
         "{res_ok:?}"
     );
+}
+
+#[tokio::test]
+async fn multi_claim_excludes_goal_alongside_curate_housekeeping_and_command_on_same_board() {
+    use board_proto::{DispatchClaimRequest, RunKind};
+
+    let t = T::new();
+    let tok = create_device(&t, "mac-multi-goal").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(ASKER, Some(REPO), None).await;
+    let db = t.state.db();
+
+    let arm_goal_board = |slug: &'static str, curate_every_secs: u64| {
+        let t = &t;
+        async move {
+            autopilot_board(t, slug, &[REPO], 2).await;
+            let (s, v) = t
+                .as_user(
+                    "PATCH",
+                    &format!("/v1/boards/{slug}"),
+                    Some(json!({
+                        "goal": format!("Ship {slug} cleanly"),
+                        "curate_every_secs": curate_every_secs
+                    })),
+                )
+                .await;
+            assert_eq!(s.as_u16(), 200, "{v}");
+            let done_t = t.task(WORKER, slug, "Completed milestone").await;
+            assert_eq!(t.claim(WORKER, &done_t).await.0, 200);
+            assert_eq!(t.done(WORKER, &done_t, check(0)).await.0.as_u16(), 200);
+        }
+    };
+
+    // 1. Curate + Goal on the same board (`b-curate`) alongside an idle Goal-only board
+    //    (`b-goal-only`): both `Curate` and `Goal` are enumerated on `b-curate`, yet a single
+    //    `max_claims = 4` call grants `Curate` on `b-curate` and `Goal` on `b-goal-only`,
+    //    never `Goal` alongside `Curate` on `b-curate`.
+    arm_goal_board("b-curate", 86_400).await;
+    arm_goal_board("b-goal-only", 0).await;
+    let _lazy_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-curate",
+                "title": "Lazy proposal for curate",
+                "body": "Proposal: low-priority cleanup deferred to curate",
+                "priority": "p3"
+            }),
+        )
+        .await;
+
+    let prep_curate_goal = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(
+                cx,
+                crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+                    device: "mac-multi-goal".parse().unwrap(),
+                    free_units: 8,
+                    runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+                    capabilities: vec!["git:cloneable".to_owned()],
+                    repos: vec![REPO.to_owned()],
+                    supported_kinds: vec![RunKind::Curate, RunKind::Goal],
+                    quota_bucket: None,
+                    max_claims: Some(4),
+                })
+                .unwrap(),
+            )
+        })
+        .unwrap();
+    assert!(
+        prep_curate_goal.has_board_candidate(RunKind::Curate, "b-curate")
+            && prep_curate_goal.has_board_candidate(RunKind::Goal, "b-curate"),
+        "expected both Curate and Goal to be enumerated on b-curate before commit_claim"
+    );
+
+    let (s, resp_curate) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-multi-goal",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["curate", "goal"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp_curate}");
+    let claimed_curate: Vec<(&str, &str)> = resp_curate["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["board"].as_str().unwrap(),
+                c["run"]["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        claimed_curate,
+        vec![("b-curate", "curate"), ("b-goal-only", "goal")],
+        "single multi-claim call must not grant Goal alongside Curate on b-curate while still granting Goal on unrelated b-goal-only: {resp_curate}"
+    );
+
+    // 2. Housekeeping (`AnswerGoneAsker` on a blocked task) + Goal on the same board (`b-hk`):
+    //    both `Housekeeping` and `Goal` are enumerated on `b-hk`, yet `max_claims = 4` grants
+    //    only `Housekeeping` and never `Goal` alongside it.
+    arm_goal_board("b-hk", 0).await;
+    let blocked_t = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-hk",
+                "title": "Blocked task waiting on answered ask",
+                "auto": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &blocked_t,
+            json!({ "status": "blocked", "blocked_reason": "awaiting user choice" }),
+        )
+        .await
+        .0,
+        200
+    );
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(ASKER),
+            Some(json!({
+                "agent": ASKER,
+                "board": "b-hk",
+                "task": blocked_t,
+                "kind": "decision",
+                "question": "Proceed with option A?",
+                "options": ["Yes", "No"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": "Yes" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{ASKER}/state"),
+        Some(ASKER),
+        Some(json!({ "state": "ended", "paused_until": null })),
+    )
+    .await;
+
+    let prep_hk_goal = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(
+                cx,
+                crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+                    device: "mac-multi-goal".parse().unwrap(),
+                    free_units: 8,
+                    runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+                    capabilities: vec!["git:cloneable".to_owned()],
+                    repos: vec![REPO.to_owned()],
+                    supported_kinds: vec![RunKind::Housekeeping, RunKind::Goal],
+                    quota_bucket: None,
+                    max_claims: Some(4),
+                })
+                .unwrap(),
+            )
+        })
+        .unwrap();
+    assert!(
+        prep_hk_goal.has_board_candidate(RunKind::Housekeeping, "b-hk")
+            && prep_hk_goal.has_board_candidate(RunKind::Goal, "b-hk"),
+        "expected both Housekeeping and Goal to be enumerated on b-hk before commit_claim"
+    );
+
+    let (s, resp_hk) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-multi-goal",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["housekeeping", "goal"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp_hk}");
+    let claimed_hk: Vec<(&str, &str)> = resp_hk["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["board"].as_str().unwrap(),
+                c["run"]["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        claimed_hk,
+        vec![("b-hk", "housekeeping")],
+        "single multi-claim call must not grant Goal alongside Housekeeping on b-hk: {resp_hk}"
+    );
+
+    // 3. Queued `Command` + `Goal` on the same board (`b-cmd`):
+    //    Verify both the live HTTP path (`max_claims = 4`) and a direct `commit_claim` call
+    //    carrying both `Command` and `Goal` candidates for `b-cmd` grant strictly `Command`.
+    arm_goal_board("b-cmd", 0).await;
+    let prep_cmd_goal_only = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(
+                cx,
+                crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+                    device: "mac-multi-goal".parse().unwrap(),
+                    free_units: 8,
+                    runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+                    capabilities: vec!["git:cloneable".to_owned()],
+                    repos: vec![REPO.to_owned()],
+                    supported_kinds: vec![RunKind::Goal],
+                    quota_bucket: None,
+                    max_claims: Some(4),
+                })
+                .unwrap(),
+            )
+        })
+        .unwrap();
+    assert!(prep_cmd_goal_only.has_board_candidate(RunKind::Goal, "b-cmd"));
+
+    let queued_cmd = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "board": "b-cmd",
+                "kind": "command",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "queued",
+                "title": "Run verification command",
+                "cost_units": 1
+            })),
+        )
+        .await;
+    let queued_cmd_id = queued_cmd["id"].as_str().unwrap().to_owned();
+
+    // First verify direct `commit_claim` with both `Command` and `Goal` candidates on `b-cmd`.
+    let mut prep_cmd_and_goal = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(
+                cx,
+                crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+                    device: "mac-multi-goal".parse().unwrap(),
+                    free_units: 8,
+                    runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+                    capabilities: vec!["git:cloneable".to_owned()],
+                    repos: vec![REPO.to_owned()],
+                    supported_kinds: vec![RunKind::Command, RunKind::Goal],
+                    quota_bucket: None,
+                    max_claims: Some(4),
+                })
+                .unwrap(),
+            )
+        })
+        .unwrap();
+    prep_cmd_and_goal.merge_candidates_from(prep_cmd_goal_only);
+    assert!(
+        prep_cmd_and_goal.has_board_candidate(RunKind::Command, "b-cmd")
+            && prep_cmd_and_goal.has_board_candidate(RunKind::Goal, "b-cmd")
+    );
+    let res_cmd = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| {
+                crate::ops::dispatch::commit_claim(cx, "dispatch:mac-multi-goal", prep_cmd_and_goal)
+            },
+        )
+        .unwrap();
+    assert_eq!(res_cmd.claimed.len(), 1, "{res_cmd:?}");
+    assert_eq!(res_cmd.claimed[0].run.kind, RunKind::Command);
+    assert_eq!(res_cmd.claimed[0].run.id.as_str(), queued_cmd_id);
+
+    // Also verify the live HTTP endpoint with a fresh queued `Command` on another goal-armed board.
+    arm_goal_board("b-cmd-http", 0).await;
+    let queued_http = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "board": "b-cmd-http",
+                "kind": "command",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "queued",
+                "title": "Run HTTP verification command",
+                "cost_units": 1
+            })),
+        )
+        .await;
+    let queued_http_id = queued_http["id"].as_str().unwrap().to_owned();
+    let (s, resp_cmd) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-multi-goal",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["command", "goal"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp_cmd}");
+    let claimed_cmd = resp_cmd["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed_cmd.len(),
+        1,
+        "single multi-claim call must not grant Goal alongside Command on b-cmd-http: {resp_cmd}"
+    );
+    assert_eq!(claimed_cmd[0]["run"]["kind"], "command");
+    assert_eq!(claimed_cmd[0]["run"]["id"], queued_http_id);
+}
+
+#[tokio::test]
+async fn multi_claim_enforces_per_task_and_multi_task_exclusions_across_rounds() {
+    use board_proto::{DispatchClaimRequest, RunKind};
+
+    let t = T::new();
+    let tok = create_device(&t, "mac-multi-excl").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(ASKER, Some(REPO), None).await;
+    let db = t.state.db();
+
+    let make_req = |kinds: Vec<RunKind>, max_claims: u32| {
+        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+            device: "mac-multi-excl".parse().unwrap(),
+            free_units: 12,
+            runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+            capabilities: vec!["git:cloneable".to_owned()],
+            repos: vec![REPO.to_owned()],
+            supported_kinds: kinds,
+            quota_bucket: None,
+            max_claims: Some(max_claims),
+        })
+        .unwrap()
+    };
+
+    // 1. HTTP multi-claim: two answered asks on `t_hk1` + one answered ask on `t_hk2` + Goal
+    //    trigger on the same board -> grants strictly ONE Housekeeping for `t_hk1` and ONE for
+    //    `t_hk2`, never a second Housekeeping for `t_hk1` and never `Goal`.
+    autopilot_board(&t, "b-excl", &[REPO], 2).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/b-excl",
+            Some(json!({ "goal": "Keep board healthy", "curate_every_secs": 0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let done_t = t.task(WORKER, "b-excl", "Completed trigger").await;
+    assert_eq!(t.claim(WORKER, &done_t).await.0, 200);
+    assert_eq!(t.done(WORKER, &done_t, check(0)).await.0.as_u16(), 200);
+
+    let t_hk1 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "b-excl", "title": "Blocked task 1", "auto": false }),
+        )
+        .await;
+    let t_hk2 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "b-excl", "title": "Blocked task 2", "auto": false }),
+        )
+        .await;
+    for tid in [&t_hk1, &t_hk2] {
+        assert_eq!(
+            t.patch(
+                WORKER,
+                tid,
+                json!({ "status": "blocked", "blocked_reason": "waiting on ask" }),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    for (tid, q) in [
+        (&t_hk1, "First question on task 1"),
+        (&t_hk1, "Second question on task 1"),
+        (&t_hk2, "Only question on task 2"),
+    ] {
+        let ask_id = t
+            .ok(
+                "POST",
+                "/v1/asks",
+                Some(ASKER),
+                Some(json!({
+                    "agent": ASKER,
+                    "board": "b-excl",
+                    "task": tid,
+                    "kind": "decision",
+                    "question": q,
+                    "options": ["A", "B"]
+                })),
+            )
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let (s, _) = t
+            .as_user(
+                "POST",
+                &format!("/v1/asks/{ask_id}/answer"),
+                Some(json!({ "answer": "A" })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200);
+    }
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{ASKER}/state"),
+        Some(ASKER),
+        Some(json!({ "state": "ended", "paused_until": null })),
+    )
+    .await;
+
+    let (s, resp_hk) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-multi-excl",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["housekeeping", "goal"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp_hk}");
+    let mut hk_tasks: Vec<&str> = resp_hk["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            assert_eq!(c["run"]["kind"], "housekeeping", "{resp_hk}");
+            c["task_id"].as_str().unwrap()
+        })
+        .collect();
+    hk_tasks.sort_unstable();
+    let mut expected_hk = vec![t_hk1.as_str(), t_hk2.as_str()];
+    expected_hk.sort_unstable();
+    assert_eq!(
+        hk_tasks, expected_hk,
+        "must grant at most one Housekeeping per task and no Goal on b-excl: {resp_hk}"
+    );
+
+    // 2. Cross-kind per-task exclusion (`Merge` vs `Review` on the same task) inside one
+    //    `commit_claim` burst: Round 0 grants `Merge`, updating `fresh.active_task_kinds` and
+    //    `fresh.write_max_event_seq`; Round 1 must NOT grant `Review` on the same task.
+    autopilot_board(&t, "b-rm", &[REPO], 2).await;
+    let t_rm = make_reviewed_task(&t, "b-rm", "Cross-kind merge/review task", None).await;
+    let prep_review = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Review], 2))
+        })
+        .unwrap();
+    assert!(prep_review.has_candidate(RunKind::Review, false, None, &t_rm));
+
+    let rev_run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "task_id": t_rm,
+                "kind": "review",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": REVIEWER,
+                "state": "running"
+            })),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_rm}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "review: pass. Ready to merge.\ncheck: cargo test => 0\npr: https://github.com/example/repo/pull/1"
+        })),
+    )
+    .await;
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{}", rev_run["id"].as_str().unwrap()),
+        Some(DISPATCH_MAC),
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+
+    let mut prep_merge_and_review = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(
+                cx,
+                make_req(vec![RunKind::Merge, RunKind::Review], 2),
+            )
+        })
+        .unwrap();
+    assert!(prep_merge_and_review.has_candidate(RunKind::Merge, false, None, &t_rm));
+    prep_merge_and_review.merge_candidates_from(prep_review);
+    let res_rm = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| {
+                crate::ops::dispatch::commit_claim(
+                    cx,
+                    "dispatch:mac-multi-excl",
+                    prep_merge_and_review,
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        res_rm.claimed.len(),
+        1,
+        "must not grant Review alongside Merge for the same task in one multi-claim call: {res_rm:?}"
+    );
+    assert_eq!(res_rm.claimed[0].run.kind, RunKind::Merge);
+    assert_eq!(
+        res_rm.claimed[0].task_id.as_ref().map(|id| id.as_str()),
+        Some(t_rm.as_str())
+    );
+
+    // 3. Multi-task `Verdict` overlap on a non-leading task (`fresh.active_verdict_tasks`):
+    //    Batch 1 has `[p1, p2, p3]`; a second Verdict candidate with distinct key, cleared
+    //    conflict keys, and lead task `p2` (`tasks = [p2, p3]`) must be rejected in Round 1.
+    autopilot_board(&t, "b-verd", &[REPO], 2).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/b-verd",
+            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let mut props = Vec::new();
+    for i in 1..=3 {
+        props.push(
+            t.task_with(
+                WORKER,
+                json!({
+                    "board": "b-verd",
+                    "title": format!("Verdict proposal {i}"),
+                    "body": format!("Proposal: overlap test {i}")
+                }),
+            )
+            .await,
+        );
+    }
+    let mut prep_verd = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Verdict], 2))
+        })
+        .unwrap();
+    let mut prep_verd_overlap = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Verdict], 2))
+        })
+        .unwrap();
+    prep_verd_overlap.rewrite_first_candidate_for_overlap_test(
+        RunKind::Verdict,
+        "verdict:b-verd:overlap",
+        Some(&props[1]),
+        &[&props[1], &props[2]],
+        true,
+    );
+    prep_verd.merge_candidates_from(prep_verd_overlap);
+    let res_verd = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, "dispatch:mac-multi-excl", prep_verd),
+        )
+        .unwrap();
+    assert_eq!(
+        res_verd.claimed.len(),
+        1,
+        "must not grant overlapping multi-task Verdict batch in Round 1: {res_verd:?}"
+    );
+    assert_eq!(res_verd.claimed[0].run.kind, RunKind::Verdict);
+
+    // 4. Multi-task `Triage` overlap on a non-leading task (`fresh.active_triage_tasks`):
+    //    Batch 1 has `[fb1, fb2, fb3]`; a second Triage candidate with distinct key, cleared
+    //    conflict keys, and lead task `fb2` (`tasks = [fb2, fb3]`) must be rejected in Round 1.
+    let mut fbs = Vec::new();
+    for text in [
+        "Slow command latency\ndetails alpha",
+        "Broken cache invalidation\ndetails beta",
+        "Stale lease expiration\ndetails gamma",
+    ] {
+        let fb = t
+            .ok(
+                "POST",
+                "/v1/feedback",
+                Some(WORKER),
+                Some(json!({ "about": "board", "text": text })),
+            )
+            .await["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        fbs.push(fb);
+    }
+    assert_ne!(fbs[0], fbs[1]);
+    assert_ne!(fbs[1], fbs[2]);
+    assert_ne!(fbs[0], fbs[2]);
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/board-feedback",
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let mut prep_tri = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Triage], 2))
+        })
+        .unwrap();
+    let mut prep_tri_overlap = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Triage], 2))
+        })
+        .unwrap();
+    prep_tri_overlap.rewrite_first_candidate_for_overlap_test(
+        RunKind::Triage,
+        "triage:overlap",
+        Some(&fbs[1]),
+        &[&fbs[1], &fbs[2]],
+        true,
+    );
+    prep_tri.merge_candidates_from(prep_tri_overlap);
+    let res_tri = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, "dispatch:mac-multi-excl", prep_tri),
+        )
+        .unwrap();
+    assert_eq!(
+        res_tri.claimed.len(),
+        1,
+        "must not grant overlapping multi-task Triage batch in Round 1: {res_tri:?}"
+    );
+    assert_eq!(res_tri.claimed[0].run.kind, RunKind::Triage);
+
+    // 5. Same-board `Curate` exclusion (`fresh.active_curate_boards`): even with distinct key
+    //    and cleared conflict keys, Round 1 must not grant a second Curate on the same board.
+    autopilot_board(&t, "b-cur-dup", &[REPO], 2).await;
+    let _p = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-cur-dup",
+                "title": "Curate dup proposal",
+                "body": "Proposal: triggers curate",
+                "priority": "p3"
+            }),
+        )
+        .await;
+    let mut prep_cur = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Curate], 2))
+        })
+        .unwrap();
+    let mut prep_cur_dup = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Curate], 2))
+        })
+        .unwrap();
+    prep_cur_dup.rewrite_first_candidate_for_overlap_test(
+        RunKind::Curate,
+        "curate:b-cur-dup:dup",
+        None,
+        &[],
+        true,
+    );
+    prep_cur.merge_candidates_from(prep_cur_dup);
+    let res_cur = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, "dispatch:mac-multi-excl", prep_cur),
+        )
+        .unwrap();
+    assert_eq!(
+        res_cur.claimed.len(),
+        1,
+        "must not grant two Curate runs on the same board in one multi-claim call: {res_cur:?}"
+    );
+    assert_eq!(res_cur.claimed[0].run.kind, RunKind::Curate);
 }

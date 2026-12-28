@@ -502,6 +502,55 @@ impl PreparedClaim {
                 && pc.cand.tasks.iter().any(|t| t.as_str() == task_id)
         })
     }
+
+    pub(crate) fn has_board_candidate(&self, kind: RunKind, board: &str) -> bool {
+        let PreparedPlan::Ready(ready) = &self.plan else {
+            return false;
+        };
+        ready
+            .candidates
+            .iter()
+            .any(|pc| pc.cand.kind == kind && pc.cand.board.as_str() == board)
+    }
+
+    pub(crate) fn merge_candidates_from(&mut self, other: PreparedClaim) {
+        let (PreparedPlan::Ready(dst), PreparedPlan::Ready(src)) = (&mut self.plan, other.plan)
+        else {
+            panic!("both PreparedClaims must be Ready to merge candidates");
+        };
+        dst.candidates.extend(src.candidates);
+    }
+
+    pub(crate) fn rewrite_first_candidate_for_overlap_test(
+        &mut self,
+        kind: RunKind,
+        new_key: &str,
+        new_task_id: Option<&str>,
+        new_tasks: &[&str],
+        clear_conflict_keys: bool,
+    ) {
+        let PreparedPlan::Ready(ready) = &mut self.plan else {
+            panic!("PreparedClaim must be Ready");
+        };
+        let pc = ready
+            .candidates
+            .iter_mut()
+            .find(|pc| pc.cand.kind == kind)
+            .expect("candidate of expected kind must exist");
+        pc.cand.key = new_key.to_owned();
+        if let Some(tid) = new_task_id {
+            pc.cand.task_id = Some(tid.parse().expect("valid task id"));
+        }
+        if !new_tasks.is_empty() {
+            pc.cand.tasks = new_tasks
+                .iter()
+                .map(|t| t.parse().expect("valid task id"))
+                .collect();
+        }
+        if clear_conflict_keys {
+            pc.cand.conflict_keys.clear();
+        }
+    }
 }
 
 struct LiveJudgeRow {
@@ -993,7 +1042,7 @@ pub(crate) fn commit_claim(
     let (review_count_by_board, deploy_backlog_by_board) =
         refresh_review_backlogs_lightweight(cx, &ready, write_max_event_seq)?;
 
-    let fresh = FreshDispatchView {
+    let mut fresh = FreshDispatchView {
         active_runs: &active_runs,
         active_task_kinds,
         waiting_merge_runs,
@@ -1036,7 +1085,6 @@ pub(crate) fn commit_claim(
     let mut remaining_units = req.free_units.saturating_sub(concurrent_claimed_on_device);
 
     let mut claimed_keys: HashSet<String> = HashSet::new();
-    let mut claimed_task_kinds: HashSet<(TaskId, RunKind)> = HashSet::new();
     let mut stale_keys: HashSet<String> = HashSet::new();
     let mut claimed: Vec<ClaimedRun> = Vec::new();
     let mut first_pass_holds: Vec<HoldRecord> = Vec::new();
@@ -1065,12 +1113,6 @@ pub(crate) fn commit_claim(
         for (idx, pc) in ready.candidates.iter().enumerate() {
             let cand = &pc.cand;
             if claimed_keys.contains(&cand.key) || stale_keys.contains(&cand.key) {
-                continue;
-            }
-            if cand.kind != RunKind::Command
-                && let Some(ref tid) = cand.task_id
-                && claimed_task_kinds.contains(&(tid.clone(), cand.kind))
-            {
                 continue;
             }
             let Some(board) = state.boards.get(&cand.board) else {
@@ -1294,7 +1336,7 @@ pub(crate) fn commit_claim(
         // the rest of this claim call so they cannot steal the reserved slot (e.g. via a stale
         // grace hold or on a later round after `remaining_units` shrinks) or accumulate
         // premature `load_spread` holds while shadowed.
-        let mut granted_winner: Option<(&Candidate, ClaimedRun)> = None;
+        let mut granted_winner: Option<(&Candidate, ClaimedRun, i64)> = None;
         for (pc, chosen_runner, breakdown, aged_out) in capacity_fitting {
             let cand = &pc.cand;
             let Some(board) = state.boards.get(&cand.board) else {
@@ -1336,7 +1378,7 @@ pub(crate) fn commit_claim(
                 stale_keys.insert(cand.key.clone());
                 continue;
             }
-            let granted = grant_candidate(
+            let (granted, event_seq) = grant_candidate(
                 cx,
                 actor,
                 &req.device,
@@ -1346,7 +1388,7 @@ pub(crate) fn commit_claim(
                 &active_policy,
                 aged_out.as_ref(),
             )?;
-            granted_winner = Some((cand, granted));
+            granted_winner = Some((cand, granted, event_seq));
             break;
         }
 
@@ -1369,21 +1411,14 @@ pub(crate) fn commit_claim(
             }
         }
 
-        let Some((winner, granted)) = granted_winner else {
+        let Some((winner, granted, event_seq)) = granted_winner else {
             break;
         };
 
         remaining_units = remaining_units.saturating_sub(winner.cost_units);
         req_active_managed_units = req_active_managed_units.saturating_add(winner.cost_units);
         claimed_keys.insert(winner.key.clone());
-        if winner.kind != RunKind::Command {
-            if let Some(ref tid) = winner.task_id {
-                claimed_task_kinds.insert((tid.clone(), winner.kind));
-            }
-            for tid in &winner.tasks {
-                claimed_task_kinds.insert((tid.clone(), winner.kind));
-            }
-        }
+        fresh.record_granted(cx, winner, &granted.run.id, event_seq)?;
 
         // Update in-transaction accounting for subsequent rounds in this same call.
         for spec in &winner.conflict_keys {
@@ -2650,6 +2685,57 @@ struct FreshDispatchView<'a> {
     blocked_by_in_progress: HashSet<TaskId>,
     read_max_event_seq: i64,
     write_max_event_seq: i64,
+}
+
+impl FreshDispatchView<'_> {
+    /// Updates in-memory freshness sets after `grant_candidate` succeeds inside [`commit_claim`]
+    /// so later rounds in a `max_claims > 1` call observe runs granted in earlier rounds.
+    fn record_granted(
+        &mut self,
+        cx: &Ctx<'_>,
+        winner: &Candidate,
+        granted_run_id: &RunId,
+        event_seq: i64,
+    ) -> Result<()> {
+        self.active_boards_with_runs.insert(winner.board.clone());
+        if winner.kind == RunKind::Curate {
+            self.active_curate_boards.insert(winner.board.clone());
+        }
+        for tid in winner.task_id.iter().chain(winner.tasks.iter()) {
+            self.active_task_kinds.insert((tid.clone(), winner.kind));
+            match winner.kind {
+                RunKind::Verdict => {
+                    self.active_verdict_tasks.insert(tid.clone());
+                }
+                RunKind::Triage => {
+                    self.active_triage_tasks.insert(tid.clone());
+                }
+                RunKind::Merge => {
+                    self.waiting_merge_runs.remove(tid);
+                }
+                _ => {}
+            }
+        }
+        if winner.kind == RunKind::Merge {
+            self.waiting_merge_runs
+                .retain(|_, r| r.id != *granted_run_id);
+        }
+        if winner.kind == RunKind::Worker
+            && let Some(ref tid) = winner.task_id
+        {
+            let mut stmt = cx
+                .db
+                .prepare_cached("SELECT blocker FROM task_blockers WHERE task = ?1")?;
+            let rows = stmt.query_map([tid.as_str()], |r| {
+                parse_id::<TaskId>(&r.get::<_, String>(0)?)
+            })?;
+            for row in rows {
+                self.blocked_by_in_progress.insert(row?);
+            }
+        }
+        self.write_max_event_seq = self.write_max_event_seq.max(event_seq);
+        Ok(())
+    }
 }
 
 /// Fast in-memory freshness check inside [`commit_claim`] against the write-transaction's
@@ -9939,7 +10025,7 @@ fn grant_candidate(
     breakdown: ScoreBreakdown,
     policy: &SchedulerPolicy,
     aged_out: Option<&LeaseOverlapAgedOut>,
-) -> Result<ClaimedRun> {
+) -> Result<(ClaimedRun, i64)> {
     let now = cx.now_ms();
     let lease_expires_at = expires(cx, crate::ops::policy::effective_lease_ms(cx, policy));
     let score = breakdown.total();
@@ -10086,7 +10172,7 @@ fn grant_candidate(
             "holder": aged.holder,
         });
     }
-    cx.emit(
+    let event_seq = cx.emit(
         Some(&cand.board),
         actor,
         event_type,
@@ -10095,16 +10181,19 @@ fn grant_candidate(
     )?;
 
     let run = get_run(cx, &run_id)?;
-    Ok(ClaimedRun {
-        run,
-        board: cand.board.clone(),
-        task_id: cand.task_id.clone(),
-        tasks: cand.tasks.clone(),
-        score,
-        score_breakdown: breakdown,
-        conflict_keys: cand.conflict_keys.clone(),
-        housekeeping_action: cand.housekeeping_action.clone(),
-    })
+    Ok((
+        ClaimedRun {
+            run,
+            board: cand.board.clone(),
+            task_id: cand.task_id.clone(),
+            tasks: cand.tasks.clone(),
+            score,
+            score_breakdown: breakdown,
+            conflict_keys: cand.conflict_keys.clone(),
+            housekeeping_action: cand.housekeeping_action.clone(),
+        },
+        event_seq,
+    ))
 }
 
 #[cfg(test)]
