@@ -2692,6 +2692,12 @@ fn is_candidate_in_memory_fresh(
                 if fresh
                     .active_task_kinds
                     .contains(&(tid.clone(), RunKind::Merge))
+                    || fresh
+                        .active_task_kinds
+                        .contains(&(tid.clone(), RunKind::Review))
+                    || fresh
+                        .legacy_judge_tasks
+                        .contains(&(JudgeKind::Review, tid.clone()))
                 {
                     return false;
                 }
@@ -4931,6 +4937,8 @@ fn enumerate_candidates(
                 let task_deploy_lock = format!("deploy:{}", task.id);
                 if det_deploy_eligible {
                     if active_task_kinds.contains(&(task.id.clone(), RunKind::Merge))
+                        || active_task_kinds.contains(&(task.id.clone(), RunKind::Review))
+                        || legacy_judge_tasks.contains(&(JudgeKind::Review, task.id.clone()))
                         || conflict_locks.contains_key(&task_deploy_lock)
                     {
                         continue;
@@ -5146,7 +5154,10 @@ fn enumerate_candidates(
             continue;
         }
         // Merge candidate (zero-LLM, deterministic, cost 1, repo:<repo>:merge max 1).
-        if active_task_kinds.contains(&(task.id.clone(), RunKind::Merge)) {
+        if active_task_kinds.contains(&(task.id.clone(), RunKind::Merge))
+            || active_task_kinds.contains(&(task.id.clone(), RunKind::Review))
+            || legacy_judge_tasks.contains(&(JudgeKind::Review, task.id.clone()))
+        {
             continue;
         }
         let has_queued_siblings = is_active_head
