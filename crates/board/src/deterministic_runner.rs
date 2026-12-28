@@ -27,8 +27,8 @@ use crate::daemon::judges::{
     after_merge_loop_detected, after_merge_ready_info, check_shared_pr_merge_gate,
     collect_pass_checks, decision_review_verdict, format_after_merge_ready_note,
     handle_dispatch_ask_answer, handle_unclear_pr, has_after_merge_ready_note_after,
-    invalidates_review_pass, is_rereview_void_note, parked_in_review_at, passed_pr, passed_summary,
-    reopen_passed_task,
+    invalidates_review_pass, is_rereview_void_note, parked_in_review_at, passed_head, passed_pr,
+    passed_summary, reopen_passed_task,
 };
 use crate::daemon::{Worker, add_note, clip_note, reopen_held_task};
 use crate::gh::{Checks, Gh, PrState, PullRequest};
@@ -1042,6 +1042,15 @@ fn build_upgrade_success_records(
     (checks, pass_text)
 }
 
+fn non_empty_trimmed(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn is_after_merge_deploy_deferred_reason(reason: &str) -> bool {
+    reason.contains("main CI `image` job") || reason.starts_with("server upgrade lock is busy")
+}
+
 fn is_full_hex_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -1254,6 +1263,7 @@ pub enum MergeOutcome {
     /// PR was merged (or `pr: none` / already merged) and `task_done` succeeded.
     MergedAndDone {
         pr_url: Option<String>,
+        pr_head_sha: Option<String>,
         merge_commit: Option<String>,
         /// Non-server devices skipped over SSH during deterministic `--skip-unreachable`
         /// deploy (exit 3), if any.
@@ -1266,6 +1276,7 @@ pub enum MergeOutcome {
     /// after-merge review judge runs before finishing the task.
     AwaitingAfterMerge {
         pr_url: Option<String>,
+        pr_head_sha: Option<String>,
         merge_commit: Option<String>,
     },
     /// Pass was voided (or already voided) and the task was returned to `open`.
@@ -1329,6 +1340,7 @@ impl MergeOutcome {
         match self {
             Self::MergedAndDone {
                 pr_url,
+                pr_head_sha,
                 merge_commit,
                 skipped_hosts,
                 catch_up_command,
@@ -1338,6 +1350,9 @@ impl MergeOutcome {
                     "pr_url": pr_url,
                     "merge_commit": merge_commit,
                 });
+                if let Some(sha) = pr_head_sha {
+                    obj["pr_head_sha"] = json!(sha);
+                }
                 if !skipped_hosts.is_empty() {
                     obj["skipped_hosts"] = json!(skipped_hosts);
                 }
@@ -1348,12 +1363,19 @@ impl MergeOutcome {
             }
             Self::AwaitingAfterMerge {
                 pr_url,
+                pr_head_sha,
                 merge_commit,
-            } => json!({
-                "status": "awaiting_after_merge",
-                "pr_url": pr_url,
-                "merge_commit": merge_commit,
-            }),
+            } => {
+                let mut obj = json!({
+                    "status": "awaiting_after_merge",
+                    "pr_url": pr_url,
+                    "merge_commit": merge_commit,
+                });
+                if let Some(sha) = pr_head_sha {
+                    obj["pr_head_sha"] = json!(sha);
+                }
+                obj
+            }
             Self::Reopened { reason } => json!({
                 "status": "reopened",
                 "reason": reason,
@@ -1414,6 +1436,12 @@ impl MergeOutcome {
             .unwrap_or(0);
         let prev_sha = prev_outcome
             .and_then(|v| v.get("pr_head_sha"))
+            .and_then(Value::as_str);
+        let prev_prev_sha = prev_outcome
+            .and_then(|v| v.get("prev_pr_head_sha"))
+            .and_then(Value::as_str);
+        let prev_reason = prev_outcome
+            .and_then(|v| v.get("reason"))
             .and_then(Value::as_str);
         let prev_first = prev_outcome
             .and_then(|v| v.get("first_deferred_at"))
@@ -1485,11 +1513,34 @@ impl MergeOutcome {
             }
             if sha_changed && let Some(old) = prev_sha {
                 out["prev_pr_head_sha"] = json!(old);
+            } else if !is_after_merge_deploy_deferred_reason(reason)
+                && let Some(old) = prev_prev_sha.filter(|s| Some(*s) != pr_head_sha.as_deref())
+            {
+                out["prev_pr_head_sha"] = json!(old);
             }
-        } else if prev_poll_count > 0 {
-            out["poll_count"] = json!(prev_poll_count.saturating_add(1));
-            if let Some(first) = prev_first {
-                out["first_deferred_at"] = json!(first);
+        } else {
+            if prev_poll_count > 0 {
+                out["poll_count"] = json!(prev_poll_count.saturating_add(1));
+                if let Some(first) = prev_first {
+                    out["first_deferred_at"] = json!(first);
+                }
+            }
+            if let Self::MergedAndDone {
+                pr_url: Some(_),
+                pr_head_sha,
+                ..
+            }
+            | Self::AwaitingAfterMerge {
+                pr_url: Some(_),
+                pr_head_sha,
+                ..
+            } = self
+                && !prev_reason.is_some_and(is_after_merge_deploy_deferred_reason)
+                && let Some(old) = prev_sha
+                    .filter(|s| Some(*s) != pr_head_sha.as_deref())
+                    .or_else(|| prev_prev_sha.filter(|s| Some(*s) != pr_head_sha.as_deref()))
+            {
+                out["prev_pr_head_sha"] = json!(old);
             }
         }
         out
@@ -1929,8 +1980,15 @@ impl DeterministicRunner {
         } else {
             members.len() - 1
         };
+        let member_pr_head_sha = |m: &TrainMember| -> Option<String> {
+            m.pr_view
+                .as_ref()
+                .and_then(|pr| non_empty_trimmed(&pr.head_oid))
+                .or_else(|| m.pr_url.is_some().then(|| passed_head(&m.pass)).flatten())
+        };
         let mut tip_sha = members[tip_idx].sha.clone();
         let mut tip_pr_url = members[tip_idx].pr_url.clone();
+        let mut tip_pr_head_sha = member_pr_head_sha(&members[tip_idx]);
         let tip_ready_at = members[tip_idx].ready_at;
 
         // Keep only tasks whose merge commit is covered by `tip_sha` (or all members when
@@ -2001,7 +2059,8 @@ impl DeterministicRunner {
                     .await?;
                     return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
                 }
-                let mut green_candidates: Vec<(String, Option<String>)> = Vec::new();
+                let mut green_candidates: Vec<(String, Option<String>, Option<String>)> =
+                    Vec::new();
                 if main_ci_mode == MainCiTriggerMode::ManualOnly
                     || now - oldest_ready_at >= DEPLOY_IMAGE_WAIT
                 {
@@ -2014,23 +2073,29 @@ impl DeterministicRunner {
                         if let ImageCheckOutcome::Ready(green_sha) = image_resolver
                             .resolve(member.pr_url.as_deref(), &member.sha)
                             .await
-                            && !green_candidates.iter().any(|(s, _)| s == &green_sha)
+                            && !green_candidates.iter().any(|(s, _, _)| s == &green_sha)
                         {
-                            green_candidates.push((green_sha, member.pr_url.clone()));
+                            green_candidates.push((
+                                green_sha,
+                                member.pr_url.clone(),
+                                member_pr_head_sha(member),
+                            ));
                         }
                     }
                 }
                 let green_fallback = if green_candidates.is_empty() {
                     None
                 } else if is_git_repo && green_candidates.len() > 1 {
-                    let shas: Vec<&str> =
-                        green_candidates.iter().map(|(s, _)| s.as_str()).collect();
+                    let shas: Vec<&str> = green_candidates
+                        .iter()
+                        .map(|(s, _, _)| s.as_str())
+                        .collect();
                     let best_idx = select_deploy_train_tip(&proj, &shas).await;
                     Some(green_candidates.swap_remove(best_idx))
                 } else {
                     Some(green_candidates.remove(0))
                 };
-                if let Some((green_sha, green_pr_url)) = green_fallback {
+                if let Some((green_sha, green_pr_url, green_pr_head_sha)) = green_fallback {
                     let green_idx_cutoff = covered
                         .iter()
                         .rposition(|m| m.sha == green_sha)
@@ -2057,6 +2122,7 @@ impl DeterministicRunner {
                         );
                         tip_sha = green_sha;
                         tip_pr_url = green_pr_url;
+                        tip_pr_head_sha = green_pr_head_sha;
                         covered = narrowed;
                     } else {
                         if main_ci_mode == MainCiTriggerMode::ManualOnly {
@@ -2315,6 +2381,7 @@ impl DeterministicRunner {
                 }
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url: tip_pr_url,
+                    pr_head_sha: tip_pr_head_sha,
                     merge_commit: Some(tip_sha),
                     skipped_hosts: skipped
                         .as_ref()
@@ -2655,6 +2722,9 @@ impl DeterministicRunner {
                 add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
                 merges.remove(&task.id);
                 let pr_url = merged.as_ref().map(|pr| pr.url.clone());
+                let pr_head_sha = merged
+                    .as_ref()
+                    .and_then(|pr| non_empty_trimmed(&pr.head_oid));
                 let merge_commit = merged.as_ref().and_then(|pr| pr.merge_commit.clone());
                 tracing::info!(
                     "{}: merged (or no PR); waiting for after-merge review judge for {} left check(s)",
@@ -2663,6 +2733,7 @@ impl DeterministicRunner {
                 );
                 return Ok(MergeOutcome::AwaitingAfterMerge {
                     pr_url,
+                    pr_head_sha,
                     merge_commit,
                 });
             }
@@ -2680,6 +2751,7 @@ impl DeterministicRunner {
                 );
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url: Some(pr.url.clone()),
+                    pr_head_sha: non_empty_trimmed(&pr.head_oid),
                     merge_commit: pr.merge_commit.clone(),
                     skipped_hosts: Vec::new(),
                     catch_up_command: None,
@@ -2692,6 +2764,7 @@ impl DeterministicRunner {
                 );
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url: None,
+                    pr_head_sha: None,
                     merge_commit: None,
                     skipped_hosts: Vec::new(),
                     catch_up_command: None,
@@ -3073,8 +3146,13 @@ impl DeterministicRunner {
                         task.id
                     );
                 }
+                let pr_head_sha = pr_view
+                    .as_ref()
+                    .and_then(|pr| non_empty_trimmed(&pr.head_oid))
+                    .or_else(|| pr_url.is_some().then(|| passed_head(pass)).flatten());
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url,
+                    pr_head_sha,
                     merge_commit: Some(deploy_sha),
                     skipped_hosts: skipped
                         .as_ref()
@@ -3886,12 +3964,17 @@ mod tests {
             out_skip,
             MergeOutcome::MergedAndDone {
                 pr_url: Some("https://github.com/o/r/pull/42".to_owned()),
+                pr_head_sha: Some("1111111111111111111111111111111111111111".to_owned()),
                 merge_commit: Some(sha.to_owned()),
                 skipped_hosts: vec!["laptop-sleep".to_owned()],
                 catch_up_command: Some(catch_up_e.clone()),
             }
         );
         let out_skip_json = out_skip.to_outcome_json();
+        assert_eq!(
+            out_skip_json["pr_head_sha"],
+            json!("1111111111111111111111111111111111111111")
+        );
         assert_eq!(out_skip_json["skipped_hosts"], json!(["laptop-sleep"]));
         assert_eq!(out_skip_json["catch_up_command"], json!(catch_up_e));
         let detail_e = client.task(&task_e).await.unwrap();
@@ -6740,6 +6823,480 @@ mod tests {
             TaskStatus::Review,
             "in-place re-review void must keep task in Review"
         );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    #[test]
+    fn merge_outcome_emits_pr_head_sha_and_preserves_prev_head_across_polls() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-28T05:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t1 = t0 + chrono::TimeDelta::seconds(60);
+        let t2 = t1 + chrono::TimeDelta::seconds(60);
+        let t3 = t2 + chrono::TimeDelta::seconds(60);
+
+        let merged_json = MergeOutcome::MergedAndDone {
+            pr_url: Some("https://github.com/o/r/pull/7".to_owned()),
+            pr_head_sha: Some("aaaa111122223333444455556666777788889999".to_owned()),
+            merge_commit: Some("bbbb111122223333444455556666777788889999".to_owned()),
+            skipped_hosts: Vec::new(),
+            catch_up_command: None,
+        }
+        .to_outcome_json();
+        assert_eq!(
+            merged_json["pr_head_sha"],
+            json!("aaaa111122223333444455556666777788889999")
+        );
+
+        let awaiting_json = MergeOutcome::AwaitingAfterMerge {
+            pr_url: Some("https://github.com/o/r/pull/8".to_owned()),
+            pr_head_sha: Some("cccc111122223333444455556666777788889999".to_owned()),
+            merge_commit: Some("dddd111122223333444455556666777788889999".to_owned()),
+        }
+        .to_outcome_json();
+        assert_eq!(
+            awaiting_json["pr_head_sha"],
+            json!("cccc111122223333444455556666777788889999")
+        );
+
+        let pr_none_json = MergeOutcome::MergedAndDone {
+            pr_url: None,
+            pr_head_sha: None,
+            merge_commit: None,
+            skipped_hosts: Vec::new(),
+            catch_up_command: None,
+        }
+        .to_outcome_json();
+        assert!(
+            pr_none_json.get("pr_head_sha").is_none(),
+            "pr: none outcome must omit pr_head_sha: {pr_none_json}"
+        );
+
+        // Coalesced PR poll sequence: H1 -> H2 -> H2 -> MergedAndDone(H2) keeps prev_pr_head_sha=H1.
+        let p0 = MergeOutcome::Deferred {
+            reason: "updated PR branch from base; waiting for checks".to_owned(),
+            pr_head_sha: Some("111111111111".to_owned()),
+        }
+        .to_outcome_json_with_poll(None, t0);
+        let p1 = MergeOutcome::Deferred {
+            reason: "checks still pending".to_owned(),
+            pr_head_sha: Some("222222222222".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&p0), t1);
+        let p2 = MergeOutcome::Deferred {
+            reason: "checks still pending".to_owned(),
+            pr_head_sha: Some("222222222222".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&p1), t2);
+        assert_eq!(p2["prev_pr_head_sha"], json!("111111111111"));
+        let done = MergeOutcome::MergedAndDone {
+            pr_url: Some("https://github.com/o/r/pull/9".to_owned()),
+            pr_head_sha: Some("222222222222".to_owned()),
+            merge_commit: Some("333333333333".to_owned()),
+            skipped_hosts: Vec::new(),
+            catch_up_command: None,
+        }
+        .to_outcome_json_with_poll(Some(&p2), t3);
+        assert_eq!(done["pr_head_sha"], json!("222222222222"));
+        assert_eq!(done["prev_pr_head_sha"], json!("111111111111"));
+
+        // After-merge main CI wait must NOT carry the main merge commit into prev_pr_head_sha.
+        let am_wait = MergeOutcome::Deferred {
+            reason: image_wait_deferred_reason(MainCiTriggerMode::Automatic, "999999999999", false),
+            pr_head_sha: Some("999999999999".to_owned()),
+        }
+        .to_outcome_json_with_poll(None, t0);
+        let am_done = MergeOutcome::MergedAndDone {
+            pr_url: Some("https://github.com/o/r/pull/10".to_owned()),
+            pr_head_sha: Some("222222222222".to_owned()),
+            merge_commit: Some("999999999999".to_owned()),
+            skipped_hosts: Vec::new(),
+            catch_up_command: None,
+        }
+        .to_outcome_json_with_poll(Some(&am_wait), t1);
+        assert_eq!(am_done["pr_head_sha"], json!("222222222222"));
+        assert!(
+            am_done.get("prev_pr_head_sha").is_none(),
+            "after-merge deploy deferral must not copy main commit into prev_pr_head_sha: {am_done}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_merge_records_pr_head_sha_for_pr_merges_and_omits_for_pr_none() {
+        use board_proto::{
+            AddNote, AgentRole, AgentStateUpdate, CreateBoard, CreateRun, CreateTask, DeviceName,
+            Priority, RegisterAgent, Runtime, UpdateRun, UpdateTask,
+        };
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use std::sync::Arc;
+
+        struct MergedPrGh {
+            head_oid: String,
+            merge_commit: String,
+        }
+        impl Gh for MergedPrGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                url: &'a str,
+            ) -> BoxFuture<'a, Result<PullRequest>> {
+                let url = url.to_owned();
+                let head_oid = self.head_oid.clone();
+                let merge_commit = self.merge_commit.clone();
+                Box::pin(async move {
+                    Ok(PullRequest {
+                        url,
+                        state: PrState::Merged,
+                        draft: false,
+                        base_ref: "main".into(),
+                        head_ref: "task/test".into(),
+                        head_oid,
+                        cross_repository: false,
+                        merge_commit: Some(merge_commit),
+                        merge_state: crate::gh::MergeState::Clean,
+                        draft_mergeable: false,
+                        review_decision: crate::gh::ReviewDecision::None,
+                        checks: Checks::Passed,
+                        passed_checks: vec!["rust".into()],
+                        billing_refused_checks: Vec::new(),
+                    })
+                })
+            }
+            fn ready<'a>(&'a self, _project: &'a Path, _url: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _url: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _url: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
+            }
+            fn commit_check_status<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr_url: Option<&'a str>,
+                _sha: &'a str,
+                _check_name: &'a str,
+            ) -> BoxFuture<'a, Result<Checks>> {
+                Box::pin(async { Ok(Checks::Passed) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("board.db");
+        let db = Db::open(&db_path).unwrap();
+        let now: Timestamp = "2026-12-28T05:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+        let dev: DeviceName = "mac-pro".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let client_as =
+            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
+        let dispatch_id: AgentId = "dispatch:mac-pro".parse().unwrap();
+        let worker_id: AgentId = "t3:worker-1".parse().unwrap();
+        let review_id: AgentId = "antigravity:review-1".parse().unwrap();
+        let dispatch_client = client_as(Some(dispatch_id.clone()));
+        let worker_client = client_as(Some(worker_id.clone()));
+        let review_client = client_as(Some(review_id.clone()));
+
+        for (c, id, role) in [
+            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&review_client, &review_id, AgentRole::Worker),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev.clone(),
+                role,
+                title: None,
+                repo: Some("github.com/o/r".into()),
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+                parent_agent: None,
+                wakeable: None,
+            })
+            .await
+            .unwrap();
+        }
+        let board = dispatch_client
+            .create_board(&CreateBoard {
+                slug: "prhead".parse().unwrap(),
+                title: "PR head SHA test".into(),
+                goal: "Ship".into(),
+                autopilot: true,
+                temporary: false,
+                repos: vec!["github.com/o/r".into()],
+                home_devices: vec![dev.clone()],
+            })
+            .await
+            .unwrap();
+        worker_client
+            .set_state(
+                &worker_id,
+                &AgentStateUpdate {
+                    state: AgentState::Idle,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let create_passed = |title: &'static str, note_text: String| {
+            let dispatch_client = dispatch_client.clone();
+            let worker_client = worker_client.clone();
+            let review_client = review_client.clone();
+            let board_slug = board.slug.clone();
+            let dev = dev.clone();
+            let worker_id = worker_id.clone();
+            let review_id = review_id.clone();
+            async move {
+                let task = worker_client
+                    .create_task(&CreateTask {
+                        board: board_slug.clone(),
+                        title: title.into(),
+                        body: "Ship change".into(),
+                        acceptance: "cargo test".into(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers: vec![],
+                        auto: Some(true),
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        claim: true,
+                        agent: worker_id.clone(),
+                        repo: Some("github.com/o/r".into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                        wait_for_device: None,
+                        proposal: None,
+                    })
+                    .await
+                    .unwrap();
+                let _ = worker_client
+                    .update_task(
+                        &task.id,
+                        &UpdateTask {
+                            agent: Some(worker_id.into()),
+                            version: task.version,
+                            status: Some(TaskStatus::Review),
+                            title: None,
+                            body: None,
+                            acceptance: None,
+                            priority: None,
+                            blockers: None,
+                            blocked_reason: None,
+                            auto: None,
+                            not_before: None,
+                            rank: None,
+                            owner: None,
+                            reason: None,
+                            repo: None,
+                            weight: None,
+                            resource_units: None,
+                            requires: None,
+                            tolerations: None,
+                            conflict_keys: None,
+                            affinity: None,
+                            preferred_runner: None,
+                            size: None,
+                            cooled: None,
+                            before: None,
+                            after: None,
+                            expedited: None,
+                            wait_for_device: None,
+                            proposal: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let rev_run = dispatch_client
+                    .create_run(&CreateRun {
+                        task_id: Some(task.id.clone()),
+                        board: Some(board_slug),
+                        kind: RunKind::Review,
+                        origin: RunOrigin::Managed,
+                        device: dev,
+                        runner: "acp".into(),
+                        agent_id: Some(review_id.clone()),
+                        state: Some(RunState::Running),
+                        lease_ttl_secs: Some(180),
+                        lease_expires_at: None,
+                        worktree_branch: None,
+                        cwd: None,
+                        title: None,
+                        attach_hint: None,
+                        cost_units: 2,
+                        policy_version: None,
+                        conflict_keys: Vec::new(),
+                    })
+                    .await
+                    .unwrap();
+                review_client
+                    .add_note(
+                        &task.id,
+                        &AddNote {
+                            agent: review_id,
+                            kind: NoteKind::Decision,
+                            text: note_text,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                dispatch_client
+                    .update_run(
+                        &rev_run.id,
+                        &UpdateRun {
+                            state: Some(RunState::Succeeded),
+                            ..UpdateRun::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                task.id
+            }
+        };
+
+        let head_sha = "1234567890abcdef1234567890abcdef12345678";
+        let merge_sha = "abcdef1234567890abcdef1234567890abcdef12";
+        let gh = MergedPrGh {
+            head_oid: head_sha.to_owned(),
+            merge_commit: merge_sha.to_owned(),
+        };
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+        let project_for = |_: &Task| dir.path().to_path_buf();
+
+        // 1. PR-backed MergedAndDone includes pr_head_sha.
+        let t_done = create_passed(
+            "PR merged and done",
+            format!(
+                "review: pass. LGTM.\ncheck: cargo test => 0\nhead: {head_sha}\npr: https://github.com/o/r/pull/701"
+            ),
+        )
+        .await;
+        let out_done = runner
+            .execute_merge(
+                &board,
+                &t_done,
+                &dispatch_id,
+                &dispatch_client,
+                &gh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out_done,
+            MergeOutcome::MergedAndDone {
+                pr_url: Some("https://github.com/o/r/pull/701".to_owned()),
+                pr_head_sha: Some(head_sha.to_owned()),
+                merge_commit: Some(merge_sha.to_owned()),
+                skipped_hosts: Vec::new(),
+                catch_up_command: None,
+            }
+        );
+        assert_eq!(out_done.to_outcome_json()["pr_head_sha"], json!(head_sha));
+
+        // 2. PR-backed AwaitingAfterMerge includes pr_head_sha.
+        let t_am = create_passed(
+            "PR awaiting after merge",
+            format!(
+                "review: pass. LGTM.\ncheck: cargo test => 0\nhead: {head_sha}\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/o/r/pull/702"
+            ),
+        )
+        .await;
+        let out_am = runner
+            .execute_merge(
+                &board,
+                &t_am,
+                &dispatch_id,
+                &dispatch_client,
+                &gh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out_am,
+            MergeOutcome::AwaitingAfterMerge {
+                pr_url: Some("https://github.com/o/r/pull/702".to_owned()),
+                pr_head_sha: Some(head_sha.to_owned()),
+                merge_commit: Some(merge_sha.to_owned()),
+            }
+        );
+        assert_eq!(out_am.to_outcome_json()["pr_head_sha"], json!(head_sha));
+
+        // 3. `pr: none` MergedAndDone omits pr_head_sha.
+        let t_none = create_passed(
+            "No-PR merge",
+            "review: pass. Verified locally.\ncheck: cargo test => 0\npr: none".to_owned(),
+        )
+        .await;
+        let out_none = runner
+            .execute_merge(
+                &board,
+                &t_none,
+                &dispatch_id,
+                &dispatch_client,
+                &gh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out_none,
+            MergeOutcome::MergedAndDone {
+                pr_url: None,
+                pr_head_sha: None,
+                merge_commit: None,
+                skipped_hosts: Vec::new(),
+                catch_up_command: None,
+            }
+        );
+        assert!(out_none.to_outcome_json().get("pr_head_sha").is_none());
 
         state.shutdown();
         server_handle.abort();
