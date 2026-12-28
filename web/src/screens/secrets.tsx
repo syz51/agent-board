@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input.tsx";
 import { Label } from "@/components/ui/label.tsx";
 import { cn } from "@/lib/utils.ts";
 import { fetching, queries } from "@/live/query.ts";
+import { PlainText } from "@/text/markdown.tsx";
 import {
   Crumbs,
   Empty,
@@ -94,12 +95,24 @@ export function SecretScreen() {
 
   return (
     <>
-      <Crumbs current={prompt.data?.label ?? id}>
+      <Crumbs
+        current={
+          prompt.data ? <PlainText className="whitespace-normal" text={prompt.data.label} /> : id
+        }
+      >
         <Link to="/asks">Needs you</Link>
         <Link to="/secrets">Secrets</Link>
       </Crumbs>
       <PageHeader
-        title={heading}
+        title={
+          prompt.data ? (
+            <>
+              Secret · <PlainText className="whitespace-normal" text={prompt.data.label} />
+            </>
+          ) : (
+            "Secret request"
+          )
+        }
         sub="Tailscale-only ephemeral delivery directly to the target host. Never persisted in SQLite, transcripts, or Telegram."
       />
       {valid ? (
@@ -123,7 +136,10 @@ export function SecretCard({
   standalone?: boolean;
 }) {
   const fields = useMemo(() => effectiveSecretFields(prompt), [prompt]);
-  const signInUrl = useMemo(() => safeExternalUrl(prompt.url), [prompt.url]);
+  const signInLink = useMemo(() => {
+    const href = safeExternalUrl(prompt.url);
+    return href ? { href, host: new URL(href).host } : null;
+  }, [prompt.url]);
 
   return (
     <article
@@ -142,7 +158,7 @@ export function SecretCard({
         {!standalone && (
           <h2 className="text-sm font-semibold text-foreground">
             <Link className="text-foreground" to="/secrets/$id" params={{ id: prompt.request_id }}>
-              {prompt.label}
+              <PlainText className="whitespace-normal" text={prompt.label} />
             </Link>
           </h2>
         )}
@@ -152,7 +168,9 @@ export function SecretCard({
         {prompt.agent && <span className="ident text-muted-foreground">{prompt.agent}</span>}
         {prompt.sudo_scope && (
           <Badge variant="outline" shape="tag">
-            sudo: {prompt.sudo_scope}
+            <span>
+              sudo: <PlainText className="whitespace-normal" text={prompt.sudo_scope} />
+            </span>
           </Badge>
         )}
         <span className="text-muted-foreground sm:ml-auto">
@@ -160,19 +178,25 @@ export function SecretCard({
         </span>
       </header>
 
-      <p className="text-sm leading-normal whitespace-pre-wrap text-foreground">{prompt.reason}</p>
+      <p className="text-sm leading-normal text-foreground">
+        <PlainText text={prompt.reason} />
+      </p>
 
-      {signInUrl && (
-        <p className="text-meta">
+      {signInLink && (
+        <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-meta">
           <a
-            href={signInUrl}
+            href={signInLink.href}
             target="_blank"
-            rel="noopener noreferrer"
+            rel="noopener noreferrer nofollow"
+            referrerPolicy="no-referrer"
             className="inline-flex items-center gap-1 font-medium text-link hover:underline"
           >
             Open sign-in page
             <Icon name="external" className="size-3.5" />
           </a>
+          <span className="link-target text-muted-foreground" title={signInLink.href}>
+            ({signInLink.host})
+          </span>
         </p>
       )}
 
@@ -212,7 +236,7 @@ function SecretEntryForm({ prompt, fields }: { prompt: SecretPrompt; fields: Sec
     Object.fromEntries(fields.map((f) => [f.name, ""])),
   );
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
-  const [validationError, setValidationError] = useState<string | null>(null);
+  const [missingFieldLabel, setMissingFieldLabel] = useState<string | null>(null);
 
   const submitMutation = useMutation<SecretPrompt, ApiFailure, Record<string, string>>({
     mutationFn: fetching((payload: Record<string, string>) =>
@@ -246,12 +270,12 @@ function SecretEntryForm({ prompt, fields }: { prompt: SecretPrompt; fields: Sec
     for (const field of fields) {
       const val = values[field.name] ?? "";
       if (!val && !field.optional) {
-        setValidationError(`Enter a value for ${field.label}.`);
+        setMissingFieldLabel(field.label);
         return;
       }
       if (val) payload[field.name] = val;
     }
-    setValidationError(null);
+    setMissingFieldLabel(null);
     submitMutation.mutate(payload);
   };
 
@@ -265,7 +289,7 @@ function SecretEntryForm({ prompt, fields }: { prompt: SecretPrompt; fields: Sec
             <div key={field.name} className="grid gap-1.5">
               <div className="flex items-center justify-between gap-2">
                 <Label htmlFor={inputId} className="text-meta font-medium text-subtle-foreground">
-                  {field.label}
+                  <PlainText className="whitespace-normal" text={field.label} />
                   {field.optional && (
                     <span className="ml-1 font-normal text-muted-foreground">(optional)</span>
                   )}
@@ -293,7 +317,7 @@ function SecretEntryForm({ prompt, fields }: { prompt: SecretPrompt; fields: Sec
                 onChange={(event) => {
                   const next = event.currentTarget.value;
                   setValues((prev) => ({ ...prev, [field.name]: next }));
-                  if (validationError) setValidationError(null);
+                  if (missingFieldLabel) setMissingFieldLabel(null);
                 }}
               />
             </div>
@@ -301,9 +325,9 @@ function SecretEntryForm({ prompt, fields }: { prompt: SecretPrompt; fields: Sec
         })}
       </div>
 
-      {validationError && (
+      {missingFieldLabel && (
         <p className="text-meta font-medium text-error" role="alert">
-          {validationError}
+          Enter a value for <PlainText className="whitespace-normal" text={missingFieldLabel} />.
         </p>
       )}
       {submitMutation.error && <ErrorNotice error={submitMutation.error} compact />}
