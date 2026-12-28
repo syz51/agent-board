@@ -1327,24 +1327,6 @@ fn is_surface_fallback_error(msg: &str) -> bool {
         || lower.contains("did not answer rpc")
 }
 
-/// Resolves the audit actor for `POST /v1/tasks/{id}/surface`:
-/// - When `X-Board-Agent` is present, uses that agent id (e.g. `dispatch:<own>`).
-/// - When `X-Board-Agent` is absent for a non-user device token, uses `device:<own>` rather
-///   than falling back to `"user"`.
-/// - Returns `"user"` strictly for authenticated user callers (`--user` token or Tailscale
-///   browser session) without `X-Board-Agent`.
-fn surface_actor(caller: &Caller) -> String {
-    if let Some(agent) = &caller.agent {
-        return agent.to_string();
-    }
-    if !caller.is_user()
-        && let Some(device) = caller.device()
-    {
-        return format!("device:{device}");
-    }
-    "user".to_owned()
-}
-
 /// `POST /v1/tasks/{id}/surface`: surface a task into an interactive host cockpit session on
 /// an online device (`task.surface` device RPC) and atomically transfer ownership to it.
 ///
@@ -1374,7 +1356,7 @@ async fn surface_task(
         caller.require_user()?;
     }
 
-    let actor = surface_actor(&caller);
+    let actor = caller.actor();
     let non_user_device = if caller.is_user() {
         None
     } else {
