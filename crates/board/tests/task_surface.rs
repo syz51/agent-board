@@ -4398,3 +4398,338 @@ esac
     stopper.stop();
     let _ = rpc_handle.await;
 }
+
+#[tokio::test]
+async fn surface_task_rejects_unaccepted_proposal_in_prepare_and_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("board-home"));
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let server = start_server(dir.path(), "mac-pro").await;
+    let user_client = Client::new(&server.base_url, server.user_token.clone(), None, None).unwrap();
+    let dev_client =
+        Client::new(&server.base_url, server.device_token.clone(), None, None).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+
+    let board_slug: BoardSlug = "prop-surface".parse().unwrap();
+    user_client
+        .create_board(&CreateBoard {
+            slug: board_slug.clone(),
+            title: "Proposal Surface".into(),
+            goal: "Block surfacing unaccepted proposals into doing".into(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![device.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let proposer: AgentId = "acp:proposer".parse().unwrap();
+    let proposer_client = dev_client.with_agent(Some(proposer.clone()));
+    proposer_client
+        .register(&RegisterAgent {
+            id: proposer.clone(),
+            runtime: Runtime::Acp,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+
+    let task = proposer_client
+        .create_task(&CreateTask {
+            board: board_slug.clone(),
+            title: "Proposal: unaccepted surface test".into(),
+            body: "Proposal: body".into(),
+            acceptance: "Acceptance".into(),
+            priority: Priority::P2,
+            parent: None,
+            blockers: vec![],
+            auto: Some(false),
+            agent: proposer,
+            claim: false,
+            not_before: None,
+            rank: None,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: vec![],
+            tolerations: vec![],
+            conflict_keys: vec![],
+            affinity: None,
+            preferred_runner: None,
+            origin: None,
+            size: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: Some(true),
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::Open);
+    assert!(!task.auto);
+    assert_eq!(task.is_proposal, Some(true));
+
+    dev_client
+        .device_heartbeat(
+            &device,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(4),
+                capabilities: vec![],
+                runners: vec!["acp".into()],
+                repos: vec![],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = Config {
+        server: Some(server.base_url.clone()),
+        device: Some(device.clone()),
+        interactive_host: Some(InteractiveHostConfig {
+            kind: InteractiveHostKind::Orca,
+            auto_surface_ask_reasons: vec![],
+            ..Default::default()
+        }),
+        ..Config::default()
+    };
+    cfg.board_projects.insert(board_slug.clone(), project_dir);
+
+    let host_impl = Arc::new(GatedHost::new("pro", true, 0));
+    let host: Arc<dyn InteractiveHost> = host_impl.clone();
+    let (_cfg_tx, cfg_rx) = watch::channel(cfg);
+    let (stopper, shutdown) = Shutdown::manual();
+    let rpc_handle = device_rpc::spawn_with_home(
+        dev_client.clone(),
+        device.clone(),
+        cfg_rx,
+        Some(Arc::clone(&host)),
+        home,
+        shutdown,
+    );
+
+    // 1. `prepare_surface` rejects an unaccepted proposal before launching any RPC.
+    let err = user_client
+        .surface_task(&task.id, &SurfaceTaskRequest::default())
+        .await
+        .unwrap_err();
+    let srv = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<board::client::ServerError>())
+        .expect("expected structured ServerError");
+    assert_eq!(srv.status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(srv.code(), board_proto::ErrorCode::InvalidTransition);
+    assert!(
+        srv.error.message.contains("proposal not yet accepted"),
+        "expected unaccepted proposal error, got: {}",
+        srv.error.message
+    );
+    assert!(
+        srv.error.next.as_deref().is_some_and(|n| !n.is_empty()),
+        "expected actionable next hint on unaccepted proposal error"
+    );
+    assert_eq!(
+        host_impl.launch_count(),
+        0,
+        "prepare_surface must reject unaccepted proposal before invoking task.surface RPC"
+    );
+    let after_prepare = user_client.task(&task.id).await.unwrap().task;
+    assert_eq!(after_prepare.status, TaskStatus::Open);
+    assert!(after_prepare.owner.is_none());
+
+    // 2. Accept the proposal so `prepare_surface` passes, then unaccept it during the RPC
+    //    window so `commit_surface` must reject it and leave the task open/unowned.
+    let accepted = user_client
+        .update_task(
+            &task.id,
+            &UpdateTask {
+                agent: None,
+                version: after_prepare.version,
+                status: None,
+                title: None,
+                body: None,
+                acceptance: None,
+                priority: None,
+                blockers: None,
+                blocked_reason: None,
+                auto: Some(true),
+                not_before: None,
+                rank: None,
+                owner: None,
+                reason: None,
+                repo: None,
+                weight: None,
+                resource_units: None,
+                requires: None,
+                tolerations: None,
+                conflict_keys: None,
+                affinity: None,
+                preferred_runner: None,
+                size: None,
+                cooled: None,
+                before: None,
+                after: None,
+                expedited: None,
+                wait_for_device: None,
+                proposal: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(accepted.auto);
+    assert_eq!(accepted.is_proposal, Some(true));
+
+    let entered = host_impl.entered.notified();
+    let c1 = user_client.clone();
+    let tid = task.id.clone();
+    let surface_fut =
+        tokio::spawn(async move { c1.surface_task(&tid, &SurfaceTaskRequest::default()).await });
+    entered.await;
+
+    let reverted = user_client
+        .update_task(
+            &task.id,
+            &UpdateTask {
+                agent: None,
+                version: accepted.version,
+                status: None,
+                title: None,
+                body: None,
+                acceptance: None,
+                priority: None,
+                blockers: None,
+                blocked_reason: None,
+                auto: Some(false),
+                not_before: None,
+                rank: None,
+                owner: None,
+                reason: None,
+                repo: None,
+                weight: None,
+                resource_units: None,
+                requires: None,
+                tolerations: None,
+                conflict_keys: None,
+                affinity: None,
+                preferred_runner: None,
+                size: None,
+                cooled: None,
+                before: None,
+                after: None,
+                expedited: None,
+                wait_for_device: None,
+                proposal: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!reverted.auto);
+    assert_eq!(reverted.is_proposal, Some(true));
+
+    host_impl.release.notify_waiters();
+    let commit_err = surface_fut.await.unwrap().unwrap_err();
+    let commit_srv = commit_err
+        .chain()
+        .find_map(|c| c.downcast_ref::<board::client::ServerError>())
+        .expect("expected structured ServerError from commit_surface");
+    assert_eq!(commit_srv.status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(commit_srv.code(), board_proto::ErrorCode::InvalidTransition);
+    assert!(
+        commit_srv
+            .error
+            .message
+            .contains("proposal not yet accepted"),
+        "expected unaccepted proposal error from commit_surface, got: {}",
+        commit_srv.error.message
+    );
+    assert!(
+        commit_srv
+            .error
+            .next
+            .as_deref()
+            .is_some_and(|n| !n.is_empty()),
+        "expected actionable next hint from commit_surface"
+    );
+
+    let after_commit = user_client.task(&task.id).await.unwrap().task;
+    assert_eq!(
+        after_commit.status,
+        TaskStatus::Open,
+        "commit_surface must not transition an unaccepted proposal into doing"
+    );
+    assert!(
+        after_commit.owner.is_none(),
+        "commit_surface must not assign an owner to an unaccepted proposal"
+    );
+
+    // 3. Accepting the proposal again allows surfacing into doing.
+    user_client
+        .update_task(
+            &task.id,
+            &UpdateTask {
+                agent: None,
+                version: after_commit.version,
+                status: None,
+                title: None,
+                body: None,
+                acceptance: None,
+                priority: None,
+                blockers: None,
+                blocked_reason: None,
+                auto: Some(true),
+                not_before: None,
+                rank: None,
+                owner: None,
+                reason: None,
+                repo: None,
+                weight: None,
+                resource_units: None,
+                requires: None,
+                tolerations: None,
+                conflict_keys: None,
+                affinity: None,
+                preferred_runner: None,
+                size: None,
+                cooled: None,
+                before: None,
+                after: None,
+                expedited: None,
+                wait_for_device: None,
+                proposal: None,
+            },
+        )
+        .await
+        .unwrap();
+    host_impl.set_gated(false);
+    let resp = user_client
+        .surface_task(&task.id, &SurfaceTaskRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(resp.task.id, task.id);
+    let surfaced = user_client.task(&task.id).await.unwrap().task;
+    assert_eq!(surfaced.status, TaskStatus::Doing);
+    assert_eq!(surfaced.owner.as_ref(), Some(&resp.agent_id));
+
+    stopper.stop();
+    let _ = rpc_handle.await;
+}
