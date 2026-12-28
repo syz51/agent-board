@@ -9807,7 +9807,8 @@ fn grant_candidate(
                 "UPDATE runs SET state = 'leased', device = ?2, runner = ?3, \
              agent_id = CASE WHEN ?4 THEN NULL ELSE agent_id END, \
              lease_expires_at = ?5, policy_version = ?6, title = ?7, \
-             task_id = COALESCE(?8, task_id), ready_at = COALESCE(ready_at, ?11), updated_at = ?9 \
+             task_id = COALESCE(?8, task_id), reason = NULL, \
+             ready_at = COALESCE(ready_at, ?11), updated_at = ?9 \
              WHERE id = ?1 AND state = ?10",
                 params![
                     existing_id.as_str(),

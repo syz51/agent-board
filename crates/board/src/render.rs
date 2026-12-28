@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use board_proto::{
     Agent, AgentState, Ask, Board, DeviceEntry, DeviceStatus, DeviceStatusSource, ErrorLog, Event,
     EventType, Evidence, Handoff, Lease, LeaseResult, Note, NoteKind, Run, RunEventRecord,
-    SchedulerEvaluation, SecretPromptView, Stats, Task, TaskDetail, TaskId, TaskStatus, Timestamp,
-    TouchResult, Usage, UsageReserve,
+    RunState, SchedulerEvaluation, SecretPromptView, Stats, Task, TaskDetail, TaskId, TaskStatus,
+    Timestamp, TouchResult, Usage, UsageReserve,
 };
 use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
@@ -1943,7 +1943,25 @@ pub fn run_line(run: &Run, now: Timestamp) -> String {
     if let Some(t) = run.title.as_deref().filter(|s| !s.trim().is_empty()) {
         parts.push(title(t));
     }
+    if matches!(
+        run.state,
+        RunState::Failed
+            | RunState::Cancelled
+            | RunState::Orphaned
+            | RunState::Preempted
+            | RunState::WaitingExternal
+    ) && let Some(reason) = run.reason.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        let clean = reason.replace(['\r', '\n'], " ");
+        parts.push(format!("reason: {}", title(clean.trim())));
+    }
     parts.join(" · ")
+}
+
+/// Formats a `Run.reason` line for `board logs <run-id>`, angle-escaped and single-line.
+pub fn run_reason_line(reason: &str) -> String {
+    let clean = reason.replace(['\r', '\n'], " ");
+    format!("reason: {}", escape_angles(clean.trim()))
 }
 
 /// Concise text list of unified runs (`board runs`).
@@ -1980,6 +1998,9 @@ pub fn run_events(run: &Run, events: &[RunEventRecord]) -> String {
     } else {
         events.iter().map(run_event_line).collect()
     };
+    if let Some(reason) = run.reason.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(run_reason_line(reason));
+    }
     if let Some(uri) = &run.transcript_uri {
         let mut line = format!("transcript: {uri}");
         if let Some(sha) = &run.transcript_sha256 {
@@ -3596,5 +3617,80 @@ mod tests {
         .unwrap();
         let line = task_line(&task);
         assert!(line.contains("waits for device laptop-pro"), "{line}");
+    }
+
+    #[test]
+    fn run_line_and_run_events_render_reason_safely() {
+        let now: Timestamp = "2026-12-28T04:10:00Z".parse().unwrap();
+        let make_run = |state: &str, reason: Option<&str>| -> Run {
+            let mut v = json!({
+                "id": "run-2acd04bfa15f2d7bb369e676",
+                "task_id": "agent-board-1117",
+                "board": "agent-board",
+                "kind": "merge",
+                "origin": "managed",
+                "device": "mac-pro",
+                "runner": "deterministic",
+                "state": state,
+                "cost_units": 1,
+                "title": "Merge PR #99",
+                "created_at": "2026-12-28T04:00:00Z",
+                "started_at": "2026-12-28T04:00:01Z",
+                "ended_at": "2026-12-28T04:00:04Z",
+                "updated_at": "2026-12-28T04:00:04Z"
+            });
+            if let Some(r) = reason {
+                v["reason"] = json!(r);
+            }
+            serde_json::from_value(v).unwrap()
+        };
+
+        // Failed / cancelled / orphaned / preempted / waiting_external include compact angle-escaped reason.
+        let failed = make_run("failed", Some("gh pr merge <PR#99> failed:\nchecks red"));
+        let line = run_line(&failed, now);
+        assert!(
+            line.contains("reason: \"gh pr merge \\u003cPR#99\\u003e failed: checks red\""),
+            "{line}"
+        );
+        assert!(!line.contains('<') && !line.contains('>'), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+
+        let waiting = make_run("waiting_external", Some("waiting on CI checks"));
+        let wline = run_line(&waiting, now);
+        assert!(
+            wline.contains("reason: \"waiting on CI checks\""),
+            "{wline}"
+        );
+
+        // Succeeded / running runs omit reason in run_line even if set.
+        let ok = make_run("succeeded", Some("informational"));
+        assert!(
+            !run_line(&ok, now).contains("reason:"),
+            "{}",
+            run_line(&ok, now)
+        );
+
+        // Long reasons are clipped cleanly in run_line.
+        let long_reason = "x".repeat(120);
+        let long_run = make_run("orphaned", Some(&long_reason));
+        let long_line = run_line(&long_run, now);
+        assert!(long_line.contains("reason: \""), "{long_line}");
+        assert!(long_line.contains('…'), "{long_line}");
+
+        // `board logs` (run_events) prints full angle-escaped `reason: ...` even with zero live events.
+        let empty_logs = run_events(&failed, &[]);
+        assert_eq!(
+            empty_logs,
+            "no live events for run-2acd04bfa15f2d7bb369e676 (failed)\n\
+             reason: gh pr merge \\u003cPR#99\\u003e failed: checks red"
+        );
+        assert!(!empty_logs.contains('<') && !empty_logs.contains('>'));
+
+        // Without reason, output stays unchanged.
+        let no_reason = make_run("failed", None);
+        assert_eq!(
+            run_events(&no_reason, &[]),
+            "no live events for run-2acd04bfa15f2d7bb369e676 (failed)"
+        );
     }
 }

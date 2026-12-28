@@ -3282,6 +3282,7 @@ mod tests {
             cost_units: 2,
             policy_version: None,
             outcome: None,
+            reason: None,
             transcript_uri: None,
             transcript_sha256: None,
             conflict_locks: Vec::new(),

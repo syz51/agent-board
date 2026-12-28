@@ -68,7 +68,7 @@ pub(crate) const LIVE_MANAGED_RUN: &str = "r.origin = 'managed' \
 pub(crate) const RUN_COLUMNS: &str = "r.id, r.task_id, r.board, r.kind, r.origin, r.device, r.runner, \
      r.agent_id, r.state, r.lease_expires_at, r.worktree_branch, r.cwd, r.title, \
      r.attach_hint, r.cost_units, r.policy_version, r.outcome_json, r.transcript_uri, \
-     r.transcript_sha256, r.created_at, r.started_at, r.ended_at, r.updated_at";
+     r.transcript_sha256, r.created_at, r.started_at, r.ended_at, r.updated_at, r.reason";
 
 pub(crate) fn run_row(r: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -101,6 +101,7 @@ pub(crate) fn run_row(r: &Row<'_>) -> rusqlite::Result<Run> {
             .get::<_, Option<String>>(16)?
             .map(|s| parse_json(&s))
             .transpose()?,
+        reason: r.get(23)?,
         transcript_uri: r.get(17)?,
         transcript_sha256: r.get(18)?,
         conflict_locks: Vec::new(),
@@ -1234,6 +1235,33 @@ pub(crate) fn update(
         }
         None => before.transcript_sha256.clone(),
     };
+    let reason = match req.reason.as_deref() {
+        Some(raw) => {
+            let next = if raw.trim().is_empty() {
+                None
+            } else {
+                Some(raw.to_owned())
+            };
+            if next != before.reason {
+                fields.push("reason");
+            }
+            next
+        }
+        None => {
+            if state_changed
+                && (next_state == RunState::Succeeded
+                    || (before.state == RunState::WaitingExternal
+                        && matches!(
+                            next_state,
+                            RunState::Leased | RunState::Starting | RunState::Running
+                        )))
+            {
+                None
+            } else {
+                before.reason.clone()
+            }
+        }
+    };
 
     if state_changed
         && before.origin == RunOrigin::Managed
@@ -1246,9 +1274,9 @@ pub(crate) fn update(
         let released_locks = release_conflict_locks(cx, id)?;
         let expired_wakes = expire_run_wakes(cx, id, now)?;
         cx.db.execute(
-            "UPDATE runs SET state = 'cancelled', lease_expires_at = NULL, \
+            "UPDATE runs SET state = 'cancelled', lease_expires_at = NULL, reason = ?3, \
              ended_at = COALESCE(ended_at, ?2), updated_at = ?2 WHERE id = ?1",
-            params![id.as_str(), now],
+            params![id.as_str(), now, &ineligible.cause],
         )?;
         record_run_outcome(cx, id)?;
         let mut payload = serde_json::json!({
@@ -1342,10 +1370,11 @@ pub(crate) fn update(
              outcome_json = ?10, \
              transcript_uri = ?11, \
              transcript_sha256 = ?12, \
-             started_at = ?13, \
-             ended_at = ?14, \
-             updated_at = ?15 \
-         WHERE id = ?16",
+             reason = ?13, \
+             started_at = ?14, \
+             ended_at = ?15, \
+             updated_at = ?16 \
+         WHERE id = ?17",
         params![
             state_changed,
             enum_str(&next_state),
@@ -1359,6 +1388,7 @@ pub(crate) fn update(
             outcome_json,
             transcript_uri,
             transcript_sha256,
+            reason,
             started_at,
             ended_at,
             now,
@@ -1491,14 +1521,15 @@ pub(crate) fn sweep_expired(cx: &mut Ctx<'_>) -> Result<usize> {
     for run in &expired {
         let released = release_conflict_locks(cx, &run.id)?;
         let expired_wakes = expire_run_wakes(cx, &run.id, now)?;
-        cx.db.execute(
-            "UPDATE runs SET state = 'orphaned', lease_expires_at = NULL, \
-             ended_at = COALESCE(ended_at, ?2), updated_at = ?2 WHERE id = ?1",
-            params![run.id.as_str(), now],
-        )?;
-        record_run_outcome(cx, &run.id)?;
         let expired_at = run.lease_expires_at.expect("selected with IS NOT NULL");
         let expired_by_ms = now.saturating_sub(expired_at.timestamp_millis());
+        let reason = format!("lease expired on {}", run.device);
+        cx.db.execute(
+            "UPDATE runs SET state = 'orphaned', lease_expires_at = NULL, reason = ?3, \
+             ended_at = COALESCE(ended_at, ?2), updated_at = ?2 WHERE id = ?1",
+            params![run.id.as_str(), now, &reason],
+        )?;
+        record_run_outcome(cx, &run.id)?;
         let mut payload = serde_json::json!({
             "run_id": run.id,
             "kind": run.kind,
@@ -1507,6 +1538,7 @@ pub(crate) fn sweep_expired(cx: &mut Ctx<'_>) -> Result<usize> {
             "device": run.device,
             "runner": run.runner,
             "cause": "lease_expired",
+            "reason": reason,
             "lease_expires_at": expired_at,
             "expired_by_ms": expired_by_ms,
         });
@@ -1571,9 +1603,9 @@ pub(crate) fn sweep_expired(cx: &mut Ctx<'_>) -> Result<usize> {
         .query_map(params![sticky_cutoff, now], |r| {
             Ok(StaleWaiting {
                 run: run_row(r)?,
-                heartbeat_at: r.get(23)?,
-                device_created_at: r.get(24)?,
-                device_revoked_at: r.get(25)?,
+                heartbeat_at: r.get(24)?,
+                device_created_at: r.get(25)?,
+                device_revoked_at: r.get(26)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1586,19 +1618,32 @@ pub(crate) fn sweep_expired(cx: &mut Ctx<'_>) -> Result<usize> {
     {
         let released = release_conflict_locks(cx, &run.id)?;
         let expired_wakes = expire_run_wakes(cx, &run.id, now)?;
-        cx.db.execute(
-            "UPDATE runs SET state = 'orphaned', lease_expires_at = NULL, \
-             ended_at = COALESCE(ended_at, ?2), updated_at = ?2 WHERE id = ?1",
-            params![run.id.as_str(), now],
-        )?;
-        record_run_outcome(cx, &run.id)?;
         let last_seen_ms = heartbeat_at.unwrap_or(*device_created_at);
         let stale_by_ms = now.saturating_sub(last_seen_ms);
-        let cause = if device_revoked_at.is_some() {
-            "device_revoked_sticky_fallback"
+        let (cause, reason) = if device_revoked_at.is_some() {
+            (
+                "device_revoked_sticky_fallback",
+                format!(
+                    "hosting device {} was revoked while waiting_external",
+                    run.device
+                ),
+            )
         } else {
-            "device_stale_sticky_fallback"
+            (
+                "device_stale_sticky_fallback",
+                format!(
+                    "hosting device {} heartbeat stale beyond sticky grace ({}s)",
+                    run.device,
+                    sticky_grace_ms / 1000
+                ),
+            )
         };
+        cx.db.execute(
+            "UPDATE runs SET state = 'orphaned', lease_expires_at = NULL, reason = ?3, \
+             ended_at = COALESCE(ended_at, ?2), updated_at = ?2 WHERE id = ?1",
+            params![run.id.as_str(), now, &reason],
+        )?;
+        record_run_outcome(cx, &run.id)?;
         let mut payload = serde_json::json!({
             "run_id": run.id,
             "kind": run.kind,
@@ -1607,6 +1652,7 @@ pub(crate) fn sweep_expired(cx: &mut Ctx<'_>) -> Result<usize> {
             "device": run.device,
             "runner": run.runner,
             "cause": cause,
+            "reason": reason,
             "stale_by_ms": stale_by_ms,
         });
         if let Some(hb) = heartbeat_at {
@@ -1883,6 +1929,10 @@ pub(crate) fn cancel_active_managed_runs_for_task(
             ],
         )?;
         let wake_id = cx.db.last_insert_rowid();
+        cx.db.execute(
+            "UPDATE runs SET reason = ?2, updated_at = ?3 WHERE id = ?1",
+            params![run.id.as_str(), reason, now],
+        )?;
         let mut payload = serde_json::json!({
             "run_id": run.id,
             "wake_id": wake_id,
@@ -1919,9 +1969,9 @@ fn cancel_waiting_merge_run_row(
     let released = release_conflict_locks(cx, &run.id)?;
     let expired_wakes = expire_run_wakes(cx, &run.id, now)?;
     cx.db.execute(
-        "UPDATE runs SET state = 'cancelled', lease_expires_at = NULL, \
+        "UPDATE runs SET state = 'cancelled', lease_expires_at = NULL, reason = ?3, \
          ended_at = COALESCE(ended_at, ?2), updated_at = ?2 WHERE id = ?1",
-        params![run.id.as_str(), now],
+        params![run.id.as_str(), now, reason],
     )?;
     record_run_outcome(cx, &run.id)?;
     let mut payload = serde_json::json!({
@@ -1966,7 +2016,7 @@ fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
              ORDER BY r.created_at, r.id"
         ))?
         .query_map([], |r| {
-            Ok((run_row(r)?, r.get(23)?, r.get(24)?, r.get(25)?))
+            Ok((run_row(r)?, r.get(24)?, r.get(25)?, r.get(26)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let now = cx.now_ms();
@@ -4608,9 +4658,9 @@ pub(crate) fn cancel(
         let released_locks = release_conflict_locks(cx, id)?;
         let expired_wakes = expire_run_wakes(cx, id, now)?;
         cx.db.execute(
-            "UPDATE runs SET state = 'cancelled', lease_expires_at = NULL, \
+            "UPDATE runs SET state = 'cancelled', lease_expires_at = NULL, reason = ?3, \
              ended_at = COALESCE(ended_at, ?2), updated_at = ?2 WHERE id = ?1",
-            params![id.as_str(), now],
+            params![id.as_str(), now, &reason],
         )?;
         record_run_outcome(cx, id)?;
         let mut payload = serde_json::json!({
@@ -4661,6 +4711,10 @@ pub(crate) fn cancel(
         ],
     )?;
     let wake_id = cx.db.last_insert_rowid();
+    cx.db.execute(
+        "UPDATE runs SET reason = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id.as_str(), &reason, now],
+    )?;
 
     let mut payload = serde_json::json!({
         "run_id": run.id,

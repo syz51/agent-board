@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import { DevState } from "../../dev/state.ts";
 import { renderRoute } from "../../test/render.tsx";
 import { api } from "../api/client.ts";
+import { run as decodeRun } from "../api/schema.ts";
 import { queries } from "../live/query.ts";
 import type { SourceHandlers } from "../live/stream.ts";
 import { mergeRunEvents } from "./runs.tsx";
@@ -155,5 +156,67 @@ describe("RunDetailScreen", () => {
     expect(merged[0]?.seq).toBe(2);
     expect(merged.at(-1)?.seq).toBe(201);
     expect(merged.find((e) => e.seq === 199)?.summary).toBe("updated 199");
+  });
+
+  test("renders Run.reason via PlainText on /runs/$id and omits it when absent", async () => {
+    const base = state.run("run-02d4e5f6");
+    const failedRun = {
+      ...base,
+      id: "run-failed-reason",
+      state: "failed" as const,
+      title: "Merge PR #55",
+      reason: "gh pr merge failed: <script>alert(1)</script> checks red",
+    };
+
+    const origES = globalThis.EventSource;
+    class NoopEventSource {
+      close() {}
+    }
+    globalThis.EventSource = NoopEventSource as unknown as typeof EventSource;
+    try {
+      await renderRoute("/runs/run-failed-reason", {
+        seed(client) {
+          seed(client);
+          client.setQueryData(queries.run("run-failed-reason").queryKey, failedRun);
+          client.setQueryData(queries.runEvents("run-failed-reason").queryKey, []);
+        },
+      });
+      expect(screen.getByText("Reason")).toBeTruthy();
+      expect(screen.getByText(/gh pr merge failed:/)).toBeTruthy();
+      const rawTag = screen.getByText("<script>");
+      expect(rawTag.tagName).toBe("CODE");
+      expect(rawTag.className).toContain("raw-tag");
+
+      // Legacy server payload without `reason` decodes cleanly as null and omits Reason row.
+      const legacyDecoded = decodeRun(
+        {
+          id: "run-legacy",
+          task_id: null,
+          board: "factory",
+          kind: "merge",
+          device: "control-host",
+          runner: "deterministic",
+          agent_id: null,
+          state: "failed",
+          lease_expires_at: null,
+          worktree_branch: null,
+          cwd: null,
+          title: "Legacy failed run",
+          attach_hint: null,
+          policy_version: null,
+          outcome: null,
+          transcript_uri: null,
+          transcript_sha256: null,
+          created_at: "2026-11-06T11:00:00Z",
+          started_at: null,
+          ended_at: "2026-11-06T11:01:00Z",
+          updated_at: "2026-11-06T11:01:00Z",
+        },
+        "run",
+      );
+      expect(legacyDecoded.reason).toBeNull();
+    } finally {
+      globalThis.EventSource = origES;
+    }
   });
 });

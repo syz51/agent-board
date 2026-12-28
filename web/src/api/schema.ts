@@ -396,6 +396,7 @@ export const run = object({
   cost_units: withDefault(integer, 1),
   policy_version: nullable(string),
   outcome: nullable(json),
+  reason: nullable(string),
   transcript_uri: nullable(string),
   transcript_sha256: nullable(string),
   conflict_locks: withDefault(array(conflictLock), []),

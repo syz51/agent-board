@@ -4114,8 +4114,15 @@ pub async fn run_logs_follow(
                             emit_event(rec, &mut last_seq)?;
                         }
                     }
-                    if !json && let Some(uri) = &latest.transcript_uri {
-                        println!("transcript: {uri}");
+                    if !json {
+                        if let Some(reason) =
+                            latest.reason.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            println!("{}", render::run_reason_line(reason));
+                        }
+                        if let Some(uri) = &latest.transcript_uri {
+                            println!("transcript: {uri}");
+                        }
                     }
                     return Ok(());
                 }
@@ -4148,8 +4155,15 @@ pub async fn run_logs_follow(
                             emit_event(tail, &mut last_seq)?;
                         }
                     }
-                    if !json && let Some(uri) = &latest.transcript_uri {
-                        println!("transcript: {uri}");
+                    if !json {
+                        if let Some(reason) =
+                            latest.reason.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            println!("{}", render::run_reason_line(reason));
+                        }
+                        if let Some(uri) = &latest.transcript_uri {
+                            println!("transcript: {uri}");
+                        }
                     }
                     return Ok(());
                 }

@@ -77,6 +77,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0059_agent_parent_wakeable_and_harness_holds.sql"),
     include_str!("../migrations/0060_agents_paused_until_index.sql"),
     include_str!("../migrations/0061_run_ready_at.sql"),
+    include_str!("../migrations/0062_run_reason.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1920,5 +1921,47 @@ mod tests {
         assert_eq!(row("app-4"), (true, Some(t)));
         assert_eq!(row("app-5"), (false, Some(t)));
         assert_eq!(row("app-6"), (false, Some(t)));
+    }
+
+    #[test]
+    fn migration_0062_adds_nullable_reason_column_to_runs() {
+        let conn = migrated_to(61);
+        let t = 1_760_000_000_000_i64;
+        conn.execute(
+            "INSERT INTO devices (name, token_hash, role, created_at) VALUES ('mac', 'h', 'runner', ?1)",
+            [t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs (id, kind, origin, device, runner, state, cost_units, created_at, updated_at) \
+             VALUES ('run-pre0062', 'merge', 'managed', 'mac', 'deterministic', 'failed', 1, ?1, ?1)",
+            [t],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT reason FROM runs WHERE id = 'run-pre0062'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(existing, None);
+
+        conn.execute(
+            "UPDATE runs SET reason = 'gh pr merge failed' WHERE id = 'run-pre0062'",
+            [],
+        )
+        .unwrap();
+        let updated: Option<String> = conn
+            .query_row(
+                "SELECT reason FROM runs WHERE id = 'run-pre0062'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated.as_deref(), Some("gh pr merge failed"));
     }
 }

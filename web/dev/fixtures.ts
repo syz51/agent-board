@@ -994,6 +994,7 @@ export function createFixtures(now: number): Fixtures {
       cost_units: 2,
       policy_version: "v1-default",
       outcome: null,
+      reason: null,
       transcript_uri: null,
       transcript_sha256: null,
       conflict_locks: [
@@ -1027,6 +1028,7 @@ export function createFixtures(now: number): Fixtures {
       cost_units: 2,
       policy_version: null,
       outcome: null,
+      reason: null,
       transcript_uri: null,
       transcript_sha256: null,
       conflict_locks: [],
@@ -1053,6 +1055,7 @@ export function createFixtures(now: number): Fixtures {
       cost_units: 1,
       policy_version: "v1-default",
       outcome: { first_pass_merge: true },
+      reason: null,
       transcript_uri: "s3://archive-bucket/runs/factory/run-02d4e5f6.jsonl",
       transcript_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       conflict_locks: [],

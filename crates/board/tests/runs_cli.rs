@@ -469,4 +469,79 @@ async fn cli_runs_logs_steer_cancel_and_attach_work_end_to_end() {
         follow_text.contains("transcript: s3://archive-bucket/runs/factory/local.jsonl"),
         "{follow_text}"
     );
+
+    // 8. Failed run with `reason` (and zero live events) surfaces its reason in both
+    //    `board runs` and `board logs <run-id>`, angle-escaped.
+    let failed_run = client
+        .create_run(&CreateRun {
+            task_id: Some(task.id.clone()),
+            board: Some("factory".parse().unwrap()),
+            kind: RunKind::Merge,
+            origin: RunOrigin::Managed,
+            device: "mac-local".parse().unwrap(),
+            runner: "deterministic".into(),
+            agent_id: None,
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(300),
+            lease_expires_at: None,
+            worktree_branch: Some("fix/merge-fail".into()),
+            cwd: None,
+            title: Some("Merge PR #55".into()),
+            attach_hint: None,
+            cost_units: 1,
+            policy_version: Some("v1-default".into()),
+            conflict_keys: vec![],
+        })
+        .await
+        .unwrap();
+    client
+        .update_run(
+            &failed_run.id,
+            &UpdateRun {
+                state: Some(RunState::Failed),
+                reason: Some("gh pr merge <PR#55> failed: required check rust red".into()),
+                ..UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let runs_failed_out = run_cli(vec!["runs".into(), "--state".into(), "failed".into()])
+        .await
+        .unwrap();
+    assert!(
+        runs_failed_out.status.success(),
+        "{}",
+        stderr(&runs_failed_out)
+    );
+    let runs_failed_text = stdout(&runs_failed_out);
+    assert!(
+        runs_failed_text.contains(failed_run.id.as_str()),
+        "{runs_failed_text}"
+    );
+    assert!(
+        runs_failed_text.contains(
+            "reason: \"gh pr merge \\u003cPR#55\\u003e failed: required check rust red\""
+        ),
+        "{runs_failed_text}"
+    );
+
+    let logs_failed_out = run_cli(vec!["logs".into(), failed_run.id.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        logs_failed_out.status.success(),
+        "{}",
+        stderr(&logs_failed_out)
+    );
+    let logs_failed_text = stdout(&logs_failed_out);
+    assert!(
+        logs_failed_text.contains(&format!("no live events for {} (failed)", failed_run.id)),
+        "{logs_failed_text}"
+    );
+    assert!(
+        logs_failed_text
+            .contains("reason: gh pr merge \\u003cPR#55\\u003e failed: required check rust red"),
+        "{logs_failed_text}"
+    );
 }
