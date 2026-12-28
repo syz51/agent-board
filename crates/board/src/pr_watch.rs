@@ -18,7 +18,7 @@
 //!   a JSONL entry under `$BOARD_HOME/state/pr-watch-trail.jsonl` whenever work is woken,
 //!   paused, stopped, filtered, or errored.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -45,7 +45,7 @@ pub const DEFAULT_PR_WATCH_POLL_SECS: u64 = 60;
 /// Consecutive `gh` read failures before automatically pausing a watch.
 pub const PR_WATCH_ERROR_LIMIT: u32 = 10;
 /// Maximum number of seen review/comment IDs retained per watch to bound storage.
-const SEEN_REVIEW_IDS_MAX: usize = 200;
+pub const SEEN_REVIEW_IDS_MAX: usize = 200;
 /// Maximum excerpt length of an untrusted review/comment body included in a wake message.
 const REVIEW_EXCERPT_MAX_CHARS: usize = 400;
 /// Maximum session id length accepted at API boundaries.
@@ -174,9 +174,19 @@ pub struct PrWatch {
     /// Last observed review decision (`"none"`, `"approved"`, `"review_required"`, `"changes_requested"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_review_decision: Option<String>,
-    /// Review and comment IDs already observed (deduped across polls/webhooks).
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub seen_review_ids: BTreeSet<String>,
+    /// Review and comment IDs already observed (deduped across polls/webhooks, capped at
+    /// [`SEEN_REVIEW_IDS_MAX`] in chronological/FIFO order).
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub seen_review_ids: VecDeque<String>,
+    /// Observed timestamps for IDs currently retained in `seen_review_ids`, enabling
+    /// chronological eviction regardless of review/comment ordering in snapshots.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen_review_timestamps: BTreeMap<String, Timestamp>,
+    /// Chronological watermark of evicted review/comment activity: any review or comment at
+    /// or before this timestamp was already observed and evicted from `seen_review_ids`, so
+    /// it will never re-wake on later polls or redelivered webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_review_watermark_at: Option<Timestamp>,
     /// Additional bot logins ignored for this watch beyond defaults and config.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bot_logins_extra: Vec<String>,
@@ -225,7 +235,9 @@ impl PrWatch {
             last_checks_sig: None,
             last_merge_state: None,
             last_review_decision: None,
-            seen_review_ids: BTreeSet::new(),
+            seen_review_ids: VecDeque::new(),
+            seen_review_timestamps: BTreeMap::new(),
+            seen_review_watermark_at: None,
             bot_logins_extra,
             wake_count: 0,
             consecutive_errors: 0,
@@ -246,11 +258,18 @@ impl PrWatch {
         self.last_checks_sig = Some(checks_signature(&snap.pr));
         self.last_merge_state = Some(merge_state_str(snap.pr.merge_state).to_owned());
         self.last_review_decision = Some(review_decision_str(snap.pr.review_decision).to_owned());
+        self.backfill_snapshot_timestamps(snap);
         for review in &snap.reviews {
-            self.record_seen_id(&review.id);
+            self.record_seen_activity(
+                &review.id,
+                parse_activity_ts(review.submitted_at.as_deref()),
+            );
         }
         for comment in &snap.comments {
-            self.record_seen_id(&comment.id);
+            self.record_seen_activity(
+                &comment.id,
+                parse_activity_ts(comment.created_at.as_deref()),
+            );
         }
     }
 
@@ -268,19 +287,101 @@ impl PrWatch {
         self.next_poll_at = Some(now);
     }
 
-    fn record_seen_id(&mut self, id: &str) {
+    fn is_seen_activity(&self, id: &str, activity_at: Option<Timestamp>) -> bool {
+        if !id.is_empty() && self.seen_review_ids.iter().any(|seen| seen == id) {
+            return true;
+        }
+        if let (Some(ts), Some(watermark)) = (activity_at, self.seen_review_watermark_at)
+            && ts <= watermark
+        {
+            return true;
+        }
+        false
+    }
+
+    fn backfill_seen_timestamp(&mut self, id: &str, activity_at: Option<Timestamp>) {
+        if let Some(ts) = activity_at
+            && !id.is_empty()
+            && !self.seen_review_timestamps.contains_key(id)
+            && self.seen_review_ids.iter().any(|seen| seen == id)
+        {
+            self.seen_review_timestamps.insert(id.to_owned(), ts);
+        }
+    }
+
+    fn backfill_snapshot_timestamps(&mut self, snap: &PrWatchSnapshot) {
+        if self.seen_review_timestamps.len() >= self.seen_review_ids.len() {
+            return;
+        }
+        for review in &snap.reviews {
+            self.backfill_seen_timestamp(
+                &review.id,
+                parse_activity_ts(review.submitted_at.as_deref()),
+            );
+        }
+        for comment in &snap.comments {
+            self.backfill_seen_timestamp(
+                &comment.id,
+                parse_activity_ts(comment.created_at.as_deref()),
+            );
+        }
+    }
+
+    fn record_seen_activity(&mut self, id: &str, activity_at: Option<Timestamp>) {
         if id.is_empty() {
             return;
         }
-        self.seen_review_ids.insert(id.to_owned());
+        if self.seen_review_ids.iter().any(|seen| seen == id) {
+            self.backfill_seen_timestamp(id, activity_at);
+            return;
+        }
+        if let (Some(ts), Some(watermark)) = (activity_at, self.seen_review_watermark_at)
+            && ts <= watermark
+        {
+            return;
+        }
+        self.seen_review_ids.push_back(id.to_owned());
+        if let Some(ts) = activity_at {
+            self.seen_review_timestamps.insert(id.to_owned(), ts);
+        }
         while self.seen_review_ids.len() > SEEN_REVIEW_IDS_MAX {
-            if let Some(oldest) = self.seen_review_ids.iter().next().cloned() {
-                self.seen_review_ids.remove(&oldest);
+            // When the front entry carries a timestamp, evict the oldest timestamped entry so
+            // `seen_review_watermark_at` losslessly covers evicted history regardless of
+            // snapshot iteration order. Otherwise (legacy rows loaded without timestamps or
+            // untimestamped entries), evict FIFO from the front so newly inserted IDs stay.
+            let front_has_ts = self
+                .seen_review_ids
+                .front()
+                .is_some_and(|front| self.seen_review_timestamps.contains_key(front.as_str()));
+            let evict_idx = if front_has_ts {
+                self.seen_review_ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, seen)| {
+                        self.seen_review_timestamps
+                            .get(seen.as_str())
+                            .map(|&ts| (idx, ts))
+                    })
+                    .min_by_key(|&(idx, ts)| (ts, idx))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0)
             } else {
-                break;
+                0
+            };
+            if let Some(evicted_id) = self.seen_review_ids.remove(evict_idx)
+                && let Some(evicted_ts) = self.seen_review_timestamps.remove(&evicted_id)
+            {
+                self.seen_review_watermark_at = Some(
+                    self.seen_review_watermark_at
+                        .map_or(evicted_ts, |prev| prev.max(evicted_ts)),
+                );
             }
         }
     }
+}
+
+fn parse_activity_ts(raw: Option<&str>) -> Option<Timestamp> {
+    raw.and_then(|s| s.parse::<Timestamp>().ok())
 }
 
 /// Validates and canonicalizes a GitHub pull request URL (`https://<host>/<owner>/<repo>/pull/<n>`).
@@ -787,25 +888,24 @@ pub fn evaluate_snapshot(
     }
 
     // 3. Collect review & comment events (filtering out bots).
+    next.backfill_snapshot_timestamps(snap);
     let first_observation = current.last_pr_state.is_none();
     let mut filtered_bots = 0usize;
     let mut human_review_lines = Vec::new();
+    let mut seen_this_pass: BTreeSet<&str> = BTreeSet::new();
     for review in &snap.reviews {
-        if current.seen_review_ids.contains(&review.id) {
+        let review_ts = parse_activity_ts(review.submitted_at.as_deref());
+        if current.is_seen_activity(&review.id, review_ts)
+            || (!review.id.is_empty() && !seen_this_pass.insert(review.id.as_str()))
+        {
             continue;
         }
-        next.record_seen_id(&review.id);
+        next.record_seen_activity(&review.id, review_ts);
         if is_review_bot(&review.author_login, review.author_is_bot, &all_bots) {
             filtered_bots += 1;
             continue;
         }
-        if first_observation
-            && let Some(ts) = review
-                .submitted_at
-                .as_deref()
-                .and_then(|s| s.parse::<Timestamp>().ok())
-            && ts < current.created_at
-        {
+        if first_observation && review_ts.is_some_and(|ts| ts < current.created_at) {
             continue;
         }
         let body_note = if review.body.trim().is_empty() {
@@ -822,21 +922,18 @@ pub fn evaluate_snapshot(
         ));
     }
     for comment in &snap.comments {
-        if current.seen_review_ids.contains(&comment.id) {
+        let comment_ts = parse_activity_ts(comment.created_at.as_deref());
+        if current.is_seen_activity(&comment.id, comment_ts)
+            || (!comment.id.is_empty() && !seen_this_pass.insert(comment.id.as_str()))
+        {
             continue;
         }
-        next.record_seen_id(&comment.id);
+        next.record_seen_activity(&comment.id, comment_ts);
         if is_review_bot(&comment.author_login, comment.author_is_bot, &all_bots) {
             filtered_bots += 1;
             continue;
         }
-        if first_observation
-            && let Some(ts) = comment
-                .created_at
-                .as_deref()
-                .and_then(|s| s.parse::<Timestamp>().ok())
-            && ts < current.created_at
-        {
+        if first_observation && comment_ts.is_some_and(|ts| ts < current.created_at) {
             continue;
         }
         if comment.body.trim().is_empty() {
@@ -1469,10 +1566,12 @@ pub fn evaluate_webhook_event(
             (next, PrWatchOutcome::NoChange { filtered_bots: 0 })
         }
         PrWebhookEvent::ReviewSubmitted { review, .. } => {
-            if current.seen_review_ids.contains(&review.id) {
+            let review_ts = parse_activity_ts(review.submitted_at.as_deref());
+            if current.is_seen_activity(&review.id, review_ts) {
+                next.backfill_seen_timestamp(&review.id, review_ts);
                 return (next, PrWatchOutcome::NoChange { filtered_bots: 0 });
             }
-            next.record_seen_id(&review.id);
+            next.record_seen_activity(&review.id, review_ts);
             if is_review_bot(&review.author_login, review.author_is_bot, &all_bots) {
                 return (next, PrWatchOutcome::NoChange { filtered_bots: 1 });
             }
@@ -1503,10 +1602,12 @@ pub fn evaluate_webhook_event(
             )
         }
         PrWebhookEvent::CommentCreated { comment, .. } => {
-            if current.seen_review_ids.contains(&comment.id) {
+            let comment_ts = parse_activity_ts(comment.created_at.as_deref());
+            if current.is_seen_activity(&comment.id, comment_ts) {
+                next.backfill_seen_timestamp(&comment.id, comment_ts);
                 return (next, PrWatchOutcome::NoChange { filtered_bots: 0 });
             }
-            next.record_seen_id(&comment.id);
+            next.record_seen_activity(&comment.id, comment_ts);
             if is_review_bot(&comment.author_login, comment.author_is_bot, &all_bots) {
                 return (next, PrWatchOutcome::NoChange { filtered_bots: 1 });
             }
@@ -2026,4 +2127,461 @@ async fn apply_outcome(
 /// Checks if a local checkout `dir` looks like a git repository (used by CLI defaults).
 pub fn dir_if_exists(path: Option<&Path>) -> Option<PathBuf> {
     path.filter(|p| p.is_dir()).map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, Utc};
+
+    fn ts(s: &str) -> Timestamp {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn sample_snapshot(pr_url: &str, head_oid: &str) -> PrWatchSnapshot {
+        PrWatchSnapshot::from_pull_request(PullRequest {
+            url: pr_url.to_owned(),
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: "feat/overflow".to_owned(),
+            head_oid: head_oid.to_owned(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Clean,
+            draft_mergeable: false,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Pending,
+            passed_checks: Vec::new(),
+            billing_refused_checks: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn seen_review_ids_overflow_with_mixed_bot_and_human_items_never_rewakes() {
+        let pr_url = "https://github.com/syz51/agent-board/pull/901";
+        let base_time = ts("2026-12-28T00:00:00Z");
+        let total = SEEN_REVIEW_IDS_MAX + 60;
+        let mut snap = sample_snapshot(pr_url, "1111222233334444555566667777888899990000");
+
+        // Populate > SEEN_REVIEW_IDS_MAX mixed bot and human reviews + comments, with early
+        // human items carrying lexicographically small IDs that BTreeSet eviction would drop.
+        for i in 0..total {
+            let at = (base_time + TimeDelta::seconds(i as i64)).to_rfc3339();
+            let is_human = i % 5 == 0;
+            if i % 2 == 0 {
+                snap.reviews.push(PrReviewItem {
+                    id: if is_human {
+                        format!("0000-human-review-{i:04}")
+                    } else {
+                        format!("zzzz-bot-review-{i:04}")
+                    },
+                    author_login: if is_human {
+                        "alice".to_owned()
+                    } else {
+                        "coderabbitai[bot]".to_owned()
+                    },
+                    author_is_bot: !is_human,
+                    state: "COMMENTED".to_owned(),
+                    body: format!("review body {i}"),
+                    submitted_at: Some(at),
+                });
+            } else {
+                snap.comments.push(PrCommentItem {
+                    id: if is_human {
+                        format!("0000-human-comment-{i:04}")
+                    } else {
+                        format!("zzzz-bot-comment-{i:04}")
+                    },
+                    author_login: if is_human {
+                        "bob".to_owned()
+                    } else {
+                        "github-actions[bot]".to_owned()
+                    },
+                    author_is_bot: !is_human,
+                    body: format!("comment body {i}"),
+                    created_at: Some(at),
+                });
+            }
+        }
+
+        let created_at = base_time + TimeDelta::seconds(total as i64 + 10);
+        let mut watch = PrWatch::new(
+            pr_url,
+            "sess-overflow",
+            Some("orca".into()),
+            None,
+            None,
+            3,
+            Vec::new(),
+            created_at,
+        )
+        .unwrap();
+        watch.seed_baseline(&snap, None);
+
+        assert_eq!(watch.seen_review_ids.len(), SEEN_REVIEW_IDS_MAX);
+        assert_eq!(
+            watch.seen_review_watermark_at,
+            Some(base_time + TimeDelta::seconds((total - SEEN_REVIEW_IDS_MAX - 1) as i64))
+        );
+
+        // Repeated polls on the unchanged >200-item snapshot must never re-wake.
+        let mut current = watch;
+        for poll in 1..=3 {
+            let poll_at = created_at + TimeDelta::minutes(poll);
+            let (next, outcome) = evaluate_snapshot(&current, &snap, None, &[], poll_at);
+            assert_eq!(
+                outcome,
+                PrWatchOutcome::NoChange { filtered_bots: 0 },
+                "poll {poll} must not re-wake on evicted historical items"
+            );
+            assert_eq!(next.seen_review_ids.len(), SEEN_REVIEW_IDS_MAX);
+            current = next;
+        }
+
+        // A brand-new human review whose ID sorts lexicographically BEFORE every retained ID
+        // must wake exactly once and stay retained across subsequent polls.
+        let new_review_at = created_at + TimeDelta::minutes(4);
+        snap.reviews.push(PrReviewItem {
+            id: "0000-0000-brand-new-human".to_owned(),
+            author_login: "carol".to_owned(),
+            author_is_bot: false,
+            state: "CHANGES_REQUESTED".to_owned(),
+            body: "Please tighten this edge case".to_owned(),
+            submitted_at: Some(new_review_at.to_rfc3339()),
+        });
+        let (after_new, outcome) = evaluate_snapshot(
+            &current,
+            &snap,
+            None,
+            &[],
+            new_review_at + TimeDelta::seconds(5),
+        );
+        match outcome {
+            PrWatchOutcome::Wake {
+                message,
+                urgent,
+                event_kind,
+                ..
+            } => {
+                assert!(urgent);
+                assert_eq!(event_kind, "review");
+                assert!(message.contains("CHANGES_REQUESTED by @carol"), "{message}");
+                assert!(
+                    message.contains("Please tighten this edge case"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Wake for new human review, got {other:?}"),
+        }
+        assert!(
+            after_new
+                .seen_review_ids
+                .iter()
+                .any(|id| id == "0000-0000-brand-new-human"),
+            "newly inserted ID must not be evicted just for sorting lexicographically first"
+        );
+        assert_eq!(after_new.seen_review_ids.len(), SEEN_REVIEW_IDS_MAX);
+
+        // Subsequent polls with the new review still present must not re-wake.
+        let (after_poll_again, outcome_again) = evaluate_snapshot(
+            &after_new,
+            &snap,
+            None,
+            &[],
+            new_review_at + TimeDelta::minutes(1),
+        );
+        assert_eq!(outcome_again, PrWatchOutcome::NoChange { filtered_bots: 0 });
+
+        // Adding a new bot comment advances eviction without re-waking any older human item.
+        let bot_at = new_review_at + TimeDelta::minutes(2);
+        snap.comments.push(PrCommentItem {
+            id: "0000-0000-brand-new-bot".to_owned(),
+            author_login: "codecov[bot]".to_owned(),
+            author_is_bot: true,
+            body: "Coverage 99%".to_owned(),
+            created_at: Some(bot_at.to_rfc3339()),
+        });
+        let (after_bot, bot_outcome) = evaluate_snapshot(
+            &after_poll_again,
+            &snap,
+            None,
+            &[],
+            bot_at + TimeDelta::seconds(5),
+        );
+        assert_eq!(bot_outcome, PrWatchOutcome::NoChange { filtered_bots: 1 });
+        let (_, quiet_outcome) =
+            evaluate_snapshot(&after_bot, &snap, None, &[], bot_at + TimeDelta::minutes(1));
+        assert_eq!(quiet_outcome, PrWatchOutcome::NoChange { filtered_bots: 0 });
+    }
+
+    #[test]
+    fn seen_review_ids_overflow_without_seed_baseline_never_rewakes_history() {
+        let pr_url = "https://github.com/syz51/agent-board/pull/902";
+        let base_time = ts("2026-12-28T01:00:00Z");
+        let total_hist = SEEN_REVIEW_IDS_MAX + 35;
+        let created_at = base_time + TimeDelta::seconds(total_hist as i64 + 60);
+        let mut snap = sample_snapshot(pr_url, "aaaa111122223333444455556666777788889999");
+
+        for i in 0..total_hist {
+            let at = (base_time + TimeDelta::seconds(i as i64)).to_rfc3339();
+            let is_human = i % 3 == 0;
+            snap.comments.push(PrCommentItem {
+                id: format!("hist-{i:04}"),
+                author_login: if is_human {
+                    "dave".to_owned()
+                } else {
+                    "vercel[bot]".to_owned()
+                },
+                author_is_bot: !is_human,
+                body: format!("old comment {i}"),
+                created_at: Some(at),
+            });
+        }
+        // One genuinely new comment posted after watch registration.
+        let fresh_at = created_at + TimeDelta::seconds(15);
+        snap.comments.push(PrCommentItem {
+            id: "0000-fresh-human".to_owned(),
+            author_login: "eve".to_owned(),
+            author_is_bot: false,
+            body: "Fresh feedback".to_owned(),
+            created_at: Some(fresh_at.to_rfc3339()),
+        });
+
+        // Watch created with no_initial_fetch (first_observation == true on poll 1).
+        let watch = PrWatch::new(
+            pr_url,
+            "sess-no-seed",
+            Some("orca".into()),
+            None,
+            None,
+            3,
+            Vec::new(),
+            created_at,
+        )
+        .unwrap();
+
+        let (after_first, first_outcome) =
+            evaluate_snapshot(&watch, &snap, None, &[], fresh_at + TimeDelta::seconds(5));
+        match first_outcome {
+            PrWatchOutcome::Wake { message, .. } => {
+                assert!(message.contains("comment by @eve"), "{message}");
+                assert!(!message.contains("old comment"), "{message}");
+            }
+            other => panic!("expected Wake for fresh comment only, got {other:?}"),
+        }
+        assert_eq!(after_first.seen_review_ids.len(), SEEN_REVIEW_IDS_MAX);
+        assert!(after_first.seen_review_watermark_at.is_some());
+
+        // Second poll (first_observation == false) must not re-wake any evicted historical item.
+        let (_, second_outcome) = evaluate_snapshot(
+            &after_first,
+            &snap,
+            None,
+            &[],
+            fresh_at + TimeDelta::minutes(1),
+        );
+        assert_eq!(
+            second_outcome,
+            PrWatchOutcome::NoChange { filtered_bots: 0 }
+        );
+    }
+
+    #[test]
+    fn webhook_preserves_out_of_order_delivery_and_suppresses_evicted_redelivery() {
+        let pr_url = "https://github.com/syz51/agent-board/pull/903";
+        let t0 = ts("2026-12-28T02:00:00Z");
+        let mut watch = PrWatch::new(
+            pr_url,
+            "sess-webhook",
+            Some("t3".into()),
+            None,
+            None,
+            3,
+            Vec::new(),
+            t0,
+        )
+        .unwrap();
+        watch.last_pr_state = Some("open".into());
+
+        // When under capacity, a webhook arriving 2s after a slightly newer webhook must still
+        // wake (eviction watermark stays None until an item is actually evicted).
+        let newer = PrWebhookEvent::CommentCreated {
+            pr_url: pr_url.to_owned(),
+            comment: PrCommentItem {
+                id: "c-newer".to_owned(),
+                author_login: "alice".to_owned(),
+                author_is_bot: false,
+                body: "second comment".to_owned(),
+                created_at: Some((t0 + TimeDelta::seconds(10)).to_rfc3339()),
+            },
+        };
+        let (w1, o1) =
+            evaluate_webhook_event(&watch, &newer, None, &[], t0 + TimeDelta::seconds(11));
+        assert!(matches!(o1, PrWatchOutcome::Wake { .. }));
+        assert_eq!(w1.seen_review_watermark_at, None);
+
+        let slightly_older = PrWebhookEvent::CommentCreated {
+            pr_url: pr_url.to_owned(),
+            comment: PrCommentItem {
+                id: "c-older".to_owned(),
+                author_login: "bob".to_owned(),
+                author_is_bot: false,
+                body: "first comment delayed".to_owned(),
+                created_at: Some((t0 + TimeDelta::seconds(8)).to_rfc3339()),
+            },
+        };
+        let (mut w2, o2) =
+            evaluate_webhook_event(&w1, &slightly_older, None, &[], t0 + TimeDelta::seconds(12));
+        assert!(
+            matches!(o2, PrWatchOutcome::Wake { .. }),
+            "out-of-order recent webhook must not be dropped when nothing has been evicted"
+        );
+
+        // Push past SEEN_REVIEW_IDS_MAX so c-older is evicted and covered by the watermark.
+        for i in 0..SEEN_REVIEW_IDS_MAX {
+            let at = t0 + TimeDelta::seconds(20 + i as i64);
+            w2.record_seen_activity(&format!("filler-{i:04}"), Some(at));
+        }
+        assert!(w2.seen_review_watermark_at.is_some());
+        assert!(!w2.seen_review_ids.iter().any(|id| id == "c-older"));
+
+        // A redelivered webhook for evicted c-older must be suppressed.
+        let (_, redelivered) =
+            evaluate_webhook_event(&w2, &slightly_older, None, &[], t0 + TimeDelta::minutes(10));
+        assert_eq!(redelivered, PrWatchOutcome::NoChange { filtered_bots: 0 });
+    }
+
+    #[test]
+    fn legacy_pr_watch_json_deserializes_and_backfills_timestamps() {
+        let pr_url = "https://github.com/syz51/agent-board/pull/904";
+        let base_time = ts("2026-12-28T03:00:00Z");
+        let legacy_ids: Vec<String> = (0..SEEN_REVIEW_IDS_MAX)
+            .map(|i| format!("legacy-{i:04}"))
+            .collect();
+        let legacy_json = json!({
+            "pr_url": pr_url,
+            "session_id": "sess-legacy",
+            "status": "active",
+            "max_cycles": 3,
+            "last_pr_state": "open",
+            "last_checks_sig": "pending",
+            "last_merge_state": "clean",
+            "last_review_decision": "none",
+            "seen_review_ids": legacy_ids,
+            "created_at": base_time,
+            "updated_at": base_time,
+        });
+        let legacy_watch: PrWatch = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_watch.seen_review_ids.len(), SEEN_REVIEW_IDS_MAX);
+        assert!(legacy_watch.seen_review_timestamps.is_empty());
+        assert_eq!(legacy_watch.seen_review_watermark_at, None);
+
+        // A new webhook arriving before any poll must evict FIFO (legacy-0000), not the new ID.
+        let hook_at = base_time + TimeDelta::minutes(10);
+        let hook = PrWebhookEvent::CommentCreated {
+            pr_url: pr_url.to_owned(),
+            comment: PrCommentItem {
+                id: "0000-new-webhook".to_owned(),
+                author_login: "alice".to_owned(),
+                author_is_bot: false,
+                body: "New note".to_owned(),
+                created_at: Some(hook_at.to_rfc3339()),
+            },
+        };
+        let (after_hook, hook_outcome) =
+            evaluate_webhook_event(&legacy_watch, &hook, None, &[], hook_at);
+        assert!(matches!(hook_outcome, PrWatchOutcome::Wake { .. }));
+        assert!(
+            after_hook
+                .seen_review_ids
+                .iter()
+                .any(|id| id == "0000-new-webhook")
+        );
+        assert!(
+            !after_hook
+                .seen_review_ids
+                .iter()
+                .any(|id| id == "legacy-0000")
+        );
+        assert_eq!(after_hook.seen_review_watermark_at, None);
+
+        // Next poll backfills timestamps for retained legacy IDs so future evictions advance the
+        // chronological watermark.
+        let mut snap = sample_snapshot(pr_url, "bbbb111122223333444455556666777788889999");
+        for i in 1..SEEN_REVIEW_IDS_MAX {
+            snap.comments.push(PrCommentItem {
+                id: format!("legacy-{i:04}"),
+                author_login: "coderabbitai[bot]".to_owned(),
+                author_is_bot: true,
+                body: format!("bot {i}"),
+                created_at: Some((base_time + TimeDelta::seconds(i as i64)).to_rfc3339()),
+            });
+        }
+        snap.comments.push(PrCommentItem {
+            id: "0000-new-webhook".to_owned(),
+            author_login: "alice".to_owned(),
+            author_is_bot: false,
+            body: "New note".to_owned(),
+            created_at: Some(hook_at.to_rfc3339()),
+        });
+        snap.comments.push(PrCommentItem {
+            id: "0000-after-backfill".to_owned(),
+            author_login: "codecov[bot]".to_owned(),
+            author_is_bot: true,
+            body: "bot coverage".to_owned(),
+            created_at: Some((hook_at + TimeDelta::seconds(30)).to_rfc3339()),
+        });
+
+        let (after_poll, poll_outcome) = evaluate_snapshot(
+            &after_hook,
+            &snap,
+            None,
+            &[],
+            hook_at + TimeDelta::minutes(1),
+        );
+        assert_eq!(poll_outcome, PrWatchOutcome::NoChange { filtered_bots: 1 });
+        assert_eq!(
+            after_poll.seen_review_watermark_at,
+            Some(base_time + TimeDelta::seconds(1)),
+            "after backfilling legacy timestamps, eviction must advance the watermark to legacy-0001"
+        );
+        assert!(
+            after_poll
+                .seen_review_ids
+                .iter()
+                .any(|id| id == "0000-new-webhook")
+        );
+        assert!(
+            after_poll
+                .seen_review_ids
+                .iter()
+                .any(|id| id == "0000-after-backfill")
+        );
+    }
+
+    #[test]
+    fn untimestamped_items_evict_fifo_instead_of_lexicographically() {
+        let pr_url = "https://github.com/syz51/agent-board/pull/905";
+        let t0 = ts("2026-12-28T04:00:00Z");
+        let mut watch = PrWatch::new(
+            pr_url,
+            "sess-fifo",
+            Some("orca".into()),
+            None,
+            None,
+            3,
+            Vec::new(),
+            t0,
+        )
+        .unwrap();
+        for i in 0..SEEN_REVIEW_IDS_MAX {
+            watch.record_seen_activity(&format!("z-item-{i:04}"), None);
+        }
+        watch.record_seen_activity("0000-newest", None);
+
+        assert_eq!(watch.seen_review_ids.len(), SEEN_REVIEW_IDS_MAX);
+        assert!(!watch.seen_review_ids.iter().any(|id| id == "z-item-0000"));
+        assert!(watch.seen_review_ids.iter().any(|id| id == "0000-newest"));
+    }
 }
