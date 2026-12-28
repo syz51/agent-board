@@ -379,14 +379,20 @@ async fn execute_remote(
                 && let Ok(user_client) = build_rpc_client(&user_home, &user_cfg)
             {
                 let user_remote = RemoteInteractiveHost::new(user_client);
-                if let Ok(out) = execute_remote_with_host(&user_remote, device, command).await {
-                    return Ok(out);
+                match execute_remote_with_host(&user_remote, device, command).await {
+                    Ok(out) => return Ok(out),
+                    Err(retry_err) if is_approver_token_rejection(&retry_err) => {}
+                    Err(retry_err) => return Err(retry_err),
                 }
             }
             Err(err)
         }
         Err(err) => Err(err),
     }
+}
+
+fn is_approver_token_rejection(err: &HostError) -> bool {
+    err.code == "forbidden" && err.message.to_ascii_lowercase().contains("approver token")
 }
 
 /// Executes a `board host` command against an explicit [`RemoteInteractiveHost`].
@@ -1147,4 +1153,33 @@ fn render_interrupt(obj: &Value) -> String {
         let _ = write!(out, " · device {dev}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approver_token_rejection_matches_only_forbidden_approver_errors() {
+        let approver_err = HostError::new(
+            "forbidden",
+            "approver tokens may only call approved-change endpoints",
+            "use a regular device token or --user token",
+        );
+        assert!(is_approver_token_rejection(&approver_err));
+
+        let regular_forbidden = HostError::new(
+            "forbidden",
+            "only the user may do this",
+            "use a --user token",
+        );
+        assert!(!is_approver_token_rejection(&regular_forbidden));
+
+        let session_missing = HostError::new(
+            "session_not_found",
+            "session approver token test missing",
+            "run `board host sessions`",
+        );
+        assert!(!is_approver_token_rejection(&session_missing));
+    }
 }
