@@ -840,6 +840,14 @@ function RunDetailView({ id, openSource }: { id: string; openSource: OpenSource 
                       )}
                     </dd>
                   </div>
+                  {run.reason && (
+                    <div className="sm:col-span-2 lg:col-span-3">
+                      <dt className="text-xs font-medium text-muted-foreground">Reason</dt>
+                      <dd className="mt-0.5 break-words text-foreground">
+                        <PlainText text={run.reason} />
+                      </dd>
+                    </div>
+                  )}
                   {run.cwd && (
                     <div className="sm:col-span-2 lg:col-span-3">
                       <dt className="text-xs font-medium text-muted-foreground">

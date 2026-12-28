@@ -1290,3 +1290,40 @@ fn surface_task_wire_types_are_additive() {
         with_wt_id
     );
 }
+
+#[test]
+fn run_reason_is_v1_additive_and_omitted_when_none() {
+    let ts = "2026-12-28T04:00:00Z";
+    // Older server omitting `reason` decodes cleanly with `reason: None`.
+    let legacy: Run = serde_json::from_value(json!({
+        "id": "run-0123456789abcdef01234567",
+        "kind": "merge",
+        "device": "mac-pro",
+        "runner": "deterministic",
+        "state": "failed",
+        "created_at": ts,
+        "updated_at": ts
+    }))
+    .expect("legacy Run JSON without reason must deserialize");
+    assert_eq!(legacy.reason, None);
+
+    // `reason: None` is omitted from serialized JSON so older clients/servers stay compact.
+    let encoded_none = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        encoded_none.get("reason").is_none(),
+        "Run.reason must be omitted when None: {encoded_none}"
+    );
+
+    // `reason: Some(...)` serializes and round-trips cleanly.
+    let mut with_reason = legacy.clone();
+    with_reason.reason = Some("gh pr merge failed: checks red".to_owned());
+    let encoded_some = serde_json::to_value(&with_reason).unwrap();
+    assert_eq!(
+        encoded_some["reason"],
+        json!("gh pr merge failed: checks red")
+    );
+    assert_eq!(
+        serde_json::from_value::<Run>(encoded_some).unwrap(),
+        with_reason
+    );
+}

@@ -1303,6 +1303,9 @@ pub struct Run {
     pub policy_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<serde_json::Value>,
+    /// Human-readable reason for failure, cancellation, orphan, or external wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

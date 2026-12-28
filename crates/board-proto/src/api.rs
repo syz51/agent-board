@@ -1705,7 +1705,8 @@ pub struct UpdateRun {
         deserialize_with = "present"
     )]
     pub transcript_sha256: Option<Option<String>>,
-    /// Cause or context recorded in the Trail Rule event (e.g., for cancel/fail/orphan).
+    /// Cause or context recorded on the run and in the Trail Rule event (e.g., for
+    /// cancel/fail/orphan/wait).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Additional conflict locks acquired atomically (for example on `queued -> leased`).

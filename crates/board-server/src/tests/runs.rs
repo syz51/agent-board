@@ -714,6 +714,7 @@ async fn sweeper_orphans_expired_managed_runs_releases_locks_and_writes_trail_ru
 
     let after = t.ok("GET", &format!("/v1/runs/{run_id}"), None, None).await;
     assert_eq!(after["state"], "orphaned");
+    assert_eq!(after["reason"], "lease expired on mac");
     assert!(after["ended_at"].is_string());
     assert!(after.get("lease_expires_at").is_none());
     assert!(after.get("conflict_locks").is_none());
@@ -2578,4 +2579,380 @@ async fn managed_terminal_state_honors_device_runner_capability_overrides() {
             "sweep settle runner={runner} agent={agent_id}: expected {expected_state}, got {agent}"
         );
     }
+}
+
+#[tokio::test]
+async fn run_reason_persists_across_patch_cancel_waiting_merge_and_sweep_expired() {
+    let t = T::new();
+    let linux_token = create_device(&t, "linux-runner").await;
+    t.board("factory", &[REPO]).await;
+    t.register(WORKER, Some(REPO), Some("task/factory-1")).await;
+    let task_id = t.task(WORKER, "factory", "Persist run reason").await;
+
+    // 1. PATCH /v1/runs/{id} persists reason on waiting_external, keeps it across pure
+    //    lease-renewal heartbeats (without spamming events), updates on failure, and
+    //    preserves it on post-terminal metadata patches.
+    let run1 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_id,
+                "board": "factory",
+                "kind": "merge",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running",
+                "lease_ttl_secs": 180
+            })),
+        )
+        .await;
+    let run1_id = run1["id"].as_str().unwrap().to_owned();
+    assert!(
+        run1.get("reason").is_none(),
+        "unset reason must be omitted: {run1}"
+    );
+
+    let waiting = t
+        .ok(
+            "PATCH",
+            &format!("/v1/runs/{run1_id}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "reason": "waiting on PR #42 checks"
+            })),
+        )
+        .await;
+    assert_eq!(waiting["state"], "waiting_external");
+    assert_eq!(waiting["reason"], "waiting on PR #42 checks");
+
+    // Pure lease renewal heartbeat (no reason sent) keeps reason intact and emits no event.
+    let seq_before = t.count("SELECT MAX(seq) FROM events");
+    t.advance(TimeDelta::seconds(30));
+    let renewed = t
+        .ok(
+            "PATCH",
+            &format!("/v1/runs/{run1_id}"),
+            None,
+            Some(json!({ "lease_ttl_secs": 300 })),
+        )
+        .await;
+    assert_eq!(renewed["reason"], "waiting on PR #42 checks");
+    assert_eq!(t.count("SELECT MAX(seq) FROM events"), seq_before);
+
+    // Transitioning to failed with a new reason updates it; post-terminal metadata patch preserves it.
+    let failed = t
+        .ok(
+            "PATCH",
+            &format!("/v1/runs/{run1_id}"),
+            None,
+            Some(json!({
+                "state": "failed",
+                "reason": "gh pr merge failed: required checks red"
+            })),
+        )
+        .await;
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["reason"], "gh pr merge failed: required checks red");
+
+    let archived = t
+        .ok(
+            "PATCH",
+            &format!("/v1/runs/{run1_id}"),
+            None,
+            Some(json!({ "transcript_uri": "s3://archive/run1.jsonl" })),
+        )
+        .await;
+    assert_eq!(
+        archived["reason"],
+        "gh pr merge failed: required checks red"
+    );
+
+    let fetched = t
+        .ok("GET", &format!("/v1/runs/{run1_id}"), None, None)
+        .await;
+    assert_eq!(fetched["reason"], "gh pr merge failed: required checks red");
+
+    // 2. Resuming from waiting_external -> running or finishing succeeded without a new
+    //    reason clears the stale wait reason.
+    let run_ok = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_id,
+                "board": "factory",
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "running",
+                "lease_ttl_secs": 180
+            })),
+        )
+        .await;
+    let run_ok_id = run_ok["id"].as_str().unwrap().to_owned();
+    let parked = t
+        .ok(
+            "PATCH",
+            &format!("/v1/runs/{run_ok_id}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "reason": "waiting on external tool"
+            })),
+        )
+        .await;
+    assert_eq!(parked["reason"], "waiting on external tool");
+    let resumed = t
+        .ok(
+            "PATCH",
+            &format!("/v1/runs/{run_ok_id}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await;
+    assert!(
+        resumed.get("reason").is_none(),
+        "resuming from waiting_external without reason should clear stale wait reason: {resumed}"
+    );
+    let succeeded = t
+        .ok(
+            "PATCH",
+            &format!("/v1/runs/{run_ok_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await;
+    assert!(succeeded.get("reason").is_none(), "{succeeded}");
+
+    // 3. POST /v1/runs/{id}/cancel persists reason on both immediate-cancel (queued)
+    //    and active-run (sticky wake) paths.
+    let queued = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_id,
+                "board": "factory",
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "queued"
+            })),
+        )
+        .await;
+    let queued_id = queued["id"].as_str().unwrap().to_owned();
+    let cancel_q = t
+        .ok(
+            "POST",
+            &format!("/v1/runs/{queued_id}/cancel"),
+            None,
+            Some(json!({ "reason": "superseded by newer branch" })),
+        )
+        .await;
+    assert_eq!(cancel_q["state"], "cancelled");
+    let queued_after = t
+        .ok("GET", &format!("/v1/runs/{queued_id}"), None, None)
+        .await;
+    assert_eq!(queued_after["state"], "cancelled");
+    assert_eq!(queued_after["reason"], "superseded by newer branch");
+
+    let active_run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_id,
+                "board": "factory",
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "running",
+                "lease_ttl_secs": 300
+            })),
+        )
+        .await;
+    let active_id = active_run["id"].as_str().unwrap().to_owned();
+    let cancel_a = t
+        .ok(
+            "POST",
+            &format!("/v1/runs/{active_id}/cancel"),
+            None,
+            Some(json!({ "reason": "operator cancelled active run" })),
+        )
+        .await;
+    assert_eq!(cancel_a["state"], "running");
+    assert!(cancel_a["wake_id"].is_number());
+    let active_after = t
+        .ok("GET", &format!("/v1/runs/{active_id}"), None, None)
+        .await;
+    assert_eq!(active_after["reason"], "operator cancelled active run");
+
+    // 4. cancel_waiting_merge_run_row (triggered when a task leaves review or becomes
+    //    obsolete during sweep) persists reason onto runs.
+    let merge_task_id = t
+        .task(WORKER, "factory", "Waiting merge cancel reason")
+        .await;
+    let claimed_merge_task = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{merge_task_id}/claim"),
+            Some(WORKER),
+            Some(json!({ "agent": WORKER })),
+        )
+        .await;
+    let in_review = t
+        .ok(
+            "PATCH",
+            &format!("/v1/tasks/{merge_task_id}"),
+            Some(WORKER),
+            Some(json!({ "agent": WORKER, "status": "review", "version": claimed_merge_task["version"] })),
+        )
+        .await;
+    let waiting_merge = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": merge_task_id,
+                "board": "factory",
+                "kind": "merge",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running",
+                "lease_ttl_secs": 1800
+            })),
+        )
+        .await;
+    let waiting_merge_id = waiting_merge["id"].as_str().unwrap().to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{waiting_merge_id}"),
+        None,
+        Some(json!({
+            "state": "waiting_external",
+            "reason": "waiting on PR checks"
+        })),
+    )
+    .await;
+    // Moving the task out of review triggers cancel_waiting_merge_runs_for_task -> cancel_waiting_merge_run_row.
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{merge_task_id}"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "status": "open", "version": in_review["version"] })),
+    )
+    .await;
+    let merge_after = t
+        .ok("GET", &format!("/v1/runs/{waiting_merge_id}"), None, None)
+        .await;
+    assert_eq!(merge_after["state"], "cancelled");
+    assert!(
+        merge_after["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty()),
+        "expected persisted cancellation reason on waiting merge run: {merge_after}"
+    );
+
+    // 5. sweep_expired persists clear lease-expired AND stale-device reasons onto runs.
+    let stale_waiting = send_as_device(
+        &t,
+        &linux_token,
+        "POST",
+        "/v1/runs",
+        Some("dispatch:linux-runner"),
+        Some(json!({
+            "task_id": task_id,
+            "board": "factory",
+            "kind": "worker",
+            "origin": "managed",
+            "device": "linux-runner",
+            "runner": "acp",
+            "state": "running",
+            "lease_ttl_secs": 3600
+        })),
+    )
+    .await;
+    assert_eq!(stale_waiting.0, 200, "{}", stale_waiting.1);
+    let stale_waiting_id = stale_waiting.1["id"].as_str().unwrap().to_owned();
+    let (ps, pv) = send_as_device(
+        &t,
+        &linux_token,
+        "PATCH",
+        &format!("/v1/runs/{stale_waiting_id}"),
+        Some("dispatch:linux-runner"),
+        Some(json!({
+            "state": "waiting_external",
+            "reason": "waiting for user reply"
+        })),
+    )
+    .await;
+    assert_eq!(ps, 200, "{pv}");
+
+    // Advance past active_id's 300s lease AND past default 600s sticky_grace_secs (with
+    // linux-runner never heartbeating), while stale_waiting's 3600s lease is still live.
+    t.advance(TimeDelta::seconds(700));
+    assert!(t.sweep_runs() >= 2);
+
+    let lease_orphaned = t
+        .ok("GET", &format!("/v1/runs/{active_id}"), None, None)
+        .await;
+    assert_eq!(lease_orphaned["state"], "orphaned");
+    assert_eq!(lease_orphaned["reason"], "lease expired on mac");
+
+    let stale_orphaned = t
+        .ok("GET", &format!("/v1/runs/{stale_waiting_id}"), None, None)
+        .await;
+    assert_eq!(stale_orphaned["state"], "orphaned");
+    assert!(
+        stale_orphaned["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("linux-runner") && r.contains("stale")),
+        "expected stale-device orphan reason: {stale_orphaned}"
+    );
+
+    // 6. GET /v1/runs list returns persisted reasons for all runs.
+    let all_runs = t
+        .ok("GET", "/v1/runs?board=factory", None, None)
+        .await
+        .as_array()
+        .unwrap()
+        .clone();
+    let find_reason = |rid: &str| -> Option<String> {
+        all_runs
+            .iter()
+            .find(|r| r["id"] == rid)
+            .and_then(|r| r.get("reason"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        find_reason(&run1_id).as_deref(),
+        Some("gh pr merge failed: required checks red")
+    );
+    assert_eq!(
+        find_reason(&queued_id).as_deref(),
+        Some("superseded by newer branch")
+    );
+    assert_eq!(
+        find_reason(&active_id).as_deref(),
+        Some("lease expired on mac")
+    );
+    assert!(
+        find_reason(&stale_waiting_id)
+            .as_deref()
+            .is_some_and(|r| r.contains("stale"))
+    );
+    assert_eq!(find_reason(&run_ok_id), None);
 }

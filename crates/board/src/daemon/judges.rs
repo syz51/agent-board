@@ -8861,6 +8861,7 @@ mod tests {
             policy_version: None,
             conflict_locks: Vec::new(),
             outcome: None,
+            reason: None,
         };
 
         let pass_note = note(
