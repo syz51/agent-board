@@ -311,6 +311,12 @@ impl Daemon {
                 } => {
                     // Flush any trailing live events before closing the run.
                     let _ = self.flush_run_events_for(&run_id, now).await;
+                    let runner_reason = status
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(clip_run_reason);
                     let (desired_server_state, local_state, reason) = match status.state {
                         RunnerState::Succeeded => {
                             (RunState::Succeeded, LocalRunState::Finished, None)
@@ -318,12 +324,14 @@ impl Daemon {
                         RunnerState::Failed => (
                             RunState::Failed,
                             LocalRunState::Failed,
-                            Some("runner reported failed state".to_owned()),
+                            runner_reason
+                                .or_else(|| Some("runner reported failed state".to_owned())),
                         ),
                         RunnerState::Cancelled => (
                             RunState::Cancelled,
                             LocalRunState::Cancelled,
-                            Some("runner reported cancelled state".to_owned()),
+                            runner_reason
+                                .or_else(|| Some("runner reported cancelled state".to_owned())),
                         ),
                         RunnerState::Gone
                         | RunnerState::Starting
@@ -337,16 +345,20 @@ impl Daemon {
                                 (
                                     RunState::Orphaned,
                                     LocalRunState::Orphaned,
-                                    Some(format!(
-                                        "ACP run {run_id} interrupted before turn completed (runner state={:?}, runs={:?})",
-                                        status.state, status.runs
-                                    )),
+                                    runner_reason.or_else(|| {
+                                        Some(format!(
+                                            "ACP run {run_id} interrupted before turn completed (runner state={:?}, runs={:?})",
+                                            status.state, status.runs
+                                        ))
+                                    }),
                                 )
                             } else {
                                 (
                                     RunState::Failed,
                                     LocalRunState::Failed,
-                                    Some("runner session ended before running".to_owned()),
+                                    runner_reason.or_else(|| {
+                                        Some("runner session ended before running".to_owned())
+                                    }),
                                 )
                             }
                         }
@@ -828,11 +840,18 @@ impl Daemon {
                                             }
                                             _ => (RunState::Failed, LocalRunState::Orphaned),
                                         };
+                                        let reason_suffix = status
+                                            .reason
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|r| !r.is_empty())
+                                            .map(|r| format!(": {r}"))
+                                            .unwrap_or_default();
                                         Some((
                                             choose_valid_terminal(srv_state, desired_srv),
                                             loc,
                                             format!(
-                                                "untracked {} session {session_id} for {run_id} ended (runner state={:?}, runs={:?})",
+                                                "untracked {} session {session_id} for {run_id} ended (runner state={:?}, runs={:?}){reason_suffix}",
                                                 rec.runner, status.state, status.runs
                                             ),
                                             false,
@@ -890,11 +909,18 @@ impl Daemon {
                         } else {
                             LocalRunState::Orphaned
                         };
+                        let reason_suffix = status
+                            .reason
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .map(|r| format!(": {r}"))
+                            .unwrap_or_default();
                         Some((
                             None,
                             loc,
                             format!(
-                                "untracked local {} session {session_id} ({}) ended (runner state={:?})",
+                                "untracked local {} session {session_id} ({}) ended (runner state={:?}){reason_suffix}",
                                 rec.runner, rec.run_id, status.state
                             ),
                             false,

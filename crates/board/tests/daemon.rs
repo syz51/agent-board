@@ -9390,6 +9390,7 @@ async fn non_t3_runner_wakes_its_own_agents_verifies_unsure_wakes_and_ignores_t3
             runtime: Some(Runtime::Antigravity),
             workdir: None,
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -11212,6 +11213,7 @@ async fn external_drain_over_hook_sock_blocks_pull_claims_and_completes_when_acp
             runtime: Some(Runtime::Antigravity),
             workdir: None,
             runs: Some(1),
+            reason: None,
         },
     );
     e.daemon = e.daemon.with_runner(fake.clone());
@@ -11338,6 +11340,7 @@ async fn external_drain_over_hook_sock_blocks_pull_claims_and_completes_when_acp
                 runtime: Some(Runtime::Antigravity),
                 workdir: None,
                 runs: Some(1),
+                reason: None,
             },
         );
 
@@ -11422,6 +11425,7 @@ async fn external_drain_poll_is_not_starved_by_faster_loop_ticks() {
             runtime: Some(Runtime::Antigravity),
             workdir: None,
             runs: Some(1),
+            reason: None,
         },
     );
     e.daemon = e.daemon.with_runner(fake.clone());
@@ -11523,6 +11527,7 @@ async fn external_drain_poll_is_not_starved_by_faster_loop_ticks() {
                 runtime: Some(Runtime::Antigravity),
                 workdir: None,
                 runs: Some(1),
+                reason: None,
             },
         );
 

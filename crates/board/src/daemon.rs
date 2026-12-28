@@ -2087,6 +2087,7 @@ impl Daemon {
                     runtime: Some(info.runtime),
                     workdir: info.worktree,
                     runs: info.runs,
+                    reason: None,
                 }),
                 Ok(Ok(None)) => Ok(RunnerStatus {
                     state: crate::runner::RunnerState::Gone,
@@ -2095,6 +2096,7 @@ impl Daemon {
                     runtime: None,
                     workdir: None,
                     runs: None,
+                    reason: None,
                 }),
                 Ok(Err(err)) => Err(err),
                 Err(_) => Err(TimedOut(format!("{} status {session_id}", host.kind())).into()),

@@ -39,6 +39,7 @@ async fn renew_runs_attaches_token_usage_outcome_on_terminal_transition() {
             runtime: Some(Runtime::Antigravity),
             workdir: Some(dir.path().to_path_buf()),
             runs: Some(1),
+            reason: None,
         },
     );
     fake.set_token_usage(
@@ -106,6 +107,210 @@ async fn renew_runs_attaches_token_usage_outcome_on_terminal_transition() {
             "warm_cache_hit": true,
         })
     );
+}
+
+#[tokio::test]
+async fn renew_runs_forwards_runner_status_reason_and_falls_back_when_absent() {
+    use crate::runner::{FakeRunner, RunnerStatus};
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-12-28T10:00:00Z".parse().unwrap();
+    let board: BoardSlug = "factory".parse().unwrap();
+
+    let long_reason = "x".repeat(600);
+    let expected_clipped = format!("{}…", "x".repeat(499));
+    let cases = [
+        (
+            "run-reason-failed-concrete",
+            "sess-failed-concrete",
+            "failed",
+            RunnerStatus {
+                state: RunnerState::Failed,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(1),
+                reason: Some(
+                    "ACP stream idle for 1800009ms (exceeded 1800000ms idle timeout)".to_owned(),
+                ),
+            },
+            "ACP stream idle for 1800009ms (exceeded 1800000ms idle timeout)".to_owned(),
+        ),
+        (
+            "run-reason-failed-clipped",
+            "sess-failed-clipped",
+            "failed",
+            RunnerStatus {
+                state: RunnerState::Failed,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(1),
+                reason: Some(long_reason),
+            },
+            expected_clipped,
+        ),
+        (
+            "run-reason-failed-fallback",
+            "sess-failed-fallback",
+            "failed",
+            RunnerStatus {
+                state: RunnerState::Failed,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(1),
+                reason: Some("   ".to_owned()),
+            },
+            "runner reported failed state".to_owned(),
+        ),
+        (
+            "run-reason-cancelled-concrete",
+            "sess-cancelled-concrete",
+            "cancelled",
+            RunnerStatus {
+                state: RunnerState::Cancelled,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(1),
+                reason: Some("operator cancelled via wake".to_owned()),
+            },
+            "operator cancelled via wake".to_owned(),
+        ),
+        (
+            "run-reason-cancelled-fallback",
+            "sess-cancelled-fallback",
+            "cancelled",
+            RunnerStatus {
+                state: RunnerState::Cancelled,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(1),
+                reason: None,
+            },
+            "runner reported cancelled state".to_owned(),
+        ),
+        (
+            "run-reason-interrupted-concrete",
+            "sess-interrupted-concrete",
+            "orphaned",
+            RunnerStatus {
+                state: RunnerState::Gone,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(0),
+                reason: Some("process exited before handshake".to_owned()),
+            },
+            "process exited before handshake".to_owned(),
+        ),
+        (
+            "run-reason-interrupted-fallback",
+            "sess-interrupted-fallback",
+            "orphaned",
+            RunnerStatus {
+                state: RunnerState::Gone,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(0),
+                reason: None,
+            },
+            "ACP run run-reason-interrupted-fallback interrupted before turn completed (runner state=Gone, runs=Some(0))".to_owned(),
+        ),
+    ];
+
+    let fake = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = srv.make_daemon(
+        &home,
+        Config::default(),
+        UsageSource::Antigravity {
+            cli_bin: None,
+            snapshots: vec![],
+        },
+    );
+
+    for (run_id_str, sess_id, expected_state, status, _) in &cases {
+        let run_id: RunId = run_id_str.parse().unwrap();
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": run_id,
+                    "board": board,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "runner": "acp",
+                    "state": expected_state,
+                    "cost_units": 1,
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339()
+                }),
+            ),
+        );
+        fake.set_status(sess_id, status.clone());
+        daemon.state.managed_runs.insert(
+            run_id.clone(),
+            ManagedRun {
+                run_id,
+                board: board.clone(),
+                kind: RunKind::Worker,
+                task_id: None,
+                tasks: vec![],
+                runner: "acp".to_owned(),
+                native_id: Some((*sess_id).to_owned()),
+                agent_id: Some(format!("antigravity:{sess_id}").parse().unwrap()),
+                worktree_id: None,
+                worktree_path: Some(dir.path().to_path_buf()),
+                branch: None,
+                cost_units: 1,
+                title: format!("test {run_id_str}"),
+                started_at: now - TimeDelta::seconds(30),
+                last_renewed_at: Some(now - TimeDelta::seconds(10)),
+                lease_expires_at: Some(now + TimeDelta::minutes(2)),
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+    }
+    daemon.runners.register(fake);
+
+    daemon.renew_runs(now).await.unwrap();
+
+    let bodies = srv.bodies.lock().unwrap();
+    for (run_id_str, _, expected_state, _, expected_reason) in &cases {
+        let path = format!("/v1/runs/{run_id_str}");
+        let patches: Vec<&serde_json::Value> = bodies
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p == &path)
+            .map(|(_, _, b)| b)
+            .collect();
+        assert_eq!(
+            patches.len(),
+            1,
+            "expected one terminal PATCH for {run_id_str}: {patches:?}"
+        );
+        assert_eq!(patches[0]["state"], *expected_state);
+        assert_eq!(
+            patches[0]["reason"].as_str(),
+            Some(expected_reason.as_str()),
+            "unexpected reason for {run_id_str}: {:?}",
+            patches[0]
+        );
+    }
 }
 
 #[tokio::test]
@@ -931,6 +1136,7 @@ async fn renew_runs_renews_healthy_runs_in_parallel_when_one_run_stalls() {
                     runtime: Some(Runtime::Antigravity),
                     workdir: None,
                     runs: Some(1),
+                    reason: None,
                 })
             })
         }
@@ -5012,6 +5218,7 @@ async fn dual_host_wakes_sticky_wakes_cancels_and_probes_route_to_matching_host(
                 runtime: Some(Runtime::Claude),
                 workdir: None,
                 runs: Some(3),
+                reason: None,
             },
         );
         let t3_host = Arc::new(MockDualHost::new("t3", AgentSource::T3, "t3_thread", true));
@@ -5093,6 +5300,7 @@ async fn dual_host_wakes_sticky_wakes_cancels_and_probes_route_to_matching_host(
                 runtime: Some(Runtime::Antigravity),
                 workdir: None,
                 runs: Some(1),
+                reason: None,
             },
         );
         let noop_daemon = Daemon::new_headless(build_ctx(home, srv.addr))

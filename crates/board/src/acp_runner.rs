@@ -782,6 +782,7 @@ impl AcpRunner {
                 runnable,
                 busy,
                 runs,
+                reason: None,
                 pid,
                 pgid,
                 process_identity,
@@ -834,6 +835,7 @@ struct SessionShared {
     runnable: bool,
     busy: bool,
     runs: u64,
+    reason: Option<String>,
     pid: Option<u32>,
     pgid: Option<u32>,
     process_identity: Option<ProcessIdentity>,
@@ -920,8 +922,14 @@ impl SessionShared {
             runtime: Some(Runtime::Antigravity),
             workdir: Some(self.workdir.clone()),
             runs: Some(self.runs),
+            reason: self.reason.clone(),
         }
     }
+}
+
+fn non_empty_reason(reason: &str) -> Option<String> {
+    let trimmed = reason.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[derive(Default)]
@@ -1663,6 +1671,7 @@ impl Runner for AcpRunner {
                     runnable: true,
                     busy: true,
                     runs: 1,
+                    reason: None,
                     pid: proc.pid,
                     pgid: proc.pgid,
                     process_identity: proc.process_identity.clone(),
@@ -2162,6 +2171,7 @@ impl Runner for AcpRunner {
                 shared.runnable = true;
                 shared.busy = true;
                 shared.runs += 1;
+                shared.reason = None;
                 shared.pid = proc.pid;
                 shared.pgid = proc.pgid;
                 shared.process_identity = proc.process_identity.clone();
@@ -2201,6 +2211,7 @@ impl Runner for AcpRunner {
                 runtime: None,
                 workdir: None,
                 runs: None,
+                reason: None,
             })
         })
     }
@@ -2295,9 +2306,12 @@ impl Runner for AcpRunner {
                 shared.process_identity = None;
                 shared.detached_from_db = false;
                 if !already_cancelled {
+                    shared.reason = non_empty_reason(reason);
                     let mut meta = BTreeMap::new();
                     meta.insert("reason".to_owned(), reason.to_owned());
                     shared.push_event(now, RunEventKind::Cancelled, reason, meta);
+                } else if shared.reason.is_none() {
+                    shared.reason = non_empty_reason(reason);
                 }
                 shared.run_id.clone()
             };
@@ -2998,6 +3012,7 @@ async fn terminate_turn_on_guard(
         shared.state = RunnerState::Failed;
         shared.runnable = false;
         shared.busy = false;
+        shared.reason = non_empty_reason(reason);
         shared.pid = None;
         shared.pgid = None;
         shared.process_identity = None;
@@ -3126,6 +3141,7 @@ async fn run_supervisor(
                                 shared.state = RunnerState::Cancelled;
                                 shared.runnable = false;
                                 shared.busy = false;
+                                shared.reason = non_empty_reason(&reason);
                                 shared.pid = None;
                                 shared.pgid = None;
                                 shared.process_identity = None;
@@ -3181,15 +3197,17 @@ async fn run_supervisor(
                             shared.detached_from_db = false;
                             if in_flight_prompt_id.is_some() {
                                 let detail = format_exit_detail(exit_status, &proc.stderr_tail);
+                                let reason = format!("ACP process exited mid-turn ({detail})");
                                 shared.push_event(
                                     now,
                                     RunEventKind::Error,
-                                    format!("ACP process exited mid-turn ({detail})"),
+                                    &reason,
                                     BTreeMap::new(),
                                 );
                                 shared.state = RunnerState::Failed;
                                 shared.runnable = false;
                                 shared.busy = false;
+                                shared.reason = Some(reason);
                                 LocalRunState::Failed
                             } else if exit_status.is_some_and(|s| s.success()) {
                                 // Clean idle exit: session remains resumable via session/load.
@@ -3199,15 +3217,18 @@ async fn run_supervisor(
                                 LocalRunState::Finished
                             } else {
                                 let detail = format_exit_detail(exit_status, &proc.stderr_tail);
+                                let reason =
+                                    format!("ACP process exited unexpectedly ({detail})");
                                 shared.push_event(
                                     now,
                                     RunEventKind::Error,
-                                    format!("ACP process exited unexpectedly ({detail})"),
+                                    &reason,
                                     BTreeMap::new(),
                                 );
                                 shared.state = RunnerState::Failed;
                                 shared.runnable = false;
                                 shared.busy = false;
+                                shared.reason = Some(reason);
                                 LocalRunState::Failed
                             }
                         };
@@ -3392,6 +3413,7 @@ async fn run_supervisor(
                                     .get("message")
                                     .and_then(Value::as_str)
                                     .unwrap_or("ACP session/prompt error");
+                                let reason = format!("ACP prompt error ({code}): {msg}");
                                 {
                                     let mut shared =
                                         slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3400,12 +3422,13 @@ async fn run_supervisor(
                                     shared.push_event(
                                         now,
                                         RunEventKind::Error,
-                                        format!("ACP prompt error ({code}): {msg}"),
+                                        &reason,
                                         meta,
                                     );
                                     shared.state = RunnerState::Failed;
                                     shared.runnable = false;
                                     shared.busy = false;
+                                    shared.reason = Some(reason);
                                     shared.pid = None;
                                     shared.pgid = None;
                                 }
@@ -3506,6 +3529,7 @@ async fn run_supervisor(
                                     shared.runnable = true;
                                     shared.busy = true;
                                     shared.runs += 1;
+                                    shared.reason = None;
                                     shared.push_user_message(sent_at, &next_msg);
                                 } else {
                                     // Write failed (e.g., process exited right after turn 1):
@@ -3538,18 +3562,20 @@ async fn run_supervisor(
                     }
                     Err(err) => {
                         let now = (ctx.clock)();
+                        let reason = format!("reading ACP stdout failed: {err}");
                         {
                             let mut shared =
                                 slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
                             shared.push_event(
                                 now,
                                 RunEventKind::Error,
-                                format!("reading ACP stdout failed: {err}"),
+                                &reason,
                                 BTreeMap::new(),
                             );
                             shared.state = RunnerState::Failed;
                             shared.runnable = false;
                             shared.busy = false;
+                            shared.reason = Some(reason);
                             shared.pid = None;
                             shared.pgid = None;
                             shared.process_identity = None;
@@ -3636,6 +3662,7 @@ async fn run_supervisor(
                                     shared.runnable = true;
                                     shared.busy = true;
                                     shared.runs += 1;
+                                    shared.reason = None;
                                     shared.push_user_message(now, &msg);
                                 }
                                 let _ = ctx.local_db.update_local_run_runtime(
@@ -3704,6 +3731,7 @@ async fn run_supervisor(
                             shared.state = RunnerState::Cancelled;
                             shared.runnable = false;
                             shared.busy = false;
+                            shared.reason = non_empty_reason(&reason);
                             shared.pid = None;
                             shared.pgid = None;
                             shared.process_identity = None;
@@ -6053,6 +6081,7 @@ done
                 runnable: true,
                 busy: false,
                 runs: 1,
+                reason: None,
                 pid: None,
                 pgid: None,
                 process_identity: None,
@@ -6623,5 +6652,271 @@ done
         assert_eq!(guard.pending_order.len(), MAX_TRACKED_TOOL_CALLS - 1);
         assert!(!guard.pending.contains_key("leak-44"));
         assert!(!guard.pending_order.iter().any(|id| id == "leak-44"));
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_runner_state(
+        runner: &AcpRunner,
+        handle: &RunHandle,
+        expected: RunnerState,
+    ) -> RunnerStatus {
+        for _ in 0..100 {
+            let st = runner.status(handle).await.unwrap();
+            if st.state == expected {
+                return st;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = runner.status(handle).await.unwrap();
+        panic!("timed out waiting for {expected:?}, last status: {st:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_runner_populates_status_reason_for_guards_exit_rpc_stdout_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let script_path = dir.path().join("mock-acp-reasons.sh");
+        let script = r#"#!/bin/sh
+mode="$1"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-${mode}\"}}"
+      ;;
+    *'"method":"session/load"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      case "$mode" in
+        idle_timeout|cancel_live)
+          sleep 30
+          ;;
+        turn_timeout)
+          i=0
+          while [ "$i" -lt 40 ]; do
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-turn_timeout","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}'
+            sleep 0.03
+            i=$((i + 1))
+          done
+          ;;
+        loop_guard)
+          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-loop_guard","update":{"sessionUpdate":"tool_call","toolCallId":"c1","name":"run_command","rawInput":{"cmd":"false"}}}}'
+          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-loop_guard","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed","content":"exit 1"}}}'
+          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-loop_guard","update":{"sessionUpdate":"tool_call","toolCallId":"c2","name":"run_command","rawInput":{"cmd":"false"}}}}'
+          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-loop_guard","update":{"sessionUpdate":"tool_call_update","toolCallId":"c2","status":"failed","content":"exit 1"}}}'
+          sleep 30
+          ;;
+        mid_turn_exit)
+          printf 'boom on stderr\n' >&2
+          exit 17
+          ;;
+        post_turn_exit)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"stopReason\":\"end_turn\"}}"
+          sleep 0.03
+          printf 'post-turn crash\n' >&2
+          exit 23
+          ;;
+        rpc_error)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32001,\"message\":\"quota exceeded\"}}"
+          ;;
+        stdout_err)
+          printf '\377\376\n'
+          sleep 1
+          ;;
+        clean_exit)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"stopReason\":\"end_turn\"}}"
+          exit 0
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+        crate::test_script::write_script(&script_path, script);
+
+        let make_runner = |mode: &str| {
+            let cfg = AcpRunnerConfig {
+                bin: Some(script_path.clone()),
+                args: vec![mode.to_owned()],
+                cancel_grace_secs: 0,
+                ..AcpRunnerConfig::default()
+            };
+            AcpRunner::new(cfg, home.clone(), db.clone())
+        };
+        let make_spec = |run_id: &str| RunSpec {
+            run_id: run_id.to_owned(),
+            title: format!("test {run_id}"),
+            prompt: "hello".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::new(),
+        };
+
+        // 1. Idle timeout watchdog -> Failed with idle timeout diagnostic.
+        {
+            let runner = make_runner("idle_timeout").with_idle_timeout(Duration::from_millis(120));
+            let handle = runner
+                .spawn(&make_spec("run-reason-idle-timeout"), dir.path())
+                .await
+                .unwrap();
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Failed).await;
+            let reason = st.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("exceeded 120ms idle timeout"),
+                "unexpected idle_timeout reason: {st:?}"
+            );
+        }
+
+        // 2. Turn timeout watchdog -> Failed with turn timeout diagnostic.
+        {
+            let runner = make_runner("turn_timeout")
+                .with_idle_timeout(Duration::from_secs(5))
+                .with_turn_timeout(Duration::from_millis(150));
+            let handle = runner
+                .spawn(&make_spec("run-reason-turn-timeout"), dir.path())
+                .await
+                .unwrap();
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Failed).await;
+            let reason = st.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("ACP turn exceeded 150ms timeout"),
+                "unexpected turn_timeout reason: {st:?}"
+            );
+        }
+
+        // 3. Loop guard trip -> Failed with loop guard diagnostic.
+        {
+            let runner = make_runner("loop_guard").with_loop_guard_threshold(2);
+            let handle = runner
+                .spawn(&make_spec("run-reason-loop-guard"), dir.path())
+                .await
+                .unwrap();
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Failed).await;
+            let reason = st.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("loop guard"),
+                "unexpected loop_guard reason: {st:?}"
+            );
+        }
+
+        // 4. Mid-turn non-zero exit -> Failed with exit status + stderr tail.
+        {
+            let runner = make_runner("mid_turn_exit");
+            let handle = runner
+                .spawn(&make_spec("run-reason-mid-turn-exit"), dir.path())
+                .await
+                .unwrap();
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Failed).await;
+            let reason = st.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("ACP process exited mid-turn")
+                    && reason.contains("17")
+                    && reason.contains("boom on stderr"),
+                "unexpected mid_turn_exit reason: {st:?}"
+            );
+        }
+
+        // 5. Unexpected post-turn non-zero exit -> Failed with exit status + stderr tail.
+        {
+            let runner = make_runner("post_turn_exit");
+            let handle = runner
+                .spawn(&make_spec("run-reason-post-turn-exit"), dir.path())
+                .await
+                .unwrap();
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Failed).await;
+            let reason = st.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("ACP process exited unexpectedly")
+                    && reason.contains("23")
+                    && reason.contains("post-turn crash"),
+                "unexpected post_turn_exit reason: {st:?}"
+            );
+        }
+
+        // 6. JSON-RPC prompt error -> Failed with code + message.
+        {
+            let runner = make_runner("rpc_error");
+            let handle = runner
+                .spawn(&make_spec("run-reason-rpc-error"), dir.path())
+                .await
+                .unwrap();
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Failed).await;
+            assert_eq!(
+                st.reason.as_deref(),
+                Some("ACP prompt error (-32001): quota exceeded")
+            );
+        }
+
+        // 7. Stdout read error (invalid UTF-8) -> Failed with stdout read diagnostic.
+        {
+            let runner = make_runner("stdout_err");
+            let handle = runner
+                .spawn(&make_spec("run-reason-stdout-err"), dir.path())
+                .await
+                .unwrap();
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Failed).await;
+            let reason = st.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("reading ACP stdout failed:"),
+                "unexpected stdout_err reason: {st:?}"
+            );
+        }
+
+        // 8. Live turn cancel -> Cancelled with cancel reason.
+        {
+            let runner = make_runner("cancel_live");
+            let handle = runner
+                .spawn(&make_spec("run-reason-cancel-live"), dir.path())
+                .await
+                .unwrap();
+            runner
+                .cancel(&handle, "operator requested stop")
+                .await
+                .unwrap();
+            let st = runner.status(&handle).await.unwrap();
+            assert_eq!(st.state, RunnerState::Cancelled);
+            assert_eq!(st.reason.as_deref(), Some("operator requested stop"));
+        }
+
+        // 9. Clean idle exit has reason=None; resuming clears stale reason; idle cancel sets reason.
+        {
+            let runner = make_runner("clean_exit");
+            let handle = runner
+                .spawn(&make_spec("run-reason-clean-exit"), dir.path())
+                .await
+                .unwrap();
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Idle).await;
+            assert_eq!(st.reason, None);
+
+            // Seed a stale reason on the idle slot, then resume with send() and verify it clears.
+            {
+                let slot = runner.lookup_slot(&handle.native_id).unwrap();
+                let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                shared.reason = Some("stale previous reason".to_owned());
+            }
+            runner
+                .send(&handle, &SteerMessage::new("turn 2"))
+                .await
+                .unwrap();
+            let resumed = wait_for_runner_state(&runner, &handle, RunnerState::Idle).await;
+            assert_eq!(resumed.runs, Some(2));
+            assert_eq!(resumed.reason, None);
+
+            // Cancelling the now-idle (exited) session records the cancel reason on RunnerStatus.
+            runner
+                .cancel(&handle, "cancelled after idle")
+                .await
+                .unwrap();
+            let cancelled = runner.status(&handle).await.unwrap();
+            assert_eq!(cancelled.state, RunnerState::Cancelled);
+            assert_eq!(cancelled.reason.as_deref(), Some("cancelled after idle"));
+        }
     }
 }

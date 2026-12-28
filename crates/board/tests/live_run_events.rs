@@ -810,6 +810,7 @@ async fn transcript_archival_retries_offline_failures_and_reconciles_orphans() {
             runtime: Some(Runtime::Antigravity),
             workdir: Some(project_dir.path().to_path_buf()),
             runs: Some(1),
+            reason: None,
         },
     );
     daemon.renew_runs(srv.now()).await.unwrap();
