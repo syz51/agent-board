@@ -4746,3 +4746,466 @@ async fn last_ready_ms_for_run_handles_verdict_triage_goal_and_housekeeping_with
         Some(13)
     );
 }
+
+#[tokio::test]
+async fn record_run_outcome_derives_ci_runs_before_merge_and_populates_scheduler_stats() {
+    use rusqlite::OptionalExtension as _;
+
+    let t = T::new();
+    t.register(WORKER, Some(REPO), None).await;
+    t.register("t3:reviewer", Some(REPO), None).await;
+    autopilot_board(&t, "alpha", &[REPO], 4).await;
+
+    let read_ci_runs = |run_id: &str| -> Option<i64> {
+        t.state
+            .db()
+            .read(t.state.now(), t.state.settings(), |cx| {
+                Ok(cx
+                    .db
+                    .query_row(
+                        "SELECT ci_runs_before_merge FROM run_outcomes WHERE run_id = ?1",
+                        [run_id],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .optional()?
+                    .flatten())
+            })
+            .unwrap()
+    };
+
+    // 1. Single-push PR merge: short `head:` prefix in review note and full uppercase
+    //    `pr_head_sha` / `head_oid` across runs deduplicate to 1.
+    let task1 = t.task(WORKER, "alpha", "Single-push PR").await;
+    let rev1 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task1,
+                "kind": "review",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": "t3:reviewer",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task1}/notes"),
+        Some("t3:reviewer"),
+        Some(json!({
+            "agent": "t3:reviewer",
+            "kind": "decision",
+            "text": "review: pass. Clean.\nhead: aaaa11112222\npr: https://github.com/o/r/pull/101"
+        })),
+    )
+    .await;
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{rev1}"),
+        None,
+        Some(json!({
+            "state": "succeeded",
+            "outcome": { "head_oid": "aaaa111122223333444455556666777788889999" }
+        })),
+    )
+    .await;
+    let m1 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task1,
+                "kind": "merge",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{m1}"),
+        None,
+        Some(json!({
+            "state": "succeeded",
+            "outcome": {
+                "status": "merged_and_done",
+                "pr_url": "https://github.com/o/r/pull/101",
+                "pr_head_sha": "AAAA111122223333444455556666777788889999",
+                "merge_commit": "0000111122223333444455556666777788889999"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(read_ci_runs(&m1), Some(1));
+
+    // 2. Multi-SHA rework + update-branch PR merge: 4 distinct SHAs across pre-review bounce,
+    //    review fail/pass notes, and final update-branch merge outcome (`prev_pr_head_sha`
+    //    matches the review pass short SHA and does not double-count).
+    let task2 = t.task(WORKER, "alpha", "Multi-SHA rework PR").await;
+    let rev2_bounce = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task2,
+                "kind": "review",
+                "device": "mac",
+                "runner": "acp",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{rev2_bounce}"),
+        None,
+        Some(json!({
+            "state": "cancelled",
+            "outcome": {
+                "status": "failed_checks_bounced",
+                "pr_url": "https://github.com/o/r/pull/102",
+                "head_oid": "1111111111111111111111111111111111111111"
+            }
+        })),
+    )
+    .await;
+    for note in [
+        "review: fail. Missing test.\nhead: 222222222222\npr: https://github.com/o/r/pull/102",
+        "review: pass. Fixed.\nhead: 333333333333\npr: https://github.com/o/r/pull/102",
+    ] {
+        let rev = t
+            .ok(
+                "POST",
+                "/v1/runs",
+                None,
+                Some(json!({
+                    "task_id": task2,
+                    "kind": "review",
+                    "device": "mac",
+                    "runner": "acp",
+                    "agent_id": "t3:reviewer",
+                    "state": "running"
+                })),
+            )
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        t.ok(
+            "POST",
+            &format!("/v1/tasks/{task2}/notes"),
+            Some("t3:reviewer"),
+            Some(json!({ "agent": "t3:reviewer", "kind": "decision", "text": note })),
+        )
+        .await;
+        t.ok(
+            "PATCH",
+            &format!("/v1/runs/{rev}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await;
+    }
+    let m2 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task2,
+                "kind": "merge",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{m2}"),
+        None,
+        Some(json!({
+            "state": "succeeded",
+            "outcome": {
+                "status": "merged_and_done",
+                "pr_url": "https://github.com/o/r/pull/102",
+                "pr_head_sha": "4444444444444444444444444444444444444444",
+                "prev_pr_head_sha": "3333333333333333333333333333333333333333"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(read_ci_runs(&m2), Some(4));
+
+    // 3. Two-stage after-merge deploy: `awaiting_after_merge` does not record ci_runs_before_merge,
+    //    and a deferred `after-merge` run storing the main merge commit in `pr_head_sha` must NOT
+    //    inflate the PR's CI run count when the final `after-merge` deploy closes the task.
+    let task3 = t.task(WORKER, "alpha", "After-merge deploy PR").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task3}/notes"),
+        Some("t3:reviewer"),
+        Some(json!({
+            "agent": "t3:reviewer",
+            "kind": "decision",
+            "text": "review: pass. Clean.\nhead: 555555555555\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/o/r/pull/103"
+        })),
+    )
+    .await;
+    let m3_stage1 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task3,
+                "kind": "merge",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{m3_stage1}"),
+        None,
+        Some(json!({
+            "state": "succeeded",
+            "outcome": {
+                "status": "awaiting_after_merge",
+                "pr_url": "https://github.com/o/r/pull/103",
+                "pr_head_sha": "5555555555555555555555555555555555555555",
+                "merge_commit": "9999999999999999999999999999999999999999"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(read_ci_runs(&m3_stage1), None);
+
+    let m3_am_def = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task3,
+                "kind": "merge",
+                "title": format!("after-merge {task3} After-merge deploy PR"),
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{m3_am_def}"),
+        None,
+        Some(json!({
+            "state": "cancelled",
+            "outcome": {
+                "status": "deferred",
+                "reason": "waiting for main CI `image` job on 9999999999999999999999999999999999999999",
+                "pr_head_sha": "9999999999999999999999999999999999999999"
+            }
+        })),
+    )
+    .await;
+
+    let m3_stage2 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task3,
+                "kind": "merge",
+                "title": format!("after-merge {task3} After-merge deploy PR"),
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{m3_stage2}"),
+        None,
+        Some(json!({
+            "state": "succeeded",
+            "outcome": {
+                "status": "merged_and_done",
+                "pr_url": "https://github.com/o/r/pull/103",
+                "pr_head_sha": "5555555555555555555555555555555555555555",
+                "merge_commit": "9999999999999999999999999999999999999999"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(read_ci_runs(&m3_stage2), Some(1));
+
+    // 4. PR-backed via `pr` evidence with zero observed SHAs -> floor of 1.
+    let task4 = t.task(WORKER, "alpha", "Evidence-only PR").await;
+    let (s, v) = t
+        .done(
+            WORKER,
+            &task4,
+            json!([{ "kind": "pr", "value": "https://github.com/o/r/pull/104" }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let m4 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task4,
+                "kind": "merge",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{m4}"),
+        None,
+        Some(json!({
+            "state": "succeeded",
+            "outcome": { "status": "merged_and_done" }
+        })),
+    )
+    .await;
+    assert_eq!(read_ci_runs(&m4), Some(1));
+
+    // 5. Explicit caller `ci_runs_before_merge` override is preserved.
+    let task5 = t.task(WORKER, "alpha", "Explicit override PR").await;
+    let m5 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task5,
+                "kind": "merge",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{m5}"),
+        None,
+        Some(json!({
+            "state": "succeeded",
+            "outcome": {
+                "status": "merged_and_done",
+                "pr_url": "https://github.com/o/r/pull/105",
+                "pr_head_sha": "6666666666666666666666666666666666666666",
+                "ci_runs_before_merge": 7
+            }
+        })),
+    )
+    .await;
+    assert_eq!(read_ci_runs(&m5), Some(7));
+
+    // 6. `pr: none` merge leaves `ci_runs_before_merge` as NULL (`None`).
+    let task6 = t.task(WORKER, "alpha", "No-PR merge").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task6}/notes"),
+        Some("t3:reviewer"),
+        Some(json!({
+            "agent": "t3:reviewer",
+            "kind": "decision",
+            "text": "review: pass. Verified.\npr: none"
+        })),
+    )
+    .await;
+    let (s, v) = t
+        .done(
+            WORKER,
+            &task6,
+            json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let m6 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task6,
+                "kind": "merge",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{m6}"),
+        None,
+        Some(json!({
+            "state": "succeeded",
+            "outcome": { "status": "merged_and_done", "pr_url": null }
+        })),
+    )
+    .await;
+    assert_eq!(read_ci_runs(&m6), None);
+
+    // Verify `GET /v1/stats/scheduler` averages [1, 4, 1, 1, 7] = 14 / 5 = 2.8 (excluding pr: none).
+    let stats: board_proto::SchedulerStats =
+        serde_json::from_value(t.ok("GET", "/v1/stats/scheduler?days=7", None, None).await)
+            .unwrap();
+    let avg = stats
+        .avg_ci_runs_before_merge
+        .expect("avg_ci_runs_before_merge must be non-null");
+    assert!(
+        (avg - 2.8).abs() < 1e-6,
+        "expected avg_ci_runs_before_merge == 2.8, got {avg}"
+    );
+}

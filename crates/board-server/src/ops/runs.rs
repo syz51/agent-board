@@ -2575,6 +2575,93 @@ pub(crate) fn review_verdict(text: &str) -> Option<ReviewVerdict> {
     }
 }
 
+fn clean_sha_token(raw: &str) -> &str {
+    raw.trim()
+        .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '.' | ';' | ')' | '('))
+}
+
+fn normalize_head_sha_token(raw: &str) -> Option<String> {
+    let token = clean_sha_token(raw.split_whitespace().next()?);
+    if token.is_empty()
+        || token.len() > 64
+        || token.eq_ignore_ascii_case("none")
+        || token.eq_ignore_ascii_case("n/a")
+        || !token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    Some(token.to_ascii_lowercase())
+}
+
+fn is_hex_sha_str(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn same_head_sha(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if !is_hex_sha_str(a) || !is_hex_sha_str(b) {
+        return false;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.get(..short.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(short))
+}
+
+fn record_distinct_head_sha(distinct: &mut Vec<String>, raw: &str) {
+    let Some(candidate) = normalize_head_sha_token(raw) else {
+        return;
+    };
+    if let Some(existing) = distinct.iter_mut().find(|e| same_head_sha(e, &candidate)) {
+        if candidate.len() > existing.len() {
+            *existing = candidate;
+        }
+    } else {
+        distinct.push(candidate);
+    }
+}
+
+/// Extracts `head:` / `head_oid:` / `headRefOid:` / `prior_head:` SHA tokens from a
+/// `review:` decision note, matching `crates/board/src/daemon/judges.rs::tagged_head`.
+fn extract_review_note_head_shas(text: &str, distinct: &mut Vec<String>) {
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches(['-', '*']).trim_start();
+        let Some((tag, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let tag = tag.trim();
+        if tag.eq_ignore_ascii_case("head")
+            || tag.eq_ignore_ascii_case("head_oid")
+            || tag.eq_ignore_ascii_case("headrefoid")
+            || tag.eq_ignore_ascii_case("prior_head")
+        {
+            record_distinct_head_sha(distinct, val);
+        }
+    }
+}
+
+fn extract_outcome_head_shas(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    include_prev: bool,
+    distinct: &mut Vec<String>,
+) {
+    for key in ["head_oid", "pr_head_sha"] {
+        if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
+            record_distinct_head_sha(distinct, s);
+        }
+    }
+    if include_prev {
+        for key in ["prev_pr_head_sha", "old_head"] {
+            if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
+                record_distinct_head_sha(distinct, s);
+            }
+        }
+    }
+}
+
 /// Legacy dispatcher note prefix written when starting a review judge thread.
 const LEGACY_JUDGE_NOTE_PREFIX: &str = "note: the dispatcher started a review judge for this task:";
 
@@ -3577,7 +3664,7 @@ pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
     {
         warm_cache_hit = Some(i64::from(ct.saturating_mul(2) >= ti));
     }
-    let ci_runs_before_merge = opt_nonneg_i64("ci_runs_before_merge");
+    let mut ci_runs_before_merge = opt_nonneg_i64("ci_runs_before_merge");
     let mut review_rounds = opt_nonneg_i64("review_rounds");
     let mut first_pass_merge = opt_bool_i64("first_pass_merge");
     let outcome_status = opt_str("status");
@@ -3621,49 +3708,123 @@ pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
         && run.state == RunState::Succeeded
         && !is_non_merge_outcome
         && let Some(ref tid) = run.task_id
-        && (review_rounds.is_none() || first_pass_merge.is_none())
     {
-        let mut verdict_notes: i64 = 0;
-        let mut has_fail_note = false;
-        let mut stmt = cx
-            .db
-            .prepare_cached("SELECT text FROM notes WHERE task = ?1 AND kind = 'decision'")?;
-        let mut note_rows = stmt.query([tid.as_str()])?;
-        while let Some(r) = note_rows.next()? {
-            let text: String = r.get(0)?;
-            match review_verdict(&text) {
-                Some(ReviewVerdict::Pass) => {
-                    // A pre-merge pass listing `after merge:` checks pairs with its
-                    // post-merge review verdict; skip it so a clean two-stage pass counts
-                    // as one review round rather than two.
-                    if !has_after_merge_checks(&text) {
+        let needs_review_metrics = review_rounds.is_none() || first_pass_merge.is_none();
+        let derive_ci_runs = if ci_runs_before_merge.is_none() {
+            opt_str("pr_url").is_some()
+                || cx
+                    .db
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM evidence WHERE task = ?1 AND kind = 'pr')",
+                    )?
+                    .query_row([tid.as_str()], |r| r.get::<_, bool>(0))?
+        } else {
+            false
+        };
+
+        if needs_review_metrics || derive_ci_runs {
+            let mut verdict_notes: i64 = 0;
+            let mut has_fail_note = false;
+            let mut distinct_heads: Vec<String> = Vec::new();
+            let mut stmt = cx
+                .db
+                .prepare_cached("SELECT text FROM notes WHERE task = ?1 AND kind = 'decision'")?;
+            let mut note_rows = stmt.query([tid.as_str()])?;
+            while let Some(r) = note_rows.next()? {
+                let text: String = r.get(0)?;
+                let verdict = review_verdict(&text);
+                if derive_ci_runs && verdict.is_some() {
+                    extract_review_note_head_shas(&text, &mut distinct_heads);
+                }
+                match verdict {
+                    Some(ReviewVerdict::Pass) => {
+                        // A pre-merge pass listing `after merge:` checks pairs with its
+                        // post-merge review verdict; skip it so a clean two-stage pass counts
+                        // as one review round rather than two.
+                        if !has_after_merge_checks(&text) {
+                            verdict_notes += 1;
+                        }
+                    }
+                    Some(ReviewVerdict::Fail) => {
                         verdict_notes += 1;
+                        has_fail_note = true;
+                    }
+                    Some(ReviewVerdict::Void) | None => {}
+                }
+            }
+            drop(note_rows);
+            if needs_review_metrics {
+                let computed_rounds = if let Some(rr) = review_rounds {
+                    rr
+                } else {
+                    let completed_reviews: i64 = cx.db.query_row(
+                        "SELECT COUNT(*) FROM runs \
+                         WHERE task_id = ?1 AND kind = 'review' AND state = 'succeeded' \
+                           AND (title IS NULL OR substr(title, 1, 12) != 'after-merge ')",
+                        [tid.as_str()],
+                        |r| r.get(0),
+                    )?;
+                    let rounds = completed_reviews.max(verdict_notes);
+                    review_rounds = Some(rounds);
+                    rounds
+                };
+                if first_pass_merge.is_none() {
+                    first_pass_merge = Some(i64::from(!has_fail_note && computed_rounds <= 1));
+                }
+            }
+            if derive_ci_runs {
+                let current_is_after_merge = run
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("after-merge "));
+                if let Some(obj) = outcome_obj {
+                    extract_outcome_head_shas(obj, !current_is_after_merge, &mut distinct_heads);
+                }
+                let mut run_stmt = cx.db.prepare_cached(
+                    "SELECT id, kind, title, outcome_json FROM runs \
+                     WHERE task_id = ?1 AND kind IN ('review', 'merge') \
+                       AND outcome_json IS NOT NULL",
+                )?;
+                let mut run_rows = run_stmt.query([tid.as_str()])?;
+                while let Some(r) = run_rows.next()? {
+                    let row_id: String = r.get(0)?;
+                    let row_kind: String = r.get(1)?;
+                    let row_title: Option<String> = r.get(2)?;
+                    let raw_json: String = r.get(3)?;
+                    let is_after_merge = row_title
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("after-merge "));
+                    if is_after_merge && row_kind == "review" {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
+                        continue;
+                    };
+                    let Some(obj) = val.as_object() else {
+                        continue;
+                    };
+                    if is_after_merge {
+                        // Deferred `after-merge` runs store the `main` merge/deploy commit in
+                        // `pr_head_sha` for image-wait backoff; only read `merged_and_done`
+                        // outcomes (which carry the PR head SHA, not the main deploy commit).
+                        let is_merged_done = row_id == run.id.as_str()
+                            || obj.get("status").and_then(serde_json::Value::as_str)
+                                == Some("merged_and_done");
+                        if !is_merged_done {
+                            continue;
+                        }
+                        extract_outcome_head_shas(obj, false, &mut distinct_heads);
+                    } else {
+                        extract_outcome_head_shas(obj, true, &mut distinct_heads);
                     }
                 }
-                Some(ReviewVerdict::Fail) => {
-                    verdict_notes += 1;
-                    has_fail_note = true;
-                }
-                Some(ReviewVerdict::Void) | None => {}
+                drop(run_rows);
+                ci_runs_before_merge = Some(
+                    i64::try_from(distinct_heads.len())
+                        .unwrap_or(i64::MAX)
+                        .max(1),
+                );
             }
-        }
-        drop(note_rows);
-        let computed_rounds = if let Some(rr) = review_rounds {
-            rr
-        } else {
-            let completed_reviews: i64 = cx.db.query_row(
-                "SELECT COUNT(*) FROM runs \
-                 WHERE task_id = ?1 AND kind = 'review' AND state = 'succeeded' \
-                   AND (title IS NULL OR substr(title, 1, 12) != 'after-merge ')",
-                [tid.as_str()],
-                |r| r.get(0),
-            )?;
-            let rounds = completed_reviews.max(verdict_notes);
-            review_rounds = Some(rounds);
-            rounds
-        };
-        if first_pass_merge.is_none() {
-            first_pass_merge = Some(i64::from(!has_fail_note && computed_rounds <= 1));
         }
     }
     let mut conflict_wait_secs = if is_interactive {
