@@ -130,6 +130,9 @@ const REVIEW_PR_FALLBACK_GRACE_MS: i64 = 15 * 60 * 1000;
 /// run was deterministically deferred at $0 (`review_ci_pending`, `review_branch_updated`,
 /// or `review_pr_wait`).
 const REVIEW_DEFER_DEFAULT_COOLDOWN_MS: i64 = 60 * 1000;
+/// Adaptive server-side backoff ladder for consecutive trailing $0 pre-review deferral runs
+/// on the same `(task_id, status, head_oid)`: 60s -> 120s -> 180s -> 300s.
+const REVIEW_DEFER_BACKOFF_MS: [i64; 4] = [60 * 1000, 120 * 1000, 180 * 1000, 300 * 1000];
 /// Bounds (1s..=300s) on the `defer_secs` hint carried by a deferred pre-review `outcome`.
 const REVIEW_DEFER_COOLDOWN_MIN_MS: i64 = 1_000;
 const REVIEW_DEFER_COOLDOWN_MAX_MS: i64 = 300 * 1000;
@@ -8038,50 +8041,62 @@ fn load_latest_terminal_review_run_for(
         .map_err(Into::into)
 }
 
+fn review_deferral_status(state: RunState, outcome: Option<&serde_json::Value>) -> Option<&str> {
+    if state != RunState::Cancelled {
+        return None;
+    }
+    match outcome
+        .and_then(|v| v.get("status"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(s @ ("review_ci_pending" | "review_branch_updated" | "review_pr_wait")) => Some(s),
+        _ => None,
+    }
+}
+
+fn review_deferral_head_oid(outcome: Option<&serde_json::Value>) -> Option<&str> {
+    outcome
+        .and_then(|v| v.get("head_oid"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Returns `true` when `latest_review` places `task_id` in per-task pre-review deferral
 /// cooldown (after a $0 deterministic pre-review check deferred on `review_ci_pending`,
-/// `review_branch_updated`, or `review_pr_wait`). Cleared early by any newer note or task
-/// mutation on `task_id`.
+/// `review_branch_updated`, or `review_pr_wait`). Consecutive trailing deferrals with the
+/// same `(task_id, status, head_oid)` escalate along [`REVIEW_DEFER_BACKOFF_MS`]
+/// (`60s -> 120s -> 180s -> 300s`), floored by `defer_secs` and clamped to
+/// `[REVIEW_DEFER_COOLDOWN_MIN_MS, REVIEW_DEFER_COOLDOWN_MAX_MS]` and `wait_until`.
+/// Cleared early (and streak reset) by any newer note, non-rank task mutation, or changed
+/// `head_oid` / deferral status.
 fn is_review_in_deferral_cooldown(
     cx: &Ctx<'_>,
     task_id: &TaskId,
     latest_review: &LatestReviewRun,
 ) -> Result<bool> {
-    if latest_review.state != RunState::Cancelled {
+    let Some(target_status) =
+        review_deferral_status(latest_review.state, latest_review.outcome.as_ref())
+    else {
         return Ok(false);
-    }
-    let status = latest_review
-        .outcome
-        .as_ref()
-        .and_then(|v| v.get("status"))
-        .and_then(serde_json::Value::as_str);
-    if !matches!(
-        status,
-        Some("review_ci_pending" | "review_branch_updated" | "review_pr_wait")
-    ) {
-        return Ok(false);
-    }
-    let defer_ms = latest_review
-        .outcome
-        .as_ref()
-        .and_then(|v| v.get("defer_secs"))
-        .and_then(serde_json::Value::as_i64)
-        .map(|s| s.saturating_mul(1_000))
-        .unwrap_or(REVIEW_DEFER_DEFAULT_COOLDOWN_MS)
-        .clamp(REVIEW_DEFER_COOLDOWN_MIN_MS, REVIEW_DEFER_COOLDOWN_MAX_MS);
-    let mut until_ms = latest_review.ended_at_ms.saturating_add(defer_ms);
-    if let Some(wait_until) = latest_review
+    };
+    let wait_until_ms = latest_review
         .outcome
         .as_ref()
         .and_then(|v| v.get("wait_until"))
         .and_then(serde_json::Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis());
+    let now_ms = cx.now_ms();
+    if now_ms
+        >= latest_review
+            .ended_at_ms
+            .saturating_add(REVIEW_DEFER_COOLDOWN_MAX_MS)
+        || wait_until_ms.is_some_and(|w| now_ms >= w)
     {
-        until_ms = until_ms.min(wait_until.timestamp_millis());
-    }
-    if cx.now_ms() >= until_ms {
         return Ok(false);
     }
+
     let run_seq = run_latest_event_seq(cx, None, Some(task_id), &latest_review.id)?;
     let latest_act: Option<(i64, i64)> = cx
         .db
@@ -8112,7 +8127,79 @@ fn is_review_in_deferral_cooldown(
             return Ok(false);
         }
     }
-    Ok(true)
+
+    let target_head_oid = review_deferral_head_oid(latest_review.outcome.as_ref());
+    let mut prior_candidates: Vec<(String, i64)> = Vec::new();
+    {
+        let mut seen_latest = false;
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT id, state, outcome_json, COALESCE(ended_at, updated_at) AS ended_at \
+             FROM runs \
+             WHERE origin = 'managed' AND kind = 'review' AND task_id = ?1 \
+               AND state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
+             ORDER BY COALESCE(ended_at, updated_at) DESC, created_at DESC, rowid DESC \
+             LIMIT 8",
+        )?;
+        let mut rows = stmt.query([task_id.as_str()])?;
+        while let Some(r) = rows.next()? {
+            let run_id: String = r.get(0)?;
+            if !seen_latest {
+                if run_id == latest_review.id {
+                    seen_latest = true;
+                }
+                continue;
+            }
+            if prior_candidates.len() + 1 >= REVIEW_DEFER_BACKOFF_MS.len() {
+                break;
+            }
+            let state: RunState = parse_enum(&r.get::<_, String>(1)?)?;
+            let outcome: Option<serde_json::Value> = r
+                .get::<_, Option<String>>(2)?
+                .map(|s| parse_json(&s))
+                .transpose()?;
+            if review_deferral_status(state, outcome.as_ref()) != Some(target_status) {
+                break;
+            }
+            if review_deferral_head_oid(outcome.as_ref()) != target_head_oid {
+                break;
+            }
+            prior_candidates.push((run_id, r.get(3)?));
+        }
+    }
+
+    let mut streak: usize = 1;
+    for (prev_id, prev_ended_at_ms) in prior_candidates {
+        if let Some((act_seq, act_at)) = latest_act {
+            let prev_seq = run_latest_event_seq(cx, None, Some(task_id), &prev_id)?;
+            let predates_act = match prev_seq {
+                Some(seq) => seq < act_seq,
+                None => prev_ended_at_ms < act_at,
+            };
+            if predates_act {
+                break;
+            }
+        }
+        streak += 1;
+    }
+
+    let hint_ms = latest_review
+        .outcome
+        .as_ref()
+        .and_then(|v| v.get("defer_secs"))
+        .and_then(serde_json::Value::as_i64)
+        .map(|s| s.saturating_mul(1_000))
+        .unwrap_or(REVIEW_DEFER_DEFAULT_COOLDOWN_MS);
+    let ladder_ms = REVIEW_DEFER_BACKOFF_MS[streak
+        .saturating_sub(1)
+        .min(REVIEW_DEFER_BACKOFF_MS.len() - 1)];
+    let defer_ms = ladder_ms
+        .max(hint_ms)
+        .clamp(REVIEW_DEFER_COOLDOWN_MIN_MS, REVIEW_DEFER_COOLDOWN_MAX_MS);
+    let mut until_ms = latest_review.ended_at_ms.saturating_add(defer_ms);
+    if let Some(wait_until) = wait_until_ms {
+        until_ms = until_ms.min(wait_until);
+    }
+    Ok(now_ms < until_ms)
 }
 
 /// Extracts registered fleet devices explicitly targeted by an after-merge `review: pass`
