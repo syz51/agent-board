@@ -249,6 +249,9 @@ pub struct RunnerStatus {
     /// Total turns/runs executed so far, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs: Option<u64>,
+    /// Concrete failure, cancellation, or interruption reason reported by the runner, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Cumulative token usage collected for a single runner-managed execution attempt.
@@ -1068,6 +1071,7 @@ impl Runner for UnconfiguredRunner {
                 runtime: None,
                 workdir: None,
                 runs: None,
+                reason: None,
             })
         })
     }
@@ -1172,6 +1176,7 @@ impl<T: T3 + 'static> Runner for T3Runner<T> {
                     runtime: None,
                     workdir: None,
                     runs: None,
+                    reason: None,
                 });
             };
             let runnable = info.runnable(handle.workdir.as_deref());
@@ -1190,6 +1195,7 @@ impl<T: T3 + 'static> Runner for T3Runner<T> {
                 runtime: Some(info.runtime),
                 workdir: info.worktree,
                 runs: info.runs,
+                reason: None,
             })
         })
     }
@@ -1541,6 +1547,7 @@ impl Runner for FakeRunner {
                     runtime: Some(Runtime::Antigravity),
                     workdir: Some(workdir.to_path_buf()),
                     runs: Some(1),
+                    reason: None,
                 },
             );
             guard.events.entry(native_id).or_default().push(RunEvent {
@@ -1624,6 +1631,7 @@ impl Runner for FakeRunner {
                     runtime: None,
                     workdir: None,
                     runs: None,
+                    reason: None,
                 }))
         })
     }
@@ -1650,10 +1658,15 @@ impl Runner for FakeRunner {
                     runtime: None,
                     workdir: handle.workdir.clone(),
                     runs: None,
+                    reason: None,
                 });
             entry.state = RunnerState::Cancelled;
             entry.runnable = false;
             entry.busy = false;
+            let trimmed_reason = reason.trim();
+            if !trimmed_reason.is_empty() {
+                entry.reason = Some(trimmed_reason.to_owned());
+            }
             let list = guard.events.entry(handle.native_id.clone()).or_default();
             let seq = (list.len() + 1) as u64;
             list.push(RunEvent {
@@ -2554,5 +2567,36 @@ mod tests {
                 reasoning_tokens: 320,
             })
         );
+    }
+
+    #[test]
+    fn runner_status_reason_serde_is_additive_and_omits_none() {
+        let without_reason = RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: None,
+            runs: Some(1),
+            reason: None,
+        };
+        let encoded = serde_json::to_value(&without_reason).unwrap();
+        assert!(encoded.get("reason").is_none());
+        let decoded: RunnerStatus = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, without_reason);
+
+        let with_reason = RunnerStatus {
+            state: RunnerState::Failed,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: None,
+            runs: Some(1),
+            reason: Some("ACP stream idle timeout".to_owned()),
+        };
+        let encoded = serde_json::to_value(&with_reason).unwrap();
+        assert_eq!(encoded["reason"], "ACP stream idle timeout");
+        let decoded: RunnerStatus = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, with_reason);
     }
 }

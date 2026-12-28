@@ -1020,6 +1020,7 @@ async fn pull_dispatch_renew_runs_cleans_up_empty_acp_worktree_and_keeps_unpushe
                 runtime: Some(Runtime::Antigravity),
                 workdir: Some(spawn.workdir.clone()),
                 runs: Some(1),
+                reason: None,
             },
         );
     }
@@ -1178,6 +1179,7 @@ async fn pull_dispatch_worker_parked_in_review_keeps_local_task_branch() {
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -1266,6 +1268,7 @@ async fn pull_dispatch_acp_only_host_cleans_up_empty_worktree_when_t3_unavailabl
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -1375,6 +1378,7 @@ async fn pull_dispatch_done_or_dropped_task_with_failed_or_cancelled_run_skips_e
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_done.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     fake_acp.set_status(
@@ -1386,6 +1390,7 @@ async fn pull_dispatch_done_or_dropped_task_with_failed_or_cancelled_run_skips_e
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_dropped.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -1539,6 +1544,7 @@ async fn pull_dispatch_acp_worker_cleanup_preserves_worktree_with_live_orca_sess
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -1628,6 +1634,7 @@ async fn pull_dispatch_acp_worker_cleanup_handles_unavailable_orca_by_task_owner
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_owned.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     fake_acp.set_status(
@@ -1639,6 +1646,7 @@ async fn pull_dispatch_acp_worker_cleanup_handles_unavailable_orca_by_task_owner
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_unowned.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -1854,6 +1862,7 @@ async fn pull_dispatch_primary_orca_secondary_t3_protects_live_and_idle_secondar
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_live.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     fake_acp.set_status(
@@ -1865,6 +1874,7 @@ async fn pull_dispatch_primary_orca_secondary_t3_protects_live_and_idle_secondar
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_idle.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -1973,6 +1983,7 @@ async fn pull_dispatch_primary_orca_secondary_t3_unavailable_fails_closed_for_ow
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_owned.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     fake_acp.set_status(
@@ -1984,6 +1995,7 @@ async fn pull_dispatch_primary_orca_secondary_t3_unavailable_fails_closed_for_ow
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_unowned.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -2115,6 +2127,7 @@ async fn pull_dispatch_primary_t3_secondary_orca_guards_live_unavailable_and_uno
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_live.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -2164,6 +2177,7 @@ async fn pull_dispatch_primary_t3_secondary_orca_guards_live_unavailable_and_uno
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_owned.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     fake_acp.set_status(
@@ -2175,6 +2189,7 @@ async fn pull_dispatch_primary_t3_secondary_orca_guards_live_unavailable_and_uno
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_unowned.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 

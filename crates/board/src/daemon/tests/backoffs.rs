@@ -1738,6 +1738,7 @@ async fn transient_502_on_fail_cancel_and_renew_retries_patch_on_next_reconcile(
             runtime: Some(Runtime::Antigravity),
             workdir: Some(dir.path().to_path_buf()),
             runs: Some(1),
+            reason: None,
         },
     );
     fake.set_token_usage(

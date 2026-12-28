@@ -605,6 +605,7 @@ async fn execute_claimed_review_seeds_target_before_spawn_and_across_rereview_cl
             runtime: Some(Runtime::Antigravity),
             workdir: Some(w_spawn.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     daemon.renew_runs(t1).await.unwrap();
@@ -670,6 +671,7 @@ async fn execute_claimed_review_seeds_target_before_spawn_and_across_rereview_cl
             runtime: Some(Runtime::Antigravity),
             workdir: Some(r1_spawn.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     daemon.renew_runs(t3).await.unwrap();
@@ -1011,6 +1013,7 @@ async fn daemon_worker_build_cache_baseline_seeding_and_bun_deps_for_acp_and_t3(
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_a.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     daemon.renew_runs(t1).await.unwrap();
@@ -1062,6 +1065,7 @@ async fn daemon_worker_build_cache_baseline_seeding_and_bun_deps_for_acp_and_t3(
             runtime: Some(Runtime::Antigravity),
             workdir: Some(spawn_b.workdir.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     daemon.renew_runs(t3).await.unwrap();
@@ -1136,6 +1140,7 @@ async fn daemon_worker_build_cache_baseline_seeding_and_bun_deps_for_acp_and_t3(
                     runtime: Some(Runtime::Antigravity),
                     workdir: None,
                     runs: Some(1),
+                    reason: None,
                 })
             })
         }

@@ -1342,6 +1342,7 @@ async fn daemon_stop_preempts_in_flight_acp_runs_with_trail_and_partial_tokens()
             runtime: Some(Runtime::Antigravity),
             workdir: Some(dir.path().to_path_buf()),
             runs: Some(1),
+            reason: None,
         },
     );
     fake_acp.set_token_usage(
@@ -2215,6 +2216,7 @@ async fn graceful_drain_covers_active_managed_worker_and_forced_stop_records_tra
             runtime: Some(Runtime::Antigravity),
             workdir: Some(dir.path().to_path_buf()),
             runs: Some(1),
+            reason: None,
         },
     );
     let drain = Arc::new(DrainControl::new());

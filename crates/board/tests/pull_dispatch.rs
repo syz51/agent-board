@@ -1330,6 +1330,7 @@ async fn thirty_second_lease_renewal_keeps_long_run_alive_and_completes_cleanly(
             runtime: Some(Runtime::Antigravity),
             workdir: Some(mac_pro.project.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     server.advance(TimeDelta::seconds(30));
@@ -1421,6 +1422,7 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
             runtime: Some(Runtime::Antigravity),
             workdir: Some(mac_pro.project.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     server.advance(TimeDelta::seconds(30));
@@ -1566,6 +1568,7 @@ async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
             runtime: Some(Runtime::Antigravity),
             workdir: Some(mac_pro.project.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     server.advance(TimeDelta::seconds(30));
@@ -1597,6 +1600,7 @@ async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
             runtime: Some(Runtime::Antigravity),
             workdir: Some(mac_pro.project.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
 
@@ -1640,6 +1644,7 @@ async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
             runtime: Some(Runtime::Antigravity),
             workdir: Some(mac_pro.project.clone()),
             runs: Some(1),
+            reason: None,
         },
     );
     let pending = server
