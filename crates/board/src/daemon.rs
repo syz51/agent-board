@@ -608,7 +608,8 @@ impl Daemon {
             ctx.home.clone(),
             Arc::new(SqliteWorktreeStore::new(db.clone())),
         )
-        .with_build_cache_policy(ctx.config.build_cache_policy());
+        .with_build_cache_policy(ctx.config.build_cache_policy())
+        .with_orca_setup_policy(ctx.config.orca_setup_policy());
         Self {
             ctx,
             interactive_host,
@@ -1346,6 +1347,12 @@ impl Daemon {
             self.worktrees
                 .set_build_cache_policy(current.build_cache_policy());
             tracing::info!("re-read {}: build_cache settings updated", path.display());
+        }
+        if new.orca_setup != current.orca_setup {
+            current.orca_setup = new.orca_setup;
+            self.worktrees
+                .set_orca_setup_policy(current.orca_setup_policy());
+            tracing::info!("re-read {}: orca_setup settings updated", path.display());
         }
         if (
             &new.projects,

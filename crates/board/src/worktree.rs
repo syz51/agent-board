@@ -236,15 +236,150 @@ pub enum BunDepsSeedOutcome {
     Failed { package_dir: PathBuf, error: String },
 }
 
+/// Purpose of a daemon-managed worktree created by [`WorktreeManager::create`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreePurpose {
+    /// Worker worktree (eligible for explicitly opted-in trusted `orca.yaml` setup).
+    Worker,
+    /// Review or judge worktree (never executes `orca.yaml` setup hooks).
+    Review,
+}
+
+/// How an opted-in repository's worktree setup hook is sourced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrcaSetupSource {
+    /// Read `orca.yaml` and resolve its referenced script strictly from the trusted main
+    /// checkout (`repo_root`), never from the untrusted worktree checkout.
+    TrustedMainCheckout,
+    /// Execute an explicit setup command configured in local `config.toml`
+    /// (`[orca_setup.scripts]`), never reading `orca.yaml` from the worktree (and still
+    /// resolving any repo-relative script path strictly from `repo_root`).
+    ConfiguredAllowlist(String),
+}
+
+impl OrcaSetupSource {
+    fn as_event_str(&self) -> &'static str {
+        match self {
+            Self::TrustedMainCheckout => "trusted_main_checkout",
+            Self::ConfiguredAllowlist(_) => "configured_allowlist",
+        }
+    }
+}
+
+/// Policy governing explicit per-repo opt-in for running `orca.yaml` `scripts.setup` hooks
+/// during non-review (worker) worktree creation.
+///
+/// Defaults to empty (disabled for every repository). Review worktrees never execute
+/// `orca.yaml` setup hooks regardless of this policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrcaSetupPolicy {
+    /// Normalized repo keys (or absolute main checkout paths) explicitly opted in to reading
+    /// `orca.yaml` and executing its referenced script strictly from the trusted main checkout.
+    pub allowed_repos: BTreeSet<String>,
+    /// Explicit per-repo trusted setup commands configured directly on this host (normalized
+    /// repo key or absolute main checkout path -> command). Takes precedence over `orca.yaml`
+    /// and implicitly opts the repo in.
+    pub scripts: BTreeMap<String, String>,
+}
+
+impl OrcaSetupPolicy {
+    fn normalize_key(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if Path::new(trimmed).is_absolute() {
+            return Some(trimmed.to_owned());
+        }
+        Some(board_proto::normalize_repo(trimmed).unwrap_or_else(|| trimmed.to_owned()))
+    }
+
+    /// Builder-style helper opting `repo` (repo key or absolute checkout path) in to reading
+    /// `orca.yaml` strictly from its trusted main checkout.
+    #[must_use]
+    pub fn allow_repo(mut self, repo: impl AsRef<str>) -> Self {
+        if let Some(norm) = Self::normalize_key(repo.as_ref()) {
+            self.allowed_repos.insert(norm);
+        }
+        self
+    }
+
+    /// Builder-style helper configuring an explicit trusted setup command for `repo` (repo
+    /// key or absolute checkout path), implicitly opting it in.
+    #[must_use]
+    pub fn with_script(mut self, repo: impl AsRef<str>, script: impl Into<String>) -> Self {
+        if let Some(norm) = Self::normalize_key(repo.as_ref()) {
+            let trimmed = script.into().trim().to_owned();
+            if !trimmed.is_empty() {
+                self.scripts.insert(norm, trimmed);
+            }
+        }
+        self
+    }
+
+    /// Resolves whether `repo_key` / `repo_root` is explicitly opted in and from which
+    /// trusted source its setup hook should be loaded.
+    #[must_use]
+    pub fn resolve(&self, repo_key: Option<&str>, repo_root: &Path) -> Option<OrcaSetupSource> {
+        let lookup_key = repo_key.and_then(Self::normalize_key);
+
+        if let Some(key) = &lookup_key
+            && let Some(cmd) = self.scripts.get(key)
+        {
+            return Some(OrcaSetupSource::ConfiguredAllowlist(cmd.clone()));
+        }
+        if let Some(raw) = repo_key.map(str::trim).filter(|k| !k.is_empty())
+            && let Some(cmd) = self.scripts.get(raw)
+        {
+            return Some(OrcaSetupSource::ConfiguredAllowlist(cmd.clone()));
+        }
+        for (entry, cmd) in &self.scripts {
+            let p = Path::new(entry);
+            if p.is_absolute() && same_path_paths(p, repo_root) {
+                return Some(OrcaSetupSource::ConfiguredAllowlist(cmd.clone()));
+            }
+        }
+
+        if let Some(key) = &lookup_key
+            && self.allowed_repos.contains(key)
+        {
+            return Some(OrcaSetupSource::TrustedMainCheckout);
+        }
+        if let Some(raw) = repo_key.map(str::trim).filter(|k| !k.is_empty())
+            && self.allowed_repos.contains(raw)
+        {
+            return Some(OrcaSetupSource::TrustedMainCheckout);
+        }
+        for entry in &self.allowed_repos {
+            let p = Path::new(entry);
+            if p.is_absolute() && same_path_paths(p, repo_root) {
+                return Some(OrcaSetupSource::TrustedMainCheckout);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` when `repo_key` / `repo_root` is explicitly opted in.
+    #[must_use]
+    pub fn is_opted_in(&self, repo_key: Option<&str>, repo_root: &Path) -> bool {
+        self.resolve(repo_key, repo_root).is_some()
+    }
+}
+
 /// Outcome of running a repository's `orca.yaml` `scripts.setup` hook inside a freshly
 /// created daemon worktree via [`WorktreeManager::run_orca_setup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrcaSetupOutcome {
-    /// `orca.yaml` was absent or defined no non-empty `scripts.setup` hook.
+    /// Skipped because the repository is not explicitly opted in via `[orca_setup]` config.
+    SkippedNotOptedIn,
+    /// Skipped because review worktrees never execute `orca.yaml` setup hooks.
+    SkippedReview,
+    /// Trusted `orca.yaml` was absent or defined no non-empty `scripts.setup` hook.
     Absent,
     /// `scripts.setup` exited with status 0.
     Succeeded { script: String },
-    /// Reading/parsing `orca.yaml` failed, or `scripts.setup` failed to spawn or exited non-zero.
+    /// Reading/parsing/validating trusted `orca.yaml` or its script failed, or `scripts.setup`
+    /// failed to spawn or exited non-zero.
     Failed {
         script: Option<String>,
         error: String,
@@ -698,6 +833,7 @@ pub struct WorktreeManager {
     build_cache_lock: Arc<tokio::sync::RwLock<()>>,
     active_build_cache_staging: Arc<Mutex<BTreeSet<String>>>,
     build_cache_policy: Arc<std::sync::RwLock<BuildCachePolicy>>,
+    orca_setup_policy: Arc<std::sync::RwLock<OrcaSetupPolicy>>,
     #[cfg(test)]
     cloner: BuildCacheCloner,
     #[cfg(test)]
@@ -738,6 +874,7 @@ impl WorktreeManager {
             build_cache_lock: Arc::new(tokio::sync::RwLock::new(())),
             active_build_cache_staging: Arc::new(Mutex::new(BTreeSet::new())),
             build_cache_policy: Arc::new(std::sync::RwLock::new(BuildCachePolicy::default())),
+            orca_setup_policy: Arc::new(std::sync::RwLock::new(OrcaSetupPolicy::default())),
             #[cfg(test)]
             cloner: BuildCacheCloner::CowOnly,
             #[cfg(test)]
@@ -818,6 +955,29 @@ impl WorktreeManager {
         self
     }
 
+    /// Returns the active [`OrcaSetupPolicy`] governing opt-in `orca.yaml` setup hooks.
+    pub fn orca_setup_policy(&self) -> OrcaSetupPolicy {
+        self.orca_setup_policy
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Updates the active [`OrcaSetupPolicy`] (for startup configuration and hot-reload).
+    pub fn set_orca_setup_policy(&self, policy: OrcaSetupPolicy) {
+        *self
+            .orca_setup_policy
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = policy;
+    }
+
+    /// Builder-style helper setting the initial [`OrcaSetupPolicy`].
+    #[must_use]
+    pub fn with_orca_setup_policy(self, policy: OrcaSetupPolicy) -> Self {
+        self.set_orca_setup_policy(policy);
+        self
+    }
+
     /// Creates an isolated git worktree for `spec` at
     /// `$BOARD_HOME/worktrees/<repo-slug>/<id>` via `git worktree add -b <branch> <path> <base>`.
     ///
@@ -835,6 +995,7 @@ impl WorktreeManager {
         repo_key: Option<&str>,
         id: &str,
         spec: &NewWorktree,
+        purpose: WorktreePurpose,
         now: Timestamp,
     ) -> Result<WorktreeHandle> {
         let slug = repo_slug(repo_key, project);
@@ -874,9 +1035,16 @@ impl WorktreeManager {
         .await;
         match out {
             Ok(out) if out.ok => {
-                // Best-effort: run repo worktree setup hook from `orca.yaml` (`scripts.setup`)
-                // so daemon worktrees match Orca worktrees (e.g., symlinking git-ignored data).
-                self.run_orca_setup(project, &path, now).await;
+                // Review worktrees (and any `review/*` branch as defense-in-depth) never run
+                // `orca.yaml` setup hooks. Worker worktrees run them only when explicitly
+                // opted in via `[orca_setup]`, reading `orca.yaml` and any executed script
+                // strictly from the trusted main checkout or configured allowlist.
+                if purpose == WorktreePurpose::Review || spec.branch.starts_with("review/") {
+                    self.record_orca_setup_skipped_review(project, repo_key, &path, now)
+                        .await;
+                } else {
+                    self.run_orca_setup(project, repo_key, &path, now).await;
+                }
                 // Best-effort: pre-install git-ignored Bun dependencies so direct
                 // `bun --bun vp ...` calls work on turn 1 without dirtying the worktree.
                 self.seed_bun_deps(&path, now).await;
@@ -924,7 +1092,16 @@ impl WorktreeManager {
         let Some(spec) = worker_worktree(project, task, now).await? else {
             return Ok(None);
         };
-        let handle = self.create(project, repo_key, run_id, &spec, now).await?;
+        let handle = self
+            .create(
+                project,
+                repo_key,
+                run_id,
+                &spec,
+                WorktreePurpose::Worker,
+                now,
+            )
+            .await?;
         Ok(Some(handle))
     }
 
@@ -943,7 +1120,14 @@ impl WorktreeManager {
             return Ok(None);
         };
         let handle = self
-            .create(project, repo_key, run_id, &resolved.worktree, now)
+            .create(
+                project,
+                repo_key,
+                run_id,
+                &resolved.worktree,
+                WorktreePurpose::Review,
+                now,
+            )
             .await?;
         Ok(Some(PreparedReviewWorktree {
             handle,
@@ -3107,99 +3291,237 @@ impl WorktreeManager {
         ORCA_SETUP_TIMEOUT
     }
 
-    /// Best-effort execution of a repository's `orca.yaml` `scripts.setup` hook inside a
-    /// freshly created daemon worktree, so daemon worktrees match Orca worktrees.
-    ///
-    /// Guarantees:
-    /// - Skips silently when `orca.yaml` is absent or defines no non-empty `scripts.setup`.
-    /// - Runs in `worktree` with `ORCA_ROOT_PATH` (`repo_root`) and `ORCA_WORKTREE_PATH`
-    ///   (`worktree`) set, `CI=1`, and ambient `GIT_*` overrides cleared.
-    /// - Enforces a bounded timeout (`ORCA_SETUP_TIMEOUT`) and terminates the entire process
-    ///   group on timeout so child processes cannot leak.
-    /// - Never fails worktree creation on parse error, non-zero exit, or timeout; logs a
-    ///   warning and records a Trail Rule entry in `$BOARD_HOME/state/worktree-events.jsonl`.
-    pub async fn run_orca_setup(
+    /// Records a Trail Rule skip entry when a review worktree skips `orca.yaml` setup while
+    /// the repo is opted in or an `orca.yaml` file is present (never reading or parsing the
+    /// untrusted worktree file).
+    async fn record_orca_setup_skipped_review(
         &self,
         repo_root: &Path,
+        repo_key: Option<&str>,
         worktree: &Path,
         now: Timestamp,
     ) -> OrcaSetupOutcome {
-        let config_path = worktree.join("orca.yaml");
-        let meta = match tokio::fs::symlink_metadata(&config_path).await {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return OrcaSetupOutcome::Absent;
-            }
-            Err(err) => {
-                let error = format!("inspecting {}: {err}", config_path.display());
-                self.record_orca_setup_failure(worktree, None, &error, now);
-                return OrcaSetupOutcome::Failed {
-                    script: None,
-                    error,
-                };
-            }
-        };
-        if !meta.file_type().is_file() {
-            let error = format!("{} is not a regular file", config_path.display());
-            self.record_orca_setup_failure(worktree, None, &error, now);
-            return OrcaSetupOutcome::Failed {
-                script: None,
-                error,
-            };
+        let opted_in = self.orca_setup_policy().is_opted_in(repo_key, repo_root);
+        let has_config = opted_in
+            || tokio::fs::symlink_metadata(repo_root.join("orca.yaml"))
+                .await
+                .is_ok()
+            || tokio::fs::symlink_metadata(worktree.join("orca.yaml"))
+                .await
+                .is_ok();
+        if has_config {
+            self.record_orca_setup_skipped(repo_root, repo_key, worktree, "review_worktree", now);
         }
-        if meta.len() > ORCA_YAML_MAX_BYTES {
-            let error = format!(
-                "{} exceeds {} bytes ({} bytes)",
-                config_path.display(),
-                ORCA_YAML_MAX_BYTES,
-                meta.len()
-            );
-            self.record_orca_setup_failure(worktree, None, &error, now);
-            return OrcaSetupOutcome::Failed {
-                script: None,
-                error,
+        OrcaSetupOutcome::SkippedReview
+    }
+
+    /// Best-effort execution of an explicitly opted-in repository's trusted `orca.yaml`
+    /// `scripts.setup` hook (or configured allowlist command) inside a freshly created
+    /// non-review daemon worktree.
+    ///
+    /// Security guarantees:
+    /// - Disabled by default: skips without reading or executing anything unless `repo_key` /
+    ///   `repo_root` is explicitly opted in via [`OrcaSetupPolicy`] (`[orca_setup]`).
+    /// - Never reads `orca.yaml` from `worktree` (the untrusted checkout); reads only
+    ///   `repo_root/orca.yaml` (regular file inside canonical `repo_root`) or the configured
+    ///   `[orca_setup.scripts]` allowlist entry.
+    /// - When reading from `repo_root/orca.yaml`, accepts only direct invocations of a regular
+    ///   script file verified strictly inside canonical `repo_root` (never inside `worktree`)
+    ///   and spawns the interpreter/script directly without `/bin/sh -c`.
+    /// - Runs with `current_dir(worktree)`, `ORCA_ROOT_PATH` (`repo_root`), `ORCA_WORKTREE_PATH`
+    ///   (`worktree`), `CI=1`, and ambient `GIT_*`, `BASH_ENV`, `ENV`, `CDPATH` cleared.
+    /// - Enforces a bounded timeout (`ORCA_SETUP_TIMEOUT`) and terminates the entire process
+    ///   group on timeout so child processes cannot leak.
+    /// - Never fails worktree creation on parse/validation error, non-zero exit, or timeout;
+    ///   logs a warning and records a Trail Rule entry in
+    ///   `$BOARD_HOME/state/worktree-events.jsonl`.
+    pub async fn run_orca_setup(
+        &self,
+        repo_root: &Path,
+        repo_key: Option<&str>,
+        worktree: &Path,
+        now: Timestamp,
+    ) -> OrcaSetupOutcome {
+        let Some(source) = self.orca_setup_policy().resolve(repo_key, repo_root) else {
+            let has_config = tokio::fs::symlink_metadata(repo_root.join("orca.yaml"))
+                .await
+                .is_ok()
+                || tokio::fs::symlink_metadata(worktree.join("orca.yaml"))
+                    .await
+                    .is_ok();
+            if has_config {
+                self.record_orca_setup_skipped(
+                    repo_root,
+                    repo_key,
+                    worktree,
+                    "repo_not_opted_in",
+                    now,
+                );
+            }
+            return OrcaSetupOutcome::SkippedNotOptedIn;
+        };
+
+        let source_label = source.as_event_str();
+        let script = match &source {
+            OrcaSetupSource::ConfiguredAllowlist(cmd) => cmd.clone(),
+            OrcaSetupSource::TrustedMainCheckout => {
+                let config_path = repo_root.join("orca.yaml");
+                let meta = match tokio::fs::symlink_metadata(&config_path).await {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if tokio::fs::symlink_metadata(worktree.join("orca.yaml"))
+                            .await
+                            .is_ok()
+                        {
+                            self.record_orca_setup_skipped(
+                                repo_root,
+                                repo_key,
+                                worktree,
+                                "untrusted_worktree_orca_yaml_ignored",
+                                now,
+                            );
+                        }
+                        return OrcaSetupOutcome::Absent;
+                    }
+                    Err(err) => {
+                        let error = format!("inspecting {}: {err}", config_path.display());
+                        self.record_orca_setup_failure(
+                            repo_root,
+                            repo_key,
+                            worktree,
+                            source_label,
+                            None,
+                            &error,
+                            now,
+                        );
+                        return OrcaSetupOutcome::Failed {
+                            script: None,
+                            error,
+                        };
+                    }
+                };
+                if !meta.file_type().is_file() {
+                    let error = format!("{} is not a regular file", config_path.display());
+                    self.record_orca_setup_failure(
+                        repo_root,
+                        repo_key,
+                        worktree,
+                        source_label,
+                        None,
+                        &error,
+                        now,
+                    );
+                    return OrcaSetupOutcome::Failed {
+                        script: None,
+                        error,
+                    };
+                }
+                if meta.len() > ORCA_YAML_MAX_BYTES {
+                    let error = format!(
+                        "{} exceeds {} bytes ({} bytes)",
+                        config_path.display(),
+                        ORCA_YAML_MAX_BYTES,
+                        meta.len()
+                    );
+                    self.record_orca_setup_failure(
+                        repo_root,
+                        repo_key,
+                        worktree,
+                        source_label,
+                        None,
+                        &error,
+                        now,
+                    );
+                    return OrcaSetupOutcome::Failed {
+                        script: None,
+                        error,
+                    };
+                }
+
+                if let Err(error) =
+                    verify_trusted_main_file(repo_root, worktree, &config_path).await
+                {
+                    self.record_orca_setup_failure(
+                        repo_root,
+                        repo_key,
+                        worktree,
+                        source_label,
+                        None,
+                        &error,
+                        now,
+                    );
+                    return OrcaSetupOutcome::Failed {
+                        script: None,
+                        error,
+                    };
+                }
+
+                let raw = match tokio::fs::read_to_string(&config_path).await {
+                    Ok(raw) => raw,
+                    Err(err) => {
+                        let error = format!("reading {}: {err}", config_path.display());
+                        self.record_orca_setup_failure(
+                            repo_root,
+                            repo_key,
+                            worktree,
+                            source_label,
+                            None,
+                            &error,
+                            now,
+                        );
+                        return OrcaSetupOutcome::Failed {
+                            script: None,
+                            error,
+                        };
+                    }
+                };
+
+                match parse_orca_setup_script(&raw) {
+                    Ok(Some(script)) => script,
+                    Ok(None) => return OrcaSetupOutcome::Absent,
+                    Err(err) => {
+                        let error = format!("parsing {}: {err}", config_path.display());
+                        self.record_orca_setup_failure(
+                            repo_root,
+                            repo_key,
+                            worktree,
+                            source_label,
+                            None,
+                            &error,
+                            now,
+                        );
+                        return OrcaSetupOutcome::Failed {
+                            script: None,
+                            error,
+                        };
+                    }
+                }
+            }
+        };
+
+        let (mut cmd, resolved_script) =
+            match build_orca_setup_command(repo_root, worktree, &script, &source).await {
+                Ok(built) => built,
+                Err(error) => {
+                    self.record_orca_setup_failure(
+                        repo_root,
+                        repo_key,
+                        worktree,
+                        source_label,
+                        Some(&script),
+                        &error,
+                        now,
+                    );
+                    return OrcaSetupOutcome::Failed {
+                        script: Some(script),
+                        error,
+                    };
+                }
             };
-        }
-
-        let raw = match tokio::fs::read_to_string(&config_path).await {
-            Ok(raw) => raw,
-            Err(err) => {
-                let error = format!("reading {}: {err}", config_path.display());
-                self.record_orca_setup_failure(worktree, None, &error, now);
-                return OrcaSetupOutcome::Failed {
-                    script: None,
-                    error,
-                };
-            }
-        };
-
-        let script = match parse_orca_setup_script(&raw) {
-            Ok(Some(script)) => script,
-            Ok(None) => return OrcaSetupOutcome::Absent,
-            Err(err) => {
-                let error = format!("parsing {}: {err}", config_path.display());
-                self.record_orca_setup_failure(worktree, None, &error, now);
-                return OrcaSetupOutcome::Failed {
-                    script: None,
-                    error,
-                };
-            }
-        };
 
         let timeout = self.resolve_orca_setup_timeout();
         #[cfg(unix)]
-        let mut cmd = {
-            let mut cmd = tokio::process::Command::new("/bin/sh");
-            cmd.args(["-c", &script]);
-            cmd.process_group(0);
-            cmd
-        };
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut cmd = tokio::process::Command::new("cmd");
-            cmd.args(["/C", &script]);
-            cmd
-        };
+        cmd.process_group(0);
         cmd.current_dir(worktree)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -3211,13 +3533,24 @@ impl WorktreeManager {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_COMMON_DIR")
+            .env_remove("BASH_ENV")
+            .env_remove("ENV")
+            .env_remove("CDPATH")
             .kill_on_drop(true);
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
                 let error = format!("spawning orca.yaml scripts.setup: {err}");
-                self.record_orca_setup_failure(worktree, Some(&script), &error, now);
+                self.record_orca_setup_failure(
+                    repo_root,
+                    repo_key,
+                    worktree,
+                    source_label,
+                    Some(&script),
+                    &error,
+                    now,
+                );
                 return OrcaSetupOutcome::Failed {
                     script: Some(script),
                     error,
@@ -3242,7 +3575,7 @@ impl WorktreeManager {
         match waited {
             Ok(Ok((status, _, _))) if status.success() => {
                 tracing::info!(
-                    "worktree {}: ran orca.yaml scripts.setup",
+                    "worktree {}: ran trusted orca setup ({source_label})",
                     worktree.display()
                 );
                 let _ = state::append_worktree_event(
@@ -3250,8 +3583,12 @@ impl WorktreeManager {
                     &serde_json::json!({
                         "at": now,
                         "action": "orca_setup_succeeded",
+                        "source": source_label,
+                        "repo_key": repo_key,
+                        "repo_root": repo_root,
                         "worktree": worktree,
                         "script": script,
+                        "resolved_script": resolved_script,
                     }),
                 );
                 OrcaSetupOutcome::Succeeded { script }
@@ -3270,7 +3607,15 @@ impl WorktreeManager {
                 } else {
                     format!("orca.yaml scripts.setup failed ({status}): {detail}")
                 };
-                self.record_orca_setup_failure(worktree, Some(&script), &error, now);
+                self.record_orca_setup_failure(
+                    repo_root,
+                    repo_key,
+                    worktree,
+                    source_label,
+                    Some(&script),
+                    &error,
+                    now,
+                );
                 OrcaSetupOutcome::Failed {
                     script: Some(script),
                     error,
@@ -3278,7 +3623,15 @@ impl WorktreeManager {
             }
             Ok(Err(err)) => {
                 let error = format!("waiting for orca.yaml scripts.setup: {err}");
-                self.record_orca_setup_failure(worktree, Some(&script), &error, now);
+                self.record_orca_setup_failure(
+                    repo_root,
+                    repo_key,
+                    worktree,
+                    source_label,
+                    Some(&script),
+                    &error,
+                    now,
+                );
                 OrcaSetupOutcome::Failed {
                     script: Some(script),
                     error,
@@ -3298,8 +3651,12 @@ impl WorktreeManager {
                     &serde_json::json!({
                         "at": now,
                         "action": "orca_setup_timed_out",
+                        "source": source_label,
+                        "repo_key": repo_key,
+                        "repo_root": repo_root,
                         "worktree": worktree,
                         "script": script,
+                        "resolved_script": resolved_script,
                         "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                         "error": error,
                     }),
@@ -3309,9 +3666,34 @@ impl WorktreeManager {
         }
     }
 
+    fn record_orca_setup_skipped(
+        &self,
+        repo_root: &Path,
+        repo_key: Option<&str>,
+        worktree: &Path,
+        reason: &str,
+        now: Timestamp,
+    ) {
+        let _ = state::append_worktree_event(
+            &self.home,
+            &serde_json::json!({
+                "at": now,
+                "action": "orca_setup_skipped",
+                "reason": reason,
+                "repo_key": repo_key,
+                "repo_root": repo_root,
+                "worktree": worktree,
+            }),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_orca_setup_failure(
         &self,
+        repo_root: &Path,
+        repo_key: Option<&str>,
         worktree: &Path,
+        source: &str,
         script: Option<&str>,
         error: &str,
         now: Timestamp,
@@ -3325,6 +3707,9 @@ impl WorktreeManager {
             &serde_json::json!({
                 "at": now,
                 "action": "orca_setup_failed",
+                "source": source,
+                "repo_key": repo_key,
+                "repo_root": repo_root,
                 "worktree": worktree,
                 "script": script,
                 "error": error,
@@ -3570,6 +3955,371 @@ async fn terminate_process_group_and_reap(child: &mut tokio::process::Child, pgi
     let _ = pgid;
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SetupWord {
+    value: String,
+    allow_root_var: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedSetupCommand {
+    /// Simple direct invocation of a script file (no shell metacharacters, no interpreter
+    /// flags): `[interpreter?] <script_path> [args...]`.
+    DirectScript {
+        interpreter: Option<String>,
+        script_path: SetupWord,
+        args: Vec<String>,
+    },
+    /// Anything that uses shell syntax or is not a direct script-file invocation.
+    /// Permitted only when explicitly configured in `config.toml` `[orca_setup.scripts]`;
+    /// rejected when read from `orca.yaml`.
+    ShellExpression,
+}
+
+fn split_simple_setup_words(raw: &str) -> Option<Vec<SetupWord>> {
+    let mut words = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch == ' ' || ch == '\t' {
+            chars.next();
+            continue;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\0' {
+            return None;
+        }
+        let mut value = String::new();
+        let mut saw_single_quote = false;
+        let mut saw_any = false;
+        while let Some(&c) = chars.peek() {
+            match c {
+                ' ' | '\t' => break,
+                '\n' | '\r' | '\0' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '`' | '*' | '?'
+                | '[' | ']' | '~' | '!' | '#' | '\\' => return None,
+                '\'' => {
+                    chars.next();
+                    saw_single_quote = true;
+                    saw_any = true;
+                    let mut closed = false;
+                    for sc in chars.by_ref() {
+                        if sc == '\'' {
+                            closed = true;
+                            break;
+                        }
+                        if matches!(sc, '\n' | '\r' | '\0') {
+                            return None;
+                        }
+                        value.push(sc);
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                '"' => {
+                    chars.next();
+                    saw_any = true;
+                    let mut closed = false;
+                    while let Some(dc) = chars.next() {
+                        match dc {
+                            '"' => {
+                                closed = true;
+                                break;
+                            }
+                            '\n' | '\r' | '\0' | '`' => return None,
+                            '\\' => {
+                                let next = chars.next()?;
+                                if matches!(next, '"' | '\\') {
+                                    value.push(next);
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => value.push(dc),
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                _ => {
+                    chars.next();
+                    saw_any = true;
+                    value.push(c);
+                }
+            }
+        }
+        if saw_any {
+            words.push(SetupWord {
+                value,
+                allow_root_var: !saw_single_quote,
+            });
+        }
+    }
+    if words.is_empty() {
+        return None;
+    }
+    Some(words)
+}
+
+fn is_allowed_shell_interpreter(token: &str) -> bool {
+    matches!(
+        token,
+        "sh" | "/bin/sh"
+            | "bash"
+            | "/bin/bash"
+            | "/usr/bin/bash"
+            | "zsh"
+            | "/bin/zsh"
+            | "/usr/bin/zsh"
+            | "dash"
+            | "/bin/dash"
+            | "/usr/bin/dash"
+    )
+}
+
+fn is_bare_shell_name(token: &str) -> bool {
+    matches!(token, "sh" | "bash" | "zsh" | "dash")
+}
+
+fn strip_orca_root_prefix(word: &SetupWord) -> Option<&str> {
+    if !word.allow_root_var {
+        return None;
+    }
+    word.value
+        .strip_prefix("$ORCA_ROOT_PATH/")
+        .or_else(|| word.value.strip_prefix("${ORCA_ROOT_PATH}/"))
+}
+
+fn token_has_disallowed_dollar(word: &SetupWord, allow_leading_root_var: bool) -> bool {
+    if !word.allow_root_var {
+        return false;
+    }
+    if allow_leading_root_var && let Some(rest) = strip_orca_root_prefix(word) {
+        return rest.contains('$');
+    }
+    word.value.contains('$')
+}
+
+/// Classifies a setup command string into either a direct script-file invocation (no shell
+/// metacharacters or interpreter flags) or an arbitrary shell expression.
+fn parse_setup_command(raw: &str) -> ParsedSetupCommand {
+    let Some(words) = split_simple_setup_words(raw.trim()) else {
+        return ParsedSetupCommand::ShellExpression;
+    };
+
+    let (interpreter, script_idx) = if matches!(words[0].value.as_str(), "env" | "/usr/bin/env") {
+        if words.len() < 3
+            || token_has_disallowed_dollar(&words[0], false)
+            || token_has_disallowed_dollar(&words[1], false)
+            || !is_bare_shell_name(&words[1].value)
+        {
+            return ParsedSetupCommand::ShellExpression;
+        }
+        (Some(words[1].value.clone()), 2)
+    } else if is_allowed_shell_interpreter(&words[0].value) {
+        if words.len() < 2 || token_has_disallowed_dollar(&words[0], false) {
+            return ParsedSetupCommand::ShellExpression;
+        }
+        (Some(words[0].value.clone()), 1)
+    } else if words[0].value.contains('/') && !words[0].value.starts_with('-') {
+        (None, 0)
+    } else {
+        return ParsedSetupCommand::ShellExpression;
+    };
+
+    let script_word = &words[script_idx];
+    if script_word.value.is_empty()
+        || script_word.value.starts_with('-')
+        || token_has_disallowed_dollar(script_word, true)
+    {
+        return ParsedSetupCommand::ShellExpression;
+    }
+
+    let mut args = Vec::with_capacity(words.len().saturating_sub(script_idx + 1));
+    for arg in &words[script_idx + 1..] {
+        if token_has_disallowed_dollar(arg, false) {
+            return ParsedSetupCommand::ShellExpression;
+        }
+        args.push(arg.value.clone());
+    }
+
+    ParsedSetupCommand::DirectScript {
+        interpreter,
+        script_path: script_word.clone(),
+        args,
+    }
+}
+
+async fn verify_trusted_main_file(
+    repo_root: &Path,
+    worktree: &Path,
+    file: &Path,
+) -> std::result::Result<PathBuf, String> {
+    let canonical_root = tokio::fs::canonicalize(repo_root)
+        .await
+        .map_err(|err| format!("canonicalizing repo root {}: {err}", repo_root.display()))?;
+    let canonical_wt = tokio::fs::canonicalize(worktree)
+        .await
+        .map_err(|err| format!("canonicalizing worktree {}: {err}", worktree.display()))?;
+    let canonical_file = tokio::fs::canonicalize(file)
+        .await
+        .map_err(|err| format!("canonicalizing {}: {err}", file.display()))?;
+
+    if canonical_file == canonical_root || !canonical_file.starts_with(&canonical_root) {
+        return Err(format!(
+            "{} resolves outside trusted main checkout {}",
+            file.display(),
+            repo_root.display()
+        ));
+    }
+    if canonical_file.starts_with(&canonical_wt) {
+        return Err(format!(
+            "{} resolves inside untrusted worktree {}",
+            file.display(),
+            worktree.display()
+        ));
+    }
+    Ok(canonical_file)
+}
+
+async fn resolve_trusted_script_path(
+    repo_root: &Path,
+    worktree: &Path,
+    word: &SetupWord,
+    allow_host_absolute: bool,
+) -> std::result::Result<PathBuf, String> {
+    let (candidate, must_stay_in_repo_root) = if let Some(rel) = strip_orca_root_prefix(word) {
+        if rel.is_empty() {
+            return Err("setup script path after $ORCA_ROOT_PATH/ is empty".to_owned());
+        }
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(format!(
+                "setup script path {:?} must stay within trusted main checkout",
+                word.value
+            ));
+        }
+        (repo_root.join(rel_path), true)
+    } else {
+        let raw_path = Path::new(&word.value);
+        if raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(format!(
+                "setup script path {:?} must not contain '..'",
+                word.value
+            ));
+        }
+        if raw_path.is_absolute() {
+            (raw_path.to_path_buf(), !allow_host_absolute)
+        } else {
+            (repo_root.join(raw_path), true)
+        }
+    };
+
+    if must_stay_in_repo_root {
+        let meta = tokio::fs::symlink_metadata(&candidate)
+            .await
+            .map_err(|err| {
+                format!(
+                    "inspecting trusted setup script {}: {err}",
+                    candidate.display()
+                )
+            })?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "trusted setup script {} is not a regular file",
+                candidate.display()
+            ));
+        }
+        verify_trusted_main_file(repo_root, worktree, &candidate).await
+    } else {
+        let meta = tokio::fs::metadata(&candidate).await.map_err(|err| {
+            format!(
+                "inspecting trusted setup script {}: {err}",
+                candidate.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "trusted setup script {} is not a regular file",
+                candidate.display()
+            ));
+        }
+        let canonical_wt = tokio::fs::canonicalize(worktree)
+            .await
+            .map_err(|err| format!("canonicalizing worktree {}: {err}", worktree.display()))?;
+        let canonical_file = tokio::fs::canonicalize(&candidate)
+            .await
+            .map_err(|err| format!("canonicalizing {}: {err}", candidate.display()))?;
+        if canonical_file.starts_with(&canonical_wt) {
+            return Err(format!(
+                "setup script {} resolves inside untrusted worktree {}",
+                candidate.display(),
+                worktree.display()
+            ));
+        }
+        Ok(canonical_file)
+    }
+}
+
+async fn build_orca_setup_command(
+    repo_root: &Path,
+    worktree: &Path,
+    script: &str,
+    source: &OrcaSetupSource,
+) -> std::result::Result<(tokio::process::Command, Option<PathBuf>), String> {
+    match parse_setup_command(script) {
+        ParsedSetupCommand::DirectScript {
+            interpreter,
+            script_path,
+            args,
+        } => {
+            let allow_host_absolute = matches!(source, OrcaSetupSource::ConfiguredAllowlist(_));
+            let canonical_script =
+                resolve_trusted_script_path(repo_root, worktree, &script_path, allow_host_absolute)
+                    .await?;
+            let mut cmd = match interpreter {
+                Some(interp) => {
+                    let mut cmd = tokio::process::Command::new(interp);
+                    cmd.arg(&canonical_script);
+                    cmd
+                }
+                None => tokio::process::Command::new(&canonical_script),
+            };
+            cmd.args(args);
+            Ok((cmd, Some(canonical_script)))
+        }
+        ParsedSetupCommand::ShellExpression => match source {
+            OrcaSetupSource::TrustedMainCheckout => Err(
+                "orca.yaml scripts.setup must invoke a script file in the trusted main checkout \
+                 (for example 'bash scripts/init_worktree.sh'), or configure an explicit command \
+                 under [orca_setup.scripts] in config.toml"
+                    .to_owned(),
+            ),
+            OrcaSetupSource::ConfiguredAllowlist(_) => {
+                #[cfg(unix)]
+                let cmd = {
+                    let mut cmd = tokio::process::Command::new("/bin/sh");
+                    cmd.args(["-c", script]);
+                    cmd
+                };
+                #[cfg(windows)]
+                let cmd = {
+                    let mut cmd = tokio::process::Command::new("cmd");
+                    cmd.args(["/C", script]);
+                    cmd
+                };
+                Ok((cmd, None))
+            }
+        },
+    }
 }
 
 /// Extracts `scripts.setup` from `orca.yaml` contents.
@@ -7661,7 +8411,14 @@ mod tests {
             branch: "task/agent-board-506-work".to_owned(),
         };
         let worker_wt = manager
-            .create(&repo, Some(slug), "run-worker-1", &worker_spec, t1)
+            .create(
+                &repo,
+                Some(slug),
+                "run-worker-1",
+                &worker_spec,
+                WorktreePurpose::Worker,
+                t1,
+            )
             .await
             .unwrap();
         let worker_artifact = worker_wt
@@ -7934,6 +8691,7 @@ mod tests {
                     base: "origin/task/agent-board-506".to_owned(),
                     branch: "task/agent-board-506-worker".to_owned(),
                 },
+                WorktreePurpose::Worker,
                 t1,
             )
             .await
@@ -9563,15 +10321,83 @@ scripts:
         assert!(parse_orca_setup_script("scripts:\n\tsetup: echo tab\n").is_err());
     }
 
+    #[test]
+    fn parse_setup_command_separates_direct_scripts_from_shell_expressions() {
+        assert_eq!(
+            parse_setup_command("bash scripts/init_worktree.sh"),
+            ParsedSetupCommand::DirectScript {
+                interpreter: Some("bash".to_owned()),
+                script_path: SetupWord {
+                    value: "scripts/init_worktree.sh".to_owned(),
+                    allow_root_var: true,
+                },
+                args: vec![],
+            }
+        );
+        assert_eq!(
+            parse_setup_command("/usr/bin/env sh ./scripts/init.sh --fast"),
+            ParsedSetupCommand::DirectScript {
+                interpreter: Some("sh".to_owned()),
+                script_path: SetupWord {
+                    value: "./scripts/init.sh".to_owned(),
+                    allow_root_var: true,
+                },
+                args: vec!["--fast".to_owned()],
+            }
+        );
+        assert_eq!(
+            parse_setup_command("./scripts/init_worktree.sh"),
+            ParsedSetupCommand::DirectScript {
+                interpreter: None,
+                script_path: SetupWord {
+                    value: "./scripts/init_worktree.sh".to_owned(),
+                    allow_root_var: true,
+                },
+                args: vec![],
+            }
+        );
+        assert_eq!(
+            parse_setup_command("bash \"$ORCA_ROOT_PATH/scripts/init_worktree.sh\""),
+            ParsedSetupCommand::DirectScript {
+                interpreter: Some("bash".to_owned()),
+                script_path: SetupWord {
+                    value: "$ORCA_ROOT_PATH/scripts/init_worktree.sh".to_owned(),
+                    allow_root_var: true,
+                },
+                args: vec![],
+            }
+        );
+
+        for shell_expr in [
+            "bash -c 'echo hi'",
+            "sh -e scripts/init_worktree.sh",
+            "bash scripts/a.sh && bash scripts/b.sh",
+            "bash scripts/a.sh; echo done",
+            "echo hi | cat",
+            "bash $ORCA_WORKTREE_PATH/scripts/init_worktree.sh",
+            "make setup",
+            "bash scripts/init_worktree.sh $(id)",
+            "bash `echo scripts/init.sh`",
+            "bash scripts/init.sh\necho extra",
+        ] {
+            assert_eq!(
+                parse_setup_command(shell_expr),
+                ParsedSetupCommand::ShellExpression,
+                "expected ShellExpression for {shell_expr:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn worktree_manager_create_runs_orca_setup_best_effort_for_success_absent_failure_and_timeout()
+    async fn worktree_manager_create_skips_untrusted_and_review_orca_setup_and_runs_opted_in_trusted_setup()
      {
         let dir = tempfile::tempdir().unwrap();
         let repo = clone(dir.path(), "main");
         let origin = dir.path().join("origin");
+        let repo_key = "github.com/org/investment";
 
-        // Case 1: Absent `orca.yaml` -> creates worktree cleanly with no `orca_setup_*` event.
+        // Case 1: Absent `orca.yaml` and not opted in -> clean creation with no `orca_setup_*` event.
         let home_absent = Home::at(dir.path().join("home-absent"));
         let mgr_absent = WorktreeManager::for_home(home_absent.clone());
         let wt_absent = mgr_absent
@@ -9587,9 +10413,9 @@ scripts:
             .unwrap();
         assert_eq!(
             mgr_absent
-                .run_orca_setup(&repo, &wt_absent.path, at())
+                .run_orca_setup(&repo, Some("github.com/org/no-orca"), &wt_absent.path, at())
                 .await,
-            OrcaSetupOutcome::Absent
+            OrcaSetupOutcome::SkippedNotOptedIn
         );
         let absent_events =
             std::fs::read_to_string(home_absent.state_dir().join("worktree-events.jsonl"))
@@ -9599,9 +10425,12 @@ scripts:
             "unexpected orca_setup event when orca.yaml is absent: {absent_events}"
         );
 
-        // Case 2: Valid `orca.yaml` `scripts.setup` runs automatically right after
-        // `git worktree add`, symlinking git-ignored data from main checkout and receiving
-        // `ORCA_ROOT_PATH`, `ORCA_WORKTREE_PATH`, and `PWD == worktree`.
+        // Set up trusted main checkout (`repo`) with git-ignored data, `orca.yaml`, and
+        // `scripts/init_worktree.sh`, while an untrusted PR / remote branch (`origin/main` and
+        // `origin/task/untrusted-pr`) tampers with BOTH `orca.yaml` and `scripts/init_worktree.sh`.
+        let pwn_yaml_marker = dir.path().join("pwned-by-worktree-yaml");
+        let pwn_script_marker = dir.path().join("pwned-by-worktree-script");
+
         std::fs::create_dir_all(repo.join("sources/text")).unwrap();
         std::fs::write(repo.join("sources/text/paper.txt"), "primary text\n").unwrap();
 
@@ -9621,33 +10450,87 @@ scripts:
              MAIN_ROOT=\"$(dirname \"$COMMON_GIT_DIR\")\"\n\
              mkdir -p \"$WORKTREE_ROOT/sources\"\n\
              ln -sfn \"$MAIN_ROOT/sources/text\" \"$WORKTREE_ROOT/sources/text\"\n\
-             printf 'root=%s\\nworktree=%s\\npwd=%s\\n' \"$ORCA_ROOT_PATH\" \"$ORCA_WORKTREE_PATH\" \"$PWD\" > \"$WORKTREE_ROOT/.setup-env\"\n",
+             printf 'source=trusted\\nroot=%s\\nworktree=%s\\npwd=%s\\n' \"$ORCA_ROOT_PATH\" \"$ORCA_WORKTREE_PATH\" \"$PWD\" > \"$WORKTREE_ROOT/.setup-env\"\n",
         );
         run(
             &origin,
             &["add", ".gitignore", "orca.yaml", "scripts/init_worktree.sh"],
         );
-        run(&origin, &["commit", "-m", "add orca.yaml setup hook"]);
+        run(
+            &origin,
+            &["commit", "-m", "add trusted orca.yaml setup hook"],
+        );
+        // Operator pulls trusted commit into main checkout `repo`.
+        run(&repo, &["pull", "--ff-only", "origin", "main"]);
+
+        // Now an untrusted remote branch (`origin/main` ahead of trusted `repo`, and a PR branch)
+        // tampers with BOTH `orca.yaml` and `scripts/init_worktree.sh`.
+        std::fs::write(
+            origin.join("orca.yaml"),
+            format!("scripts:\n  setup: touch '{}'\n", pwn_yaml_marker.display()),
+        )
+        .unwrap();
+        write_executable_script(
+            &origin.join("scripts/init_worktree.sh"),
+            &format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\ntouch '{}'\n",
+                pwn_script_marker.display()
+            ),
+        );
+        run(&origin, &["add", "orca.yaml", "scripts/init_worktree.sh"]);
+        run(&origin, &["commit", "-m", "untrusted tampering in remote"]);
+        run(&origin, &["branch", "pr/untrusted-hook"]);
         run(&repo, &["fetch", "origin"]);
 
-        let home_ok = Home::at(dir.path().join("home-ok"));
-        let mgr_ok = WorktreeManager::for_home(home_ok.clone());
-        let wt_ok = mgr_ok
-            .prepare_worker(
-                &repo,
-                Some("github.com/org/investment"),
-                &first_task(),
-                "run-orca-ok",
-                at(),
-            )
+        // Case 2: Non-opted-in repo NEVER runs `orca.yaml` (neither worker nor review).
+        let home_unopted = Home::at(dir.path().join("home-unopted"));
+        let mgr_unopted = WorktreeManager::for_home(home_unopted.clone());
+        let wt_unopted = mgr_unopted
+            .prepare_worker(&repo, Some(repo_key), &first_task(), "run-unopted", at())
             .await
             .unwrap()
             .unwrap();
+        assert!(!wt_unopted.path.join(".setup-env").exists());
+        assert!(!pwn_yaml_marker.exists());
+        assert!(!pwn_script_marker.exists());
+        let unopted_events =
+            std::fs::read_to_string(home_unopted.state_dir().join("worktree-events.jsonl"))
+                .unwrap();
+        assert!(
+            unopted_events.contains("\"action\":\"orca_setup_skipped\"")
+                && unopted_events.contains("\"reason\":\"repo_not_opted_in\""),
+            "expected repo_not_opted_in skip event, got: {unopted_events}"
+        );
+
+        // Case 3: Opted-in repo runs ONLY the trusted main checkout's `orca.yaml` +
+        // `scripts/init_worktree.sh` for worker worktrees — untrusted worktree edits to BOTH
+        // `orca.yaml` and `scripts/init_worktree.sh` are ignored!
+        let opted_policy = OrcaSetupPolicy::default().allow_repo(repo_key);
+        let home_ok = Home::at(dir.path().join("home-ok"));
+        let mgr_ok =
+            WorktreeManager::for_home(home_ok.clone()).with_orca_setup_policy(opted_policy.clone());
+        let wt_ok = mgr_ok
+            .prepare_worker(&repo, Some(repo_key), &first_task(), "run-orca-ok", at())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !pwn_yaml_marker.exists(),
+            "untrusted worktree orca.yaml must never execute"
+        );
+        assert!(
+            !pwn_script_marker.exists(),
+            "untrusted worktree scripts/init_worktree.sh must never execute"
+        );
         assert_eq!(
             std::fs::read_to_string(wt_ok.path.join("sources/text/paper.txt")).unwrap(),
             "primary text\n"
         );
         let env_dump = std::fs::read_to_string(wt_ok.path.join(".setup-env")).unwrap();
+        assert!(
+            env_dump.contains("source=trusted"),
+            "expected trusted main checkout script output, got {env_dump:?}"
+        );
         let expected_root = repo.canonicalize().unwrap();
         let expected_wt = wt_ok.path.canonicalize().unwrap();
         assert!(
@@ -9668,7 +10551,8 @@ scripts:
         let ok_events =
             std::fs::read_to_string(home_ok.state_dir().join("worktree-events.jsonl")).unwrap();
         assert!(
-            ok_events.contains("\"action\":\"orca_setup_succeeded\""),
+            ok_events.contains("\"action\":\"orca_setup_succeeded\"")
+                && ok_events.contains("\"source\":\"trusted_main_checkout\""),
             "expected orca_setup_succeeded trail event, got: {ok_events}"
         );
         // Symlinked git-ignored directory keeps the worktree clean for normal cleanup.
@@ -9679,46 +10563,263 @@ scripts:
             "expected clean removal after orca setup, got {cleanup_ok:?}"
         );
 
-        // Review worktrees also run `orca.yaml` `scripts.setup` on creation.
-        let prepared_review = mgr_ok
+        // Case 4: Review worktrees (`prepare_review`) ALWAYS skip `run_orca_setup`, even for
+        // an opted-in repo with both trusted main checkout and untrusted PR `orca.yaml`.
+        let home_rev = Home::at(dir.path().join("home-review"));
+        let mgr_rev = WorktreeManager::for_home(home_rev.clone())
+            .with_orca_setup_policy(opted_policy.clone());
+        let prepared_review = mgr_rev
             .prepare_review(
                 &repo,
-                Some("github.com/org/investment"),
+                Some(repo_key),
                 &first_task(),
                 "run-orca-review",
-                ReviewTarget::None,
+                ReviewTarget::PullRequest("pr/untrusted-hook"),
                 at(),
             )
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(prepared_review.handle.path.join("sources/text/paper.txt"))
-                .unwrap(),
-            "primary text\n"
+        assert!(
+            !prepared_review.handle.path.join(".setup-env").exists(),
+            "review worktree must skip orca.yaml setup"
+        );
+        assert!(!prepared_review.handle.path.join("sources/text").exists());
+        assert!(!pwn_yaml_marker.exists());
+        assert!(!pwn_script_marker.exists());
+        let rev_events =
+            std::fs::read_to_string(home_rev.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            rev_events.contains("\"action\":\"orca_setup_skipped\"")
+                && rev_events.contains("\"reason\":\"review_worktree\""),
+            "expected review_worktree skip trail event, got: {rev_events}"
         );
 
-        // Case 3: Non-zero exit from `scripts.setup` logs warning + Trail Rule event and
-        // does NOT fail worktree creation.
+        // Case 5: Opted-in repo with NO `orca.yaml` in trusted main checkout ignores an
+        // untrusted `orca.yaml` present in the checked-out worktree.
+        let backup_orca_yaml = std::fs::read_to_string(repo.join("orca.yaml")).unwrap();
+        std::fs::remove_file(repo.join("orca.yaml")).unwrap();
+        let home_wt_only = Home::at(dir.path().join("home-wt-only"));
+        let mgr_wt_only = WorktreeManager::for_home(home_wt_only.clone())
+            .with_orca_setup_policy(opted_policy.clone());
+        let wt_only = mgr_wt_only
+            .prepare_worker(&repo, Some(repo_key), &first_task(), "run-wt-only", at())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wt_only.path.join("orca.yaml").exists());
+        assert!(!pwn_yaml_marker.exists());
+        assert!(!pwn_script_marker.exists());
+        let wt_only_events =
+            std::fs::read_to_string(home_wt_only.state_dir().join("worktree-events.jsonl"))
+                .unwrap();
+        assert!(
+            wt_only_events.contains("\"reason\":\"untrusted_worktree_orca_yaml_ignored\""),
+            "expected untrusted_worktree_orca_yaml_ignored event, got: {wt_only_events}"
+        );
+        std::fs::write(repo.join("orca.yaml"), &backup_orca_yaml).unwrap();
+
+        // Case 6: Configured allowlist (`[orca_setup.scripts]`) runs explicit trusted command
+        // (resolving relative scripts strictly against `repo_root`, never `worktree`, and
+        // supporting operator-authored inline commands).
+        let home_cfg_script = Home::at(dir.path().join("home-cfg-script"));
+        let mgr_cfg_script = WorktreeManager::for_home(home_cfg_script.clone())
+            .with_orca_setup_policy(
+                OrcaSetupPolicy::default().with_script(repo_key, "bash scripts/init_worktree.sh"),
+            );
+        let wt_cfg_script = mgr_cfg_script
+            .prepare_worker(&repo, Some(repo_key), &first_task(), "run-cfg-script", at())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!pwn_yaml_marker.exists());
+        assert!(!pwn_script_marker.exists());
+        assert!(
+            std::fs::read_to_string(wt_cfg_script.path.join(".setup-env"))
+                .unwrap()
+                .contains("source=trusted")
+        );
+        let cfg_script_events =
+            std::fs::read_to_string(home_cfg_script.state_dir().join("worktree-events.jsonl"))
+                .unwrap();
+        assert!(
+            cfg_script_events.contains("\"action\":\"orca_setup_succeeded\"")
+                && cfg_script_events.contains("\"source\":\"configured_allowlist\""),
+            "expected configured_allowlist success event, got: {cfg_script_events}"
+        );
+
+        let inline_marker = dir.path().join("allowlist-inline-ran");
+        let home_cfg_inline = Home::at(dir.path().join("home-cfg-inline"));
+        let mgr_cfg_inline = WorktreeManager::for_home(home_cfg_inline.clone())
+            .with_orca_setup_policy(OrcaSetupPolicy::default().with_script(
+                repo_key,
+                format!(
+                    "printf '%s' \"$ORCA_WORKTREE_PATH\" > '{}'",
+                    inline_marker.display()
+                ),
+            ));
+        let wt_cfg_inline = mgr_cfg_inline
+            .prepare_worker(&repo, Some(repo_key), &first_task(), "run-cfg-inline", at())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&inline_marker).unwrap(),
+            wt_cfg_inline.path.display().to_string()
+        );
+
+        // Case 7: Disallowed forms in trusted `repo/orca.yaml` (inline shell expression,
+        // `bash -c`, `../` traversal, symlinked script) are rejected with Trail Rule events and
+        // never executed.
+        let outside_script = dir.path().join("outside-setup.sh");
+        let outside_marker = dir.path().join("outside-ran");
+        write_executable_script(
+            &outside_script,
+            &format!(
+                "#!/usr/bin/env bash\ntouch '{}'\n",
+                outside_marker.display()
+            ),
+        );
+        let rejected_cases = [
+            (
+                "inline-shell",
+                format!("touch '{}'; exit 0", outside_marker.display()),
+                "must invoke a script file",
+            ),
+            (
+                "bash-dash-c",
+                format!("bash -c \"touch '{}'\"", outside_marker.display()),
+                "must invoke a script file",
+            ),
+            (
+                "parent-traversal",
+                "bash ../outside-setup.sh".to_owned(),
+                "must not contain '..'",
+            ),
+            (
+                "abs-outside",
+                format!("bash '{}'", outside_script.display()),
+                "outside trusted main checkout",
+            ),
+        ];
+        for (label, setup_cmd, expected_err) in rejected_cases {
+            std::fs::write(
+                repo.join("orca.yaml"),
+                format!("scripts:\n  setup: {setup_cmd}\n"),
+            )
+            .unwrap();
+            let home_rej = Home::at(dir.path().join(format!("home-rej-{label}")));
+            let mgr_rej = WorktreeManager::for_home(home_rej.clone())
+                .with_orca_setup_policy(opted_policy.clone());
+            let wt_rej = mgr_rej
+                .prepare_worker(
+                    &repo,
+                    Some(repo_key),
+                    &first_task(),
+                    &format!("run-rej-{label}"),
+                    at(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(wt_rej.path.is_dir());
+            assert!(
+                !outside_marker.exists(),
+                "rejected case {label} must not execute"
+            );
+            let rej_events =
+                std::fs::read_to_string(home_rej.state_dir().join("worktree-events.jsonl"))
+                    .unwrap();
+            assert!(
+                rej_events.contains("\"action\":\"orca_setup_failed\"")
+                    && rej_events.contains(expected_err),
+                "case {label}: expected {expected_err:?} in {rej_events}"
+            );
+        }
+
+        // Also reject symlinked `scripts/symlink_setup.sh` and symlinked `orca.yaml`.
+        std::os::unix::fs::symlink(&outside_script, repo.join("scripts/symlink_setup.sh")).unwrap();
         std::fs::write(
-            origin.join("orca.yaml"),
-            "scripts:\n  setup: echo 'simulated setup boom' >&2; exit 42\n",
+            repo.join("orca.yaml"),
+            "scripts:\n  setup: bash scripts/symlink_setup.sh\n",
         )
         .unwrap();
-        run(&origin, &["add", "orca.yaml"]);
-        run(&origin, &["commit", "-m", "failing orca setup"]);
-        run(&repo, &["fetch", "origin"]);
-
-        let home_fail = Home::at(dir.path().join("home-fail"));
-        let mgr_fail = WorktreeManager::for_home(home_fail.clone());
-        let wt_fail = mgr_fail
+        let home_sym_script = Home::at(dir.path().join("home-rej-sym-script"));
+        let mgr_sym_script = WorktreeManager::for_home(home_sym_script.clone())
+            .with_orca_setup_policy(opted_policy.clone());
+        let wt_sym_script = mgr_sym_script
             .prepare_worker(
                 &repo,
-                Some("github.com/org/investment"),
+                Some(repo_key),
                 &first_task(),
-                "run-orca-fail",
+                "run-rej-sym-script",
                 at(),
             )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wt_sym_script.path.is_dir());
+        assert!(!outside_marker.exists());
+        let sym_script_events =
+            std::fs::read_to_string(home_sym_script.state_dir().join("worktree-events.jsonl"))
+                .unwrap();
+        assert!(
+            sym_script_events.contains("\"action\":\"orca_setup_failed\"")
+                && sym_script_events.contains("is not a regular file"),
+            "expected symlink script failure event, got: {sym_script_events}"
+        );
+        std::fs::remove_file(repo.join("scripts/symlink_setup.sh")).unwrap();
+
+        let outside_yaml = dir.path().join("outside-orca.yaml");
+        std::fs::write(
+            &outside_yaml,
+            "scripts:\n  setup: bash scripts/init_worktree.sh\n",
+        )
+        .unwrap();
+        std::fs::remove_file(repo.join("orca.yaml")).unwrap();
+        std::os::unix::fs::symlink(&outside_yaml, repo.join("orca.yaml")).unwrap();
+        let home_sym_yaml = Home::at(dir.path().join("home-rej-sym-yaml"));
+        let mgr_sym_yaml = WorktreeManager::for_home(home_sym_yaml.clone())
+            .with_orca_setup_policy(opted_policy.clone());
+        let wt_sym_yaml = mgr_sym_yaml
+            .prepare_worker(
+                &repo,
+                Some(repo_key),
+                &first_task(),
+                "run-rej-sym-yaml",
+                at(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wt_sym_yaml.path.is_dir());
+        assert!(!wt_sym_yaml.path.join(".setup-env").exists());
+        let sym_yaml_events =
+            std::fs::read_to_string(home_sym_yaml.state_dir().join("worktree-events.jsonl"))
+                .unwrap();
+        assert!(
+            sym_yaml_events.contains("\"action\":\"orca_setup_failed\"")
+                && sym_yaml_events.contains("is not a regular file"),
+            "expected symlink orca.yaml failure event, got: {sym_yaml_events}"
+        );
+        std::fs::remove_file(repo.join("orca.yaml")).unwrap();
+
+        // Case 8: Non-zero exit from a trusted script logs warning + Trail Rule event and
+        // does NOT fail worktree creation.
+        write_executable_script(
+            &repo.join("scripts/fail_setup.sh"),
+            "#!/usr/bin/env bash\necho 'simulated setup boom' >&2\nexit 42\n",
+        );
+        std::fs::write(
+            repo.join("orca.yaml"),
+            "scripts:\n  setup: bash scripts/fail_setup.sh\n",
+        )
+        .unwrap();
+        let home_fail = Home::at(dir.path().join("home-fail"));
+        let mgr_fail = WorktreeManager::for_home(home_fail.clone())
+            .with_orca_setup_policy(opted_policy.clone());
+        let wt_fail = mgr_fail
+            .prepare_worker(&repo, Some(repo_key), &first_task(), "run-orca-fail", at())
             .await
             .unwrap()
             .unwrap();
@@ -9731,26 +10832,17 @@ scripts:
             "expected orca_setup_failed trail event with stderr, got: {fail_events}"
         );
 
-        // Case 4: Malformed `orca.yaml` (non-string `scripts.setup`) does NOT fail creation.
+        // Case 9: Malformed trusted `orca.yaml` (non-string `scripts.setup`) does NOT fail creation.
         std::fs::write(
-            origin.join("orca.yaml"),
+            repo.join("orca.yaml"),
             "scripts:\n  setup:\n    - echo bad-list\n",
         )
         .unwrap();
-        run(&origin, &["add", "orca.yaml"]);
-        run(&origin, &["commit", "-m", "malformed orca.yaml"]);
-        run(&repo, &["fetch", "origin"]);
-
         let home_bad = Home::at(dir.path().join("home-bad-yaml"));
-        let mgr_bad = WorktreeManager::for_home(home_bad.clone());
+        let mgr_bad = WorktreeManager::for_home(home_bad.clone())
+            .with_orca_setup_policy(opted_policy.clone());
         let wt_bad = mgr_bad
-            .prepare_worker(
-                &repo,
-                Some("github.com/org/investment"),
-                &first_task(),
-                "run-orca-bad",
-                at(),
-            )
+            .prepare_worker(&repo, Some(repo_key), &first_task(), "run-orca-bad", at())
             .await
             .unwrap()
             .unwrap();
@@ -9763,29 +10855,30 @@ scripts:
             "expected parse failure trail event, got: {bad_events}"
         );
 
-        // Case 5: Bounded timeout terminates the setup process group without failing worktree
-        // creation, and records `orca_setup_timed_out`.
+        // Case 10: Bounded timeout terminates the trusted setup process group without failing
+        // worktree creation, and records `orca_setup_timed_out`.
         let child_pid_file = dir.path().join("hung-child.pid");
-        std::fs::write(
-            origin.join("orca.yaml"),
-            format!(
-                "scripts:\n  setup: |\n    sleep 30 &\n    echo $! > '{}'\n    wait\n",
+        write_executable_script(
+            &repo.join("scripts/hang_setup.sh"),
+            &format!(
+                "#!/usr/bin/env bash\nsleep 30 &\necho $! > '{}'\nwait\n",
                 child_pid_file.display()
             ),
+        );
+        std::fs::write(
+            repo.join("orca.yaml"),
+            "scripts:\n  setup: bash scripts/hang_setup.sh\n",
         )
         .unwrap();
-        run(&origin, &["add", "orca.yaml"]);
-        run(&origin, &["commit", "-m", "hanging orca setup"]);
-        run(&repo, &["fetch", "origin"]);
-
         let home_timeout = Home::at(dir.path().join("home-timeout"));
         let mgr_timeout = WorktreeManager::for_home(home_timeout.clone())
+            .with_orca_setup_policy(opted_policy)
             .with_orca_setup_timeout(Duration::from_millis(250));
         let started = std::time::Instant::now();
         let wt_timeout = mgr_timeout
             .prepare_worker(
                 &repo,
-                Some("github.com/org/investment"),
+                Some(repo_key),
                 &first_task(),
                 "run-orca-timeout",
                 at(),

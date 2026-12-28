@@ -80,6 +80,7 @@ async fn daemon_review_build_cache_reuse_missing_and_rereview() {
                 base: "origin/task/agent-board-506".to_owned(),
                 branch: "task/agent-board-506-w1".to_owned(),
             },
+            crate::worktree::WorktreePurpose::Worker,
             t1,
         )
         .await
@@ -2042,5 +2043,326 @@ async fn cleanup_evicts_closed_task_build_caches_across_hosts() {
             .baseline_build_cache_candidate(slug)
             .is_none(),
         "expired done slot must not resurrect into _baseline"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_llm_spawn_skips_orca_setup_on_review_and_runs_only_trusted_checkout_on_opted_in_worker()
+ {
+    use crate::runner::FakeRunner;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let origin = dir.path().join("origin.git");
+    let repo = dir.path().join("repo");
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(
+        dir.path(),
+        &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+    );
+    std::fs::create_dir_all(repo.join("scripts")).unwrap();
+    std::fs::write(repo.join(".gitignore"), ".trusted-setup\n").unwrap();
+    std::fs::write(
+        repo.join("orca.yaml"),
+        "scripts:\n  setup: bash scripts/init_worktree.sh\n",
+    )
+    .unwrap();
+    let trusted_script = repo.join("scripts/init_worktree.sh");
+    std::fs::write(
+        &trusted_script,
+        "#!/usr/bin/env bash\nset -euo pipefail\necho 'trusted-ok' > \"$ORCA_WORKTREE_PATH/.trusted-setup\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&trusted_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &repo,
+        &["add", ".gitignore", "orca.yaml", "scripts/init_worktree.sh"],
+    );
+    git(&repo, &["commit", "-m", "trusted init"]);
+    git(&repo, &["push", "-u", "origin", "main"]);
+
+    // Untrusted PR branch tampers with BOTH `orca.yaml` and `scripts/init_worktree.sh`.
+    let pwn_yaml = dir.path().join("pwn-review-yaml");
+    let pwn_script = dir.path().join("pwn-review-script");
+    let task_id: TaskId = "agent-board-1120".parse().unwrap();
+    git(&repo, &["checkout", "-b", "task/agent-board-1120"]);
+    std::fs::write(
+        repo.join("orca.yaml"),
+        format!("scripts:\n  setup: touch '{}'\n", pwn_yaml.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        &trusted_script,
+        format!("#!/usr/bin/env bash\ntouch '{}'\n", pwn_script.display()),
+    )
+    .unwrap();
+    git(&repo, &["add", "orca.yaml", "scripts/init_worktree.sh"]);
+    git(&repo, &["commit", "-m", "untrusted pr edits"]);
+    git(&repo, &["push", "-u", "origin", "task/agent-board-1120"]);
+    git(&repo, &["checkout", "main"]);
+
+    let srv = UsageStubServer::start().await;
+    let t0: Timestamp = "2026-12-28T05:00:00Z".parse().unwrap();
+    let t1: Timestamp = "2026-12-28T05:01:00Z".parse().unwrap();
+    let board_slug: BoardSlug = "agent-board".parse().unwrap();
+    let repo_key = "github.com/org/investment".to_owned();
+
+    let board_json = serde_json::json!({
+        "slug": board_slug,
+        "title": "Agent Board",
+        "goal": "",
+        "repos": [repo_key],
+        "status": "active",
+        "autopilot": true,
+        "coordinator": null,
+        "home_devices": ["test-mac"],
+        "counts": {
+            "open": 1,
+            "doing": 0,
+            "blocked": 0,
+            "review": 0,
+            "done": 0,
+            "dropped": 0,
+            "ready": 1,
+            "ready_auto": 1,
+        },
+        "open_asks": 0,
+        "created_at": t0.to_rfc3339(),
+        "updated_at": t0.to_rfc3339(),
+    });
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), format!("/v1/boards/{board_slug}")),
+        (StatusCode::OK, board_json.clone()),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/boards".to_owned()),
+        (StatusCode::OK, serde_json::json!([board_json])),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/runs".to_owned()),
+        (StatusCode::OK, serde_json::json!([])),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("POST".to_owned(), "/v1/agents/register".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": "dispatch:test-mac",
+                "device": "test-mac",
+                "runtime": "antigravity",
+                "role": "coordinator",
+                "state": "running",
+                "created_at": t0.to_rfc3339(),
+                "updated_at": t0.to_rfc3339(),
+            }),
+        ),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("POST".to_owned(), format!("/v1/tasks/{task_id}/notes")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": 1,
+                "task": task_id,
+                "agent": "dispatch:test-mac",
+                "kind": "note",
+                "text": "started",
+                "at": t0.to_rfc3339(),
+            }),
+        ),
+    );
+
+    let set_task_status = |status: &str| {
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), format!("/v1/tasks/{task_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "task": {
+                        "id": task_id,
+                        "board": board_slug,
+                        "parent": null,
+                        "title": "Orca setup security test",
+                        "body": "",
+                        "acceptance": "",
+                        "priority": "p1",
+                        "status": status,
+                        "blocked_reason": null,
+                        "owner": null,
+                        "owner_stale": false,
+                        "blockers": [],
+                        "ready": true,
+                        "auto": true,
+                        "repo": repo_key,
+                        "version": 1,
+                        "created_by": "t3:user",
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t0.to_rfc3339(),
+                    },
+                    "notes": [{
+                        "id": 10,
+                        "task": task_id,
+                        "agent": "dispatch:test-mac",
+                        "kind": "note",
+                        "text": "note: the dispatcher started a worker for this task on branch task/agent-board-1120: acp run worker",
+                        "at": t0.to_rfc3339(),
+                    }],
+                    "evidence": [],
+                    "blocks": [],
+                    "children": [],
+                    "history": [],
+                }),
+            ),
+        );
+    };
+
+    let stub_run_patch = |rid: &RunId, kind: &str, at: Timestamp| {
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": rid,
+                    "board": board_slug,
+                    "task_id": task_id,
+                    "device": "test-mac",
+                    "kind": kind,
+                    "origin": "managed",
+                    "runner": "acp",
+                    "state": "running",
+                    "cost_units": 2,
+                    "lease_expires_at": (at + TimeDelta::minutes(3)).to_rfc3339(),
+                    "created_at": at.to_rfc3339(),
+                    "updated_at": at.to_rfc3339(),
+                }),
+            ),
+        );
+    };
+
+    let make_claimed = |rid: &RunId, kind: RunKind, at: Timestamp| ClaimedRun {
+        run: board_proto::Run {
+            id: rid.clone(),
+            board: Some(board_slug.clone()),
+            task_id: Some(task_id.clone()),
+            agent_id: None,
+            device: "test-mac".parse().unwrap(),
+            kind,
+            origin: board_proto::RunOrigin::Managed,
+            runner: "acp".to_owned(),
+            state: RunState::Leased,
+            cost_units: 2,
+            policy_version: None,
+            title: Some(format!("{rid} test")),
+            worktree_branch: None,
+            cwd: None,
+            attach_hint: None,
+            transcript_uri: None,
+            transcript_sha256: None,
+            conflict_locks: vec![],
+            outcome: None,
+            reason: None,
+            lease_expires_at: Some(at + TimeDelta::minutes(3)),
+            started_at: None,
+            ended_at: None,
+            created_at: at,
+            updated_at: at,
+        },
+        board: board_slug.clone(),
+        task_id: Some(task_id.clone()),
+        tasks: vec![task_id.clone()],
+        score: 1.0,
+        score_breakdown: board_proto::ScoreBreakdown::default(),
+        conflict_keys: vec![],
+        housekeeping_action: None,
+    };
+
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let mut cfg = Config {
+        dispatch_mode: DispatchMode::Pull,
+        orca_setup: Some(crate::config::OrcaSetupConfig {
+            allowed_repos: std::collections::BTreeSet::from([repo_key.clone()]),
+            scripts: BTreeMap::new(),
+        }),
+        ..Config::default()
+    };
+    cfg.projects.insert(repo_key.clone(), repo.clone());
+    let mut daemon = srv
+        .make_daemon(&home, cfg, UsageSource::Server)
+        .with_clock(Arc::new(move || t0));
+    daemon =
+        daemon.with_interactive_host(Some(Arc::new(crate::interactive_host::t3::T3Host::new(
+            Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing")))),
+        ))));
+    daemon.runners = RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+
+    let mut merge_deferred = BTreeMap::new();
+
+    // 1. RunKind::Review MUST skip `run_orca_setup` even though `repo_key` is opted in.
+    let review_run: RunId = "run-review-orca-skip".parse().unwrap();
+    set_task_status("review");
+    stub_run_patch(&review_run, "review", t0);
+    daemon
+        .execute_claimed_run(
+            make_claimed(&review_run, RunKind::Review, t0),
+            t0,
+            &mut merge_deferred,
+        )
+        .await;
+    let review_spawn = fake_acp.spawns().pop().expect("review run spawned");
+    assert!(
+        !review_spawn.workdir.join(".trusted-setup").exists(),
+        "RunKind::Review must skip orca.yaml setup"
+    );
+    assert!(!pwn_yaml.exists());
+    assert!(!pwn_script.exists());
+
+    // 2. RunKind::Worker on the opted-in repo runs ONLY the trusted main checkout's `orca.yaml`
+    //    and `scripts/init_worktree.sh`, even when resuming the untrusted branch whose worktree
+    //    contains tampered `orca.yaml` and `scripts/init_worktree.sh`.
+    let worker_run: RunId = "run-worker-orca-trusted".parse().unwrap();
+    set_task_status("open");
+    stub_run_patch(&worker_run, "worker", t1);
+    daemon
+        .execute_claimed_run(
+            make_claimed(&worker_run, RunKind::Worker, t1),
+            t1,
+            &mut merge_deferred,
+        )
+        .await;
+    let worker_spawn = fake_acp.spawns().pop().expect("worker run spawned");
+    assert_eq!(
+        std::fs::read_to_string(worker_spawn.workdir.join(".trusted-setup")).unwrap(),
+        "trusted-ok\n"
+    );
+    assert!(!pwn_yaml.exists());
+    assert!(!pwn_script.exists());
+
+    let events = std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+    assert!(
+        events.contains("\"action\":\"orca_setup_skipped\"")
+            && events.contains("\"reason\":\"review_worktree\"")
+            && events.contains("\"action\":\"orca_setup_succeeded\"")
+            && events.contains("\"source\":\"trusted_main_checkout\""),
+        "expected both review skip and trusted worker success Trail Rule events, got: {events}"
     );
 }

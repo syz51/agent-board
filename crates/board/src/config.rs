@@ -1,6 +1,6 @@
 //! Client configuration in `$BOARD_HOME` and the device token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -196,6 +196,52 @@ pub struct Config {
     /// Optional CoW Rust build-cache retention configuration (`[build_cache]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_cache: Option<BuildCacheConfig>,
+    /// Optional explicit per-repo opt-in configuration (`[orca_setup]`) for running trusted
+    /// `orca.yaml` `scripts.setup` hooks during non-review (worker) worktree creation.
+    /// Disabled by default for every repository; never runs on review worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_setup: Option<OrcaSetupConfig>,
+}
+
+/// Optional `[orca_setup]` configuration in `config.toml` controlling explicit per-repo
+/// opt-in for running `orca.yaml` `scripts.setup` hooks during non-review (worker) worktree
+/// creation. Disabled by default so untrusted checkouts never execute arbitrary shell
+/// commands on the daemon host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrcaSetupConfig {
+    /// Repositories explicitly opted in to reading `orca.yaml` and executing its referenced
+    /// script strictly from the trusted main checkout during worker worktree creation (never
+    /// on review worktrees). Entries may be repo keys (normalized via
+    /// [`board_proto::normalize_repo`] when applicable, matching `[projects]`) or absolute
+    /// main checkout paths.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "orca_setup_allowed_repos"
+    )]
+    pub allowed_repos: BTreeSet<String>,
+    /// Optional explicit per-repo trusted setup commands configured directly on this host
+    /// (`"github.com/owner/repo" = "bash scripts/init_worktree.sh"` or an explicit operator
+    /// command). A repo listed here is automatically opted in and uses this configured
+    /// command instead of reading `orca.yaml` (relative script paths still resolve strictly
+    /// inside the trusted main checkout).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "orca_setup_repo_scripts"
+    )]
+    pub scripts: BTreeMap<String, String>,
+}
+
+impl OrcaSetupConfig {
+    /// Resolves this config section into an effective [`crate::worktree::OrcaSetupPolicy`].
+    pub fn policy(&self) -> crate::worktree::OrcaSetupPolicy {
+        crate::worktree::OrcaSetupPolicy {
+            allowed_repos: self.allowed_repos.clone(),
+            scripts: self.scripts.clone(),
+        }
+    }
 }
 
 /// Optional `[build_cache]` configuration in `config.toml` controlling how many and how long
@@ -447,6 +493,15 @@ impl Config {
         self.build_cache
             .as_ref()
             .map(BuildCacheConfig::policy)
+            .unwrap_or_default()
+    }
+
+    /// Effective per-repo opt-in policy for running trusted `orca.yaml` setup hooks during
+    /// non-review (worker) worktree creation (defaults to empty / disabled for every repo).
+    pub fn orca_setup_policy(&self) -> crate::worktree::OrcaSetupPolicy {
+        self.orca_setup
+            .as_ref()
+            .map(OrcaSetupConfig::policy)
             .unwrap_or_default()
     }
 }
@@ -1057,6 +1112,55 @@ fn project_base_branches<'de, D: serde::Deserializer<'de>>(
             )));
         }
         normalized.insert(key_norm, branch.to_owned());
+    }
+    Ok(normalized)
+}
+
+fn normalize_orca_setup_repo_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if Path::new(trimmed).is_absolute() {
+        return Some(trimmed.to_owned());
+    }
+    Some(board_proto::normalize_repo(trimmed).unwrap_or_else(|| trimmed.to_owned()))
+}
+
+fn orca_setup_allowed_repos<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let mut normalized = BTreeSet::new();
+    for entry in raw {
+        let Some(key) = normalize_orca_setup_repo_key(&entry) else {
+            return Err(serde::de::Error::custom(
+                "orca_setup.allowed_repos contains an empty repo key",
+            ));
+        };
+        normalized.insert(key);
+    }
+    Ok(normalized)
+}
+
+fn orca_setup_repo_scripts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let raw = BTreeMap::<String, String>::deserialize(deserializer)?;
+    let mut normalized = BTreeMap::new();
+    for (key, script) in raw {
+        let Some(key_norm) = normalize_orca_setup_repo_key(&key) else {
+            return Err(serde::de::Error::custom(
+                "orca_setup.scripts key is empty: use a repo key or absolute checkout path",
+            ));
+        };
+        let script_trimmed = script.trim();
+        if script_trimmed.is_empty() {
+            return Err(serde::de::Error::custom(format!(
+                "orca_setup.scripts[{key:?}] is empty"
+            )));
+        }
+        normalized.insert(key_norm, script_trimmed.to_owned());
     }
     Ok(normalized)
 }
@@ -3338,6 +3442,51 @@ uri_prefix = "s3://archive-bucket/runs/"
 
         let bad_field: Result<Config, _> =
             toml::from_str("[build_cache]\nmax_per_repo = 1\nunknown = true\n");
+        assert!(bad_field.is_err());
+    }
+
+    #[test]
+    fn orca_setup_config_defaults_disabled_and_validates_entries() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        let default_policy = default_cfg.orca_setup_policy();
+        assert!(default_policy.allowed_repos.is_empty());
+        assert!(default_policy.scripts.is_empty());
+        assert!(!default_policy.is_opted_in(
+            Some("github.com/org/investment"),
+            Path::new("/tmp/investment")
+        ));
+
+        let cfg: Config = toml::from_str(
+            r#"
+[orca_setup]
+allowed_repos = ["https://github.com/Org/Investment.git", "/srv/local-repo"]
+
+[orca_setup.scripts]
+"git@github.com:Org/Custom.git" = "bash scripts/init_worktree.sh"
+"#,
+        )
+        .unwrap();
+        let policy = cfg.orca_setup_policy();
+        assert!(policy.allowed_repos.contains("github.com/org/investment"));
+        assert!(policy.allowed_repos.contains("/srv/local-repo"));
+        assert_eq!(
+            policy
+                .scripts
+                .get("github.com/org/custom")
+                .map(String::as_str),
+            Some("bash scripts/init_worktree.sh")
+        );
+
+        let empty_repo: Result<Config, _> =
+            toml::from_str("[orca_setup]\nallowed_repos = [\"  \"]\n");
+        assert!(empty_repo.is_err());
+
+        let empty_script: Result<Config, _> =
+            toml::from_str("[orca_setup.scripts]\n\"github.com/org/a\" = \"   \"\n");
+        assert!(empty_script.is_err());
+
+        let bad_field: Result<Config, _> =
+            toml::from_str("[orca_setup]\nallowed_repos = []\nunknown = true\n");
         assert!(bad_field.is_err());
     }
 }
