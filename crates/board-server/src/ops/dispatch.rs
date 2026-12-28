@@ -2690,6 +2690,9 @@ fn is_candidate_in_memory_fresh(
                     .active_task_kinds
                     .contains(&(tid.clone(), RunKind::Review))
                     || fresh
+                        .active_task_kinds
+                        .contains(&(tid.clone(), RunKind::Merge))
+                    || fresh
                         .legacy_judge_tasks
                         .contains(&(JudgeKind::Review, tid.clone()))
                 {
@@ -4604,16 +4607,18 @@ fn note_has_pr_or_none(text: &str) -> bool {
     note_has_pr_url(&lower)
 }
 
-/// Server-side pre-merge `Review` readiness gate: requires (a) no active managed worker run and
-/// owner is not actively `running` (or `owner_left` is true), AND (b) the task already has a PR
-/// URL in notes/evidence or a `pr: none` note, or has waited in `review` past
+/// Server-side pre-merge `Review` readiness gate: requires (a) no active managed worker or merge
+/// run and owner is not actively `running` (or `owner_left` is true), AND (b) the task already has
+/// a PR URL in notes/evidence or a `pr: none` note, or has waited in `review` past
 /// [`REVIEW_PR_FALLBACK_GRACE_MS`].
 fn is_review_ready(
     cx: &Ctx<'_>,
     task: &Task,
     active_task_kinds: &HashSet<(TaskId, RunKind)>,
 ) -> Result<bool> {
-    if active_task_kinds.contains(&(task.id.clone(), RunKind::Worker)) {
+    if active_task_kinds.contains(&(task.id.clone(), RunKind::Worker))
+        || active_task_kinds.contains(&(task.id.clone(), RunKind::Merge))
+    {
         return Ok(false);
     }
     if let Some(ref owner) = task.owner {
@@ -5026,6 +5031,7 @@ fn enumerate_candidates(
                         });
                 } else {
                     if active_task_kinds.contains(&(task.id.clone(), RunKind::Review))
+                        || active_task_kinds.contains(&(task.id.clone(), RunKind::Merge))
                         || conflict_locks.contains_key(&task_deploy_lock)
                         || legacy_judge_tasks.contains(&(JudgeKind::Review, task.id.clone()))
                     {
@@ -5099,6 +5105,7 @@ fn enumerate_candidates(
             // Pre-merge Review candidate (LLM, standard cost 2), gated on owner/PR readiness
             // and any per-task deterministic pre-review deferral cooldown.
             if active_task_kinds.contains(&(task.id.clone(), RunKind::Review))
+                || active_task_kinds.contains(&(task.id.clone(), RunKind::Merge))
                 || legacy_judge_tasks.contains(&(JudgeKind::Review, task.id.clone()))
                 || !is_review_ready(cx, task, &active_task_kinds)?
             {
