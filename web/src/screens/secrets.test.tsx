@@ -47,6 +47,9 @@ describe("secret fallback card", () => {
     expect(safeExternalUrl("http://localhost:8080/auth")).toBe("http://localhost:8080/auth");
     expect(safeExternalUrl("javascript:alert(1)")).toBeNull();
     expect(safeExternalUrl("data:text/html,hi")).toBeNull();
+    expect(safeExternalUrl("mailto:ops@example.com")).toBeNull();
+    expect(safeExternalUrl("file:///etc/passwd")).toBeNull();
+    expect(safeExternalUrl("/relative/login")).toBeNull();
     expect(safeExternalUrl(null)).toBeNull();
   });
 
@@ -76,7 +79,11 @@ describe("secret fallback card", () => {
 
     const input = (await screen.findByLabelText("Password")) as HTMLInputElement;
     expect(input.type).toBe("password");
-    expect(screen.getByRole("link", { name: /Open sign-in page/ }).getAttribute("href")).toBe(
+    const signInLink = screen.getByRole("link", { name: /Open sign-in page/ });
+    expect(signInLink.getAttribute("href")).toBe("https://example.com/tokens");
+    expect(signInLink.getAttribute("rel")).toContain("noopener");
+    expect(signInLink.getAttribute("rel")).toContain("noreferrer");
+    expect(screen.getByText("(example.com)").getAttribute("title")).toBe(
       "https://example.com/tokens",
     );
 
@@ -134,5 +141,114 @@ describe("secret fallback card", () => {
     await renderRoute("/secrets/bad..id", { seed: seedShell });
     expect(screen.getByText("“bad..id” is not a valid secret request id")).toBeTruthy();
     expect(fetched).toEqual([]);
+  });
+
+  test("renders hostile HTML-like tags in secret prompt fields as inert raw-tag chips on /secrets/$id", async () => {
+    const prompt = makePrompt({
+      label: "API key <script>alert(1)</script>",
+      reason: 'Need token </board> <img src=x onerror="alert(2)">',
+      sudo_scope: 'alice@laptop-a <b onclick="x()">root</b>',
+      fields: [{ name: "token", label: "Token <svg onload=alert(3)>", optional: false }],
+      url: "https://github.com@auth.example.com:8443/login?next=1",
+    });
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const path = new URL(rawUrl, "http://localhost").pathname;
+      if (path === `/v1/secrets/${prompt.request_id}`) return Response.json(prompt);
+      return Response.json(
+        { code: "not_found", message: "not found", next: null },
+        { status: 404 },
+      );
+    }) as typeof fetch;
+
+    const { container } = await renderRoute(`/secrets/${prompt.request_id}`, { seed: seedShell });
+
+    await screen.findByText("(auth.example.com:8443)");
+
+    // No hostile elements may be injected as real DOM nodes.
+    expect(container.querySelector("script, img, b")).toBeNull();
+    expect(container.querySelector("svg[onload]")).toBeNull();
+
+    const rawTagsIn = (el: Element | null) =>
+      [...(el?.querySelectorAll("code.raw-tag") ?? [])].map((node) => node.textContent);
+
+    // Breadcrumb and PageHeader neutralize prompt.label via PlainText.
+    expect(rawTagsIn(container.querySelector('nav[aria-label="Breadcrumb"]'))).toEqual([
+      "<script>",
+      "</script>",
+    ]);
+    expect(rawTagsIn(container.querySelector("h1"))).toEqual(["<script>", "</script>"]);
+
+    // Card renders prompt.sudo_scope, prompt.reason, and field.label through PlainText.
+    const article = container.querySelector("article");
+    expect(rawTagsIn(article)).toEqual([
+      '<b onclick="x()">',
+      "</b>",
+      "</board>",
+      '<img src=x onerror="alert(2)">',
+      "<svg onload=alert(3)>",
+    ]);
+
+    // Submitting with an empty required field also neutralizes field.label in the validation alert.
+    fireEvent.click(screen.getByRole("button", { name: "Deliver to laptop-a" }));
+    const alert = await screen.findByRole("alert");
+    expect(rawTagsIn(alert)).toEqual(["<svg onload=alert(3)>"]);
+
+    // Sign-in link displays the actual destination host (immune to userinfo spoofing) + full URL tooltip.
+    const signIn = screen.getByRole("link", { name: /Open sign-in page/ });
+    expect(signIn.getAttribute("href")).toBe(
+      "https://github.com@auth.example.com:8443/login?next=1",
+    );
+    expect(signIn.getAttribute("target")).toBe("_blank");
+    expect(signIn.getAttribute("rel")).toContain("noopener");
+    expect(signIn.getAttribute("rel")).toContain("noreferrer");
+    expect(signIn.getAttribute("referrerpolicy")).toBe("no-referrer");
+    const targetChip = container.querySelector(".link-target");
+    expect(targetChip?.textContent).toBe("(auth.example.com:8443)");
+    expect(targetChip?.getAttribute("title")).toBe(
+      "https://github.com@auth.example.com:8443/login?next=1",
+    );
+  });
+
+  test("renders hostile prompt.label via PlainText and rejects unsafe sign-in schemes on /secrets", async () => {
+    const prompts = [
+      makePrompt({
+        request_id: "sec-111111111111111111111111",
+        label: "Deploy key <script>boom()</script>",
+        url: "javascript:alert(1)",
+      }),
+      makePrompt({
+        request_id: "sec-222222222222222222222222",
+        label: "Mail token",
+        url: "mailto:ops@example.com",
+      }),
+    ];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const path = new URL(rawUrl, "http://localhost").pathname;
+      if (path === "/v1/secrets") return Response.json(prompts);
+      return Response.json(
+        { code: "not_found", message: "not found", next: null },
+        { status: 404 },
+      );
+    }) as typeof fetch;
+
+    const { container } = await renderRoute("/secrets", { seed: seedShell });
+
+    await screen.findByText("Mail token");
+
+    // List card heading neutralizes prompt.label via PlainText.
+    const h2 = container.querySelector("article h2");
+    expect([...(h2?.querySelectorAll("code.raw-tag") ?? [])].map((n) => n.textContent)).toEqual([
+      "<script>",
+      "</script>",
+    ]);
+
+    // Unsafe sign-in URLs (javascript:, mailto:) are rejected and never rendered as links.
+    expect(screen.queryByRole("link", { name: /Open sign-in page/ })).toBeNull();
+    expect(container.querySelector(".link-target")).toBeNull();
+    expect(container.querySelector('a[href^="javascript:"], a[href^="mailto:"]')).toBeNull();
   });
 });
