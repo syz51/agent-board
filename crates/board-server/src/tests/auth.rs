@@ -1475,3 +1475,546 @@ async fn existing_user_device_tokens_remain_backward_compatible_on_approved_and_
     let (s, v) = t.as_user("DELETE", "/v1/boards/factory", None).await;
     assert_eq!(s.as_u16(), 204, "{v}");
 }
+
+#[tokio::test]
+async fn surface_task_attributes_non_user_device_callers_and_enforces_cross_device_scope() {
+    let t = T::new();
+    t.board("factory", &[super::REPO]).await;
+    t.set_parallel_tasks("factory", 5).await;
+    t.register("acp:mac-worker-1", None, None).await;
+    t.register("acp:mac-worker-2", None, None).await;
+    t.register("acp:mac-worker-3", None, None).await;
+    t.register("t3:mac-live-owner", None, None).await;
+    t.register("dispatch:mac", None, None).await;
+
+    // Create a second non-user device `air`.
+    let (s, created_air) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "air", "user": false })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{created_air}");
+    let air_token = created_air["token"].as_str().unwrap().to_owned();
+    let mac_bearer = format!("Bearer {}", t.token);
+    let air_bearer = format!("Bearer {air_token}");
+    let user_bearer = format!("Bearer {}", t.user_token);
+
+    // Heartbeat both devices with device-rpc-v1 so explicit and implicit device selection work.
+    for (dev, bearer) in [("mac", mac_bearer.as_str()), ("air", air_bearer.as_str())] {
+        let (s, hb) = t
+            .send(
+                "PUT",
+                &format!("/v1/devices/{dev}/heartbeat"),
+                &[("authorization", bearer)],
+                Some(json!({
+                    "protocol_features": ["v1-json", "device-rpc-v1"],
+                    "repos": [super::REPO],
+                })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{hb}");
+    }
+
+    // Helper: create a task + active managed worker run on `mac`.
+    let make_task_with_mac_run = |title: &'static str, worker: &'static str| {
+        let t = &t;
+        async move {
+            let task = t
+                .ok(
+                    "POST",
+                    "/v1/tasks",
+                    Some(worker),
+                    Some(json!({
+                        "board": "factory",
+                        "title": title,
+                        "agent": worker,
+                        "auto": true,
+                    })),
+                )
+                .await;
+            let tid = task["id"].as_str().unwrap().to_owned();
+            let run = t
+                .ok(
+                    "POST",
+                    "/v1/runs",
+                    Some("dispatch:mac"),
+                    Some(json!({
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "mac",
+                        "runner": "acp",
+                        "board": "factory",
+                        "task_id": tid,
+                        "agent_id": worker,
+                        "state": "running",
+                    })),
+                )
+                .await;
+            let run_id = run["id"].as_str().unwrap().to_owned();
+            (tid, run_id)
+        }
+    };
+
+    // Helper: answer one `task.surface` RPC on `dev` with a fresh session id.
+    let answer_surface_rpc = |dev: &'static str, bearer: String, session_id: &'static str| {
+        let t = &t;
+        async move {
+            let (s, polled) = t
+                .send(
+                    "GET",
+                    &format!("/v1/devices/{dev}/rpc/poll?wait_secs=5"),
+                    &[("authorization", bearer.as_str())],
+                    None,
+                )
+                .await;
+            assert_eq!(s.as_u16(), 200, "{polled}");
+            let calls = polled.as_array().unwrap();
+            assert_eq!(calls.len(), 1, "{polled}");
+            assert_eq!(calls[0]["method"], "task.surface");
+            let call_id = calls[0]["id"].as_str().unwrap();
+            let (s, v) = t
+                .send(
+                    "POST",
+                    &format!("/v1/devices/{dev}/rpc/{call_id}/reply"),
+                    &[("authorization", bearer.as_str())],
+                    Some(json!({
+                        "ok": true,
+                        "result": {
+                            "host_kind": "orca",
+                            "native_id_key": "session_id",
+                            "session_id": session_id,
+                            "agent_id": format!("orca:{session_id}"),
+                            "runtime": "antigravity",
+                        }
+                    })),
+                )
+                .await;
+            assert_eq!(s.as_u16(), 204, "{v}");
+        }
+    };
+
+    // Helper: assert audit actor across sticky_wakes, runs.reason, run_cancelled, task_taken, and Trail Rule note.
+    let assert_surface_actor = |task_id: &str, run_id: &str, expected_actor: &str| {
+        let one = |sql: String| {
+            t.strings(&sql)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("expected row for SQL: {sql}"))
+        };
+        let wake_payload = one(format!(
+            "SELECT payload_json FROM sticky_wakes WHERE run_id = '{run_id}' AND kind = 'cancel'"
+        ));
+        let wake_json: serde_json::Value = serde_json::from_str(&wake_payload).unwrap();
+        assert_eq!(
+            wake_json["actor"].as_str(),
+            Some(expected_actor),
+            "sticky_wakes actor mismatch: {wake_json}"
+        );
+        assert!(
+            wake_json["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("by {expected_actor}")),
+            "sticky_wakes reason mismatch: {wake_json}"
+        );
+
+        let run_reason = one(format!("SELECT reason FROM runs WHERE id = '{run_id}'"));
+        assert!(
+            run_reason.contains(&format!("by {expected_actor}")),
+            "runs.reason mismatch: {run_reason}"
+        );
+
+        let cancel_actor = one(format!(
+            "SELECT actor FROM events WHERE type = 'run_cancelled' AND task = '{task_id}'"
+        ));
+        assert_eq!(
+            cancel_actor, expected_actor,
+            "run_cancelled event actor mismatch"
+        );
+        let cancel_payload = one(format!(
+            "SELECT payload FROM events WHERE type = 'run_cancelled' AND task = '{task_id}'"
+        ));
+        let cancel_json: serde_json::Value = serde_json::from_str(&cancel_payload).unwrap();
+        assert!(
+            cancel_json["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("by {expected_actor}")),
+            "run_cancelled payload reason mismatch: {cancel_json}"
+        );
+
+        let taken_payload = one(format!(
+            "SELECT payload FROM events WHERE type = 'task_taken' AND task = '{task_id}'"
+        ));
+        let taken_json: serde_json::Value = serde_json::from_str(&taken_payload).unwrap();
+        assert_eq!(
+            taken_json["actor"].as_str(),
+            Some(expected_actor),
+            "task_taken payload actor mismatch: {taken_json}"
+        );
+
+        let note_text = one(format!(
+            "SELECT text FROM notes WHERE task = '{task_id}' ORDER BY id DESC LIMIT 1"
+        ));
+        assert!(
+            note_text.contains(&format!("by {expected_actor}")),
+            "Trail Rule note must name actor {expected_actor}: {note_text}"
+        );
+        if expected_actor != "user" {
+            assert!(
+                !note_text.contains("by user"),
+                "non-user surface must never spoof 'by user' in Trail Rule note: {note_text}"
+            );
+            assert!(
+                !wake_json["reason"].as_str().unwrap().contains("by user"),
+                "non-user surface must never spoof 'by user' in sticky_wakes: {wake_json}"
+            );
+        }
+    };
+
+    // 1. Non-user device token (`mac`) omitting X-Board-Agent targeting itself attributes to
+    //    `device:mac` (never `"user"`) in sticky_wakes, run_cancelled, task_taken, and Trail Rule note.
+    let (tid_device, run_device) =
+        make_task_with_mac_run("Self surface via CLI", "acp:mac-worker-1").await;
+    let ((), (s, resp)) = tokio::join!(
+        answer_surface_rpc("mac", mac_bearer.clone(), "sess-device-1"),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            t.send(
+                "POST",
+                &format!("/v1/tasks/{tid_device}/surface"),
+                &[("authorization", mac_bearer.as_str())],
+                Some(json!({ "device": "mac" })),
+            )
+            .await
+        }
+    );
+    assert_eq!(s.as_u16(), 200, "{resp}");
+    assert_surface_actor(&tid_device, &run_device, "device:mac");
+
+    // 2. Daemon auto-surface (`mac` with X-Board-Agent: dispatch:mac) attributes to `dispatch:mac`.
+    let (tid_dispatch, run_dispatch) =
+        make_task_with_mac_run("Daemon auto-surface", "acp:mac-worker-2").await;
+    let ((), (s, resp)) = tokio::join!(
+        answer_surface_rpc("mac", mac_bearer.clone(), "sess-dispatch-2"),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            t.send(
+                "POST",
+                &format!("/v1/tasks/{tid_dispatch}/surface"),
+                &[
+                    ("authorization", mac_bearer.as_str()),
+                    ("x-board-agent", "dispatch:mac"),
+                ],
+                Some(json!({ "device": "mac" })),
+            )
+            .await
+        }
+    );
+    assert_eq!(s.as_u16(), 200, "{resp}");
+    assert_surface_actor(&tid_dispatch, &run_dispatch, "dispatch:mac");
+
+    // 3. Auth boundary checks: non-user device token omitting device, naming another device, or
+    //    sending a worker X-Board-Agent is refused with 403 forbidden.
+    let (tid_cross_run, run_cross) =
+        make_task_with_mac_run("Active run on mac", "acp:mac-worker-3").await;
+    for (headers, body) in [
+        (vec![("authorization", mac_bearer.as_str())], json!({})),
+        (
+            vec![("authorization", mac_bearer.as_str())],
+            json!({ "device": "air" }),
+        ),
+        (
+            vec![
+                ("authorization", mac_bearer.as_str()),
+                ("x-board-agent", "acp:mac-worker-3"),
+            ],
+            json!({ "device": "mac" }),
+        ),
+    ] {
+        let (s, v) = t
+            .send(
+                "POST",
+                &format!("/v1/tasks/{tid_cross_run}/surface"),
+                &headers,
+                Some(body),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (403, Some("forbidden")),
+            "{v}"
+        );
+    }
+
+    // 4. Cross-device scoping: `air` non-user token (with or without `dispatch:air`) CANNOT
+    //    surface a task that has an active managed run on `mac`.
+    for headers in [
+        vec![("authorization", air_bearer.as_str())],
+        vec![
+            ("authorization", air_bearer.as_str()),
+            ("x-board-agent", "dispatch:air"),
+        ],
+    ] {
+        let (s, v) = t
+            .send(
+                "POST",
+                &format!("/v1/tasks/{tid_cross_run}/surface"),
+                &headers,
+                Some(json!({ "device": "air" })),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (403, Some("forbidden")),
+            "air must not cancel mac's active managed run: {v}"
+        );
+        assert!(
+            v["message"]
+                .as_str()
+                .unwrap()
+                .contains("belongs to device mac"),
+            "{v}"
+        );
+    }
+    // Zero RPCs dispatched to `air`, and `mac`'s run still has zero cancel sticky_wakes.
+    let (s, pending_air) = t
+        .send(
+            "GET",
+            "/v1/devices/air/rpc/poll?wait_secs=0",
+            &[("authorization", air_bearer.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!((s.as_u16(), pending_air), (200, json!([])));
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM sticky_wakes WHERE run_id = '{run_cross}'"
+        )),
+        0
+    );
+
+    // 5. Cross-device scoping: `air` non-user token CANNOT hijack a live `doing` task owned by a
+    //    non-ended agent on `mac` when there is no open ask.
+    let live_task = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some("t3:mac-live-owner"),
+            Some(json!({
+                "board": "factory",
+                "title": "Live interactive task on mac",
+                "agent": "t3:mac-live-owner",
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(live_task["status"], "doing", "{live_task}");
+    assert_eq!(live_task["owner"], "t3:mac-live-owner", "{live_task}");
+    let tid_live = live_task["id"].as_str().unwrap().to_owned();
+    for headers in [
+        vec![("authorization", air_bearer.as_str())],
+        vec![
+            ("authorization", air_bearer.as_str()),
+            ("x-board-agent", "dispatch:air"),
+        ],
+    ] {
+        let (s, v) = t
+            .send(
+                "POST",
+                &format!("/v1/tasks/{tid_live}/surface"),
+                &headers,
+                Some(json!({ "device": "air" })),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (403, Some("forbidden")),
+            "air must not hijack mac's live doing task: {v}"
+        );
+        assert!(
+            v["message"].as_str().unwrap().contains("on device mac"),
+            "{v}"
+        );
+    }
+
+    // 6. TOCTOU guard in `commit_surface`: if a managed run starts on `mac` while `air`'s RPC is
+    //    in flight, `commit_surface` refuses `air`'s non-user commit with 403 and leaves `mac`'s
+    //    run untouched.
+    let toctou_task = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some("acp:mac-worker-3"),
+            Some(json!({
+                "board": "factory",
+                "title": "TOCTOU cross-device run",
+                "agent": "acp:mac-worker-3",
+                "auto": true,
+            })),
+        )
+        .await;
+    let tid_toctou = toctou_task["id"].as_str().unwrap().to_owned();
+    let (toctou_run_id, (s_toctou, v_toctou)) = tokio::join!(
+        async {
+            let (s, polled) = t
+                .send(
+                    "GET",
+                    "/v1/devices/air/rpc/poll?wait_secs=5",
+                    &[("authorization", air_bearer.as_str())],
+                    None,
+                )
+                .await;
+            assert_eq!(s.as_u16(), 200, "{polled}");
+            let call_id = polled[0]["id"].as_str().unwrap().to_owned();
+            // Start a managed run on `mac` while `air`'s task.surface RPC is in flight.
+            let run = t
+                .ok(
+                    "POST",
+                    "/v1/runs",
+                    Some("dispatch:mac"),
+                    Some(json!({
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "mac",
+                        "runner": "acp",
+                        "board": "factory",
+                        "task_id": tid_toctou,
+                        "agent_id": "acp:mac-worker-3",
+                        "state": "running",
+                    })),
+                )
+                .await;
+            let run_id = run["id"].as_str().unwrap().to_owned();
+            let (s, _) = t
+                .send(
+                    "POST",
+                    &format!("/v1/devices/air/rpc/{call_id}/reply"),
+                    &[("authorization", air_bearer.as_str())],
+                    Some(json!({
+                        "ok": true,
+                        "result": {
+                            "host_kind": "orca",
+                            "native_id_key": "session_id",
+                            "session_id": "sess-toctou-air",
+                            "agent_id": "orca:sess-toctou-air",
+                            "runtime": "antigravity",
+                        }
+                    })),
+                )
+                .await;
+            assert_eq!(s.as_u16(), 204);
+            run_id
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            t.send(
+                "POST",
+                &format!("/v1/tasks/{tid_toctou}/surface"),
+                &[("authorization", air_bearer.as_str())],
+                Some(json!({ "device": "air" })),
+            )
+            .await
+        }
+    );
+    assert_eq!(
+        (s_toctou.as_u16(), v_toctou["code"].as_str()),
+        (403, Some("forbidden")),
+        "commit_surface must refuse cross-device run cancellation on TOCTOU race: {v_toctou}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM sticky_wakes WHERE run_id = '{toctou_run_id}'"
+        )),
+        0
+    );
+
+    // 7. User-token surfacing (`--user` token `phone`) CAN surface cross-device and attributes to
+    //    `"user"` across sticky_wakes, run_cancelled, task_taken, and Trail Rule note.
+    let ((), (s, resp)) = tokio::join!(
+        answer_surface_rpc("air", air_bearer.clone(), "sess-user-3"),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            t.send(
+                "POST",
+                &format!("/v1/tasks/{tid_cross_run}/surface"),
+                &[("authorization", user_bearer.as_str())],
+                Some(json!({ "device": "air" })),
+            )
+            .await
+        }
+    );
+    assert_eq!(s.as_u16(), 200, "{resp}");
+    assert_surface_actor(&tid_cross_run, &run_cross, "user");
+
+    // 8. Cross-device daemon auto-surface (`dispatch:air`) still succeeds for a `blocked` task
+    //    with an open ask created by a `mac` worker when no foreign managed run is active, and
+    //    attributes the handoff to `dispatch:air` (never `"user"`).
+    let ask_task = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some("acp:mac-worker-1"),
+            Some(json!({
+                "board": "factory",
+                "title": "Blocked on design ask from mac",
+                "agent": "acp:mac-worker-1",
+                "auto": true,
+            })),
+        )
+        .await;
+    let tid_ask = ask_task["id"].as_str().unwrap().to_owned();
+    let ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some("acp:mac-worker-1"),
+            Some(json!({
+                "board": "factory",
+                "task": tid_ask,
+                "agent": "acp:mac-worker-1",
+                "kind": "decision",
+                "question": "Pick layout?\nReason: design",
+                "options": ["A", "B"],
+            })),
+        )
+        .await;
+    let ask_id = ask["id"].as_i64().unwrap();
+    let ((), (s, resp)) = tokio::join!(
+        answer_surface_rpc("air", air_bearer.clone(), "sess-ask-air"),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            t.send(
+                "POST",
+                &format!("/v1/tasks/{tid_ask}/surface"),
+                &[
+                    ("authorization", air_bearer.as_str()),
+                    ("x-board-agent", "dispatch:air"),
+                ],
+                Some(json!({ "device": "air", "ask_id": ask_id })),
+            )
+            .await
+        }
+    );
+    assert_eq!(s.as_u16(), 200, "{resp}");
+    let taken_payload = t
+        .strings(&format!(
+            "SELECT payload FROM events WHERE type = 'task_taken' AND task = '{tid_ask}'"
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    let taken_json: serde_json::Value = serde_json::from_str(&taken_payload).unwrap();
+    assert_eq!(taken_json["actor"].as_str(), Some("dispatch:air"));
+    let note_text = t
+        .strings(&format!(
+            "SELECT text FROM notes WHERE task = '{tid_ask}' ORDER BY id DESC LIMIT 1"
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(note_text.contains("by dispatch:air"), "{note_text}");
+    assert!(!note_text.contains("by user"), "{note_text}");
+}

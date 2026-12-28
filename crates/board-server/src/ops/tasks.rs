@@ -5546,6 +5546,60 @@ fn clip_surface_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Enforces cross-device boundaries when `POST /v1/tasks/{id}/surface` is called with a
+/// non-user device token (`own_device`):
+/// - Refuses surfacing when any active managed run for `id` belongs to another device
+///   (`run.device != own_device`), preserving per-device run ownership.
+/// - Refuses taking over a `doing` task owned by a live (non-ended) agent on another device
+///   (`owner.device != own_device`) unless an open ask is waiting on user intervention.
+fn check_non_user_surface_scope(
+    cx: &Ctx<'_>,
+    id: &TaskId,
+    task: &Task,
+    owner_agent: Option<&board_proto::Agent>,
+    has_open_ask: bool,
+    own_device: &DeviceName,
+) -> Result<()> {
+    let foreign_run: Option<(String, String)> = cx
+        .db
+        .prepare_cached(
+            "SELECT id, device FROM runs \
+             WHERE origin = 'managed' \
+               AND task_id = ?1 \
+               AND state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
+               AND device != ?2 \
+             ORDER BY created_at, id \
+             LIMIT 1",
+        )?
+        .query_row(params![id.as_str(), own_device.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    if let Some((run_id, run_device)) = foreign_run {
+        return Err(forbidden(
+            format!(
+                "cannot surface {id} with device {own_device}'s token while active managed run {run_id} belongs to device {run_device}"
+            ),
+            "authenticate with a --user token or the web UI to surface a task with an active managed run on another device",
+        ));
+    }
+    if task.status == TaskStatus::Doing
+        && !has_open_ask
+        && let Some(owner) = owner_agent
+        && owner.device != *own_device
+        && owner.state != AgentState::Ended
+    {
+        return Err(forbidden(
+            format!(
+                "cannot take over doing task {id} owned by {} on device {} with device {own_device}'s token",
+                owner.id, owner.device
+            ),
+            "authenticate with a --user token or the web UI to take over a live task on another device",
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a `POST /v1/tasks/{id}/surface` request and gathers bounded task, ask, handoff,
 /// run, note, and target-device context for the `task.surface` device RPC.
 pub(crate) fn prepare_surface(
@@ -5553,6 +5607,7 @@ pub(crate) fn prepare_surface(
     id: &TaskId,
     explicit_device: Option<&DeviceName>,
     ask_id: Option<i64>,
+    non_user_device: Option<&DeviceName>,
 ) -> Result<PreparedSurface> {
     let detail = crate::store::task_detail(cx, id)?;
     let task = &detail.task;
@@ -5598,6 +5653,16 @@ pub(crate) fn prepare_surface(
         && is_actively_surfaced_owner(id, task, owner, focused_ask_id)
     {
         return Err(active_surface_conflict(id, owner, focused_ask_id, false));
+    }
+    if let Some(own_device) = non_user_device {
+        check_non_user_surface_scope(
+            cx,
+            id,
+            task,
+            owner_agent.as_ref(),
+            !open_asks.is_empty(),
+            own_device,
+        )?;
     }
 
     let mut handoff = None;
@@ -5786,6 +5851,7 @@ pub(crate) fn commit_surface(
     cx: &mut Ctx<'_>,
     id: &TaskId,
     actor: &str,
+    non_user_device: Option<&DeviceName>,
     launch: SurfaceLaunchOutcome,
 ) -> Result<board_proto::SurfaceTaskResponse> {
     let task = get_task(cx, id)?;
@@ -5796,21 +5862,38 @@ pub(crate) fn commit_surface(
         ));
     }
     let previous_owner = task.owner.clone();
-    if let Some(ref current_owner) = previous_owner
-        && current_owner != &launch.agent_id
-        && let Some(owner_agent) = find_agent(cx, current_owner)?
-    {
-        if is_actively_surfaced_owner(id, &task, &owner_agent, launch.ask_id) {
+    let owner_agent = match previous_owner.as_ref() {
+        Some(current_owner) if current_owner != &launch.agent_id => find_agent(cx, current_owner)?,
+        _ => None,
+    };
+    if let Some(ref owner_agent) = owner_agent {
+        if is_actively_surfaced_owner(id, &task, owner_agent, launch.ask_id) {
             return Err(active_surface_conflict(
                 id,
-                &owner_agent,
+                owner_agent,
                 launch.ask_id,
                 false,
             ));
         }
-        if previous_owner != launch.expected_owner && is_live_interactive_owner(cx, &owner_agent)? {
-            return Err(active_surface_conflict(id, &owner_agent, None, true));
+        if previous_owner != launch.expected_owner && is_live_interactive_owner(cx, owner_agent)? {
+            return Err(active_surface_conflict(id, owner_agent, None, true));
         }
+    }
+    if let Some(own_device) = non_user_device {
+        let has_open_ask: bool = cx
+            .db
+            .prepare_cached("SELECT 1 FROM asks WHERE task = ?1 AND status = 'open' LIMIT 1")?
+            .query_row([id.as_str()], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        check_non_user_surface_scope(
+            cx,
+            id,
+            &task,
+            owner_agent.as_ref(),
+            has_open_ask,
+            own_device,
+        )?;
     }
 
     let mut native_ids = std::collections::BTreeMap::new();
