@@ -5562,6 +5562,9 @@ pub(crate) fn prepare_surface(
             format!("reopen it first (board update {id} --status open) before surfacing"),
         ));
     }
+    if is_unaccepted_proposal(task) {
+        return Err(unaccepted_proposal(id));
+    }
     let board = get_board_uncounted(cx, &task.board)?;
 
     if let Some(aid) = ask_id {
@@ -5794,6 +5797,9 @@ pub(crate) fn commit_surface(
             format!("{id} is {}", status_str(task.status)),
             format!("reopen it first (board update {id} --status open) before surfacing"),
         ));
+    }
+    if is_unaccepted_proposal(&task) {
+        return Err(unaccepted_proposal(id));
     }
     let previous_owner = task.owner.clone();
     if let Some(ref current_owner) = previous_owner
