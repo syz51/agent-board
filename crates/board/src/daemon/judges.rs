@@ -5318,8 +5318,9 @@ async fn record_billing_refusal_hold_note(
     Ok(())
 }
 
-/// Verified git proof that `new_head` advanced from `old_head` solely via clean merge
-/// commits from `origin/<base_ref>` with identical canonical `git patch-id --stable`.
+/// Verified git proof that `new_head` advanced from `old_head` solely via clean mechanical
+/// merge commits from `origin/<base_ref>` with identical canonical `git patch-id --stable`
+/// and exact `git merge-tree --write-tree` tree equality.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PatchIdMatch {
     pub old_head: String,
@@ -5335,8 +5336,8 @@ pub(crate) enum PatchIdCarryoverCheck {
     Skip(&'static str),
 }
 
-/// Verified evidence for carrying forward a prior `review: pass` at $0 after a clean base
-/// merge with identical `git patch-id --stable`.
+/// Verified evidence for carrying forward a prior `review: pass` at $0 after clean mechanical
+/// base merges with identical `git patch-id --stable` and exact merge-tree matches.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PatchIdCarryoverEvidence {
     pub pr_url: String,
@@ -5381,8 +5382,8 @@ async fn run_readonly_git(git_dir: &Path, args: &[&str]) -> Option<std::process:
         .ok()
 }
 
-async fn git_rev_parse_commit(git_dir: &Path, rev: &str) -> Option<String> {
-    let arg = format!("{rev}^{{commit}}");
+async fn git_rev_parse_object(git_dir: &Path, rev: &str, kind: &str) -> Option<String> {
+    let arg = format!("{rev}^{{{kind}}}");
     let out = run_readonly_git(git_dir, &["rev-parse", "--verify", "--quiet", &arg]).await?;
     if !out.status.success() {
         return None;
@@ -5392,6 +5393,143 @@ async fn git_rev_parse_commit(git_dir: &Path, rev: &str) -> Option<String> {
         Some(sha.to_ascii_lowercase())
     } else {
         None
+    }
+}
+
+async fn git_rev_parse_commit(git_dir: &Path, rev: &str) -> Option<String> {
+    git_rev_parse_object(git_dir, rev, "commit").await
+}
+
+async fn git_rev_parse_tree(git_dir: &Path, rev: &str) -> Option<String> {
+    git_rev_parse_object(git_dir, rev, "tree").await
+}
+
+async fn git_objects_dir(git_dir: &Path) -> Option<String> {
+    let out = run_readonly_git(
+        git_dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    )
+    .await?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .trim_end_matches(['\r', '\n']);
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_owned())
+    }
+}
+
+fn format_git_alternate_object_directories(primary: &str, existing: Option<&str>) -> String {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let formatted = if primary.contains(sep) || primary.contains('"') || primary.contains('\\') {
+        let escaped = primary.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        primary.to_owned()
+    };
+    match existing {
+        Some(prev) if !prev.is_empty() => format!("{formatted}{sep}{prev}"),
+        _ => formatted,
+    }
+}
+
+/// Temporary `GIT_OBJECT_DIRECTORY` so `git merge-tree --write-tree` stays strictly read-only
+/// on the target repository and cleans up any synthesized tree/blob objects on drop.
+struct ScratchGitObjectDir(std::path::PathBuf);
+
+impl ScratchGitObjectDir {
+    fn create() -> Option<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let path = base.join(format!(
+                "agent-board-merge-tree-{pid}-{:016x}",
+                rand::random::<u64>()
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Some(Self(path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchGitObjectDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn git_mechanical_merge_tree(
+    git_dir: &Path,
+    scratch_objects: &Path,
+    alternates: &str,
+    p1: &str,
+    p2: &str,
+) -> std::result::Result<String, &'static str> {
+    let Some(p1) = normalize_hex_sha(p1) else {
+        return Err("merge_tree_invalid_parent");
+    };
+    let Some(p2) = normalize_hex_sha(p2) else {
+        return Err("merge_tree_invalid_parent");
+    };
+    let fut = tokio::process::Command::new("git")
+        .current_dir(git_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OBJECT_DIRECTORY", scratch_objects)
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates)
+        .args(["merge-tree", "--write-tree", "--no-messages", p1, p2])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    let out = tokio::time::timeout(PATCH_ID_GIT_TIMEOUT, fut)
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .ok_or("merge_tree_failed")?;
+    if !out.status.success() {
+        return if out.status.code() == Some(1) {
+            Err("merge_tree_conflict")
+        } else {
+            Err("merge_tree_failed")
+        };
+    }
+    let stdout = std::str::from_utf8(&out.stdout).map_err(|_| "merge_tree_invalid_output")?;
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return Err("merge_tree_invalid_output");
+    }
+    let tree = lines[0];
+    if tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(tree.to_ascii_lowercase())
+    } else {
+        Err("merge_tree_invalid_output")
     }
 }
 
@@ -5484,14 +5622,19 @@ async fn compute_git_patch_id(git_dir: &Path, base: &str, head: &str) -> Option<
 }
 
 /// Deterministically verifies in git (read-only) that `new_head` advanced from `old_head`
-/// solely through clean merge commits from `origin/<base_ref>` with identical non-empty
-/// canonical `git patch-id --stable`:
+/// solely through mechanical clean merge commits from `origin/<base_ref>` with identical
+/// non-empty canonical `git patch-id --stable` and exact tree equality (preserving whitespace):
 /// (a) `old_head` is a strict ancestor of `new_head`,
 /// (b) every commit on `--ancestry-path old_head..new_head` is a 2-parent merge commit whose
 ///     first parent stays on the PR chain and whose second parent is an ancestor of
-///     `origin/<base_ref>` (zero new non-merge commits or foreign-branch merges), and
+///     `origin/<base_ref>` (zero new non-merge commits or foreign-branch merges),
 /// (c) `git diff <base1> <old_head> | git patch-id --stable` equals
-///     `git diff <base2> <new_head> | git patch-id --stable` (both non-empty and identical).
+///     `git diff <base2> <new_head> | git patch-id --stable` (both non-empty and identical), and
+/// (d) each merge commit's tree OID matches the clean mechanical
+///     `git merge-tree --write-tree --no-messages <p1> <p2>` result (computed into an isolated
+///     temporary `GIT_OBJECT_DIRECTORY` so the repository stays read-only), rejecting any
+///     conflict resolution or whitespace/indentation/mode/content edits that `git patch-id`
+///     would ignore.
 pub(crate) async fn verify_clean_rebase_patch_id(
     git_dir: &Path,
     base_ref: &str,
@@ -5589,6 +5732,38 @@ pub(crate) async fn verify_clean_rebase_patch_id(
     };
     if patch_id_1 != patch_id_2 {
         return PatchIdCarryoverCheck::Skip("patch_id_mismatch");
+    }
+    // (d) Exact mechanical merge-tree check for every merge commit in the ancestry path.
+    //     `git patch-id --stable` strips all whitespace, so semantic edits (Python/YAML
+    //     indentation, string-literal whitespace, etc.) would collide without this tree check.
+    let Some(repo_objects) = git_objects_dir(git_dir).await else {
+        return PatchIdCarryoverCheck::Skip("merge_tree_objects_dir_failed");
+    };
+    let Some(scratch_objects) = ScratchGitObjectDir::create() else {
+        return PatchIdCarryoverCheck::Skip("merge_tree_scratch_failed");
+    };
+    let existing_alternates = std::env::var("GIT_ALTERNATE_OBJECT_DIRECTORIES").ok();
+    let alternates =
+        format_git_alternate_object_directories(&repo_objects, existing_alternates.as_deref());
+    for (sha, parents) in &commits {
+        let Some(actual_tree) = git_rev_parse_tree(git_dir, sha).await else {
+            return PatchIdCarryoverCheck::Skip("merge_tree_actual_failed");
+        };
+        let expected_tree = match git_mechanical_merge_tree(
+            git_dir,
+            scratch_objects.path(),
+            &alternates,
+            &parents[0],
+            &parents[1],
+        )
+        .await
+        {
+            Ok(tree) => tree,
+            Err(why) => return PatchIdCarryoverCheck::Skip(why),
+        };
+        if actual_tree != expected_tree {
+            return PatchIdCarryoverCheck::Skip("merge_tree_mismatch");
+        }
     }
     PatchIdCarryoverCheck::Equivalent(PatchIdMatch {
         old_head: h1,
@@ -5708,8 +5883,9 @@ fn find_prior_authorized_review_pass<'a>(
 }
 
 /// Evaluates whether a pre-merge review for a task with a prior authorized `review: pass` on
-/// head `H1` can carry forward `review: pass` at $0 onto head `H2` after a clean merge from
-/// `origin/<base_ref>` with identical `git patch-id --stable` and passing CI on `H2`.
+/// head `H1` can carry forward `review: pass` at $0 onto head `H2` after clean mechanical
+/// merges from `origin/<base_ref>` with identical `git patch-id --stable`, exact merge-tree
+/// equality, and passing CI on `H2`.
 pub(crate) async fn evaluate_patch_id_review_carryover(
     detail: &TaskDetail,
     review_runs: &[board_proto::Run],
@@ -8782,6 +8958,351 @@ mod tests {
         assert_eq!(
             verify_clean_rebase_patch_id(&work, "main", &h1, &h_empty).await,
             PatchIdCarryoverCheck::Skip("empty_or_invalid_patch_id_new")
+        );
+    }
+
+    #[test]
+    fn format_git_alternate_object_directories_quotes_special_chars_and_preserves_existing() {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        assert_eq!(
+            format_git_alternate_object_directories("/repo/.git/objects", None),
+            "/repo/.git/objects"
+        );
+        assert_eq!(
+            format_git_alternate_object_directories("/repo/.git/objects", Some("")),
+            "/repo/.git/objects"
+        );
+        assert_eq!(
+            format_git_alternate_object_directories("/repo/.git/objects", Some("/alt/objects")),
+            format!("/repo/.git/objects{sep}/alt/objects")
+        );
+        let special = format!("/tmp/dir{sep}with\"quote\\slash/objects");
+        assert_eq!(
+            format_git_alternate_object_directories(&special, Some("/alt/objects")),
+            format!("\"/tmp/dir{sep}with\\\"quote\\\\slash/objects\"{sep}/alt/objects")
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_clean_rebase_patch_id_rejects_whitespace_and_indentation_edits_in_merge_commits()
+     {
+        fn count_files(root: &Path) -> usize {
+            let mut count = 0;
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (work, run_git) = init_patch_id_test_repo(dir.path());
+
+        // Seed Python, YAML, and string-literal files on main.
+        std::fs::write(
+            work.join("app.py"),
+            "def authorize(is_admin):\n    if not is_admin:\n        return False\n    return False\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("config.yaml"),
+            "auth:\n  enabled: true\n  roles:\n    - viewer\n",
+        )
+        .unwrap();
+        std::fs::write(work.join("query.txt"), "SELECT id FROM users\n").unwrap();
+        run_git(&work, &["add", "app.py", "config.yaml", "query.txt"]);
+        run_git(
+            &work,
+            &["commit", "-m", "main: add python, yaml, and query"],
+        );
+        run_git(&work, &["push", "origin", "main"]);
+
+        // Create PR branch -> H1.
+        run_git(&work, &["checkout", "-b", "task/ws-1", "main"]);
+        let pr_py = "def authorize(is_admin):\n    if not is_admin:\n        return False\n    return True\n";
+        let pr_yaml = "auth:\n  enabled: true\n  roles:\n    - viewer\n    - editor\n";
+        let pr_query = "SELECT id, name FROM users\n";
+        std::fs::write(work.join("app.py"), pr_py).unwrap();
+        std::fs::write(work.join("config.yaml"), pr_yaml).unwrap();
+        std::fs::write(work.join("query.txt"), pr_query).unwrap();
+        run_git(&work, &["add", "app.py", "config.yaml", "query.txt"]);
+        run_git(
+            &work,
+            &["commit", "-m", "feat: update authorize, roles, and query"],
+        );
+        let h1 = run_git(&work, &["rev-parse", "HEAD"]);
+        run_git(&work, &["push", "-u", "origin", "task/ws-1"]);
+
+        // Advance origin/main cleanly on an unrelated file.
+        run_git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("src/other.rs"), "pub fn other() -> i32 { 1 }\n").unwrap();
+        run_git(&work, &["add", "src/other.rs"]);
+        run_git(&work, &["commit", "-m", "main: update other"]);
+        run_git(&work, &["push", "origin", "main"]);
+        let base_tip_1 = run_git(&work, &["rev-parse", "refs/remotes/origin/main"]);
+
+        // Genuine clean merge -> MUST return Equivalent.
+        run_git(&work, &["checkout", "-b", "branch-clean", &h1]);
+        run_git(&work, &["merge", "--no-edit", "origin/main"]);
+        let h_clean = run_git(&work, &["rev-parse", "HEAD"]);
+        let m_clean = match verify_clean_rebase_patch_id(&work, "main", &h1, &h_clean).await {
+            PatchIdCarryoverCheck::Equivalent(m) => m,
+            other => panic!("expected Equivalent for genuine clean merge, got {other:?}"),
+        };
+        assert_eq!(m_clean.merge_commits, 1);
+
+        let base1 = git_unique_merge_base(&work, &base_tip_1, &h1)
+            .await
+            .unwrap();
+        let pid_h1 = compute_git_patch_id(&work, &base1, &h1).await.unwrap();
+
+        // 1. Python indentation change inside merge commit (moves `return True` inside `if`) ->
+        //    collides under `git patch-id --stable`, MUST Skip("merge_tree_mismatch"), and must
+        //    not write any loose objects into `.git/objects`.
+        run_git(&work, &["checkout", "-b", "branch-py-indent", &h1]);
+        run_git(&work, &["merge", "--no-commit", "--no-ff", "origin/main"]);
+        std::fs::write(
+            work.join("app.py"),
+            "def authorize(is_admin):\n    if not is_admin:\n        return False\n        return True\n",
+        )
+        .unwrap();
+        run_git(&work, &["add", "app.py"]);
+        run_git(
+            &work,
+            &["commit", "-m", "merge origin/main with python indent edit"],
+        );
+        let h_py_indent = run_git(&work, &["rev-parse", "HEAD"]);
+        let base_py = git_unique_merge_base(&work, &base_tip_1, &h_py_indent)
+            .await
+            .unwrap();
+        assert_eq!(
+            compute_git_patch_id(&work, &base_py, &h_py_indent).await,
+            Some(pid_h1.clone()),
+            "regression guard: git patch-id --stable strips indentation"
+        );
+        let objects_dir = work.join(".git/objects");
+        let objects_before = count_files(&objects_dir);
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_py_indent).await,
+            PatchIdCarryoverCheck::Skip("merge_tree_mismatch")
+        );
+        assert_eq!(
+            count_files(&objects_dir),
+            objects_before,
+            "verify_clean_rebase_patch_id must stay read-only on .git/objects"
+        );
+
+        // 2. YAML indentation change inside merge commit -> collides under patch-id, MUST Skip.
+        run_git(&work, &["checkout", "-b", "branch-yaml-indent", &h1]);
+        run_git(&work, &["merge", "--no-commit", "--no-ff", "origin/main"]);
+        std::fs::write(
+            work.join("config.yaml"),
+            "auth:\n  enabled: true\n  roles:\n    - viewer\n  - editor\n",
+        )
+        .unwrap();
+        run_git(&work, &["add", "config.yaml"]);
+        run_git(
+            &work,
+            &["commit", "-m", "merge origin/main with yaml indent edit"],
+        );
+        let h_yaml_indent = run_git(&work, &["rev-parse", "HEAD"]);
+        let base_yaml = git_unique_merge_base(&work, &base_tip_1, &h_yaml_indent)
+            .await
+            .unwrap();
+        assert_eq!(
+            compute_git_patch_id(&work, &base_yaml, &h_yaml_indent).await,
+            Some(pid_h1.clone()),
+            "regression guard: git patch-id --stable strips YAML indentation"
+        );
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_yaml_indent).await,
+            PatchIdCarryoverCheck::Skip("merge_tree_mismatch")
+        );
+
+        // 3. String-literal whitespace edit inside merge commit -> collides under patch-id, MUST Skip.
+        run_git(&work, &["checkout", "-b", "branch-str-ws", &h1]);
+        run_git(&work, &["merge", "--no-commit", "--no-ff", "origin/main"]);
+        std::fs::write(work.join("query.txt"), "SELECT  id,  name  FROM  users\n").unwrap();
+        run_git(&work, &["add", "query.txt"]);
+        run_git(
+            &work,
+            &[
+                "commit",
+                "-m",
+                "merge origin/main with string whitespace edit",
+            ],
+        );
+        let h_str_ws = run_git(&work, &["rev-parse", "HEAD"]);
+        let base_str = git_unique_merge_base(&work, &base_tip_1, &h_str_ws)
+            .await
+            .unwrap();
+        assert_eq!(
+            compute_git_patch_id(&work, &base_str, &h_str_ws).await,
+            Some(pid_h1.clone()),
+            "regression guard: git patch-id --stable strips string whitespace"
+        );
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_str_ws).await,
+            PatchIdCarryoverCheck::Skip("merge_tree_mismatch")
+        );
+
+        // 4. Subsequent clean merge on top of an earlier whitespace-edited merge -> MUST still Skip.
+        run_git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("src/other.rs"), "pub fn other() -> i32 { 2 }\n").unwrap();
+        run_git(&work, &["add", "src/other.rs"]);
+        run_git(&work, &["commit", "-m", "main: update other again"]);
+        run_git(&work, &["push", "origin", "main"]);
+
+        run_git(&work, &["checkout", "-b", "branch-after-ws", &h_str_ws]);
+        run_git(&work, &["merge", "--no-edit", "origin/main"]);
+        let h_after_ws = run_git(&work, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_after_ws).await,
+            PatchIdCarryoverCheck::Skip("merge_tree_mismatch")
+        );
+
+        // 5. Conflicting whitespace merge resolved back to H1 (collides under `git patch-id --stable`)
+        //    -> MUST Skip("merge_tree_conflict").
+        run_git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("query.txt"), "SELECT   id   FROM   users\n").unwrap();
+        run_git(&work, &["add", "query.txt"]);
+        run_git(&work, &["commit", "-m", "main: whitespace tweak on query"]);
+        run_git(&work, &["push", "origin", "main"]);
+        let base_tip_conflict = run_git(&work, &["rev-parse", "refs/remotes/origin/main"]);
+
+        run_git(&work, &["checkout", "-b", "branch-ws-conflict", &h1]);
+        let ws_conflict_out = std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["merge", "--no-edit", "origin/main"])
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git ws conflict merge");
+        assert!(
+            !ws_conflict_out.status.success(),
+            "expected merge conflict on query.txt whitespace"
+        );
+        std::fs::write(work.join("query.txt"), pr_query).unwrap();
+        run_git(&work, &["add", "query.txt"]);
+        run_git(&work, &["commit", "-m", "resolve whitespace conflict"]);
+        let h_ws_conflict = run_git(&work, &["rev-parse", "HEAD"]);
+        let base_conflict = git_unique_merge_base(&work, &base_tip_conflict, &h_ws_conflict)
+            .await
+            .unwrap();
+        assert_eq!(
+            compute_git_patch_id(&work, &base_conflict, &h_ws_conflict).await,
+            Some(pid_h1),
+            "regression guard: resolved whitespace conflict still collides under git patch-id --stable"
+        );
+        assert_eq!(
+            verify_clean_rebase_patch_id(&work, "main", &h1, &h_ws_conflict).await,
+            PatchIdCarryoverCheck::Skip("merge_tree_conflict")
+        );
+
+        // 6. Linked git worktree: clean merge returns Equivalent, indentation edit returns Skip.
+        let wt = dir.path().join("linked-worktree");
+        run_git(
+            &work,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt.to_str().unwrap(),
+                &h_clean,
+            ],
+        );
+        match verify_clean_rebase_patch_id(&wt, "main", &h1, &h_clean).await {
+            PatchIdCarryoverCheck::Equivalent(m) => assert_eq!(m.new_head, h_clean),
+            other => panic!("expected Equivalent from linked worktree, got {other:?}"),
+        }
+        assert_eq!(
+            verify_clean_rebase_patch_id(&wt, "main", &h1, &h_py_indent).await,
+            PatchIdCarryoverCheck::Skip("merge_tree_mismatch")
+        );
+
+        // 7. End-to-end evaluate_patch_id_review_carryover rejects the Python indentation edit.
+        let dispatch: AgentId = "dispatch:mac-pro".parse().unwrap();
+        let judge_agent: AgentId = "antigravity:judge-ws".parse().unwrap();
+        let repos = vec!["github.com/o/r".to_owned()];
+        let pr_url = "https://github.com/o/r/pull/99";
+        let pr = PullRequest {
+            url: pr_url.to_owned(),
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: "task/ws-1".to_owned(),
+            head_oid: h_py_indent.clone(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Clean,
+            draft_mergeable: false,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Passed,
+            passed_checks: vec!["rust".to_owned()],
+            billing_refused_checks: Vec::new(),
+        };
+        let review_run = board_proto::Run {
+            id: "run-prevrev-ws".parse().unwrap(),
+            task_id: Some("factory-99".parse().unwrap()),
+            board: Some("factory".parse().unwrap()),
+            kind: RunKind::Review,
+            origin: RunOrigin::Managed,
+            device: "mac-pro".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: Some(judge_agent.clone()),
+            state: RunState::Succeeded,
+            created_at: "2026-12-25T10:00:00Z".parse().unwrap(),
+            started_at: Some("2026-12-25T10:00:01Z".parse().unwrap()),
+            ended_at: Some("2026-12-25T10:02:00Z".parse().unwrap()),
+            updated_at: "2026-12-25T10:02:00Z".parse().unwrap(),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("review".to_owned()),
+            attach_hint: None,
+            transcript_uri: None,
+            transcript_sha256: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_locks: Vec::new(),
+            outcome: None,
+            reason: None,
+        };
+        let pass_note = note(
+            2,
+            judge_agent.as_str(),
+            NoteKind::Decision,
+            &format!(
+                "decision: review: pass. Verified logic.\n\
+                 pr: {pr_url}\n\
+                 headRefOid: {h1}"
+            ),
+            "2026-12-25T10:02:00Z",
+        );
+        let mut d = detail(vec![pass_note], serde_json::json!([]));
+        d.task.id = "factory-99".parse().unwrap();
+        d.task.status = TaskStatus::Review;
+        d.task.owner = Some("antigravity:worker".parse().unwrap());
+        assert_eq!(
+            evaluate_patch_id_review_carryover(
+                &d,
+                std::slice::from_ref(&review_run),
+                &repos,
+                Some(&pr),
+                &work,
+                &dispatch,
+            )
+            .await,
+            PatchIdCarryoverDecision::Skip("merge_tree_mismatch")
         );
     }
 
