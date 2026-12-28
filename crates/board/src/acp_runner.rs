@@ -2248,8 +2248,11 @@ impl Runner for AcpRunner {
                 true,
             )?;
 
-            // Signal any in-flight `send()` spawn/handshake immediately before acquiring `control`.
-            let _ = slot.cancel_tx.send(Some(reason.to_owned()));
+            // Signal any in-flight `send()` spawn/handshake (and any concurrent
+            // `stopReason="cancelled"` handling in `run_supervisor`) immediately before acquiring
+            // `control`. Use `send_replace` so the reason is stored even when no `watch::Receiver`
+            // is currently subscribed.
+            slot.cancel_tx.send_replace(Some(reason.to_owned()));
 
             let mut control = slot.control.lock().await;
             if let Some(tx) = control.cmd_tx.take() {
@@ -3471,6 +3474,107 @@ async fn run_supervisor(
                                 .and_then(|r| r.get("usage"))
                                 .and_then(extract_acp_usage);
 
+                            if stop_reason == "cancelled" {
+                                let cancel_signal_reason = slot
+                                    .cancel_tx
+                                    .borrow()
+                                    .as_deref()
+                                    .and_then(non_empty_reason);
+                                let reason = {
+                                    let mut shared = slot
+                                        .shared
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    if let Some(usage) = prompt_usage {
+                                        shared.prompt_usage.add(usage);
+                                    }
+                                    shared
+                                        .reason
+                                        .as_deref()
+                                        .and_then(non_empty_reason)
+                                        .or_else(|| cancel_signal_reason.clone())
+                                        .unwrap_or_else(|| {
+                                            "ACP turn cancelled (stopReason=cancelled)".to_owned()
+                                        })
+                                };
+                                // Trail Rule: record cancellation and any dropped queued prompts
+                                // before tearing down the process group or closing the session.
+                                if cancel_signal_reason.is_none() {
+                                    let _ = record_cancel_trail(
+                                        &ctx.home,
+                                        now,
+                                        "acp",
+                                        &handle,
+                                        &reason,
+                                        "stop_reason_cancelled",
+                                        true,
+                                    );
+                                }
+                                record_dropped_prompts(
+                                    &ctx,
+                                    &slot,
+                                    &run_id,
+                                    &session_id,
+                                    "stop_reason_cancelled",
+                                    &mut pending_prompts,
+                                );
+                                let _ = proc.stdin.shutdown().await;
+                                let outcome = teardown_process_group(
+                                    &mut proc.child,
+                                    proc.pgid,
+                                    ctx.cancel_grace.min(Duration::from_secs(2)),
+                                )
+                                .await;
+                                let done_at = (ctx.clock)();
+                                let _ = ctx.transcripts.append(
+                                    &run_id,
+                                    done_at,
+                                    "runner",
+                                    Some(&session_id),
+                                    json!({
+                                        "event": "cancelled",
+                                        "stop_reason": "cancelled",
+                                        "reason": reason,
+                                        "teardown": outcome,
+                                    }),
+                                    true,
+                                );
+                                let _ = ctx.local_db.update_local_run_runtime(
+                                    &run_id,
+                                    LocalRunState::Cancelled,
+                                    None,
+                                    None,
+                                    None,
+                                    true,
+                                    done_at,
+                                );
+                                {
+                                    let mut shared = slot
+                                        .shared
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    let mut meta = BTreeMap::new();
+                                    meta.insert("stop_reason".to_owned(), "cancelled".to_owned());
+                                    meta.insert("reason".to_owned(), reason.clone());
+                                    meta.insert("teardown".to_owned(), outcome.to_owned());
+                                    shared.push_event(
+                                        done_at,
+                                        RunEventKind::Cancelled,
+                                        &reason,
+                                        meta,
+                                    );
+                                    shared.state = RunnerState::Cancelled;
+                                    shared.runnable = false;
+                                    shared.busy = false;
+                                    shared.reason = Some(reason);
+                                    shared.pid = None;
+                                    shared.pgid = None;
+                                    shared.process_identity = None;
+                                    shared.detached_from_db = false;
+                                }
+                                break;
+                            }
+
                             {
                                 let mut shared =
                                     slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3479,21 +3583,12 @@ async fn run_supervisor(
                                 }
                                 let mut meta = BTreeMap::new();
                                 meta.insert("stop_reason".to_owned(), stop_reason.to_owned());
-                                if stop_reason == "cancelled" {
-                                    shared.push_event(
-                                        now,
-                                        RunEventKind::Cancelled,
-                                        "turn cancelled",
-                                        meta,
-                                    );
-                                } else {
-                                    shared.push_event(
-                                        now,
-                                        RunEventKind::Done,
-                                        format!("turn completed ({stop_reason})"),
-                                        meta,
-                                    );
-                                }
+                                shared.push_event(
+                                    now,
+                                    RunEventKind::Done,
+                                    format!("turn completed ({stop_reason})"),
+                                    meta,
+                                );
                             }
 
                             if let Some(next_msg) = pending_prompts.pop_front() {
@@ -6917,6 +7012,229 @@ done
             let cancelled = runner.status(&handle).await.unwrap();
             assert_eq!(cancelled.state, RunnerState::Cancelled);
             assert_eq!(cancelled.reason.as_deref(), Some("cancelled after idle"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_runner_maps_stop_reason_cancelled_to_cancelled_with_reason_and_drops_queued_prompts()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let trigger_a = dir.path().join("trigger-a.flag");
+        let second_prompt_a = dir.path().join("second-prompt-a.flag");
+        let trigger_b = dir.path().join("trigger-b.flag");
+        let script_path = dir.path().join("mock-acp-stop-cancelled.sh");
+        let script = r#"#!/bin/sh
+mode="$1"
+trigger="$2"
+second_flag="$3"
+prompts=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-${mode}\"}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      prompts=$((prompts + 1))
+      if [ "$prompts" -gt 1 ] && [ -n "$second_flag" ]; then
+        printf '1' > "$second_flag"
+      fi
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      while [ ! -f "$trigger" ]; do
+        sleep 0.01
+      done
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"stopReason\":\"cancelled\",\"usage\":{\"inputTokens\":1200,\"cachedReadTokens\":300,\"outputTokens\":40,\"thoughtTokens\":10,\"totalTokens\":1550}}}"
+      sleep 30
+      ;;
+  esac
+done
+"#;
+        crate::test_script::write_script(&script_path, script);
+
+        // Scenario A: spontaneous stopReason="cancelled" while a follow-up prompt is queued.
+        {
+            let runner = AcpRunner::new(
+                AcpRunnerConfig {
+                    bin: Some(script_path.clone()),
+                    args: vec![
+                        "spontaneous".to_owned(),
+                        trigger_a.display().to_string(),
+                        second_prompt_a.display().to_string(),
+                    ],
+                    cancel_grace_secs: 0,
+                    ..AcpRunnerConfig::default()
+                },
+                home.clone(),
+                db.clone(),
+            );
+            let spec = RunSpec {
+                run_id: "run-stop-reason-cancelled".to_owned(),
+                title: "stopReason cancelled".to_owned(),
+                prompt: "initial turn".to_owned(),
+                model: None,
+                worktree: None,
+                metadata: BTreeMap::from([("board".to_owned(), "agent-board".to_owned())]),
+            };
+            let handle = runner.spawn(&spec, dir.path()).await.unwrap();
+
+            // Queue a follow-up prompt while turn 1 is still in flight.
+            runner
+                .send(
+                    &handle,
+                    &SteerMessage::new("queued follow-up prompt\n(wake-up deadbeef12345678)")
+                        .with_digest("deadbeef12345678"),
+                )
+                .await
+                .unwrap();
+
+            // Release the mock ACP response with stopReason="cancelled".
+            std::fs::write(&trigger_a, "go").unwrap();
+
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Cancelled).await;
+            assert!(
+                !st.runnable,
+                "cancelled session must not be runnable: {st:?}"
+            );
+            assert!(!st.busy, "cancelled session must not be busy: {st:?}");
+            assert_eq!(st.runs, Some(1), "queued prompt must not start turn 2");
+            assert_eq!(
+                st.reason.as_deref(),
+                Some("ACP turn cancelled (stopReason=cancelled)")
+            );
+            assert!(
+                !second_prompt_a.exists(),
+                "queued follow-up prompt must never be dispatched after stopReason=cancelled"
+            );
+
+            // Token usage reported on the cancelled turn is preserved (tokens_in includes cached_tokens).
+            assert_eq!(
+                runner.token_usage(&handle),
+                Some(RunTokenUsage {
+                    tokens_in: 1500,
+                    cached_tokens: 300,
+                    tokens_out: 40,
+                    reasoning_tokens: 10,
+                })
+            );
+
+            // LocalDb reflects LocalRunState::Cancelled with cleared pid.
+            let rec = db
+                .get_local_run("run-stop-reason-cancelled")
+                .unwrap()
+                .expect("local_run exists");
+            assert_eq!(rec.state, LocalRunState::Cancelled);
+            assert_eq!(rec.pid, None);
+
+            // Trail Rule drop record was persisted for the queued prompt.
+            let drops_path = home.state_dir().join("acp-dropped-prompts.jsonl");
+            let drops_raw = std::fs::read_to_string(&drops_path)
+                .expect("acp-dropped-prompts.jsonl must exist for dropped queued prompt");
+            let drops: Vec<Value> = drops_raw
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(
+                drops.iter().any(|entry| {
+                    entry["run_id"] == "run-stop-reason-cancelled"
+                        && entry["session_id"] == "sess-spontaneous"
+                        && entry["reason"] == "stop_reason_cancelled"
+                        && entry["digest"] == "deadbeef12345678"
+                        && entry["prompt"]
+                            .as_str()
+                            .is_some_and(|p| p.contains("queued follow-up prompt"))
+                }),
+                "expected Trail Rule drop record for queued prompt, got: {drops:?}"
+            );
+
+            // Trail Rule cancel record was persisted before tearing down the process.
+            let cancels_path = home.state_dir().join("runner-cancels.jsonl");
+            let cancels_raw = std::fs::read_to_string(&cancels_path)
+                .expect("runner-cancels.jsonl must exist for stopReason=cancelled teardown");
+            let cancels: Vec<Value> = cancels_raw
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(
+                cancels.iter().any(|entry| {
+                    entry["outcome"] == "stop_reason_cancelled"
+                        && entry["reason"] == "ACP turn cancelled (stopReason=cancelled)"
+                }),
+                "expected runner-cancels.jsonl record, got: {cancels:?}"
+            );
+
+            // Live events include both the dropped-prompt Error event and Cancelled event.
+            let events = runner.poll_events(&handle, 0).await.unwrap();
+            assert!(
+                events.iter().any(|ev| {
+                    ev.kind == RunEventKind::Error
+                        && ev.metadata.get("dropped_reason").map(String::as_str)
+                            == Some("stop_reason_cancelled")
+                }),
+                "expected dropped-prompt event, got: {events:?}"
+            );
+            assert!(
+                events.iter().any(|ev| {
+                    ev.kind == RunEventKind::Cancelled
+                        && ev.metadata.get("stop_reason").map(String::as_str) == Some("cancelled")
+                }),
+                "expected cancelled event, got: {events:?}"
+            );
+
+            // Further send() attempts are rejected.
+            assert!(
+                runner
+                    .send(&handle, &SteerMessage::new("after cancel"))
+                    .await
+                    .is_err(),
+                "send() must reject prompts after stopReason=cancelled"
+            );
+        }
+
+        // Scenario B: preserves an existing cancel reason (e.g. from a racing cancel()).
+        {
+            let runner = AcpRunner::new(
+                AcpRunnerConfig {
+                    bin: Some(script_path),
+                    args: vec![
+                        "preserve-reason".to_owned(),
+                        trigger_b.display().to_string(),
+                    ],
+                    cancel_grace_secs: 0,
+                    ..AcpRunnerConfig::default()
+                },
+                home,
+                db.clone(),
+            );
+            let spec = RunSpec {
+                run_id: "run-stop-reason-preserve".to_owned(),
+                title: "stopReason cancelled preserves reason".to_owned(),
+                prompt: "initial turn".to_owned(),
+                model: None,
+                worktree: None,
+                metadata: BTreeMap::from([("board".to_owned(), "agent-board".to_owned())]),
+            };
+            let handle = runner.spawn(&spec, dir.path()).await.unwrap();
+            {
+                let slot = runner.lookup_slot(&handle.native_id).unwrap();
+                slot.cancel_tx
+                    .send_replace(Some("upstream operator cancel".to_owned()));
+            }
+            std::fs::write(&trigger_b, "go").unwrap();
+
+            let st = wait_for_runner_state(&runner, &handle, RunnerState::Cancelled).await;
+            assert!(!st.runnable);
+            assert!(!st.busy);
+            assert_eq!(st.reason.as_deref(), Some("upstream operator cancel"));
+            let rec = db
+                .get_local_run("run-stop-reason-preserve")
+                .unwrap()
+                .expect("local_run exists");
+            assert_eq!(rec.state, LocalRunState::Cancelled);
         }
     }
 }
