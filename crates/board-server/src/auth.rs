@@ -168,11 +168,18 @@ impl Caller {
         })
     }
 
-    /// The event actor: the agent, else `user`.
+    /// The event actor: the agent from `X-Board-Agent`, `device:<name>` for a non-user
+    /// device token omitting `X-Board-Agent`, or `"user"` strictly for authenticated user
+    /// callers (`--user` token or Tailscale browser session) without `X-Board-Agent`.
     pub fn actor(&self) -> String {
-        match &self.agent {
-            Some(agent) => agent.to_string(),
-            None => "user".to_owned(),
+        if let Some(agent) = &self.agent {
+            return agent.to_string();
+        }
+        match &self.role {
+            Role::Device { name, kind } if *kind != DeviceTokenKind::User => {
+                format!("device:{name}")
+            }
+            Role::User | Role::Device { .. } => "user".to_owned(),
         }
     }
 
@@ -398,5 +405,64 @@ impl FromRequestParts<AppState> for ApprovedCaller {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
         authenticate_parts(parts, state, true).await.map(Self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device_caller(name: &str, kind: DeviceTokenKind, agent: Option<&str>) -> Caller {
+        Caller {
+            role: Role::Device {
+                name: name.parse().unwrap(),
+                kind,
+            },
+            agent: agent.map(|a| a.parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn actor_uses_device_identity_for_non_user_tokens_without_agent() {
+        assert_eq!(
+            device_caller("mac", DeviceTokenKind::Device, None).actor(),
+            "device:mac"
+        );
+        assert_eq!(
+            device_caller("approver-box", DeviceTokenKind::Approver, None).actor(),
+            "device:approver-box"
+        );
+        assert_eq!(
+            device_caller("mac", DeviceTokenKind::Device, Some("t3:alpha")).actor(),
+            "t3:alpha"
+        );
+    }
+
+    #[test]
+    fn actor_returns_user_only_for_user_callers_without_agent() {
+        assert_eq!(
+            device_caller("phone", DeviceTokenKind::User, None).actor(),
+            "user"
+        );
+        assert_eq!(
+            device_caller("phone", DeviceTokenKind::User, Some("t3:alpha")).actor(),
+            "t3:alpha"
+        );
+        assert_eq!(
+            Caller {
+                role: Role::User,
+                agent: None,
+            }
+            .actor(),
+            "user"
+        );
+        assert_eq!(
+            Caller {
+                role: Role::User,
+                agent: Some("t3:alpha".parse().unwrap()),
+            }
+            .actor(),
+            "t3:alpha"
+        );
     }
 }

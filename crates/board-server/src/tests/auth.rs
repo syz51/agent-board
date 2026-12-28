@@ -2018,3 +2018,223 @@ async fn surface_task_attributes_non_user_device_callers_and_enforces_cross_devi
     assert!(note_text.contains("by dispatch:air"), "{note_text}");
     assert!(!note_text.contains("by user"), "{note_text}");
 }
+
+#[tokio::test]
+async fn non_user_device_tokens_never_record_user_actor_on_board_usage_and_coordinator_routes() {
+    let t = T::new();
+    let latest_event_actor = |event_type: &str| {
+        t.strings(&format!(
+            "SELECT actor FROM events WHERE type = '{event_type}' ORDER BY seq DESC LIMIT 1"
+        ))
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("expected event of type {event_type}"))
+    };
+
+    // 1. create_board: non-user device token omitting X-Board-Agent -> device:mac;
+    //    with X-Board-Agent -> that agent; user token & Tailscale user -> "user".
+    t.ok(
+        "POST",
+        "/v1/boards",
+        None,
+        Some(
+            json!({ "slug": "dev-board", "title": "Device board", "repos": [], "autopilot": true }),
+        ),
+    )
+    .await;
+    assert_eq!(latest_event_actor("board_created"), "device:mac");
+
+    t.ok(
+        "POST",
+        "/v1/boards",
+        Some(A),
+        Some(json!({ "slug": "agent-board", "title": "Agent board", "repos": [] })),
+    )
+    .await;
+    assert_eq!(latest_event_actor("board_created"), A);
+
+    let (s, v) = t
+        .as_user(
+            "POST",
+            "/v1/boards",
+            Some(json!({ "slug": "user-token-board", "title": "User token board", "repos": [] })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(latest_event_actor("board_created"), "user");
+
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/boards",
+            &[("tailscale-user-login", USER)],
+            Some(json!({ "slug": "ts-user-board", "title": "Tailscale user board", "repos": [] })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(latest_event_actor("board_created"), "user");
+
+    // 2. update_board: non-user device token -> device:mac; user callers -> "user".
+    t.ok(
+        "PATCH",
+        "/v1/boards/dev-board",
+        None,
+        Some(json!({ "title": "Updated by device" })),
+    )
+    .await;
+    assert_eq!(latest_event_actor("board_updated"), "device:mac");
+
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/dev-board",
+            Some(json!({ "title": "Updated by user token" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(latest_event_actor("board_updated"), "user");
+
+    let (s, v) = t
+        .send(
+            "PATCH",
+            "/v1/boards/dev-board",
+            &[("tailscale-user-login", USER)],
+            Some(json!({ "title": "Updated by Tailscale user" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(latest_event_actor("board_updated"), "user");
+
+    // 3. claim_coordinator & release_coordinator: non-user device token -> device:mac;
+    //    user token -> "user".
+    t.ok(
+        "POST",
+        "/v1/boards/dev-board/coordinator",
+        None,
+        Some(json!({ "device": "mac" })),
+    )
+    .await;
+    assert_eq!(latest_event_actor("board_updated"), "device:mac");
+
+    t.ok("DELETE", "/v1/boards/dev-board/coordinator", None, None)
+        .await;
+    assert_eq!(latest_event_actor("board_updated"), "device:mac");
+
+    let (s, v) = t
+        .as_user(
+            "POST",
+            "/v1/boards/dev-board/coordinator",
+            Some(json!({ "device": "mac" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(latest_event_actor("board_updated"), "user");
+
+    let (s, v) = t
+        .as_user("DELETE", "/v1/boards/dev-board/coordinator", None)
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(latest_event_actor("board_updated"), "user");
+
+    // 4. end_judge: non-user device token omitting X-Board-Agent is refused as device:mac
+    //    (never "user"); user token omitting X-Board-Agent records "user".
+    t.register("dispatch:mac", None, None).await;
+    t.register("acp:judge-1", None, None).await;
+    t.ok(
+        "POST",
+        "/v1/boards/dev-board/coordinator",
+        Some("dispatch:mac"),
+        Some(json!({ "device": "mac", "agent": "dispatch:mac" })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/boards/dev-board/judges",
+        Some("dispatch:mac"),
+        Some(json!({ "agent": "acp:judge-1", "kind": "verdict" })),
+    )
+    .await;
+    let (status, code, v) = t
+        .fail(
+            "DELETE",
+            "/v1/boards/dev-board/judges/acp:judge-1",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!((status, code.as_str()), (403, "forbidden"), "{v}");
+    let msg = v["message"].as_str().unwrap();
+    assert!(
+        msg.starts_with("device:mac "),
+        "expected device:mac actor in refusal: {msg}"
+    );
+    assert!(
+        !msg.starts_with("user "),
+        "must not attribute non-user refusal to user: {msg}"
+    );
+
+    let (s, v) = t
+        .as_user("DELETE", "/v1/boards/dev-board/judges/acp:judge-1", None)
+        .await;
+    assert_eq!(s.as_u16(), 204, "{v}");
+    let ended_payload = t
+        .strings(
+            "SELECT payload FROM events WHERE type = 'board_updated' ORDER BY seq DESC LIMIT 1",
+        )
+        .into_iter()
+        .next()
+        .unwrap();
+    let ended_json: serde_json::Value = serde_json::from_str(&ended_payload).unwrap();
+    assert_eq!(ended_json["ended"], json!(true), "{ended_json}");
+    assert_eq!(ended_json["judge"], json!("acp:judge-1"), "{ended_json}");
+    assert_eq!(latest_event_actor("board_updated"), "user");
+
+    // 5. set_reserve (/v1/usage/reserve): non-user device token -> device:mac;
+    //    user token & Tailscale user -> "user".
+    t.ok(
+        "PUT",
+        "/v1/usage/reserve",
+        None,
+        Some(json!({ "reserve": 20 })),
+    )
+    .await;
+    assert_eq!(latest_event_actor("usage_reserve_updated"), "device:mac");
+
+    let (s, v) = t
+        .as_user("PUT", "/v1/usage/reserve", Some(json!({ "reserve": 10 })))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(latest_event_actor("usage_reserve_updated"), "user");
+
+    let (s, v) = t
+        .send(
+            "PUT",
+            "/v1/usage/reserve",
+            &[("tailscale-user-login", USER)],
+            Some(json!({ "reserve": null })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(latest_event_actor("usage_reserve_updated"), "user");
+
+    // 6. put_usage_bucket_reserve (/v1/usage/{provider}/{account}/reserve):
+    //    non-user device token -> device:mac; user token -> "user".
+    t.ok(
+        "PUT",
+        "/v1/usage/openai/personal/reserve",
+        None,
+        Some(json!({ "reserve": 25 })),
+    )
+    .await;
+    assert_eq!(latest_event_actor("usage_reserve_updated"), "device:mac");
+
+    let (s, v) = t
+        .as_user(
+            "PUT",
+            "/v1/usage/openai/personal/reserve",
+            Some(json!({ "reserve": 15 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(latest_event_actor("usage_reserve_updated"), "user");
+}
