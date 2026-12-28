@@ -2485,7 +2485,8 @@ async fn merge_hol_unclear_and_deferred_do_not_starve_other_merges() {
         "MergeOutcome::Unclear must never record Failed runs: {all_failed:?}"
     );
 
-    // Posting a newer `review: pass` note with `pr: none` re-offers unclear_task and finishes it!
+    // Posting a newer `review: pass` note with `pr: none` and finishing the active re-review
+    // run re-offers unclear_task and finishes it!
     let reviewer_id: AgentId = "antigravity:reviewer-1-mac-pro".parse().unwrap();
     let reviewer_client = server.device_client(&mac_pro.token, Some(reviewer_id.clone()));
     reviewer_client
@@ -2499,6 +2500,30 @@ async fn merge_hol_unclear_and_deferred_do_not_starve_other_merges() {
         )
         .await
         .unwrap();
+    let dispatch_client =
+        server.device_client(&mac_pro.token, Some("dispatch:mac-pro".parse().unwrap()));
+    for run in user
+        .list_runs(&RunFilter {
+            task: Some(unclear_task.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.state.is_live())
+    {
+        dispatch_client
+            .update_run(
+                &run.id,
+                &UpdateRun {
+                    state: Some(RunState::Succeeded),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
     let unclear_done = user.task(&unclear_task).await.unwrap();
     assert_eq!(
@@ -8460,6 +8485,28 @@ async fn unclear_pr_auto_bounces_once_for_rereview_then_blocks_with_ask_on_repea
         )
         .await
         .unwrap();
+    for run in user
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.state.is_live())
+    {
+        dispatch_client
+            .update_run(
+                &run.id,
+                &UpdateRun {
+                    state: Some(RunState::Succeeded),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
     server.advance(TimeDelta::seconds(5));
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
     assert_eq!(

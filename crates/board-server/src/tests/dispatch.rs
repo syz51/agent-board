@@ -22130,3 +22130,756 @@ async fn active_serialized_merge_head_backs_off_adaptively_during_long_ci_wait()
         "23-30m active-head CI wait must stay well below WARN (12) and RED (24)"
     );
 }
+
+#[tokio::test]
+async fn merge_dispatch_is_gated_while_review_run_or_legacy_review_judge_is_active() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-gate").await;
+    const DISPATCH: &str = "dispatch:mac-gate";
+    const LEGACY_REVIEWER_A: &str = "t3:legacy-review-a";
+    const LEGACY_REVIEWER_B: &str = "t3:legacy-review-b";
+
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(LEGACY_REVIEWER_A, Some(REPO), None).await;
+    t.register(LEGACY_REVIEWER_B, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(DISPATCH),
+            Some(json!({
+                "id": DISPATCH,
+                "device": "mac-gate",
+                "runtime": "claude",
+                "role": "coordinator",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "gate", &[REPO], 4).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/boards/gate/coordinator",
+            Some(DISPATCH),
+            Some(json!({ "device": "mac-gate", "agent": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let claim_review = json!({
+        "device": "mac-gate",
+        "free_units": 4,
+        "runners": ["acp", "deterministic"],
+        "capabilities": ["git:cloneable", "deploy:upgrade-conf"],
+        "repos": [REPO],
+        "supported_kinds": ["review"],
+        "max_claims": 1,
+    });
+    let claim_merge = json!({
+        "device": "mac-gate",
+        "free_units": 4,
+        "runners": ["acp", "deterministic"],
+        "capabilities": ["git:cloneable", "deploy:upgrade-conf"],
+        "repos": [REPO],
+        "supported_kinds": ["merge"],
+        "max_claims": 1,
+    });
+
+    // 1. Pre-merge Merge must NOT dispatch while the managed Review run that posted
+    //    `review: pass` is still active (`running`), and must dispatch immediately once
+    //    that Review run reaches a terminal state (`succeeded`).
+    let t_pre = t.task(WORKER, "gate", "Pre-merge review race").await;
+    assert_eq!(t.claim(WORKER, &t_pre).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_pre}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "PR: https://github.com/example/repo/pull/901",
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &t_pre, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{WORKER}/state"),
+        Some(WORKER),
+        Some(json!({ "state": "ended" })),
+    )
+    .await;
+
+    let (s, rev_claim) = claim_as(&t, &tok, claim_review.clone()).await;
+    assert_eq!(s, 200, "{rev_claim}");
+    assert_eq!(rev_claim["claimed"][0]["run"]["kind"], "review");
+    assert_eq!(rev_claim["claimed"][0]["task_id"], t_pre);
+    let rev_run_id = rev_claim["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rev_run_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_pre}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "review: pass. Looks good.\npr: https://github.com/example/repo/pull/901",
+        })),
+    )
+    .await;
+    assert!(
+        t.standing_review_pass(&t_pre).is_some(),
+        "pass note should stand while review run is finishing"
+    );
+
+    let (s, m_while_rev) = claim_as(&t, &tok, claim_merge.clone()).await;
+    assert_eq!(s, 200, "{m_while_rev}");
+    assert!(
+        m_while_rev["claimed"].as_array().unwrap().is_empty(),
+        "pre-merge Merge must be withheld while RunKind::Review is active: {m_while_rev}"
+    );
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rev_run_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, m_after_rev) = claim_as(&t, &tok, claim_merge.clone()).await;
+    assert_eq!(s, 200, "{m_after_rev}");
+    assert_eq!(m_after_rev["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(m_after_rev["claimed"][0]["run"]["kind"], "merge");
+    assert_eq!(m_after_rev["claimed"][0]["task_id"], t_pre);
+    let m_pre_id = m_after_rev["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_pre_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_pre_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let ver_pre = t.get_task(&t_pre).await["version"].clone();
+    let (s, done_pre) = send_as(
+        &t,
+        &tok,
+        "POST",
+        &format!("/v1/tasks/{t_pre}/done"),
+        Some(DISPATCH),
+        Some(json!({ "agent": DISPATCH, "version": ver_pre, "take": true, "evidence": [{ "kind": "check", "value": "cargo test", "exit_code": 0 }] })),
+    )
+    .await;
+    assert_eq!(s, 200, "{done_pre}");
+
+    // 2. Pre-merge Merge must also be withheld while a legacy `JudgeKind::Review` lease
+    //    is active on the task, and dispatch once that legacy judge ends.
+    let t_legacy = t.task(WORKER, "gate", "Legacy judge review race").await;
+    assert_eq!(t.claim(WORKER, &t_legacy).await.0, 200);
+    assert_eq!(
+        t.patch(WORKER, &t_legacy, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/boards/gate/judges",
+            Some(DISPATCH),
+            Some(json!({
+                "agent": LEGACY_REVIEWER_A,
+                "kind": "review",
+                "tasks": [t_legacy],
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_legacy}/notes"),
+        Some(LEGACY_REVIEWER_A),
+        Some(json!({
+            "agent": LEGACY_REVIEWER_A,
+            "kind": "decision",
+            "text": "review: pass. Legacy pass.\npr: https://github.com/example/repo/pull/902",
+        })),
+    )
+    .await;
+
+    let (s, m_while_legacy) = claim_as(&t, &tok, claim_merge.clone()).await;
+    assert_eq!(s, 200, "{m_while_legacy}");
+    assert!(
+        m_while_legacy["claimed"].as_array().unwrap().is_empty(),
+        "pre-merge Merge must be withheld while legacy JudgeKind::Review is active: {m_while_legacy}"
+    );
+
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{LEGACY_REVIEWER_A}/state"),
+        Some(LEGACY_REVIEWER_A),
+        Some(json!({ "state": "ended", "paused_until": null })),
+    )
+    .await;
+
+    let (s, m_after_legacy) = claim_as(&t, &tok, claim_merge.clone()).await;
+    assert_eq!(s, 200, "{m_after_legacy}");
+    assert_eq!(m_after_legacy["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(m_after_legacy["claimed"][0]["run"]["kind"], "merge");
+    assert_eq!(m_after_legacy["claimed"][0]["task_id"], t_legacy);
+    let m_leg_id = m_after_legacy["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_leg_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{m_leg_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, done_leg) = t
+        .done(
+            WORKER,
+            &t_legacy,
+            json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{done_leg}");
+
+    // 3. Deterministic after-merge deploy (`RunKind::Merge`, `is_after_merge = true`) must
+    //    likewise be withheld while a managed `RunKind::Review` run or legacy
+    //    `JudgeKind::Review` lease is active on the task, and dispatch once both are terminal.
+    let t_det = make_reviewed_task(
+        &t,
+        "gate",
+        "After-merge deterministic deploy race",
+        Some(
+            "review: pass. Clean diff.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/903",
+        ),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{t_det}/notes"),
+            Some(DISPATCH),
+            Some(json!({
+                "agent": DISPATCH,
+                "kind": "note",
+                "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/903\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, active_rev) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "gate",
+            "task_id": t_det,
+            "kind": "review",
+            "device": "mac-gate",
+            "runner": "acp",
+            "state": "running",
+            "agent_id": REVIEWER,
+            "title": format!("review {t_det}"),
+            "cost_units": 2,
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{active_rev}");
+    let active_rev_id = active_rev["id"].as_str().unwrap().to_owned();
+
+    let (s, det_while_rev) = claim_as(&t, &tok, claim_merge.clone()).await;
+    assert_eq!(s, 200, "{det_while_rev}");
+    assert!(
+        det_while_rev["claimed"].as_array().unwrap().is_empty(),
+        "deterministic after-merge Merge must be withheld while RunKind::Review is active: {det_while_rev}"
+    );
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{active_rev_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/boards/gate/judges",
+            Some(DISPATCH),
+            Some(json!({
+                "agent": LEGACY_REVIEWER_B,
+                "kind": "review",
+                "tasks": [t_det],
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, det_while_legacy) = claim_as(&t, &tok, claim_merge.clone()).await;
+    assert_eq!(s, 200, "{det_while_legacy}");
+    assert!(
+        det_while_legacy["claimed"].as_array().unwrap().is_empty(),
+        "deterministic after-merge Merge must be withheld while legacy JudgeKind::Review is active: {det_while_legacy}"
+    );
+
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{LEGACY_REVIEWER_B}/state"),
+        Some(LEGACY_REVIEWER_B),
+        Some(json!({ "state": "ended", "paused_until": null })),
+    )
+    .await;
+
+    let (s, det_after_rev) = claim_as(&t, &tok, claim_merge).await;
+    assert_eq!(s, 200, "{det_after_rev}");
+    assert_eq!(det_after_rev["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(det_after_rev["claimed"][0]["run"]["kind"], "merge");
+    assert_eq!(
+        det_after_rev["claimed"][0]["run"]["runner"],
+        "deterministic"
+    );
+    assert_eq!(det_after_rev["claimed"][0]["task_id"], t_det);
+    assert!(
+        det_after_rev["claimed"][0]["run"]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("after-merge-deploy "),
+        "expected deterministic after-merge deploy candidate: {det_after_rev}"
+    );
+}
+
+#[tokio::test]
+async fn revalidate_merge_rejects_stale_candidate_when_review_starts_concurrently() {
+    use board_proto::{DispatchClaimRequest, RunKind};
+
+    let t = T::new();
+    let tok = create_device(&t, "runner-merge").await;
+    const DISPATCH: &str = "dispatch:runner-merge";
+    const LEGACY_REVIEWER: &str = "t3:legacy-revalidate";
+
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(LEGACY_REVIEWER, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(DISPATCH),
+            Some(json!({
+                "id": DISPATCH,
+                "device": "runner-merge",
+                "runtime": "claude",
+                "role": "coordinator",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "reval", &[REPO], 4).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/boards/reval/coordinator",
+            Some(DISPATCH),
+            Some(json!({ "device": "runner-merge", "agent": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let make_merge_req = || {
+        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+            device: "runner-merge".parse().unwrap(),
+            free_units: 4,
+            runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+            capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
+            repos: vec![REPO.to_owned()],
+            supported_kinds: vec![RunKind::Merge],
+            quota_bucket: None,
+            max_claims: Some(1),
+        })
+        .unwrap()
+    };
+
+    let db = t.state.db();
+
+    // 1. Pre-merge Merge prepared before a concurrent managed `RunKind::Review` run starts.
+    let t_pre = make_reviewed_task(
+        &t,
+        "reval",
+        "Pre-merge concurrent review revalidation",
+        Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/910"),
+    )
+    .await;
+    let prep_managed = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+
+    let (s, rev_run) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "reval",
+            "task_id": t_pre,
+            "kind": "review",
+            "device": "runner-merge",
+            "runner": "acp",
+            "state": "running",
+            "agent_id": REVIEWER,
+            "title": format!("review {t_pre}"),
+            "cost_units": 2,
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{rev_run}");
+    let rev_run_id = rev_run["id"].as_str().unwrap().to_owned();
+
+    let res_managed = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_managed),
+        )
+        .unwrap();
+    assert!(
+        res_managed.claimed.is_empty(),
+        "stale pre-merge Merge candidate must be rejected when RunKind::Review starts concurrently: {res_managed:?}"
+    );
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rev_run_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2. Pre-merge Merge prepared before a concurrent legacy `JudgeKind::Review` lease starts.
+    let prep_legacy = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/boards/reval/judges",
+            Some(DISPATCH),
+            Some(json!({
+                "agent": LEGACY_REVIEWER,
+                "kind": "review",
+                "tasks": [t_pre],
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let res_legacy = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_legacy),
+        )
+        .unwrap();
+    assert!(
+        res_legacy.claimed.is_empty(),
+        "stale pre-merge Merge candidate must be rejected when legacy JudgeKind::Review starts concurrently: {res_legacy:?}"
+    );
+
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{LEGACY_REVIEWER}/state"),
+        Some(LEGACY_REVIEWER),
+        Some(json!({ "state": "ended", "paused_until": null })),
+    )
+    .await;
+
+    // Once the review judge ends, a fresh claim succeeds immediately.
+    let prep_ok = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    let res_ok = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_ok),
+        )
+        .unwrap();
+    assert_eq!(res_ok.claimed.len(), 1, "{res_ok:?}");
+    assert_eq!(res_ok.claimed[0].run.kind, RunKind::Merge);
+    assert_eq!(
+        res_ok.claimed[0].task_id.as_ref().map(|id| id.as_str()),
+        Some(t_pre.as_str())
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{}", res_ok.claimed[0].run.id),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{}", res_ok.claimed[0].run.id),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let ver_pre = t.get_task(&t_pre).await["version"].clone();
+    let (s, done_pre) = send_as(
+        &t,
+        &tok,
+        "POST",
+        &format!("/v1/tasks/{t_pre}/done"),
+        Some(DISPATCH),
+        Some(json!({ "agent": DISPATCH, "version": ver_pre, "take": true, "evidence": [{ "kind": "check", "value": "cargo test", "exit_code": 0 }] })),
+    )
+    .await;
+    assert_eq!(s, 200, "{done_pre}");
+
+    // 3. Deterministic after-merge deploy Merge prepared before a concurrent `RunKind::Review`
+    //    starts on the same task must also be rejected during commit_claim revalidation.
+    let t_det = make_reviewed_task(
+        &t,
+        "reval",
+        "After-merge concurrent review revalidation",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/911",
+        ),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{t_det}/notes"),
+            Some(DISPATCH),
+            Some(json!({
+                "agent": DISPATCH,
+                "kind": "note",
+                "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/911\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let prep_det = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+
+    let (s, det_rev) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "reval",
+            "task_id": t_det,
+            "kind": "review",
+            "device": "runner-merge",
+            "runner": "acp",
+            "state": "running",
+            "agent_id": REVIEWER,
+            "title": format!("review {t_det}"),
+            "cost_units": 2,
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{det_rev}");
+    let det_rev_id = det_rev["id"].as_str().unwrap().to_owned();
+
+    let res_det = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det),
+        )
+        .unwrap();
+    assert!(
+        res_det.claimed.is_empty(),
+        "stale deterministic after-merge Merge candidate must be rejected when RunKind::Review starts concurrently: {res_det:?}"
+    );
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{det_rev_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let prep_det_ok = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    let res_det_ok = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_ok),
+        )
+        .unwrap();
+    assert_eq!(res_det_ok.claimed.len(), 1, "{res_det_ok:?}");
+    assert_eq!(res_det_ok.claimed[0].run.kind, RunKind::Merge);
+    assert!(
+        res_det_ok.claimed[0]
+            .run
+            .title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("after-merge-deploy ")),
+        "expected deterministic after-merge deploy after concurrent Review ends: {res_det_ok:?}"
+    );
+}
