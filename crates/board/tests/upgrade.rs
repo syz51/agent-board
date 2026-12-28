@@ -3619,3 +3619,292 @@ fn main_rev_shows_pending_commits_and_ci_dispatches_before_locking() {
         env.read("log")
     );
 }
+
+#[test]
+fn install_staged_bin_sudo_path_uses_wheel_and_signs_writable_copy_on_darwin() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let short = &env.main[1][..12];
+    let steps = env.root.join("work/deploy/upgrade-steps.sh");
+
+    // Stub `sudo` that records invocations, inspects whether the install source is already
+    // leaf-signed, and temporarily makes the target directory writable to simulate root.
+    common::script::write_script(
+        &env.root.join("bin/sudo"),
+        r#"#!/bin/sh
+set -eu
+echo "sudo $*" >> "$STATE/log"
+[ "${1:-}" = "-n" ] && shift
+case "${1:-}" in
+install)
+    [ -z "${STUB_FAIL_SUDO_INSTALL:-}" ] || { echo "sudo: install failed" >&2; exit 1; }
+    shift
+    while [ $# -gt 2 ]; do
+        shift
+    done
+    src=$1
+    dst=$2
+    if grep -q '^# sig=leaf$' "$src" 2>/dev/null; then
+        echo "sudo-install-src-signed=yes $src" >> "$STATE/log"
+    else
+        echo "sudo-install-src-signed=no $src" >> "$STATE/log"
+    fi
+    d=$(dirname "$dst")
+    mkdir -p "$d"
+    chmod 0755 "$d"
+    cp "$src" "$dst"
+    chmod 0755 "$dst"
+    chmod 0555 "$d"
+    ;;
+mv)
+    shift
+    [ "${1:-}" = "-f" ] && shift
+    src=$1
+    dst=$2
+    d=$(dirname "$dst")
+    chmod 0755 "$d"
+    mv -f "$src" "$dst"
+    chmod 0555 "$d"
+    ;;
+rm)
+    shift
+    [ "${1:-}" = "-f" ] && shift
+    target=$1
+    d=$(dirname "$target")
+    if [ -d "$d" ]; then
+        chmod 0755 "$d"
+        rm -f "$target"
+        chmod 0555 "$d"
+    fi
+    ;;
+*)
+    echo "unexpected sudo $*" >&2
+    exit 9
+    ;;
+esac
+"#,
+    );
+
+    let run_step =
+        |os: &str, staged: &Path, bin: &Path, tmp_dir: &Path, extra: &[(&str, &str)]| -> Output {
+            let path = format!(
+                "{}:{}",
+                env.root.join("bin").display(),
+                std::env::var("PATH").unwrap()
+            );
+            let mut cmd = Command::new("sh");
+            cmd.arg(&steps)
+                .args([
+                    "device-install-bin",
+                    staged.to_str().unwrap(),
+                    bin.to_str().unwrap(),
+                    short,
+                    "no",
+                ])
+                .env("PATH", path)
+                .env("HOME", env.root.join("home"))
+                .env("STATE", env.root.join("state"))
+                .env("TMPDIR", tmp_dir)
+                .env("STUB_OS", os)
+                .env_remove("STUB_FAIL_SIGN")
+                .env_remove("STUB_FAIL_SUDO_INSTALL");
+            for (k, v) in extra {
+                cmd.env(k, v);
+            }
+            cmd.output().unwrap()
+        };
+
+    let make_ro_dir = |name: &str| -> PathBuf {
+        let dir = env.root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // If tests run as root, `[ -w dir ]` is still true on 0555; removing the dir forces the
+        // non-writable `else` branch so sudo execution is still exercised.
+        let is_writable = Command::new("sh")
+            .args(["-c", "[ -w \"$1\" ]", "_", dir.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success();
+        if is_writable {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_dir(&dir).unwrap();
+        }
+        dir
+    };
+
+    let make_ro_staged = |name: &str| -> PathBuf {
+        let path = env.root.join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho \"board 0.1.0 ({short})\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        path
+    };
+
+    let sign_leftovers = |dir: &Path| -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("agent-board-sign."))
+            .collect()
+    };
+
+    // 1. Darwin non-writable directory: copies read-only $staged to a writable temp file,
+    //    signs it with sign_binary before `sudo -n install -g wheel`, installs signed binary,
+    //    and cleans up the temp copy.
+    let tmp_darwin = env.root.join("tmp-darwin");
+    fs::create_dir_all(&tmp_darwin).unwrap();
+    let ro_darwin = make_ro_dir("ro-darwin");
+    let dst_darwin = ro_darwin.join("board");
+    let staged_darwin = make_ro_staged("staged-darwin");
+    env.clear_log();
+    let out = run_step("Darwin", &staged_darwin, &dst_darwin, &tmp_darwin, &[]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert_eq!(stdout.trim(), short);
+
+    let log = env.read("log");
+    let sign_pos = log
+        .find("local sign 0123ABCD dev.agent-board.board ")
+        .unwrap_or_else(|| panic!("expected codesign in log:\n{log}"));
+    let install_pos = log
+        .find("sudo -n install -m 0755 -o root -g wheel ")
+        .unwrap_or_else(|| panic!("expected sudo install -g wheel in log:\n{log}"));
+    assert!(
+        sign_pos < install_pos,
+        "codesign must run before sudo install:\n{log}"
+    );
+    assert!(
+        !log.contains("-g root"),
+        "Darwin sudo install must not pass -g root:\n{log}"
+    );
+    assert!(
+        log.contains("sudo-install-src-signed=yes "),
+        "file passed to sudo install must already carry leaf signature:\n{log}"
+    );
+    assert!(
+        !log.contains(&format!(
+            "sign 0123ABCD dev.agent-board.board {}",
+            staged_darwin.display()
+        )),
+        "sign_binary must sign a writable copy, not $staged directly:\n{log}"
+    );
+    let installed_body = fs::read_to_string(&dst_darwin).unwrap();
+    assert!(
+        installed_body.contains("# sig=leaf"),
+        "installed binary must be leaf-signed:\n{installed_body}"
+    );
+    assert!(
+        env.root
+            .join("home/Library/Application Support/agent-board/signing/password")
+            .is_file(),
+        "signing password must be stored in signing dir, not target dir"
+    );
+    assert!(
+        !ro_darwin.join("password").exists(),
+        "install_staged_bin must not clobber signing dir with target dir"
+    );
+    assert!(
+        sign_leftovers(&tmp_darwin).is_empty(),
+        "temporary signed copy must be cleaned up: {:?}",
+        sign_leftovers(&tmp_darwin)
+    );
+
+    // 2. Darwin sudo path when sign_binary fails: warns and still installs with -g wheel,
+    //    cleaning up the temporary copy.
+    let ro_warn = make_ro_dir("ro-darwin-warn");
+    let dst_warn = ro_warn.join("board");
+    let staged_warn = make_ro_staged("staged-darwin-warn");
+    env.clear_log();
+    let out = run_step(
+        "Darwin",
+        &staged_warn,
+        &dst_warn,
+        &tmp_darwin,
+        &[("STUB_FAIL_SIGN", "1")],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("could not sign board with a lasting identity"),
+        "{stderr}"
+    );
+    assert!(
+        env.read("log")
+            .contains("sudo -n install -m 0755 -o root -g wheel "),
+        "{}",
+        env.read("log")
+    );
+    assert!(
+        sign_leftovers(&tmp_darwin).is_empty(),
+        "temporary copy must be cleaned up after signing warning: {:?}",
+        sign_leftovers(&tmp_darwin)
+    );
+
+    // 3. Darwin sudo path when `sudo -n install` fails: reports failure and cleans up temp copy.
+    let ro_fail = make_ro_dir("ro-darwin-fail");
+    let dst_fail = ro_fail.join("board");
+    let staged_fail = make_ro_staged("staged-darwin-fail");
+    env.clear_log();
+    let err = fails(run_step(
+        "Darwin",
+        &staged_fail,
+        &dst_fail,
+        &tmp_darwin,
+        &[("STUB_FAIL_SUDO_INSTALL", "1")],
+    ));
+    assert!(err.contains("could not stage"), "{err}");
+    assert!(
+        sign_leftovers(&tmp_darwin).is_empty(),
+        "temporary signed copy must be cleaned up on sudo install failure: {:?}",
+        sign_leftovers(&tmp_darwin)
+    );
+
+    // 4. Linux non-writable directory: keeps `-g root` and skips macOS signing.
+    let tmp_linux = env.root.join("tmp-linux");
+    fs::create_dir_all(&tmp_linux).unwrap();
+    let ro_linux = make_ro_dir("ro-linux");
+    let dst_linux = ro_linux.join("board");
+    let staged_linux = make_ro_staged("staged-linux");
+    env.clear_log();
+    let out = run_step("Linux", &staged_linux, &dst_linux, &tmp_linux, &[]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert_eq!(stdout.trim(), short);
+    let log = env.read("log");
+    assert!(
+        log.contains("sudo -n install -m 0755 -o root -g root ")
+            && !log.contains("-g wheel")
+            && !log.contains(" sign "),
+        "Linux sudo install must use -g root and skip codesign:\n{log}"
+    );
+
+    // 5. Darwin writable directory: signs in target dir without clobbering signing `$dir`.
+    let rw_darwin = env.root.join("rw-darwin");
+    fs::create_dir_all(&rw_darwin).unwrap();
+    let dst_rw = rw_darwin.join("board");
+    let staged_rw = make_ro_staged("staged-rw-darwin");
+    env.clear_log();
+    let out = run_step("Darwin", &staged_rw, &dst_rw, &tmp_darwin, &[]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert_eq!(stdout.trim(), short);
+    assert!(
+        fs::read_to_string(&dst_rw).unwrap().contains("# sig=leaf"),
+        "writable Darwin install must produce leaf-signed binary"
+    );
+    assert!(
+        !rw_darwin.join("password").exists(),
+        "writable Darwin install must not write signing password into target dir"
+    );
+
+    // Restore write permissions so TempDir cleanup always succeeds.
+    for dir in [&ro_darwin, &ro_warn, &ro_fail, &ro_linux] {
+        if dir.exists() {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
