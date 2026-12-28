@@ -1305,9 +1305,20 @@ impl Daemon {
 
         let git_verified = worktree_spec.is_some();
         let (workdir, spec_worktree) = if use_daemon_worktree && let Some(spec) = &worktree_spec {
+            let purpose = match claimed.run.kind {
+                RunKind::Worker => crate::worktree::WorktreePurpose::Worker,
+                _ => crate::worktree::WorktreePurpose::Review,
+            };
             let managed = self
                 .worktrees
-                .create(&project, repo_key.as_deref(), run_id.as_str(), spec, now)
+                .create(
+                    &project,
+                    repo_key.as_deref(),
+                    run_id.as_str(),
+                    spec,
+                    purpose,
+                    now,
+                )
                 .await
                 .context("creating daemon-managed worktree")?;
             if claimed.run.kind == RunKind::Review {

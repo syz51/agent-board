@@ -3994,7 +3994,14 @@ impl Daemon {
         {
             match self
                 .worktrees
-                .create(project, repo_key, &run_id, spec, now)
+                .create(
+                    project,
+                    repo_key,
+                    &run_id,
+                    spec,
+                    crate::worktree::WorktreePurpose::Review,
+                    now,
+                )
                 .await
             {
                 Ok(managed) => {
