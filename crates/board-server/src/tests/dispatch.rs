@@ -23597,3 +23597,1036 @@ async fn revalidate_review_rejects_stale_candidate_when_merge_starts_concurrentl
         "expected both tasks in after-merge Review train: {res_after_ok:?}"
     );
 }
+
+#[tokio::test]
+async fn revalidate_merge_rejects_stale_candidate_on_concurrent_void_ready_and_fallback() {
+    use crate::ops::runs::{AFTER_MERGE_READY_NOTE_PREFIX, DET_AFTER_MERGE_FALLBACK_PREFIX};
+    use board_proto::{DispatchClaimRequest, RunKind};
+
+    let t = T::new();
+    let tok = create_device(&t, "runner-merge-toctou").await;
+    const DISPATCH: &str = "dispatch:runner-merge-toctou";
+
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(DISPATCH),
+            Some(json!({
+                "id": DISPATCH,
+                "device": "runner-merge-toctou",
+                "runtime": "claude",
+                "role": "coordinator",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "mtoctou", &[REPO], 4).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/boards/mtoctou/coordinator",
+            Some(DISPATCH),
+            Some(json!({ "device": "runner-merge-toctou", "agent": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let make_merge_req = || {
+        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+            device: "runner-merge-toctou".parse().unwrap(),
+            free_units: 4,
+            runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+            capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
+            repos: vec![REPO.to_owned()],
+            supported_kinds: vec![RunKind::Merge],
+            quota_bucket: None,
+            max_claims: Some(1),
+        })
+        .unwrap()
+    };
+
+    let db = t.state.db();
+
+    let post_note = |task_id: String, agent: &'static str, kind: &'static str, text: String| {
+        let t = &t;
+        let tok = &tok;
+        async move {
+            let body = Some(json!({
+                "agent": agent,
+                "kind": kind,
+                "text": text,
+            }));
+            if agent == DISPATCH {
+                let (s, v) = send_as(
+                    t,
+                    tok,
+                    "POST",
+                    &format!("/v1/tasks/{task_id}/notes"),
+                    Some(agent),
+                    body,
+                )
+                .await;
+                assert_eq!(s, 200, "{v}");
+            } else {
+                t.ok(
+                    "POST",
+                    &format!("/v1/tasks/{task_id}/notes"),
+                    Some(agent),
+                    body,
+                )
+                .await;
+            }
+        }
+    };
+
+    let close_task = |task_id: String| {
+        let t = &t;
+        async move {
+            let (s, v) = t
+                .done(
+                    WORKER,
+                    &task_id,
+                    json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
+                )
+                .await;
+            assert_eq!(s.as_u16(), 200, "{v}");
+        }
+    };
+
+    // 1. Fresh pre-merge Merge rejected when dispatcher voids standing review: pass concurrently.
+    let t_pre_void = make_reviewed_task(
+        &t,
+        "mtoctou",
+        "Fresh pre-merge void race",
+        Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/920"),
+    )
+    .await;
+    let prep_pre_void = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_pre_void.has_candidate(RunKind::Merge, false, None, &t_pre_void));
+    post_note(
+        t_pre_void.clone(),
+        DISPATCH,
+        "decision",
+        "review: void (re-review).".to_owned(),
+    )
+    .await;
+    let res_pre_void = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_void),
+        )
+        .unwrap();
+    assert!(
+        res_pre_void.claimed.is_empty(),
+        "stale fresh pre-merge Merge must be rejected after concurrent review: void: {res_pre_void:?}"
+    );
+    close_task(t_pre_void).await;
+
+    // 2. Fresh pre-merge Merge rejected when AFTER_MERGE_READY_NOTE lands concurrently
+    //    (flipping the task from pre-merge into after-merge ready state).
+    let t_pre_ready = make_reviewed_task(
+        &t,
+        "mtoctou",
+        "Fresh pre-merge after-merge-ready race",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/921",
+        ),
+    )
+    .await;
+    let prep_pre_ready = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_pre_ready.has_candidate(RunKind::Merge, false, None, &t_pre_ready));
+    post_note(
+        t_pre_ready.clone(),
+        DISPATCH,
+        "note",
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/921\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
+        ),
+    )
+    .await;
+    let res_pre_ready = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_ready),
+        )
+        .unwrap();
+    assert!(
+        res_pre_ready.claimed.is_empty(),
+        "stale pre-merge Merge must be rejected once AFTER_MERGE_READY_NOTE lands concurrently: {res_pre_ready:?}"
+    );
+
+    // 3. Positive control: benign concurrent note on deterministic after-merge Merge still
+    //    commits cleanly.
+    let prep_det_benign = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_det_benign.has_candidate(RunKind::Merge, true, None, &t_pre_ready));
+    post_note(
+        t_pre_ready.clone(),
+        WORKER,
+        "note",
+        "note: unrelated progress note".to_owned(),
+    )
+    .await;
+    let res_det_benign = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_benign),
+        )
+        .unwrap();
+    assert_eq!(
+        res_det_benign.claimed.len(),
+        1,
+        "unrelated concurrent note must not reject valid deterministic after-merge Merge: {res_det_benign:?}"
+    );
+    assert!(
+        res_det_benign.claimed[0]
+            .run
+            .title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("after-merge-deploy ")),
+        "{res_det_benign:?}"
+    );
+    // Park the deterministic after-merge Merge run in `waiting_external` to test resumed
+    // waiting_external revalidation against a concurrent deterministic fallback note.
+    let det_wait_run_id = res_det_benign.claimed[0].run.id.to_string();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{det_wait_run_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{det_wait_run_id}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "ci pending", "poll_count": 1 },
+                "reason": "ci pending",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(65));
+
+    // 4. Resumed `waiting_external` deterministic after-merge Merge rejected on concurrent
+    //    deterministic fallback finding note.
+    let prep_det_wait_fallback = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_det_wait_fallback.has_candidate(
+        RunKind::Merge,
+        true,
+        Some(&det_wait_run_id),
+        &t_pre_ready,
+    ));
+    post_note(
+        t_pre_ready.clone(),
+        DISPATCH,
+        "finding",
+        format!(
+            "{DET_AFTER_MERGE_FALLBACK_PREFIX} (ssh timeout). Falling back to LLM after-merge review judge."
+        ),
+    )
+    .await;
+    let res_det_wait_fallback = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_wait_fallback),
+        )
+        .unwrap();
+    assert!(
+        res_det_wait_fallback.claimed.is_empty(),
+        "stale resumed waiting_external after-merge Merge must be rejected after concurrent fallback finding note: {res_det_wait_fallback:?}"
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{det_wait_run_id}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    close_task(t_pre_ready).await;
+
+    // 5. Fresh deterministic after-merge Merge rejected on concurrent fallback finding note,
+    //    and another fresh deterministic after-merge Merge rejected on concurrent review: void.
+    let t_det_fresh_fb = make_reviewed_task(
+        &t,
+        "mtoctou",
+        "Fresh det after-merge fallback race",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/922",
+        ),
+    )
+    .await;
+    post_note(
+        t_det_fresh_fb.clone(),
+        DISPATCH,
+        "note",
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/922\ncommit: 1123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
+        ),
+    )
+    .await;
+    let prep_det_fresh_fb = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_det_fresh_fb.has_candidate(RunKind::Merge, true, None, &t_det_fresh_fb));
+    post_note(
+        t_det_fresh_fb.clone(),
+        DISPATCH,
+        "finding",
+        format!(
+            "{DET_AFTER_MERGE_FALLBACK_PREFIX} (deploy failed). Falling back to LLM after-merge review judge."
+        ),
+    )
+    .await;
+    let res_det_fresh_fb = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_fresh_fb),
+        )
+        .unwrap();
+    assert!(
+        res_det_fresh_fb.claimed.is_empty(),
+        "stale fresh deterministic after-merge Merge must be rejected after concurrent fallback note: {res_det_fresh_fb:?}"
+    );
+    close_task(t_det_fresh_fb).await;
+
+    let t_det_fresh_void = make_reviewed_task(
+        &t,
+        "mtoctou",
+        "Fresh det after-merge void race",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/923",
+        ),
+    )
+    .await;
+    post_note(
+        t_det_fresh_void.clone(),
+        DISPATCH,
+        "note",
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/923\ncommit: 2123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
+        ),
+    )
+    .await;
+    let prep_det_fresh_void = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_det_fresh_void.has_candidate(RunKind::Merge, true, None, &t_det_fresh_void));
+    post_note(
+        t_det_fresh_void.clone(),
+        DISPATCH,
+        "decision",
+        "review: void (re-review).".to_owned(),
+    )
+    .await;
+    let res_det_fresh_void = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_fresh_void),
+        )
+        .unwrap();
+    assert!(
+        res_det_fresh_void.claimed.is_empty(),
+        "stale fresh deterministic after-merge Merge must be rejected after concurrent review: void: {res_det_fresh_void:?}"
+    );
+    close_task(t_det_fresh_void).await;
+
+    // 6. Resumed `waiting_external` pre-merge Merge rejected on concurrent AFTER_MERGE_READY_NOTE,
+    //    and resumed `waiting_external` deterministic after-merge Merge rejected on review: void.
+    let t_wait_void = make_reviewed_task(
+        &t,
+        "mtoctou",
+        "Waiting pre-merge void race",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/924",
+        ),
+    )
+    .await;
+    let prep_start = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    let started = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_start),
+        )
+        .unwrap();
+    assert_eq!(started.claimed.len(), 1, "{started:?}");
+    let wait_run_id = started.claimed[0].run.id.to_string();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{wait_run_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{wait_run_id}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 },
+                "reason": "checks pending",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(65));
+
+    // Concurrent AFTER_MERGE_READY_NOTE rejects resumed waiting_external pre-merge Merge.
+    let prep_wait_ready = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(
+        prep_wait_ready.has_candidate(RunKind::Merge, false, Some(&wait_run_id), &t_wait_void,)
+    );
+    post_note(
+        t_wait_void.clone(),
+        DISPATCH,
+        "note",
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/924\ncommit: 3123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
+        ),
+    )
+    .await;
+    let res_wait_ready = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_wait_ready),
+        )
+        .unwrap();
+    assert!(
+        res_wait_ready.claimed.is_empty(),
+        "stale resumed waiting_external pre-merge Merge must be rejected after concurrent AFTER_MERGE_READY_NOTE: {res_wait_ready:?}"
+    );
+
+    // Concurrent review: void also rejects resumed waiting_external deterministic after-merge Merge
+    // (re-prepared now that AFTER_MERGE_READY_NOTE exists while `wait_run_id` is still waiting_external).
+    let prep_wait_void = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_wait_void.has_candidate(RunKind::Merge, true, Some(&wait_run_id), &t_wait_void,));
+    post_note(
+        t_wait_void.clone(),
+        DISPATCH,
+        "decision",
+        "review: void (re-review).".to_owned(),
+    )
+    .await;
+    let res_wait_void = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_wait_void),
+        )
+        .unwrap();
+    assert!(
+        res_wait_void.claimed.is_empty(),
+        "stale resumed waiting_external after-merge Merge must be rejected after concurrent review: void: {res_wait_void:?}"
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{wait_run_id}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    close_task(t_wait_void).await;
+
+    // 7. Resumed `waiting_external` pre-merge Merge: positive control on benign note, then
+    //    rejected directly on concurrent review: void.
+    let t_pre_wait_void = make_reviewed_task(
+        &t,
+        "mtoctou",
+        "Waiting pre-merge direct void race",
+        Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/925"),
+    )
+    .await;
+    let prep_start2 = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    let started2 = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_start2),
+        )
+        .unwrap();
+    assert_eq!(started2.claimed.len(), 1, "{started2:?}");
+    let wait_run_id2 = started2.claimed[0].run.id.to_string();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{wait_run_id2}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{wait_run_id2}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 },
+                "reason": "checks pending",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(65));
+
+    let prep_pre_wait_benign = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_pre_wait_benign.has_candidate(
+        RunKind::Merge,
+        false,
+        Some(&wait_run_id2),
+        &t_pre_wait_void,
+    ));
+    post_note(
+        t_pre_wait_void.clone(),
+        WORKER,
+        "note",
+        "note: benign concurrent note during waiting_external resume".to_owned(),
+    )
+    .await;
+    let res_pre_wait_benign = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_wait_benign),
+        )
+        .unwrap();
+    assert_eq!(
+        res_pre_wait_benign.claimed.len(),
+        1,
+        "unrelated concurrent note must not reject resumed waiting_external Merge: {res_pre_wait_benign:?}"
+    );
+    assert_eq!(
+        res_pre_wait_benign.claimed[0].run.id.to_string(),
+        wait_run_id2,
+        "must resume the existing waiting_external merge run row"
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{wait_run_id2}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{wait_run_id2}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 },
+                "reason": "checks pending",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(65));
+
+    let prep_pre_wait_void2 = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_pre_wait_void2.has_candidate(
+        RunKind::Merge,
+        false,
+        Some(&wait_run_id2),
+        &t_pre_wait_void,
+    ));
+    post_note(
+        t_pre_wait_void.clone(),
+        DISPATCH,
+        "decision",
+        "review: void (re-review).".to_owned(),
+    )
+    .await;
+    let res_pre_wait_void = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_wait_void2),
+        )
+        .unwrap();
+    assert!(
+        res_pre_wait_void.claimed.is_empty(),
+        "stale resumed waiting_external pre-merge Merge must be rejected after concurrent review: void: {res_pre_wait_void:?}"
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{wait_run_id2}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    close_task(t_pre_wait_void).await;
+
+    // 8. Fresh pre-merge Merge rejected when reviewer posts concurrent `review: fail`.
+    let t_pre_fail = make_reviewed_task(
+        &t,
+        "mtoctou",
+        "Fresh pre-merge review fail race",
+        Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/926"),
+    )
+    .await;
+    let prep_pre_fail = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
+        })
+        .unwrap();
+    assert!(prep_pre_fail.has_candidate(RunKind::Merge, false, None, &t_pre_fail));
+    post_note(
+        t_pre_fail.clone(),
+        REVIEWER,
+        "decision",
+        "review: fail. Regression found.".to_owned(),
+    )
+    .await;
+    let res_pre_fail = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_fail),
+        )
+        .unwrap();
+    assert!(
+        res_pre_fail.claimed.is_empty(),
+        "stale pre-merge Merge must be rejected after concurrent review: fail: {res_pre_fail:?}"
+    );
+}
+
+#[tokio::test]
+async fn revalidate_after_merge_review_rejects_stale_candidate_on_concurrent_events() {
+    use crate::ops::runs::{AFTER_MERGE_READY_NOTE_PREFIX, DET_AFTER_MERGE_FALLBACK_PREFIX};
+    use board_proto::{DispatchClaimRequest, RunKind};
+
+    let t = T::new();
+    let tok = create_device(&t, "runner-am-review").await;
+    const DISPATCH: &str = "dispatch:runner-am-review";
+
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(DISPATCH),
+            Some(json!({
+                "id": DISPATCH,
+                "device": "runner-am-review",
+                "runtime": "claude",
+                "role": "coordinator",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "amrev", &[REPO], 4).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/boards/amrev/coordinator",
+            Some(DISPATCH),
+            Some(json!({ "device": "runner-am-review", "agent": DISPATCH })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let make_review_req = || {
+        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+            device: "runner-am-review".parse().unwrap(),
+            free_units: 4,
+            runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+            capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
+            repos: vec![REPO.to_owned()],
+            supported_kinds: vec![RunKind::Review],
+            quota_bucket: None,
+            max_claims: Some(1),
+        })
+        .unwrap()
+    };
+
+    let db = t.state.db();
+
+    let post_note = |task_id: String, agent: &'static str, kind: &'static str, text: String| {
+        let t = &t;
+        let tok = &tok;
+        async move {
+            let body = Some(json!({
+                "agent": agent,
+                "kind": kind,
+                "text": text,
+            }));
+            if agent == DISPATCH {
+                let (s, v) = send_as(
+                    t,
+                    tok,
+                    "POST",
+                    &format!("/v1/tasks/{task_id}/notes"),
+                    Some(agent),
+                    body,
+                )
+                .await;
+                assert_eq!(s, 200, "{v}");
+            } else {
+                t.ok(
+                    "POST",
+                    &format!("/v1/tasks/{task_id}/notes"),
+                    Some(agent),
+                    body,
+                )
+                .await;
+            }
+        }
+    };
+
+    let close_task = |task_id: String| {
+        let t = &t;
+        async move {
+            let (s, v) = t
+                .done(
+                    WORKER,
+                    &task_id,
+                    json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
+                )
+                .await;
+            assert_eq!(s.as_u16(), 200, "{v}");
+        }
+    };
+
+    // 1. After-merge Review rejected when dispatcher voids standing review: pass concurrently.
+    let t_void = make_reviewed_task(
+        &t,
+        "amrev",
+        "After-merge review void race",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/930",
+        ),
+    )
+    .await;
+    post_note(
+        t_void.clone(),
+        DISPATCH,
+        "note",
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/930\ncommit: 4123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify prod smoke test"
+        ),
+    )
+    .await;
+    let prep_void = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_review_req())
+        })
+        .unwrap();
+    assert!(prep_void.has_candidate(RunKind::Review, true, None, &t_void));
+    post_note(
+        t_void.clone(),
+        DISPATCH,
+        "decision",
+        "review: void (re-review).".to_owned(),
+    )
+    .await;
+    let res_void = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_void),
+        )
+        .unwrap();
+    assert!(
+        res_void.claimed.is_empty(),
+        "stale after-merge Review must be rejected after concurrent review: void: {res_void:?}"
+    );
+    close_task(t_void).await;
+
+    // 2. After-merge Review rejected when a newer review: pass supersedes the pass note
+    //    without a subsequent AFTER_MERGE_READY_NOTE (invalidating after_merge_ready_at).
+    let t_superseded = make_reviewed_task(
+        &t,
+        "amrev",
+        "After-merge review superseded pass race",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/931",
+        ),
+    )
+    .await;
+    post_note(
+        t_superseded.clone(),
+        DISPATCH,
+        "note",
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/931\ncommit: 5123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify prod smoke test"
+        ),
+    )
+    .await;
+    let prep_superseded = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_review_req())
+        })
+        .unwrap();
+    assert!(prep_superseded.has_candidate(RunKind::Review, true, None, &t_superseded));
+    post_note(
+        t_superseded.clone(),
+        REVIEWER,
+        "decision",
+        "review: pass. Re-reviewed.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/931".to_owned(),
+    )
+    .await;
+    let res_superseded = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_superseded),
+        )
+        .unwrap();
+    assert!(
+        res_superseded.claimed.is_empty(),
+        "stale after-merge Review must be rejected when a newer pass note invalidates after_merge_ready_at: {res_superseded:?}"
+    );
+    close_task(t_superseded).await;
+
+    // 3. After-merge Review (fallback from deterministic deploy) rejected when a newer
+    //    standard review: pass + AFTER_MERGE_READY_NOTE restores deterministic-deploy eligibility.
+    let t_flip_det = make_reviewed_task(
+        &t,
+        "amrev",
+        "After-merge review flips to det deploy",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/932",
+        ),
+    )
+    .await;
+    post_note(
+        t_flip_det.clone(),
+        DISPATCH,
+        "note",
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/932\ncommit: 6123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
+        ),
+    )
+    .await;
+    post_note(
+        t_flip_det.clone(),
+        DISPATCH,
+        "finding",
+        format!(
+            "{DET_AFTER_MERGE_FALLBACK_PREFIX} (transient ssh error). Falling back to LLM after-merge review judge."
+        ),
+    )
+    .await;
+    let prep_flip_det = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_review_req())
+        })
+        .unwrap();
+    assert!(prep_flip_det.has_candidate(RunKind::Review, true, None, &t_flip_det));
+    post_note(
+        t_flip_det.clone(),
+        REVIEWER,
+        "decision",
+        "review: pass. Re-verified.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/932".to_owned(),
+    )
+    .await;
+    post_note(
+        t_flip_det.clone(),
+        DISPATCH,
+        "note",
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #2):\npr: https://github.com/example/repo/pull/932\ncommit: 6123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
+        ),
+    )
+    .await;
+    let res_flip_det = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_flip_det),
+        )
+        .unwrap();
+    assert!(
+        res_flip_det.claimed.is_empty(),
+        "stale LLM after-merge Review must be rejected when task becomes deterministic-deploy eligible concurrently: {res_flip_det:?}"
+    );
+    close_task(t_flip_det).await;
+
+    // 4. Positive control: unrelated concurrent note on an after-merge Review task does not
+    //    falsely reject a valid candidate.
+    let t_ok = make_reviewed_task(
+        &t,
+        "amrev",
+        "After-merge review benign concurrent note",
+        Some(
+            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/933",
+        ),
+    )
+    .await;
+    post_note(
+        t_ok.clone(),
+        DISPATCH,
+        "note",
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/933\ncommit: 7123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify prod smoke test"
+        ),
+    )
+    .await;
+    let prep_ok = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_review_req())
+        })
+        .unwrap();
+    assert!(prep_ok.has_candidate(RunKind::Review, true, None, &t_ok));
+    post_note(
+        t_ok.clone(),
+        WORKER,
+        "note",
+        "note: unrelated worker note".to_owned(),
+    )
+    .await;
+    let res_ok = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_ok),
+        )
+        .unwrap();
+    assert_eq!(
+        res_ok.claimed.len(),
+        1,
+        "unrelated concurrent note must not reject valid after-merge Review: {res_ok:?}"
+    );
+    assert_eq!(res_ok.claimed[0].run.kind, RunKind::Review);
+    assert!(
+        res_ok.claimed[0]
+            .run
+            .title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("after-merge ")),
+        "{res_ok:?}"
+    );
+}

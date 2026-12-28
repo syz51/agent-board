@@ -483,6 +483,27 @@ pub(crate) struct PreparedClaim {
     plan: PreparedPlan,
 }
 
+#[cfg(test)]
+impl PreparedClaim {
+    pub(crate) fn has_candidate(
+        &self,
+        kind: RunKind,
+        is_after_merge: bool,
+        existing_run_id: Option<&str>,
+        task_id: &str,
+    ) -> bool {
+        let PreparedPlan::Ready(ready) = &self.plan else {
+            return false;
+        };
+        ready.candidates.iter().any(|pc| {
+            pc.cand.kind == kind
+                && pc.cand.is_after_merge == is_after_merge
+                && pc.cand.existing_run.as_ref().map(|(id, _)| id.as_str()) == existing_run_id
+                && pc.cand.tasks.iter().any(|t| t.as_str() == task_id)
+        })
+    }
+}
+
 struct LiveJudgeRow {
     board: BoardSlug,
     agent: AgentId,
@@ -2964,37 +2985,53 @@ fn revalidate_candidate_db(
                     return Ok(false);
                 }
             }
-            if !cand.is_after_merge
-                && fresh.write_max_event_seq != fresh.read_max_event_seq
-                && let Some(ref tid) = cand.task_id
-            {
-                if crate::ops::runs::standing_review_pass(cx, tid)?.is_some() {
-                    return Ok(false);
-                }
-                if let Some(latest_review) = load_latest_terminal_review_run_for(cx, tid)?
-                    && is_review_in_deferral_cooldown(cx, tid, &latest_review)?
-                {
-                    return Ok(false);
-                }
-                let owner: Option<String> = cx
-                    .db
-                    .prepare_cached("SELECT owner FROM tasks WHERE id = ?1")?
-                    .query_row([tid.as_str()], |r| r.get(0))
-                    .optional()?
-                    .flatten();
-                if let Some(owner_raw) = owner
-                    && let Ok(owner_id) = owner_raw.parse::<AgentId>()
-                {
-                    let owner_state: Option<String> = cx
-                        .db
-                        .prepare_cached("SELECT state FROM agents WHERE id = ?1")?
-                        .query_row([owner_id.as_str()], |r| r.get(0))
-                        .optional()?;
-                    if owner_state.as_deref() == Some("running")
-                        && !crate::ops::tasks::owner_left(cx, &owner_id)?
-                        && !crate::ops::runs::is_finished_managed_agent(cx, &owner_id)?
+            if fresh.write_max_event_seq != fresh.read_max_event_seq {
+                if cand.is_after_merge {
+                    for tid in &cand.tasks {
+                        let Some(pass_note) = crate::ops::runs::standing_review_pass(cx, tid)?
+                        else {
+                            return Ok(false);
+                        };
+                        if !has_after_merge_checks(&pass_note.text)
+                            || after_merge_ready_at(cx, tid, pass_note.id)?.is_none()
+                        {
+                            return Ok(false);
+                        }
+                        let det_deploy_eligible = is_standard_upgrade_deploy_pass(&pass_note.text)
+                            && !has_det_after_merge_fallback_note(cx, tid, pass_note.id)?;
+                        if det_deploy_eligible {
+                            return Ok(false);
+                        }
+                    }
+                } else if let Some(ref tid) = cand.task_id {
+                    if crate::ops::runs::standing_review_pass(cx, tid)?.is_some() {
+                        return Ok(false);
+                    }
+                    if let Some(latest_review) = load_latest_terminal_review_run_for(cx, tid)?
+                        && is_review_in_deferral_cooldown(cx, tid, &latest_review)?
                     {
                         return Ok(false);
+                    }
+                    let owner: Option<String> = cx
+                        .db
+                        .prepare_cached("SELECT owner FROM tasks WHERE id = ?1")?
+                        .query_row([tid.as_str()], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    if let Some(owner_raw) = owner
+                        && let Ok(owner_id) = owner_raw.parse::<AgentId>()
+                    {
+                        let owner_state: Option<String> = cx
+                            .db
+                            .prepare_cached("SELECT state FROM agents WHERE id = ?1")?
+                            .query_row([owner_id.as_str()], |r| r.get(0))
+                            .optional()?;
+                        if owner_state.as_deref() == Some("running")
+                            && !crate::ops::tasks::owner_left(cx, &owner_id)?
+                            && !crate::ops::runs::is_finished_managed_agent(cx, &owner_id)?
+                        {
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -3012,17 +3049,34 @@ fn revalidate_candidate_db(
                 )? {
                     return Ok(false);
                 }
-                if cand.existing_run.is_none()
-                    && fresh.write_max_event_seq != fresh.read_max_event_seq
-                    && cx.exists(
-                        "SELECT 1 FROM events \
-                         WHERE task = ?1 AND seq > ?2 \
-                           AND type IN ('run_created', 'run_updated') \
-                           AND json_extract(payload, '$.kind') = 'merge'",
-                        params![tid.as_str(), fresh.read_max_event_seq],
-                    )?
-                {
-                    return Ok(false);
+                if fresh.write_max_event_seq != fresh.read_max_event_seq {
+                    if cand.existing_run.is_none()
+                        && cx.exists(
+                            "SELECT 1 FROM events \
+                             WHERE task = ?1 AND seq > ?2 \
+                               AND type IN ('run_created', 'run_updated') \
+                               AND json_extract(payload, '$.kind') = 'merge'",
+                            params![tid.as_str(), fresh.read_max_event_seq],
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                    let Some(pass_note) = crate::ops::runs::standing_review_pass(cx, tid)? else {
+                        return Ok(false);
+                    };
+                    let after_merge_ready = board.deploy_mode != DeployMode::Manual
+                        && has_after_merge_checks(&pass_note.text)
+                        && after_merge_ready_at(cx, tid, pass_note.id)?.is_some();
+                    if cand.is_after_merge {
+                        if !after_merge_ready
+                            || !is_standard_upgrade_deploy_pass(&pass_note.text)
+                            || has_det_after_merge_fallback_note(cx, tid, pass_note.id)?
+                        {
+                            return Ok(false);
+                        }
+                    } else if after_merge_ready {
+                        return Ok(false);
+                    }
                 }
             }
             Ok(true)
