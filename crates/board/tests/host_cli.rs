@@ -1337,3 +1337,194 @@ esac
     );
     assert_eq!(launch_j["project"], "orca-plugins");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_host_user_home_fallback_propagates_retry_errors_and_preserves_approver_403() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("agent-board");
+    std::fs::create_dir_all(repo.join(".git/refs/remotes/origin")).unwrap();
+    std::fs::write(
+        repo.join(".git/refs/remotes/origin/HEAD"),
+        "ref: refs/remotes/origin/main\n",
+    )
+    .unwrap();
+
+    let fake_t3 = dir.path().join("fake-t3");
+    common::script::write_script(
+        &fake_t3,
+        r#"#!/bin/sh
+case "$1 $2" in
+  "thread show")
+    echo "Thread thr-missing is no longer available." >&2
+    exit 1
+    ;;
+  *)
+    echo "unexpected args: $@" >&2
+    exit 1
+    ;;
+esac
+"#,
+    );
+
+    let db_path = dir.path().join("board.db");
+    let user_token =
+        board_server::create_device(&db_path, &"cli-user".parse::<DeviceName>().unwrap(), true)
+            .unwrap();
+    let approver_token = board_server::create_device_with_kind(
+        &db_path,
+        &"cli-approver".parse::<DeviceName>().unwrap(),
+        board_server::DeviceTokenKind::Approver,
+    )
+    .unwrap();
+    let runner_token = board_server::create_device(
+        &db_path,
+        &"mac-remote".parse::<DeviceName>().unwrap(),
+        false,
+    )
+    .unwrap();
+
+    let db = Db::open(&db_path).unwrap();
+    let server_cfg: ServerConfig = toml::from_str(&format!(
+        "db = {:?}\nlisten = \"127.0.0.1:0\"\nusers = [\"tester@example.com\"]\n",
+        db_path.to_str().unwrap()
+    ))
+    .unwrap();
+    let state = AppState::new(db, &server_cfg, Arc::new(ManualClock::new(Utc::now())));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    let remote_dev: DeviceName = "mac-remote".parse().unwrap();
+    let runner_client =
+        board::client::Client::new(&server_url, runner_token.clone(), None, None).unwrap();
+    runner_client
+        .device_heartbeat(
+            &remote_dev,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(4),
+                capabilities: vec!["os:macos".into()],
+                runners: vec!["t3".into()],
+                repos: vec!["github.com/syz51/agent-board".into()],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut remote_cfg = Config {
+        device: Some(remote_dev.clone()),
+        t3_bin: Some(fake_t3.clone()),
+        ..Config::default()
+    };
+    remote_cfg
+        .projects
+        .insert("github.com/syz51/agent-board".into(), repo);
+    let (_cfg_tx, cfg_rx) = tokio::sync::watch::channel(remote_cfg);
+    let (stopper, shutdown) = board::daemon::Shutdown::manual();
+    let rpc_handle = board::daemon::device_rpc::spawn(
+        runner_client,
+        remote_dev.clone(),
+        cfg_rx,
+        Some(rpc_host(T3Cli::locate(Some(&fake_t3)))),
+        shutdown,
+    );
+
+    let dev_home = dir.path().join("dev-home");
+    let user_home = dir.path().join("user-home");
+    let approver_home = dir.path().join("approver-home");
+    for (home_dir, device_str, token) in [
+        (&dev_home, "mac-remote", &runner_token),
+        (&user_home, "cli-user", &user_token),
+        (&approver_home, "cli-approver", &approver_token),
+    ] {
+        std::fs::create_dir_all(home_dir).unwrap();
+        std::fs::write(
+            home_dir.join("config.toml"),
+            format!("server = {:?}\ndevice = {:?}\n", server_url, device_str),
+        )
+        .unwrap();
+        std::fs::write(home_dir.join("token"), token).unwrap();
+    }
+
+    // 1. Failing RPC on valid `--user` fallback returns the real `session_not_found` error
+    //    rather than discarding it and returning the stale initial `forbidden` error.
+    let missing_session = tokio::process::Command::new(env!("CARGO_BIN_EXE_board"))
+        .env("BOARD_HOME", &dev_home)
+        .env("BOARD_USER_HOME", &user_home)
+        .env_remove("BOARD_TOKEN")
+        .args([
+            "host",
+            "read",
+            "thr-missing",
+            "--device",
+            "mac-remote",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!missing_session.status.success());
+    let missing_j: Value = serde_json::from_slice(&missing_session.stdout).unwrap();
+    assert_eq!(
+        missing_j["error"]["code"], "session_not_found",
+        "must propagate retry RPC error instead of stale forbidden: {missing_j}"
+    );
+    assert!(missing_j["error"]["next"].as_str().is_some());
+
+    // 2. Server-side error on valid `--user` fallback (unknown device) also propagates.
+    let unknown_device = tokio::process::Command::new(env!("CARGO_BIN_EXE_board"))
+        .env("BOARD_HOME", &dev_home)
+        .env("BOARD_USER_HOME", &user_home)
+        .env_remove("BOARD_TOKEN")
+        .args(["host", "info", "--device", "no-such-device", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!unknown_device.status.success());
+    let unknown_j: Value = serde_json::from_slice(&unknown_device.stdout).unwrap();
+    assert_eq!(
+        unknown_j["error"]["code"], "not_found",
+        "must propagate unknown-device error instead of stale forbidden: {unknown_j}"
+    );
+
+    // 3. Scoped `--approver` token in BOARD_USER_HOME preserves the original 403 (`only the user
+    //    may do this`) instead of masking it with the approver-token rejection message.
+    let approver_fallback = tokio::process::Command::new(env!("CARGO_BIN_EXE_board"))
+        .env("BOARD_HOME", &dev_home)
+        .env("BOARD_USER_HOME", &approver_home)
+        .env_remove("BOARD_TOKEN")
+        .args([
+            "host",
+            "read",
+            "thr-missing",
+            "--device",
+            "mac-remote",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!approver_fallback.status.success());
+    let approver_j: Value = serde_json::from_slice(&approver_fallback.stdout).unwrap();
+    assert_eq!(approver_j["error"]["code"], "forbidden", "{approver_j}");
+    let msg = approver_j["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("only the user may do this"),
+        "must preserve original 403 message, got: {approver_j}"
+    );
+    assert!(
+        !msg.contains("approver tokens may only call approved-change endpoints"),
+        "must not mask original 403 with approver rejection, got: {approver_j}"
+    );
+
+    stopper.stop();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rpc_handle).await;
+}
