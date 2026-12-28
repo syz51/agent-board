@@ -6307,3 +6307,375 @@ async fn unregistered_config_runners_align_heartbeat_and_claim_and_warn_once_per
         "separate daemon instance should warn once per unregistered runner: {second_warns:?}"
     );
 }
+
+#[test]
+fn clip_run_reason_sanitizes_control_characters_and_preserves_clipping() {
+    // Disallowed C0/DEL/C1 control characters become spaces; \n, \r, \t stay intact.
+    let raw = "\x1b[31mfatal\x1b[0m: stderr\0tail\x07\x08\x7f\u{0085}\u{009b}\n\tline2\r\n";
+    let cleaned = clip_run_reason(raw);
+    assert_eq!(cleaned, " [31mfatal [0m: stderr tail     \n\tline2\r\n");
+    assert!(
+        cleaned
+            .chars()
+            .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+    );
+
+    // Exactly 500 characters are sanitized without truncation.
+    let exact = format!("\x1b{}", "a".repeat(499));
+    let exact_out = clip_run_reason(&exact);
+    assert_eq!(exact_out.chars().count(), 500);
+    assert_eq!(exact_out, format!(" {}", "a".repeat(499)));
+
+    // Over 500 characters (with multi-byte UTF-8 and control bytes) clips to 499 + '…'.
+    let over = format!("\x1b[31m{}é\0tail", "x".repeat(520));
+    let over_out = clip_run_reason(&over);
+    assert_eq!(over_out.chars().count(), 500);
+    assert!(over_out.ends_with('…'));
+    assert!(over_out.starts_with(" [31m"));
+    assert!(
+        over_out
+            .chars()
+            .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+    );
+}
+
+#[tokio::test]
+async fn terminal_run_patch_and_pending_sync_sanitize_control_characters_against_real_server() {
+    use crate::runner::{FakeRunner, RunnerStatus};
+    use board_proto::{CreateBoard, CreateRun, RegisterAgent, RunOrigin};
+    use board_server::{AppState, Db, ManualClock, ServerConfig};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("server.db");
+    let db = Db::open(&db_path).unwrap();
+    let now: Timestamp = "2026-12-28T16:55:00Z".parse().unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+    let dev: DeviceName = "test-mac".parse().unwrap();
+    let token = state.create_device(&dev, true).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+
+    let dispatch_agent: AgentId = format!("dispatch:{dev}").parse().unwrap();
+    let client = Client::new(&base_url, token.clone(), Some(dispatch_agent.clone()), None).unwrap();
+    client
+        .register(&RegisterAgent {
+            id: dispatch_agent.clone(),
+            device: dev.clone(),
+            runtime: Runtime::Antigravity,
+            role: AgentRole::Coordinator,
+            repo: None,
+            branch: None,
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+
+    let board: BoardSlug = "factory".parse().unwrap();
+    client
+        .create_board(&CreateBoard {
+            slug: board.clone(),
+            title: "Factory".into(),
+            goal: String::new(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![dev.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let create_run_in_state = |target_state: RunState| {
+        let client = client.clone();
+        let board = board.clone();
+        let dev = dev.clone();
+        async move {
+            let run = client
+                .create_run(&CreateRun {
+                    board: Some(board),
+                    task_id: None,
+                    kind: RunKind::Worker,
+                    origin: RunOrigin::Managed,
+                    runner: "acp".to_owned(),
+                    agent_id: None,
+                    device: dev,
+                    worktree_branch: None,
+                    cwd: None,
+                    title: Some("control-char sanitization test".to_owned()),
+                    attach_hint: None,
+                    policy_version: None,
+                    cost_units: 1,
+                    conflict_keys: vec![],
+                    state: None,
+                    lease_ttl_secs: Some(300),
+                    lease_expires_at: None,
+                })
+                .await
+                .unwrap();
+            client
+                .update_run(
+                    &run.id,
+                    &UpdateRun {
+                        state: Some(RunState::Leased),
+                        ..UpdateRun::default()
+                    },
+                )
+                .await
+                .unwrap();
+            if target_state == RunState::Running {
+                client
+                    .update_run(
+                        &run.id,
+                        &UpdateRun {
+                            state: Some(RunState::Running),
+                            ..UpdateRun::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            run.id
+        }
+    };
+
+    let run_renew = create_run_in_state(RunState::Running).await;
+    let run_renew_ctrl_only = create_run_in_state(RunState::Running).await;
+    let run_direct = create_run_in_state(RunState::Running).await;
+    let run_direct_fallback = create_run_in_state(RunState::Leased).await;
+    let run_pending = create_run_in_state(RunState::Running).await;
+    let run_pending_fallback = create_run_in_state(RunState::Leased).await;
+
+    let home = Home::at(dir.path().join("home"));
+    let ctx = Ctx {
+        home,
+        config: Config {
+            server: Some(base_url.clone()),
+            device: Some(dev.clone()),
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        },
+        device: dev.clone(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client: client.clone(),
+    };
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None));
+    let fake = Arc::new(FakeRunner::new("acp"));
+
+    // 1. ACP RunnerStatus.reason containing ANSI escapes, NUL, BEL, DEL, and \n/\t settles
+    //    cleanly through `renew_runs` -> `patch_run_terminal` against real server validation.
+    let stderr_reason = "\x1b[31mfatal:\x1b[0m stderr\0tail\x07\x7f\n\tline2";
+    fake.set_status(
+        "sess-ansi",
+        RunnerStatus {
+            state: RunnerState::Failed,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(dir.path().to_path_buf()),
+            runs: Some(1),
+            reason: Some(stderr_reason.to_owned()),
+        },
+    );
+    fake.set_status(
+        "sess-ctrl-only",
+        RunnerStatus {
+            state: RunnerState::Failed,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(dir.path().to_path_buf()),
+            runs: Some(1),
+            reason: Some("\x1b\0\x07".to_owned()),
+        },
+    );
+    daemon.runners.register(fake);
+
+    for (rid, sid) in [
+        (&run_renew, "sess-ansi"),
+        (&run_renew_ctrl_only, "sess-ctrl-only"),
+    ] {
+        let managed = ManagedRun {
+            run_id: rid.clone(),
+            board: board.clone(),
+            kind: RunKind::Worker,
+            task_id: None,
+            tasks: vec![],
+            runner: "acp".to_owned(),
+            native_id: Some(sid.to_owned()),
+            agent_id: Some(format!("antigravity:{sid}").parse().unwrap()),
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 1,
+            title: format!("test {rid}"),
+            started_at: now - TimeDelta::seconds(30),
+            last_renewed_at: Some(now - TimeDelta::seconds(10)),
+            lease_expires_at: Some(now + TimeDelta::minutes(2)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        };
+        daemon
+            .db
+            .upsert_local_run(&local_run_from_managed(&managed, now))
+            .unwrap();
+        daemon.state.managed_runs.insert(rid.clone(), managed);
+    }
+
+    daemon.renew_runs(now).await.unwrap();
+
+    let srv_renew = client.get_run(&run_renew).await.unwrap();
+    assert_eq!(srv_renew.state, RunState::Failed);
+    assert_eq!(
+        srv_renew.reason.as_deref(),
+        Some(" [31mfatal: [0m stderr tail  \n\tline2")
+    );
+    let local_renew = daemon
+        .db
+        .get_local_run(run_renew.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_renew.state, LocalRunState::Failed);
+    assert!(
+        parse_pending_terminal_sync(local_renew.meta_json.as_deref()).is_none(),
+        "renew_runs should settle without deferring pending_terminal_sync"
+    );
+
+    let srv_ctrl_only = client.get_run(&run_renew_ctrl_only).await.unwrap();
+    assert_eq!(srv_ctrl_only.state, RunState::Failed);
+    assert_eq!(
+        srv_ctrl_only.reason.as_deref(),
+        Some("runner reported failed state")
+    );
+
+    // 2. Direct `patch_run_terminal` defensively sanitizes and clips raw caller reasons
+    //    on both the primary PATCH and the InvalidTransition fallback PATCH.
+    let overlong_raw = format!("\x1b[33mwarn\0{}", "z".repeat(520));
+    let settled_direct = daemon
+        .patch_run_terminal(
+            &run_direct,
+            RunState::Running,
+            RunState::Failed,
+            Some(overlong_raw.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled_direct, RunState::Failed);
+    let srv_direct = client.get_run(&run_direct).await.unwrap();
+    assert_eq!(srv_direct.state, RunState::Failed);
+    let direct_reason = srv_direct.reason.as_deref().unwrap();
+    assert_eq!(direct_reason.chars().count(), 500);
+    assert!(direct_reason.starts_with(" [33mwarn "));
+    assert!(direct_reason.ends_with('…'));
+
+    let settled_direct_fb = daemon
+        .patch_run_terminal(
+            &run_direct_fallback,
+            RunState::Running,
+            RunState::Preempted,
+            Some("preempt\x1b[0m\0reason".to_owned()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled_direct_fb, RunState::Orphaned);
+    let srv_direct_fb = client.get_run(&run_direct_fallback).await.unwrap();
+    assert_eq!(srv_direct_fb.state, RunState::Orphaned);
+    assert_eq!(srv_direct_fb.reason.as_deref(), Some("preempt [0m reason"));
+
+    // 3. Pre-existing persisted `PendingTerminalSync` rows with raw control bytes settle
+    //    cleanly through `reconcile_stale_local_runs` -> `retry_pending_terminal_sync`
+    //    (both primary PATCH and InvalidTransition fallback PATCH).
+    for (rid, desired_state, raw_reason) in [
+        (
+            &run_pending,
+            RunState::Failed,
+            "persisted \x1b[31merr\x1b[0m\0\x07\u{009b}",
+        ),
+        (
+            &run_pending_fallback,
+            RunState::Preempted,
+            "persisted fallback\x1b[32mok\x1b[0m\0",
+        ),
+    ] {
+        daemon
+            .db
+            .upsert_local_run(&LocalRunRecord {
+                run_id: rid.as_str().to_owned(),
+                task_id: None,
+                board: board.clone(),
+                kind: "worker".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 1,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Running,
+                lease_expires_at: Some(now + TimeDelta::minutes(2)),
+                created_at: now - TimeDelta::seconds(30),
+                updated_at: now - TimeDelta::seconds(10),
+                meta_json: None,
+            })
+            .unwrap();
+        let pending_val = serde_json::to_value(PendingTerminalSync {
+            server_state: desired_state,
+            local_state: LocalRunState::Failed,
+            reason: Some(raw_reason.to_owned()),
+            outcome: None,
+        })
+        .unwrap();
+        daemon
+            .db
+            .record_local_run_pending_terminal_sync(rid.as_str(), &pending_val, true, now)
+            .unwrap();
+    }
+
+    daemon.reconcile_stale_local_runs(now).await;
+
+    let srv_pending = client.get_run(&run_pending).await.unwrap();
+    assert_eq!(srv_pending.state, RunState::Failed);
+    assert_eq!(
+        srv_pending.reason.as_deref(),
+        Some("persisted  [31merr [0m   ")
+    );
+    let local_pending = daemon
+        .db
+        .get_local_run(run_pending.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_pending.state, LocalRunState::Failed);
+
+    let srv_pending_fb = client.get_run(&run_pending_fallback).await.unwrap();
+    assert_eq!(srv_pending_fb.state, RunState::Orphaned);
+    assert_eq!(
+        srv_pending_fb.reason.as_deref(),
+        Some("persisted fallback [32mok [0m ")
+    );
+    let local_pending_fb = daemon
+        .db
+        .get_local_run(run_pending_fallback.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_pending_fb.state, LocalRunState::Failed);
+
+    let active_after = daemon.db.list_active_local_runs().unwrap();
+    assert!(
+        active_after.is_empty(),
+        "settled pending_terminal_sync rows must not remain active for retry: {active_after:?}"
+    );
+
+    server_handle.abort();
+}

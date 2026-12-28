@@ -117,22 +117,6 @@ pub(super) enum ReviewPrep {
     },
 }
 
-/// Sanitizes control characters rejected by server `check_text` (keeping `\n`, `\r`, `\t`)
-/// and clips a run reason to the server's `RUN_REASON_CHARS_MAX` limit.
-pub(super) fn sanitize_run_reason(reason: &str) -> String {
-    let cleaned: String = reason
-        .chars()
-        .map(|c| {
-            if c.is_control() && !matches!(c, '\n' | '\r' | '\t') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    clip_run_reason(&cleaned)
-}
-
 /// Reports a completed or deferred deterministic `Merge` poll back to `board-server`:
 /// - For poll-coalesceable deferrals (`should_wait_external()`), transitions the run to
 ///   `waiting_external` with updated poll metadata.
@@ -152,7 +136,7 @@ pub(super) async fn finish_claimed_merge_run(
         let wait_update = UpdateRun {
             state: Some(RunState::WaitingExternal),
             outcome: Some(Some(outcome_json.clone())),
-            reason: outcome.deferred_reason().map(sanitize_run_reason),
+            reason: outcome.deferred_reason().map(clip_run_reason),
             ..UpdateRun::default()
         };
         let needs_fallback = match client.update_run(run_id, &wait_update).await {
@@ -306,14 +290,28 @@ pub(super) fn local_run_from_managed(run: &ManagedRun, now: Timestamp) -> LocalR
     }
 }
 
+/// Replaces control characters rejected by `board-server` `check_text` (keeping `\n`,
+/// `\r`, and `\t`) with spaces and clips a run reason to the server's
+/// `RUN_REASON_CHARS_MAX` (500-char) limit.
 pub(super) fn clip_run_reason(reason: &str) -> String {
     const MAX: usize = 500;
-    if reason.chars().count() <= MAX {
-        return reason.to_owned();
+    let sanitize = |c: char| {
+        if c.is_control() && !matches!(c, '\n' | '\r' | '\t') {
+            ' '
+        } else {
+            c
+        }
+    };
+    let mut chars = reason.chars();
+    let mut out = String::with_capacity(reason.len().min(MAX * 4));
+    for c in chars.by_ref().take(MAX) {
+        out.push(sanitize(c));
     }
-    let mut cut: String = reason.chars().take(MAX - 1).collect();
-    cut.push('…');
-    cut
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
 }
 
 pub(super) fn map_runner_event_kind(kind: RunEventKind) -> ProtoRunEventKind {
