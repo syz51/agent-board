@@ -313,6 +313,170 @@ async fn renew_runs_forwards_runner_status_reason_and_falls_back_when_absent() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn renew_runs_settles_acp_stop_reason_cancelled_as_cancelled_with_reason() {
+    use crate::acp_runner::AcpRunner;
+    use crate::config::AcpRunnerConfig;
+    use crate::runner::{RunSpec, Runner};
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-12-28T23:00:00Z".parse().unwrap();
+    let board: BoardSlug = "factory".parse().unwrap();
+    let run_id: RunId = "run-acp-stop-cancelled-1".parse().unwrap();
+
+    let script_path = dir.path().join("mock-acp-cancelled-reconcile.sh");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-reconcile-cancelled"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"stopReason\":\"cancelled\"}}"
+      sleep 30
+      ;;
+  esac
+done
+"#;
+    crate::test_script::write_script(&script_path, script);
+
+    srv.responses.lock().unwrap().insert(
+        ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": run_id,
+                "board": board,
+                "kind": "worker",
+                "origin": "managed",
+                "runner": "acp",
+                "state": "cancelled",
+                "cost_units": 1,
+                "created_at": now.to_rfc3339(),
+                "updated_at": now.to_rfc3339()
+            }),
+        ),
+    );
+
+    let mut daemon = srv.make_daemon(
+        &home,
+        Config::default(),
+        UsageSource::Antigravity {
+            cli_bin: None,
+            snapshots: vec![],
+        },
+    );
+    let acp_runner = Arc::new(AcpRunner::new(
+        AcpRunnerConfig {
+            bin: Some(script_path),
+            cancel_grace_secs: 0,
+            ..AcpRunnerConfig::default()
+        },
+        home.clone(),
+        daemon.db.clone(),
+    ));
+    let handle = acp_runner
+        .spawn(
+            &RunSpec {
+                run_id: run_id.as_str().to_owned(),
+                title: "reconcile stopReason=cancelled".to_owned(),
+                prompt: "hello".to_owned(),
+                model: None,
+                worktree: None,
+                metadata: BTreeMap::from([("board".to_owned(), board.as_str().to_owned())]),
+            },
+            dir.path(),
+        )
+        .await
+        .unwrap();
+
+    // Wait for AcpRunner to process stopReason="cancelled" and reach RunnerState::Cancelled.
+    let mut final_status = None;
+    for _ in 0..100 {
+        let st = acp_runner.status(&handle).await.unwrap();
+        if st.state == RunnerState::Cancelled {
+            final_status = Some(st);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let final_status = final_status.expect("AcpRunner must transition to RunnerState::Cancelled");
+    assert!(!final_status.runnable);
+    assert_eq!(
+        final_status.reason.as_deref(),
+        Some("ACP turn cancelled (stopReason=cancelled)")
+    );
+
+    daemon.runners.register(acp_runner);
+    daemon.state.managed_runs.insert(
+        run_id.clone(),
+        ManagedRun {
+            run_id: run_id.clone(),
+            board,
+            kind: RunKind::Worker,
+            task_id: None,
+            tasks: vec![],
+            runner: "acp".to_owned(),
+            native_id: Some(handle.native_id.clone()),
+            agent_id: Some("antigravity:sess-reconcile-cancelled".parse().unwrap()),
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 1,
+            title: "reconcile stopReason=cancelled".to_owned(),
+            started_at: now - TimeDelta::seconds(30),
+            last_renewed_at: Some(now - TimeDelta::seconds(10)),
+            lease_expires_at: Some(now + TimeDelta::minutes(2)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+
+    daemon.renew_runs(now).await.unwrap();
+
+    let path = format!("/v1/runs/{run_id}");
+    let patches: Vec<serde_json::Value> = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "PATCH" && p == &path)
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert_eq!(
+        patches.len(),
+        1,
+        "expected one terminal PATCH for {run_id}: {patches:?}"
+    );
+    assert_eq!(
+        patches[0]["state"], "cancelled",
+        "stopReason=cancelled must settle as RunState::Cancelled, not Succeeded: {:?}",
+        patches[0]
+    );
+    assert_eq!(
+        patches[0]["reason"].as_str(),
+        Some("ACP turn cancelled (stopReason=cancelled)")
+    );
+    assert!(
+        !daemon.state.managed_runs.contains_key(&run_id),
+        "settled run must be removed from managed_runs"
+    );
+    let local_rec = daemon
+        .db
+        .get_local_run(run_id.as_str())
+        .unwrap()
+        .expect("local_run exists");
+    assert_eq!(local_rec.state, LocalRunState::Cancelled);
+}
+
 #[tokio::test]
 async fn backfill_missing_run_tokens_recovers_orphaned_acp_and_interactive_t3_runs() {
     let srv = UsageStubServer::start().await;
