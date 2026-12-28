@@ -316,7 +316,8 @@ impl Daemon {
                         .as_deref()
                         .map(str::trim)
                         .filter(|r| !r.is_empty())
-                        .map(clip_run_reason);
+                        .map(clip_run_reason)
+                        .filter(|r| !r.trim().is_empty());
                     let (desired_server_state, local_state, reason) = match status.state {
                         RunnerState::Succeeded => {
                             (RunState::Succeeded, LocalRunState::Finished, None)
@@ -1249,13 +1250,14 @@ impl Daemon {
         run_id: &RunId,
         pending: &PendingTerminalSync,
     ) -> bool {
+        let reason = pending.reason.as_deref().map(clip_run_reason);
         match self
             .client()
             .update_run(
                 run_id,
                 &UpdateRun {
                     state: Some(pending.server_state),
-                    reason: pending.reason.clone(),
+                    reason: reason.clone(),
                     outcome: pending.outcome.clone().map(Some),
                     ..UpdateRun::default()
                 },
@@ -1298,7 +1300,7 @@ impl Daemon {
                                 run_id,
                                 &UpdateRun {
                                     state: Some(fallback_state),
-                                    reason: pending.reason.clone(),
+                                    reason,
                                     outcome: pending.outcome.clone().map(Some),
                                     ..UpdateRun::default()
                                 },

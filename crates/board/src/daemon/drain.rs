@@ -557,6 +557,7 @@ impl Daemon {
         reason: Option<String>,
         collected_usage: Option<RunTokenUsage>,
     ) -> Result<RunState> {
+        let reason = reason.as_deref().map(clip_run_reason);
         let initial_state =
             choose_valid_terminal(expected_from, desired_state).unwrap_or(desired_state);
         let outcome_val = collected_usage.map(|usage| usage.to_outcome_json());

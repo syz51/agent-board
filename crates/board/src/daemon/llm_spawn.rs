@@ -2029,6 +2029,7 @@ impl Daemon {
         now: Timestamp,
     ) {
         let run_id = &claimed.run.id;
+        let clipped = clip_run_reason(reason);
         let local_state = match server_state {
             RunState::Succeeded => LocalRunState::Finished,
             _ => LocalRunState::Cancelled,
@@ -2039,7 +2040,7 @@ impl Daemon {
                 run_id,
                 &UpdateRun {
                     state: Some(server_state),
-                    reason: Some(reason.to_owned()),
+                    reason: Some(clipped.clone()),
                     outcome: outcome.clone().map(Some),
                     ..UpdateRun::default()
                 },
@@ -2065,7 +2066,7 @@ impl Daemon {
                     &PendingTerminalSync {
                         server_state,
                         local_state,
-                        reason: Some(reason.to_owned()),
+                        reason: Some(clipped),
                         outcome,
                     },
                     true,
