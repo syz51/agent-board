@@ -684,6 +684,28 @@ impl RealUpgradeDeployer {
         timeout: Duration,
         term_grace: Duration,
     ) -> Result<(i32, String, String)> {
+        Self::run_script_with_timeout_trigger(
+            script,
+            project,
+            args,
+            timeout,
+            async move { tokio::time::sleep(timeout).await },
+            term_grace,
+        )
+        .await
+    }
+
+    async fn run_script_with_timeout_trigger<F>(
+        script: &Path,
+        project: &Path,
+        args: &[&str],
+        timeout: Duration,
+        timeout_trigger: F,
+        term_grace: Duration,
+    ) -> Result<(i32, String, String)>
+    where
+        F: Future<Output = ()>,
+    {
         use tokio::io::AsyncReadExt as _;
 
         let joined = args.join(" ");
@@ -739,15 +761,16 @@ impl RealUpgradeDeployer {
             buf
         });
 
-        let status = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(res) => {
+        let status = tokio::select! {
+            biased;
+            res = child.wait() => {
                 #[cfg(unix)]
                 {
                     pg_guard.armed = false;
                 }
                 res.context("waiting for deploy/upgrade.sh")?
             }
-            Err(_) => {
+            () = timeout_trigger => {
                 // Gracefully signal the entire process group with SIGTERM first so
                 // `deploy/upgrade.sh`'s trap releases the server lock and cleans up child SSH
                 // processes instead of leaking `/opt/agent-board/.git/agent-board-upgrade.lock`.
@@ -4515,6 +4538,7 @@ mod tests {
     async fn run_script_timeout_sends_sigterm_to_process_group_so_trap_runs() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("slow-upgrade.sh");
+        let ready = dir.path().join("traps-ready");
         let marker = dir.path().join("lock-released");
         crate::test_script::write_script(
             &script,
@@ -4524,16 +4548,33 @@ mod tests {
                  trap release EXIT\n\
                  trap 'exit 130' TERM\n\
                  sleep 30 &\n\
-                 wait $!\n",
-                marker.display()
+                 child=$!\n\
+                 : > \"{}\"\n\
+                 wait \"$child\"\n",
+                marker.display(),
+                ready.display(),
             ),
         );
-        let err = RealUpgradeDeployer::run_script_with_timeout(
+        // Wait for the script to install its traps and spawn its child process before triggering
+        // timeout, so parallel workspace CPU contention cannot deliver SIGTERM before `/bin/sh`
+        // finishes trap setup.
+        let ready_for_trigger = ready.clone();
+        let err = RealUpgradeDeployer::run_script_with_timeout_trigger(
             &script,
             dir.path(),
             &[],
-            Duration::from_millis(800),
-            Duration::from_secs(3),
+            Duration::from_secs(1),
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                while !ready_for_trigger.exists() {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "slow upgrade script did not finish trap setup within 15s"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(5),
         )
         .await
         .expect_err("slow upgrade script must time out");
@@ -4544,6 +4585,20 @@ mod tests {
                 .trim(),
             "released"
         );
+
+        // Also exercise the Duration-based `run_script_with_timeout` wrapper directly.
+        let sleep_script = dir.path().join("sleep-only.sh");
+        crate::test_script::write_script(&sleep_script, "#!/bin/sh\nexec sleep 30\n");
+        let dur_err = RealUpgradeDeployer::run_script_with_timeout(
+            &sleep_script,
+            dir.path(),
+            &[],
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("sleeping script must time out via run_script_with_timeout");
+        assert!(dur_err.to_string().contains("timed out"), "{dur_err:#}");
     }
 
     #[tokio::test]
