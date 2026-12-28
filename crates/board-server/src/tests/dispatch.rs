@@ -25359,3 +25359,494 @@ async fn multi_claim_enforces_per_task_and_multi_task_exclusions_across_rounds()
     );
     assert_eq!(res_cur.claimed[0].run.kind, RunKind::Curate);
 }
+
+#[tokio::test]
+async fn multi_claim_grants_disjoint_verdict_and_triage_batches_while_rejecting_overlaps() {
+    use board_proto::{DispatchClaimRequest, RunKind};
+
+    let t = T::new();
+    let tok = create_device(&t, "mac-multi-disjoint").await;
+    t.register(WORKER, Some(REPO), None).await;
+    let db = t.state.db();
+
+    let make_req = |kinds: Vec<RunKind>, max_claims: u32| {
+        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+            device: "mac-multi-disjoint".parse().unwrap(),
+            free_units: 12,
+            runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+            capabilities: vec!["git:cloneable".to_owned()],
+            repos: vec![REPO.to_owned()],
+            supported_kinds: kinds,
+            quota_bucket: None,
+            max_claims: Some(max_claims),
+        })
+        .unwrap()
+    };
+
+    // 1. Two disjoint-parent Verdict groups on the same board claim together in a single
+    //    live HTTP `max_claims >= 2` call (up to JUDGES_AT_ONCE = 2).
+    autopilot_board(&t, "b-verd-disjoint", &[REPO], 2).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/b-verd-disjoint",
+            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    let parent_a = t
+        .task_with(
+            WORKER,
+            json!({ "board": "b-verd-disjoint", "title": "Parent A", "auto": false }),
+        )
+        .await;
+    let parent_b = t
+        .task_with(
+            WORKER,
+            json!({ "board": "b-verd-disjoint", "title": "Parent B", "auto": false }),
+        )
+        .await;
+    let pa1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-verd-disjoint",
+                "parent": parent_a,
+                "priority": "p1",
+                "title": "Proposal A1",
+                "body": "Proposal: disjoint group A item 1"
+            }),
+        )
+        .await;
+    let pa2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-verd-disjoint",
+                "parent": parent_a,
+                "priority": "p1",
+                "title": "Proposal A2",
+                "body": "Proposal: disjoint group A item 2"
+            }),
+        )
+        .await;
+    let pb1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-verd-disjoint",
+                "parent": parent_b,
+                "priority": "p1",
+                "title": "Proposal B1",
+                "body": "Proposal: disjoint group B item 1"
+            }),
+        )
+        .await;
+    let pb2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-verd-disjoint",
+                "parent": parent_b,
+                "priority": "p1",
+                "title": "Proposal B2",
+                "body": "Proposal: disjoint group B item 2"
+            }),
+        )
+        .await;
+
+    let (s, resp_verd) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-multi-disjoint",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["verdict"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp_verd}");
+    let claimed_verd = resp_verd["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed_verd.len(),
+        2,
+        "two disjoint-parent Verdict groups on one board must claim together in one multi-claim call: {resp_verd}"
+    );
+    let mut verd_task_sets: Vec<Vec<String>> = claimed_verd
+        .iter()
+        .map(|c| {
+            assert_eq!(c["run"]["kind"], "verdict");
+            assert_eq!(c["board"], "b-verd-disjoint");
+            let mut ids: Vec<String> = c["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+            ids.sort();
+            ids
+        })
+        .collect();
+    verd_task_sets.sort();
+    let mut expected_verd_sets = vec![
+        {
+            let mut v = vec![pa1.clone(), pa2.clone()];
+            v.sort();
+            v
+        },
+        {
+            let mut v = vec![pb1.clone(), pb2.clone()];
+            v.sort();
+            v
+        },
+    ];
+    expected_verd_sets.sort();
+    assert_eq!(verd_task_sets, expected_verd_sets);
+
+    // 2. Disjoint Verdict batches still claim together even when:
+    //    (a) an unrelated event arrives between prepare_claim and commit_claim
+    //        (commit_entry_event_seq > read_max_event_seq), AND
+    //    (b) an overlapping candidate sits in the same PreparedClaim (rejected by
+    //        fresh.active_verdict_tasks while the disjoint batch succeeds in Round 1).
+    autopilot_board(&t, "b-verd-mix", &[REPO], 2).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/b-verd-mix",
+            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let parent_c = t
+        .task_with(
+            WORKER,
+            json!({ "board": "b-verd-mix", "title": "Parent C", "auto": false }),
+        )
+        .await;
+    let parent_d = t
+        .task_with(
+            WORKER,
+            json!({ "board": "b-verd-mix", "title": "Parent D", "auto": false }),
+        )
+        .await;
+    let pc1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-verd-mix",
+                "parent": parent_c,
+                "priority": "p1",
+                "title": "Proposal C1",
+                "body": "Proposal: mix group C item 1"
+            }),
+        )
+        .await;
+    let pc2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-verd-mix",
+                "parent": parent_c,
+                "priority": "p1",
+                "title": "Proposal C2",
+                "body": "Proposal: mix group C item 2"
+            }),
+        )
+        .await;
+    let pd1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-verd-mix",
+                "parent": parent_d,
+                "priority": "p1",
+                "title": "Proposal D1",
+                "body": "Proposal: mix group D item 1"
+            }),
+        )
+        .await;
+    let mut prep_verd_mix = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Verdict], 3))
+        })
+        .unwrap();
+    let mut prep_verd_dup = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Verdict], 3))
+        })
+        .unwrap();
+    // Inject an overlapping Verdict batch sharing `pc2` with cleared conflict keys.
+    prep_verd_dup.rewrite_first_candidate_for_overlap_test(
+        RunKind::Verdict,
+        "verdict:b-verd-mix:overlap",
+        Some(&pc2),
+        &[&pc2],
+        true,
+    );
+    prep_verd_mix.merge_candidates_from(prep_verd_dup);
+    // Emit an unrelated event on `b-verd-mix` between prepare and commit so
+    // `commit_entry_event_seq != read_max_event_seq`.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{parent_c}/notes"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "kind": "note", "text": "unrelated board note" })),
+    )
+    .await;
+    let res_verd_mix = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| {
+                crate::ops::dispatch::commit_claim(cx, "dispatch:mac-multi-disjoint", prep_verd_mix)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        res_verd_mix.claimed.len(),
+        2,
+        "must grant both disjoint Verdict batches while rejecting the overlapping one even after an unrelated event: {res_verd_mix:?}"
+    );
+    let mut mix_verd_sets: Vec<Vec<String>> = res_verd_mix
+        .claimed
+        .iter()
+        .map(|c| {
+            assert_eq!(c.run.kind, RunKind::Verdict);
+            let mut ids: Vec<String> = c.tasks.iter().map(|id| id.as_str().to_owned()).collect();
+            ids.sort();
+            ids
+        })
+        .collect();
+    mix_verd_sets.sort();
+    let mut expected_mix_verd = vec![
+        {
+            let mut v = vec![pc1.clone(), pc2.clone()];
+            v.sort();
+            v
+        },
+        vec![pd1.clone()],
+    ];
+    expected_mix_verd.sort();
+    assert_eq!(mix_verd_sets, expected_mix_verd);
+
+    // 3. Two disjoint Triage runs on `board-feedback` claim together in a single live HTTP
+    //    `max_claims >= 2` call (up to JUDGES_AT_ONCE = 2).
+    let fb_exp_1 = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "board", "text": "Expedited triage issue 1\ndetails 1" })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fb_exp_2 = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "t3", "text": "Expedited triage issue 2\ndetails 2" })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/board-feedback",
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    for fb_id in [&fb_exp_1, &fb_exp_2] {
+        let ver = t.get_task(fb_id).await["version"].as_i64().unwrap();
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/tasks/{fb_id}"),
+                Some(json!({ "version": ver, "expedited": true })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+
+    let (s, resp_tri) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-multi-disjoint",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["triage"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp_tri}");
+    let claimed_tri = resp_tri["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed_tri.len(),
+        2,
+        "two disjoint Triage runs on board-feedback must claim together in one multi-claim call: {resp_tri}"
+    );
+    let mut tri_tasks: Vec<String> = claimed_tri
+        .iter()
+        .map(|c| {
+            assert_eq!(c["run"]["kind"], "triage");
+            assert_eq!(c["board"], "board-feedback");
+            let tasks = c["tasks"].as_array().unwrap();
+            assert_eq!(tasks.len(), 1);
+            tasks[0].as_str().unwrap().to_owned()
+        })
+        .collect();
+    tri_tasks.sort();
+    let mut expected_tri = vec![fb_exp_1.clone(), fb_exp_2.clone()];
+    expected_tri.sort();
+    assert_eq!(tri_tasks, expected_tri);
+
+    // Cancel those two triage runs so board-feedback has room for two fresh disjoint Triage
+    // runs in the next test.
+    for c in claimed_tri {
+        let run_id = c["run"]["id"].as_str().unwrap();
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{run_id}"),
+                None,
+                Some(json!({ "state": "cancelled" })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    // 4. Disjoint Triage runs still claim together after an unrelated event on `board-feedback`
+    //    between prepare_claim and commit_claim, while an injected overlapping Triage candidate
+    //    (with cleared conflict keys) is rejected via `fresh.active_triage_tasks`.
+    let mut prep_tri_mix = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Triage], 3))
+        })
+        .unwrap();
+    let mut prep_tri_dup = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Triage], 3))
+        })
+        .unwrap();
+    prep_tri_dup.rewrite_first_candidate_for_overlap_test(
+        RunKind::Triage,
+        "triage:board-feedback:overlap",
+        Some(&fb_exp_1),
+        &[&fb_exp_1],
+        true,
+    );
+    prep_tri_mix.merge_candidates_from(prep_tri_dup);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{fb_exp_1}/notes"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "kind": "note", "text": "unrelated feedback note" })),
+    )
+    .await;
+    let res_tri_mix = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| {
+                crate::ops::dispatch::commit_claim(cx, "dispatch:mac-multi-disjoint", prep_tri_mix)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        res_tri_mix.claimed.len(),
+        2,
+        "must grant both disjoint Triage runs while rejecting the overlapping one even after an unrelated event: {res_tri_mix:?}"
+    );
+    let mut mix_tri_tasks: Vec<String> = res_tri_mix
+        .claimed
+        .iter()
+        .map(|c| {
+            assert_eq!(c.run.kind, RunKind::Triage);
+            assert_eq!(c.tasks.len(), 1);
+            c.tasks[0].as_str().to_owned()
+        })
+        .collect();
+    mix_tri_tasks.sort();
+    assert_eq!(mix_tri_tasks, expected_tri);
+
+    // 5. Concurrent external `verdict` event in `(read_max_event_seq, commit_entry_event_seq]`
+    //    still invalidates a stale prepared Verdict batch on the same board.
+    autopilot_board(&t, "b-verd-ext", &[REPO], 2).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/b-verd-ext",
+            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let pe1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "b-verd-ext",
+                "priority": "p1",
+                "title": "Proposal E1",
+                "body": "Proposal: external concurrent verdict check"
+            }),
+        )
+        .await;
+    let prep_ext = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(vec![RunKind::Verdict], 2))
+        })
+        .unwrap();
+    assert!(prep_ext.has_board_candidate(RunKind::Verdict, "b-verd-ext"));
+    // Another caller emits a `run_created` event for `verdict` on `b-verd-ext` (even if it
+    // already finished or is for another task) before `commit_claim` begins.
+    let ext_run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "b-verd-ext",
+                "kind": "verdict",
+                "device": "mac",
+                "runner": "acp",
+                "state": "running"
+            })),
+        )
+        .await;
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{}", ext_run["id"].as_str().unwrap()),
+        Some(DISPATCH_MAC),
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    let res_ext = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, "dispatch:mac-multi-disjoint", prep_ext),
+        )
+        .unwrap();
+    assert!(
+        res_ext.claimed.is_empty(),
+        "concurrent external verdict event before commit_claim entry must still invalidate stale prepared Verdict candidate for {pe1}: {res_ext:?}"
+    );
+}

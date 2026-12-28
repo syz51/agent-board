@@ -885,7 +885,7 @@ pub(crate) fn commit_claim(
     // Reconcile any legacy `waiting_external` write/merge locks before reading `conflict_locks`.
     crate::ops::runs::sweep_waiting_external_write_locks(cx)?;
 
-    let write_max_event_seq: i64 = cx
+    let commit_entry_event_seq: i64 = cx
         .db
         .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM events")?
         .query_row([], |r| r.get(0))?;
@@ -1040,7 +1040,7 @@ pub(crate) fn commit_claim(
         load_active_merge_heads_by_repo(cx, &waiting_merge_runs, &boards_map)?;
 
     let (review_count_by_board, deploy_backlog_by_board) =
-        refresh_review_backlogs_lightweight(cx, &ready, write_max_event_seq)?;
+        refresh_review_backlogs_lightweight(cx, &ready, commit_entry_event_seq)?;
 
     let mut fresh = FreshDispatchView {
         active_runs: &active_runs,
@@ -1056,7 +1056,8 @@ pub(crate) fn commit_claim(
         legacy_verdict_boards,
         blocked_by_in_progress,
         read_max_event_seq: ready.read_max_event_seq,
-        write_max_event_seq,
+        commit_entry_event_seq,
+        write_max_event_seq: commit_entry_event_seq,
     };
 
     let mut state = SchedulerState {
@@ -1497,7 +1498,7 @@ pub(crate) fn commit_claim(
     }
 
     if req.supported_kinds.contains(&RunKind::Verdict) && !ready.verdict_holds.is_empty() {
-        let events_changed = write_max_event_seq != ready.read_max_event_seq;
+        let events_changed = commit_entry_event_seq != ready.read_max_event_seq;
         let still_pending_sql = events_changed.then(|| {
             format!(
                 "SELECT EXISTS (SELECT 1 FROM tasks t \
@@ -1526,7 +1527,7 @@ pub(crate) fn commit_claim(
     }
 
     if req.supported_kinds.contains(&RunKind::Triage) && !ready.triage_holds.is_empty() {
-        let events_changed = write_max_event_seq != ready.read_max_event_seq;
+        let events_changed = commit_entry_event_seq != ready.read_max_event_seq;
         let now = cx.now_ms();
         let cutoff = cx.stale_cutoff();
         let still_ready_sql = events_changed.then(|| {
@@ -2684,6 +2685,7 @@ struct FreshDispatchView<'a> {
     legacy_verdict_boards: HashSet<BoardSlug>,
     blocked_by_in_progress: HashSet<TaskId>,
     read_max_event_seq: i64,
+    commit_entry_event_seq: i64,
     write_max_event_seq: i64,
 }
 
@@ -3137,12 +3139,17 @@ fn revalidate_candidate_db(
                 }
                 if fresh.write_max_event_seq != fresh.read_max_event_seq {
                     if cand.existing_run.is_none()
+                        && fresh.commit_entry_event_seq != fresh.read_max_event_seq
                         && cx.exists(
                             "SELECT 1 FROM events \
-                             WHERE task = ?1 AND seq > ?2 \
+                             WHERE task = ?1 AND seq > ?2 AND seq <= ?3 \
                                AND type IN ('run_created', 'run_updated') \
                                AND json_extract(payload, '$.kind') = 'merge'",
-                            params![tid.as_str(), fresh.read_max_event_seq],
+                            params![
+                                tid.as_str(),
+                                fresh.read_max_event_seq,
+                                fresh.commit_entry_event_seq,
+                            ],
                         )?
                     {
                         return Ok(false);
@@ -3168,13 +3175,17 @@ fn revalidate_candidate_db(
             Ok(true)
         }
         RunKind::Verdict => {
-            if fresh.write_max_event_seq != fresh.read_max_event_seq
+            if fresh.commit_entry_event_seq != fresh.read_max_event_seq
                 && cx.exists(
                     "SELECT 1 FROM events \
-                     WHERE board = ?1 AND seq > ?2 \
+                     WHERE board = ?1 AND seq > ?2 AND seq <= ?3 \
                        AND type IN ('run_created', 'run_updated') \
                        AND json_extract(payload, '$.kind') = 'verdict'",
-                    params![cand.board.as_str(), fresh.read_max_event_seq],
+                    params![
+                        cand.board.as_str(),
+                        fresh.read_max_event_seq,
+                        fresh.commit_entry_event_seq,
+                    ],
                 )?
             {
                 return Ok(false);
@@ -3202,13 +3213,17 @@ fn revalidate_candidate_db(
             Ok(true)
         }
         RunKind::Triage => {
-            if fresh.write_max_event_seq != fresh.read_max_event_seq
+            if fresh.commit_entry_event_seq != fresh.read_max_event_seq
                 && cx.exists(
                     "SELECT 1 FROM events \
-                     WHERE board = ?1 AND seq > ?2 \
+                     WHERE board = ?1 AND seq > ?2 AND seq <= ?3 \
                        AND type IN ('run_created', 'run_updated') \
                        AND json_extract(payload, '$.kind') = 'triage'",
-                    params![cand.board.as_str(), fresh.read_max_event_seq],
+                    params![
+                        cand.board.as_str(),
+                        fresh.read_max_event_seq,
+                        fresh.commit_entry_event_seq,
+                    ],
                 )?
             {
                 return Ok(false);
@@ -3271,25 +3286,35 @@ fn revalidate_candidate_db(
                 if has_ready {
                     return Ok(false);
                 }
-                if cx.exists(
-                    "SELECT 1 FROM events \
-                     WHERE board = ?1 AND seq > ?2 \
-                       AND type IN ('run_created', 'run_updated') \
-                       AND json_extract(payload, '$.kind') = 'goal'",
-                    params![cand.board.as_str(), fresh.read_max_event_seq],
-                )? {
+                if fresh.commit_entry_event_seq != fresh.read_max_event_seq
+                    && cx.exists(
+                        "SELECT 1 FROM events \
+                         WHERE board = ?1 AND seq > ?2 AND seq <= ?3 \
+                           AND type IN ('run_created', 'run_updated') \
+                           AND json_extract(payload, '$.kind') = 'goal'",
+                        params![
+                            cand.board.as_str(),
+                            fresh.read_max_event_seq,
+                            fresh.commit_entry_event_seq,
+                        ],
+                    )?
+                {
                     return Ok(false);
                 }
             }
             Ok(true)
         }
-        RunKind::Curate => Ok(fresh.write_max_event_seq == fresh.read_max_event_seq
+        RunKind::Curate => Ok(fresh.commit_entry_event_seq == fresh.read_max_event_seq
             || !cx.exists(
                 "SELECT 1 FROM events \
-                 WHERE board = ?1 AND seq > ?2 \
+                 WHERE board = ?1 AND seq > ?2 AND seq <= ?3 \
                    AND type IN ('run_created', 'run_updated') \
                    AND json_extract(payload, '$.kind') = 'curate'",
-                params![cand.board.as_str(), fresh.read_max_event_seq],
+                params![
+                    cand.board.as_str(),
+                    fresh.read_max_event_seq,
+                    fresh.commit_entry_event_seq,
+                ],
             )?),
         RunKind::Housekeeping => match &cand.housekeeping_action {
             Some(HousekeepingAction::AnswerGoneAsker {
