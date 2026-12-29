@@ -84,6 +84,29 @@ pub use crate::identity::BOARD_AGENT_ENV;
 pub const AGENT_BOARD_HOOKS_ENV: &str = "AGENT_BOARD_HOOKS";
 /// Environment variable marking a daemon-managed child process.
 pub const BOARD_MANAGED_ENV: &str = "BOARD_MANAGED";
+/// Environment variable naming the assigned board task for a daemon-managed child process.
+pub const BOARD_TASK_ENV: &str = "BOARD_TASK";
+
+/// Whether `BOARD_MANAGED` in the current process environment marks a daemon-managed worker.
+pub fn is_managed_env() -> bool {
+    std::env::var(BOARD_MANAGED_ENV).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+/// Resolves an assigned board task id from `spec.metadata` (`BOARD_TASK`, `task`, `task_id`).
+fn resolve_spec_metadata_board_task(spec: &RunSpec) -> Option<String> {
+    ["BOARD_TASK", "task", "task_id"].iter().find_map(|key| {
+        spec.metadata
+            .get(*key)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    })
+}
 
 /// Resolves a per-run explicit `BOARD_AGENT` value from `spec.metadata` (`BOARD_AGENT`,
 /// `board_agent`, `agent_id`).
@@ -1007,6 +1030,7 @@ impl AcpRunner {
         workdir: &Path,
         run_id: &str,
         board_agent: Option<&str>,
+        board_task: Option<&str>,
     ) -> Result<SpawnedProcess> {
         crate::rlimit::ensure_nofile_soft_limit_for_watch();
         let bin = self.resolve_bin()?;
@@ -1017,7 +1041,10 @@ impl AcpRunner {
             &self.inner.config.cgroup,
             use_systemd,
         );
-        let child_env = build_child_env(&self.inner.config.env, board_agent);
+        let mut child_env = build_child_env(&self.inner.config.env, board_agent);
+        if let Some(task) = board_task.map(str::trim).filter(|s| !s.is_empty()) {
+            child_env.insert(BOARD_TASK_ENV.to_owned(), task.to_owned());
+        }
 
         let mut cmd = Command::new(&launch.program);
         // Scrub ambient parent session identity vars before applying `child_env` so a daemon
@@ -1031,6 +1058,7 @@ impl AcpRunner {
             .env_remove(OPENCODE_SESSION_ENV)
             .env_remove(ANTIGRAVITY_CONVERSATION_ENV)
             .env_remove(BOARD_AGENT_ENV)
+            .env_remove(BOARD_TASK_ENV)
             .envs(&child_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1568,7 +1596,13 @@ impl Runner for AcpRunner {
         Box::pin(async move {
             let spec_metadata_agent = resolve_spec_metadata_board_agent(spec);
             let spec_board_agent = resolve_spec_board_agent(spec, &self.inner.config.env);
-            let mut proc = self.spawn_child(workdir, &spec.run_id, spec_board_agent.as_deref())?;
+            let spec_board_task = resolve_spec_metadata_board_task(spec);
+            let mut proc = self.spawn_child(
+                workdir,
+                &spec.run_id,
+                spec_board_agent.as_deref(),
+                spec_board_task.as_deref(),
+            )?;
             let mut handshake_events = Vec::new();
             let mut persisted_in_db = false;
             let setup = async {
@@ -1904,7 +1938,7 @@ impl Runner for AcpRunner {
 
             // Respawn official binary and resume via session/load WITHOUT holding `slot.control`,
             // racing against `cancel_rx` so `cancel()`/`close()` abort a stalled handshake at once.
-            let mut proc = self.spawn_child(&workdir, &run_id, board_agent.as_deref())?;
+            let mut proc = self.spawn_child(&workdir, &run_id, board_agent.as_deref(), None)?;
             let mut handshake_events = Vec::new();
             let resume_fut = async {
                 let supports_load = self
@@ -5320,6 +5354,15 @@ mod tests {
         assert_eq!(
             overridden.get(AGENT_BOARD_HOOKS_ENV).map(String::as_str),
             Some("on")
+        );
+
+        // Task metadata extraction for BOARD_TASK injection.
+        assert_eq!(resolve_spec_metadata_board_task(&spec), None);
+        spec.metadata
+            .insert("task".to_owned(), "agent-board-1149".to_owned());
+        assert_eq!(
+            resolve_spec_metadata_board_task(&spec).as_deref(),
+            Some("agent-board-1149")
         );
     }
 

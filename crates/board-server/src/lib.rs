@@ -141,10 +141,21 @@ pub async fn sweep_once(state: &AppState) {
     if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
         return;
     }
-    state.secret_broker().sweep(state.now());
-    // Phase 1: fast lease/run/limit/reserve expirations.
+    let expired_parked_secrets = state.secret_broker().drain_expired_parked(state.now());
+    // Phase 1: fast lease/run/limit/reserve expirations and expired parked secret tasks.
     let swept = state
-        .write(|cx| {
+        .write(move |cx| {
+            for expired in expired_parked_secrets {
+                ops::tasks::resolve_parked_secret_task(
+                    cx,
+                    &expired.task_id,
+                    &expired.request_id,
+                    &expired.label,
+                    &expired.device,
+                    expired.agent.as_ref(),
+                    ops::tasks::SecretTaskResolution::TimedOut,
+                )?;
+            }
             ops::leases::sweep_expired(cx)?;
             ops::runs::sweep_expired(cx)?;
             ops::boards::resume_feedback_board(cx)?;

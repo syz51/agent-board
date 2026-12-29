@@ -2606,7 +2606,22 @@ async fn create_secret(
     if let Some(agent) = req.agent.as_ref() {
         caller.act_as(agent)?;
     }
-    let validated = secret_broker::validate_create(req)?;
+    let mut validated = secret_broker::validate_create(req)?;
+    let resolve_agent = validated.agent.clone();
+    let resolve_task = validated.task_id.clone();
+    let requested_park = validated.park_task_on_detach;
+    let (resolved_task, should_park) = state
+        .read(move |cx| {
+            tasks::resolve_secret_task_context(
+                cx,
+                resolve_agent.as_ref(),
+                resolve_task.as_ref(),
+                requested_park,
+            )
+        })
+        .await?;
+    validated.task_id = resolved_task;
+    validated.park_task_on_detach = should_park;
     let view = state
         .secret_broker()
         .create(validated, state.now(), state.public_url())?;
@@ -2678,7 +2693,7 @@ async fn detach_secret(
             .secret_broker()
             .get(&id, state.now(), state.public_url())?;
     require_secret_owner_or_user(&caller, &owner_device, owner_agent.as_ref())?;
-    let resp = state
+    let mut resp = state
         .secret_broker()
         .detach(
             &id,
@@ -2687,6 +2702,102 @@ async fn detach_secret(
             state.stopped(),
         )
         .await?;
+
+    if resp.status == board_proto::SecretPromptStatus::Pending
+        && resp.parked_task.is_none()
+        && let Some(meta) = state
+            .secret_broker()
+            .detach_task_meta(&id, state.public_url())
+    {
+        let agent_for_check = meta.agent.clone();
+        let explicit_task = meta.task_id.clone();
+        let requested_park = meta.park_task_on_detach;
+        let (resolved_task, should_park) = state
+            .read(move |cx| {
+                tasks::resolve_secret_task_context(
+                    cx,
+                    agent_for_check.as_ref(),
+                    explicit_task.as_ref(),
+                    requested_park,
+                )
+            })
+            .await?;
+
+        if should_park {
+            let park_id = id.clone();
+            let park_device = meta.device.clone();
+            let park_agent = meta.agent.clone();
+            let park_label = meta.label.clone();
+            let park_url = meta.web_url.clone();
+            let parked = state
+                .write(move |cx| {
+                    tasks::park_task_for_secret(
+                        cx,
+                        resolved_task.as_ref(),
+                        park_agent.as_ref(),
+                        &park_device,
+                        &park_id,
+                        &park_label,
+                        park_url.as_deref(),
+                    )
+                })
+                .await?;
+            if let Some(task_id) = parked {
+                if let Some(terminal) =
+                    state
+                        .secret_broker()
+                        .record_parked_task(&id, task_id.clone(), state.now())
+                {
+                    let resolution = match terminal.status {
+                        board_proto::SecretPromptStatus::Saved => {
+                            tasks::SecretTaskResolution::Saved {
+                                file: terminal.file,
+                                expires_at: terminal.expires_at,
+                                answered_locally: terminal.answered_locally,
+                            }
+                        }
+                        board_proto::SecretPromptStatus::Declined => {
+                            tasks::SecretTaskResolution::Declined
+                        }
+                        board_proto::SecretPromptStatus::TimedOut => {
+                            tasks::SecretTaskResolution::TimedOut
+                        }
+                        board_proto::SecretPromptStatus::Cancelled
+                        | board_proto::SecretPromptStatus::Pending
+                        | board_proto::SecretPromptStatus::Unknown => {
+                            tasks::SecretTaskResolution::Cancelled
+                        }
+                    };
+                    let res_id = id.clone();
+                    let res_label = meta.label.clone();
+                    let res_device = meta.device.clone();
+                    let res_agent = meta.agent.clone();
+                    if let Err(err) = state
+                        .write(move |cx| {
+                            tasks::resolve_parked_secret_task(
+                                cx,
+                                &task_id,
+                                &res_id,
+                                &res_label,
+                                &res_device,
+                                res_agent.as_ref(),
+                                resolution,
+                            )
+                        })
+                        .await
+                    {
+                        tracing::warn!(
+                            request_id = %id,
+                            "resolving concurrently settled parked secret task failed: {err:#}"
+                        );
+                    }
+                } else {
+                    resp.parked_task = Some(task_id);
+                }
+            }
+        }
+    }
+
     Ok(Json(resp))
 }
 
@@ -2730,7 +2841,7 @@ async fn submit_secret(
             "ttl_secs": meta.ttl_secs,
             "sudo_scope": meta.sudo_scope,
             "idempotency_key": meta.idempotency_key,
-            "wake": meta.detached,
+            "wake": meta.detached && meta.parked_task.is_none(),
         });
         let rpc_req = device_rpc::ValidatedRpcRequest {
             method: "secret.deliver".to_owned(),
@@ -2758,13 +2869,42 @@ async fn submit_secret(
                         "target host daemon saved secret without returning file path".into(),
                     ));
                 }
-                let view = submit_guard.complete_daemon_delivery(
-                    file,
+                let (view, parked_task) = submit_guard.complete_daemon_delivery(
+                    file.clone(),
                     file_expires_at,
                     woken,
                     state.now(),
                     state.public_url(),
                 )?;
+                if let Some(task_id) = parked_task {
+                    let res_id = meta.request_id.clone();
+                    let res_label = meta.label.clone();
+                    let res_device = meta.device.clone();
+                    let res_agent = meta.agent.clone();
+                    if let Err(err) = state
+                        .write(move |cx| {
+                            tasks::resolve_parked_secret_task(
+                                cx,
+                                &task_id,
+                                &res_id,
+                                &res_label,
+                                &res_device,
+                                res_agent.as_ref(),
+                                tasks::SecretTaskResolution::Saved {
+                                    file: Some(file),
+                                    expires_at: Some(file_expires_at),
+                                    answered_locally: false,
+                                },
+                            )
+                        })
+                        .await
+                    {
+                        tracing::warn!(
+                            request_id = %meta.request_id,
+                            "unblocking task after secret delivery failed: {err:#}"
+                        );
+                    }
+                }
                 return Ok(Json(view));
             }
             Ok(resp) => {
@@ -2797,8 +2937,39 @@ async fn submit_secret(
     // Fallback when `board watch` is offline or predates `secret.deliver`: hand off strictly
     // in memory to an actively connected `GET /v1/secrets/{id}/wait` caller.
     let handoff = std::mem::take(&mut values.0);
-    let view =
-        submit_guard.complete_direct_waiter_delivery(handoff, state.now(), state.public_url())?;
+    let now = state.now();
+    let (view, parked_task) =
+        submit_guard.complete_direct_waiter_delivery(handoff, now, state.public_url())?;
+    if let Some(task_id) = parked_task {
+        let res_id = meta.request_id.clone();
+        let res_label = meta.label.clone();
+        let res_device = meta.device.clone();
+        let res_agent = meta.agent.clone();
+        let expires_at = now + chrono::TimeDelta::seconds(meta.ttl_secs as i64);
+        if let Err(err) = state
+            .write(move |cx| {
+                tasks::resolve_parked_secret_task(
+                    cx,
+                    &task_id,
+                    &res_id,
+                    &res_label,
+                    &res_device,
+                    res_agent.as_ref(),
+                    tasks::SecretTaskResolution::Saved {
+                        file: None,
+                        expires_at: Some(expires_at),
+                        answered_locally: false,
+                    },
+                )
+            })
+            .await
+        {
+            tracing::warn!(
+                request_id = %meta.request_id,
+                "unblocking task after direct secret delivery failed: {err:#}"
+            );
+        }
+    }
     Ok(Json(view))
 }
 
@@ -2822,7 +2993,7 @@ async fn decline_secret(
                 "agent": meta.agent,
                 "label": meta.label,
                 "status": "declined",
-                "wake": meta.detached,
+                "wake": meta.detached && meta.parked_task.is_none(),
             }),
             timeout_secs: 5,
         };
@@ -2846,15 +3017,41 @@ async fn decline_secret(
         } else {
             decline_guard.finish(false);
             let st = state.clone();
+            let rpc_device = meta.device.clone();
             tokio::spawn(async move {
                 let _ = st
                     .device_rpc()
-                    .call(&meta.device, rpc_req, st.stopped())
+                    .call(&rpc_device, rpc_req, st.stopped())
                     .await;
             });
         }
     } else {
         decline_guard.finish(false);
+    }
+    if let Some(task_id) = meta.parked_task {
+        let res_id = meta.request_id.clone();
+        let res_label = meta.label.clone();
+        let res_device = meta.device.clone();
+        let res_agent = meta.agent.clone();
+        if let Err(err) = state
+            .write(move |cx| {
+                tasks::resolve_parked_secret_task(
+                    cx,
+                    &task_id,
+                    &res_id,
+                    &res_label,
+                    &res_device,
+                    res_agent.as_ref(),
+                    tasks::SecretTaskResolution::Declined,
+                )
+            })
+            .await
+        {
+            tracing::warn!(
+                request_id = %meta.request_id,
+                "updating parked task after secret decline failed: {err:#}"
+            );
+        }
     }
     Ok(Json(view))
 }
@@ -2878,11 +3075,47 @@ async fn cancel_secret(
         serde_json::from_slice(&body)
             .map_err(|e| invalid(format!("invalid cancel body: {e}"), "send valid JSON"))?
     };
-    let (view, _, _) = state.secret_broker().cancel(
+    let res = state.secret_broker().cancel(
         &id,
         parsed.answered_locally,
         state.now(),
         state.public_url(),
     )?;
-    Ok(Json(view))
+    if res.changed
+        && let Some(task_id) = res.parked_task
+    {
+        let resolution = if parsed.answered_locally {
+            tasks::SecretTaskResolution::Saved {
+                file: None,
+                expires_at: None,
+                answered_locally: true,
+            }
+        } else {
+            tasks::SecretTaskResolution::Cancelled
+        };
+        let res_id = id.clone();
+        let res_label = res.label;
+        let res_device = owner_device;
+        let res_agent = owner_agent;
+        if let Err(err) = state
+            .write(move |cx| {
+                tasks::resolve_parked_secret_task(
+                    cx,
+                    &task_id,
+                    &res_id,
+                    &res_label,
+                    &res_device,
+                    res_agent.as_ref(),
+                    resolution,
+                )
+            })
+            .await
+        {
+            tracing::warn!(
+                request_id = %id,
+                "updating parked task after secret cancel failed: {err:#}"
+            );
+        }
+    }
+    Ok(Json(res.view))
 }

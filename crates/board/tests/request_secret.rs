@@ -24,15 +24,17 @@ use board::daemon::{Shutdown, device_rpc};
 use board::interactive_host::{InteractiveHost, RecentMessages, SessionInfo};
 use board::secret::{
     LocalPromptState, PENDING_DETACH_NOTE, RequestSecretParams, SecretRuntime, SecretToolOutcome,
-    SecretVault, execute_request_secret, resolve_desktop_agent_id,
+    SecretVault, execute_request_secret, format_detached_managed_unparked_note,
+    format_detached_parked_note, resolve_desktop_agent_id, resolve_desktop_socket_path,
 };
 use board::t3::SendMode;
 use board_proto::{
-    AgentId, AgentSource, CreateSecretPrompt, DeviceName, DeviceRpcReply, ErrorCode,
-    SecretFieldSpec, SecretPromptStatus, SecretPromptView, SecretWaitResponse, SubmitSecretPrompt,
-    Timestamp,
+    AgentId, AgentRole, AgentSource, BoardSlug, CreateBoard, CreateLeases, CreateRun,
+    CreateSecretPrompt, CreateTask, DeviceName, DeviceRpcReply, ErrorCode, Priority, RegisterAgent,
+    RunKind, RunOrigin, RunState, Runtime, SecretFieldSpec, SecretPromptStatus, SecretPromptView,
+    SecretWaitResponse, SubmitSecretPrompt, TaskStatus, Timestamp,
 };
-use board_server::{AppState, Db, ServerConfig, SystemClock, app};
+use board_server::{AppState, Db, ManualClock, ServerConfig, SystemClock, app};
 use chrono::TimeDelta;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -305,6 +307,8 @@ async fn uds_local_card_saves_0600_file_and_detaches_with_wake_when_slow() {
         telegram_delay_secs: 0,
         prompt_ttl_secs: 900,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
 
     let outcome = execute_request_secret(params.clone(), runtime)
@@ -355,6 +359,8 @@ async fn uds_local_card_saves_0600_file_and_detaches_with_wake_when_slow() {
         telegram_delay_secs: 0,
         prompt_ttl_secs: 900,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
     let reused = execute_request_secret(params, runtime2).await.unwrap();
     match reused {
@@ -437,6 +443,8 @@ async fn headless_uds_falls_back_to_tailscale_web_and_daemon_delivers_without_sq
         telegram_delay_secs: 0,
         prompt_ttl_secs: 900,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
 
     // Start `execute_request_secret` -> detaches at 300ms -> user submits on Web UI -> wakes!
@@ -449,8 +457,10 @@ async fn headless_uds_falls_back_to_tailscale_web_and_daemon_delivers_without_sq
             device,
             local_prompt,
             local_prompt_reason,
+            parked_task,
         } => {
             assert_eq!(note, PENDING_DETACH_NOTE);
+            assert_eq!(parked_task, None);
             assert_eq!(
                 web_url.as_deref(),
                 Some(format!("https://board.example.ts.net/secrets/{request_id}").as_str())
@@ -557,6 +567,8 @@ async fn headless_uds_falls_back_to_tailscale_web_and_daemon_delivers_without_sq
             ttl_secs: Some(300),
             prompt_ttl_secs: Some(300),
             notify_telegram_after_secs: Some(0),
+            task_id: None,
+            park_task_on_detach: false,
         })
         .await
         .unwrap();
@@ -773,6 +785,7 @@ async fn spawn_detach_boundary_mock_server(
             status: SecretPromptStatus::Pending,
             created_at: now,
             expires_at: now + TimeDelta::seconds(900),
+            task_id: req.task_id,
         })
     }
 
@@ -841,6 +854,7 @@ async fn detach_boundary_direct_submit_writes_0600_file_cancels_uds_and_does_not
             "value".to_owned(),
             secret_plaintext.to_owned(),
         )])),
+        parked_task: None,
     };
     let wait_resp = SecretWaitResponse {
         request_id: String::new(),
@@ -850,6 +864,7 @@ async fn detach_boundary_direct_submit_writes_0600_file_cancels_uds_and_does_not
         delivered_by_daemon: false,
         woken: false,
         values: None,
+        parked_task: None,
     };
     let (base_url, _server_handle) =
         spawn_detach_boundary_mock_server(detach_resp, wait_resp).await;
@@ -887,6 +902,8 @@ async fn detach_boundary_direct_submit_writes_0600_file_cancels_uds_and_does_not
         telegram_delay_secs: 15,
         prompt_ttl_secs: 900,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
 
     let outcome = execute_request_secret(params, runtime).await.unwrap();
@@ -948,6 +965,7 @@ async fn detach_boundary_daemon_submit_returns_sync_cancels_uds_and_does_not_wak
         delivered_by_daemon: true,
         woken: false,
         values: None,
+        parked_task: None,
     };
     let (base_url, _server_handle) =
         spawn_detach_boundary_mock_server(daemon_resp.clone(), daemon_resp).await;
@@ -984,6 +1002,8 @@ async fn detach_boundary_daemon_submit_returns_sync_cancels_uds_and_does_not_wak
         telegram_delay_secs: 15,
         prompt_ttl_secs: 900,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
 
     let outcome = execute_request_secret(params, runtime).await.unwrap();
@@ -1069,6 +1089,8 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
         telegram_delay_secs: 15,
         prompt_ttl_secs: 900,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
     let (id1, web_url1) = match execute_request_secret(params.clone(), runtime1)
         .await
@@ -1101,6 +1123,8 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
         telegram_delay_secs: 15,
         prompt_ttl_secs: 900,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
     let (id2, web_url2) = match execute_request_secret(params.clone(), runtime2)
         .await
@@ -1159,6 +1183,8 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
         telegram_delay_secs: 0,
         prompt_ttl_secs: 900,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
     let join_task = tokio::spawn(execute_request_secret(params, runtime3));
 
@@ -1243,6 +1269,8 @@ async fn detached_web_decline_wakes_once_when_both_board_watch_and_board_mcp_are
         telegram_delay_secs: 0,
         prompt_ttl_secs: 300,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
@@ -1284,6 +1312,8 @@ async fn detached_web_decline_wakes_once_when_both_board_watch_and_board_mcp_are
             ttl_secs: Some(300),
             prompt_ttl_secs: Some(300),
             notify_telegram_after_secs: Some(0),
+            task_id: None,
+            park_task_on_detach: false,
         })
         .await
         .unwrap();
@@ -1362,6 +1392,8 @@ async fn detached_web_decline_falls_back_to_board_mcp_wake_when_daemon_does_not_
         telegram_delay_secs: 0,
         prompt_ttl_secs: 300,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
@@ -1586,6 +1618,8 @@ async fn detached_web_decline_with_open_uds_card_wakes_once_and_preserves_declin
         telegram_delay_secs: 15,
         prompt_ttl_secs: 300,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
@@ -1728,6 +1762,8 @@ async fn detached_web_submit_with_open_uds_card_resolves_saved_without_409_and_w
         telegram_delay_secs: 15,
         prompt_ttl_secs: 300,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
@@ -1858,6 +1894,8 @@ async fn sync_web_submit_with_open_uds_card_returns_saved_not_cancelled() {
         telegram_delay_secs: 15,
         prompt_ttl_secs: 300,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
     let mcp_task = tokio::spawn(execute_request_secret(params, runtime));
 
@@ -1982,6 +2020,8 @@ async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retr
             ttl_secs: Some(300),
             prompt_ttl_secs: Some(300),
             notify_telegram_after_secs: Some(0),
+            task_id: None,
+            park_task_on_detach: false,
         })
         .await
         .unwrap();
@@ -2025,6 +2065,8 @@ async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retr
             ttl_secs: Some(300),
             prompt_ttl_secs: Some(300),
             notify_telegram_after_secs: Some(0),
+            task_id: None,
+            park_task_on_detach: false,
         })
         .await
         .unwrap();
@@ -2147,6 +2189,8 @@ async fn desktop_uds_always_sends_non_empty_agent_id_when_agent_is_none() {
         telegram_delay_secs: 0,
         prompt_ttl_secs: 300,
         remote_serve_runtime: None,
+        managed_worker: false,
+        task_id: None,
     };
 
     let outcome = execute_request_secret(params, runtime).await.unwrap();
@@ -2195,6 +2239,7 @@ async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegra
             created_at: now,
             expires_at: now + TimeDelta::seconds(900),
             web_url: Some(format!("https://board.example.ts.net/secrets/{req_id}")),
+            task_id: req.task_id,
         })
     }
 
@@ -2208,6 +2253,7 @@ async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegra
             delivered_by_daemon: false,
             woken: false,
             values: None,
+            parked_task: None,
         })
     }
 
@@ -2220,6 +2266,7 @@ async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegra
             delivered_by_daemon: false,
             woken: false,
             values: None,
+            parked_task: None,
         })
     }
 
@@ -2272,6 +2319,8 @@ async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegra
             telegram_delay_secs: 15,
             prompt_ttl_secs: 900,
             remote_serve_runtime: Some("orcad".to_owned()),
+            managed_worker: false,
+            task_id: None,
         },
     )
     .await
@@ -2311,6 +2360,8 @@ async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegra
             telegram_delay_secs: 15,
             prompt_ttl_secs: 900,
             remote_serve_runtime: None,
+            managed_worker: false,
+            task_id: None,
         },
     )
     .await
@@ -2366,6 +2417,8 @@ async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegra
             telegram_delay_secs: 15,
             prompt_ttl_secs: 900,
             remote_serve_runtime: None,
+            managed_worker: false,
+            task_id: None,
         },
     )
     .await
@@ -2472,6 +2525,8 @@ async fn cli_board_secrets_lists_pending_metadata_for_user_and_refuses_device_to
             ttl_secs: Some(900),
             prompt_ttl_secs: Some(900),
             notify_telegram_after_secs: Some(0),
+            task_id: None,
+            park_task_on_detach: false,
         })
         .await
         .unwrap();
@@ -2561,6 +2616,8 @@ async fn e2e_orca_mcp_request_secret_surfaces_diagnostics_and_web_delivery_witho
         )
         .env("ORCA_SERVE_RUNTIME", "orcad")
         .env_remove("BOARD_AGENT")
+        .env_remove("BOARD_MANAGED")
+        .env_remove("BOARD_TASK")
         .env_remove("T3CODE_THREAD_ID")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2653,6 +2710,8 @@ async fn e2e_orca_mcp_request_secret_surfaces_diagnostics_and_web_delivery_witho
         .args(["secrets", "--json"])
         .env("BOARD_HOME", &user_home)
         .env_remove("BOARD_AGENT")
+        .env_remove("BOARD_MANAGED")
+        .env_remove("BOARD_TASK")
         .env_remove("T3CODE_THREAD_ID")
         .env_remove("ORCA_AGENT_SESSION_ID")
         .output()
@@ -2702,6 +2761,1013 @@ async fn e2e_orca_mcp_request_secret_surfaces_diagnostics_and_web_delivery_witho
             .mode()
             & 0o777,
         0o600
+    );
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(2), mcp.wait()).await;
+    let _ = mcp.kill().await;
+}
+
+async fn start_test_server_with_clock(
+    clock: ManualClock,
+) -> (
+    String,
+    AppState,
+    TempDir,
+    std::path::PathBuf,
+    tokio::task::JoinHandle<()>,
+) {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = Db::open(&db_path).unwrap();
+    let mut cfg = ServerConfig::new(&db_path);
+    cfg.public_url = Some("https://board.example.ts.net".to_owned());
+    let state = AppState::new(db, &cfg, Arc::new(clock));
+    let router = app(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), state, dir, db_path, handle)
+}
+
+async fn setup_board_and_doing_task(
+    base_url: &str,
+    dev_name: &DeviceName,
+    dev_token: &str,
+    user_token: &str,
+    agent: &AgentId,
+    slug_str: &str,
+) -> (Client, Client, board_proto::Task) {
+    let user_client = Client::new(base_url, user_token.to_owned(), None, None).unwrap();
+    let agent_client =
+        Client::new(base_url, dev_token.to_owned(), Some(agent.clone()), None).unwrap();
+    let slug: BoardSlug = slug_str.parse().unwrap();
+    user_client
+        .create_board(&CreateBoard {
+            slug: slug.clone(),
+            title: format!("Board {slug_str}"),
+            goal: "Test board".to_owned(),
+            repos: vec![],
+            autopilot: true,
+            home_devices: vec![dev_name.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+    agent_client
+        .register(&RegisterAgent {
+            id: agent.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev_name.clone(),
+            role: AgentRole::Worker,
+            title: Some("ACP worker".to_owned()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+    let task = agent_client
+        .create_task(&CreateTask {
+            board: slug,
+            agent: agent.clone(),
+            title: "Task needing secret".to_owned(),
+            body: "Needs sudo password".to_owned(),
+            acceptance: "Done".to_owned(),
+            parent: None,
+            blockers: vec![],
+            priority: Priority::P2,
+            auto: Some(true),
+            not_before: None,
+            claim: true,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: vec![],
+            tolerations: vec![],
+            conflict_keys: vec![],
+            affinity: None,
+            preferred_runner: None,
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            origin: None,
+            size: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::Doing);
+    (user_client, agent_client, task)
+}
+
+#[tokio::test]
+async fn managed_acp_detach_parks_task_blocked_and_submit_unblocks_without_duplicate_cards() {
+    let (base_url, state, _server_dir, db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "worker-box-1".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent1: AgentId = "antigravity:run-acp-1".parse().unwrap();
+    let (user_client, agent1_client, task) = setup_board_and_doing_task(
+        &base_url,
+        &dev_name,
+        &dev_token,
+        &user_token,
+        &agent1,
+        "acme",
+    )
+    .await;
+
+    // Acquire a file lease on the doing task so we also verify parking frees leases.
+    agent1_client
+        .lease(&CreateLeases {
+            agent: agent1.clone(),
+            repo: "github.com/acme/service".to_owned(),
+            globs: vec!["deploy/service.conf".to_owned()],
+            task: Some(task.id.clone()),
+            ttl_secs: Some(600),
+        })
+        .await
+        .unwrap();
+
+    // Start a device_rpc poller representing `board watch` on worker-box-1 writing to `vault`.
+    let dir = TempDir::new().unwrap();
+    let vault = SecretVault::at(dir.path().join("secrets"));
+    let daemon_client = Client::new(&base_url, dev_token.clone(), None, None).unwrap();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let poller_vault = vault.clone();
+    let poller_dev = dev_name.clone();
+    let poller_client = daemon_client.clone();
+    let poller = tokio::spawn(async move {
+        let cfg = Config::default();
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                res = poller_client.poll_device_rpc(&poller_dev, 2) => {
+                    if let Ok(calls) = res {
+                        for call in calls {
+                            let reply = if call.method == "secret.deliver" {
+                                match device_rpc::handle_secret_deliver_with_vault(
+                                    None,
+                                    &cfg,
+                                    call.params.clone(),
+                                    &poller_vault,
+                                )
+                                .await
+                                {
+                                    Ok(v) => DeviceRpcReply {
+                                        ok: true,
+                                        result: Some(v),
+                                        error: None,
+                                    },
+                                    Err(e) => DeviceRpcReply {
+                                        ok: false,
+                                        result: None,
+                                        error: Some(format!("{e:#}")),
+                                    },
+                                }
+                            } else {
+                                DeviceRpcReply {
+                                    ok: true,
+                                    result: Some(json!({ "ok": true, "woken": false })),
+                                    error: None,
+                                }
+                            };
+                            let _ = poller_client
+                                .reply_device_rpc(&poller_dev, &call.id, &reply)
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. Managed ACP worker 1 calls request_secret; it detaches past sync_wait.
+    let params = RequestSecretParams::validate(
+        "Sudo password".to_owned(),
+        "Configure systemd unit".to_owned(),
+        vec![],
+        None,
+        Some(3600),
+        Some("alice@worker-box-1".to_owned()),
+        None,
+        None,
+    )
+    .unwrap();
+    let outcome = execute_request_secret(
+        params.clone(),
+        SecretRuntime {
+            vault: vault.clone(),
+            desktop_socket: None,
+            client: Some(agent1_client.clone()),
+            device: Some(dev_name.clone()),
+            agent: Some(agent1.clone()),
+            config: Config::default(),
+            host: None,
+            sync_wait: Duration::from_millis(60),
+            telegram_delay_secs: 0,
+            prompt_ttl_secs: 900,
+            remote_serve_runtime: None,
+            managed_worker: true,
+            task_id: Some(task.id.clone()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let request_id = match outcome {
+        SecretToolOutcome::Pending {
+            request_id,
+            note,
+            parked_task,
+            ..
+        } => {
+            assert_eq!(parked_task.as_ref(), Some(&task.id));
+            assert_eq!(note, format_detached_parked_note(&task.id, &request_id));
+            assert!(
+                !note.contains("woken automatically"),
+                "managed ACP detach note must not claim an ACP worker will be woken: {note}"
+            );
+            request_id
+        }
+        other => panic!("expected Pending with parked_task, got {other:?}"),
+    };
+
+    // Task must now be parked `blocked` (not `doing`), leases released, and Trail Rule note recorded.
+    let detail = user_client.task(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Blocked);
+    assert!(
+        detail
+            .task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(&request_id)),
+        "blocked_reason must reference {request_id}, got {:?}",
+        detail.task.blocked_reason
+    );
+    assert!(
+        detail
+            .notes
+            .iter()
+            .any(|n| n.text.contains(&request_id) && n.text.contains("parked blocked")),
+        "expected durable park note on task, got {:?}",
+        detail.notes
+    );
+    let active_leases = user_client
+        .leases(&board::client::LeaseQuery::default())
+        .await
+        .unwrap();
+    assert!(
+        active_leases.is_empty(),
+        "parking managed task for secret must release its file leases"
+    );
+
+    // Exactly 1 pending secret card exists and carries task_id metadata.
+    let pending = user_client.list_secrets().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id, request_id);
+    assert_eq!(pending[0].task_id.as_ref(), Some(&task.id));
+
+    // 2. User answers the secret via Tailscale Web UI.
+    let secret_plaintext = "managed-acp-sudo-secret-42";
+    let submitted = user_client
+        .submit_secret(
+            &request_id,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), secret_plaintext.to_owned())]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted.status, SecretPromptStatus::Saved);
+    assert!(user_client.list_secrets().await.unwrap().is_empty());
+
+    // Task must be automatically unblocked back to `open`, ready, with a non-secret note
+    // naming the saved 0600 file path and NEVER leaking plaintext into SQLite.
+    let unblocked = user_client.task(&task.id).await.unwrap();
+    assert_eq!(unblocked.task.status, TaskStatus::Open);
+    assert_eq!(unblocked.task.owner, None);
+    assert_eq!(unblocked.task.blocked_reason, None);
+    assert!(unblocked.task.ready);
+    let saved_file = vault
+        .root()
+        .join(format!("task_{}", task.id))
+        .join(&request_id);
+    assert_eq!(
+        std::fs::read_to_string(&saved_file).unwrap(),
+        secret_plaintext
+    );
+    assert!(
+        unblocked.notes.iter().any(|n| n.text.contains(&request_id)
+            && n.text.contains(&saved_file.display().to_string())
+            && !n.text.contains(secret_plaintext)),
+        "expected non-secret answer note with 0600 file path, got {:?}",
+        unblocked.notes
+    );
+    let sqlite_bytes = std::fs::read(&db_path).unwrap();
+    assert!(
+        !sqlite_bytes
+            .windows(secret_plaintext.len())
+            .any(|w| w == secret_plaintext.as_bytes()),
+        "secret plaintext must NEVER appear in board-server SQLite"
+    );
+
+    // 3. Managed ACP worker 2 claims the reopened task and calls request_secret with the same
+    //    sudo_scope: reuses the task-scoped 0600 secret file immediately with ZERO duplicate cards!
+    let agent2: AgentId = "antigravity:run-acp-2".parse().unwrap();
+    let agent2_client =
+        Client::new(&base_url, dev_token.clone(), Some(agent2.clone()), None).unwrap();
+    agent2_client
+        .register(&RegisterAgent {
+            id: agent2.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev_name.clone(),
+            role: AgentRole::Worker,
+            title: Some("ACP worker 2".to_owned()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+    agent2_client
+        .claim_task(&task.id, false, None, false)
+        .await
+        .unwrap();
+
+    let reused = execute_request_secret(
+        params,
+        SecretRuntime {
+            vault: vault.clone(),
+            desktop_socket: None,
+            client: Some(agent2_client),
+            device: Some(dev_name),
+            agent: Some(agent2),
+            config: Config::default(),
+            host: None,
+            sync_wait: Duration::from_millis(60),
+            telegram_delay_secs: 0,
+            prompt_ttl_secs: 900,
+            remote_serve_runtime: None,
+            managed_worker: true,
+            task_id: Some(task.id.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    match reused {
+        SecretToolOutcome::Saved { file, .. } => {
+            assert_eq!(file, saved_file.display().to_string());
+        }
+        other => panic!("expected worker 2 to reuse saved 0600 secret file, got {other:?}"),
+    }
+    assert!(
+        user_client.list_secrets().await.unwrap().is_empty(),
+        "worker 2 must not open a duplicate pending secret card"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = poller.await;
+}
+
+#[tokio::test]
+async fn server_auto_detects_managed_acp_run_and_deduplicates_detached_task_secret_cards() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "worker-box-2".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent1: AgentId = "antigravity:run-legacy-1".parse().unwrap();
+    let (user_client, agent1_client, task) = setup_board_and_doing_task(
+        &base_url,
+        &dev_name,
+        &dev_token,
+        &user_token,
+        &agent1,
+        "ops",
+    )
+    .await;
+
+    // Register a live managed ACP run for agent1 on task.
+    let daemon_client = Client::new(&base_url, dev_token.clone(), None, None).unwrap();
+    let run = daemon_client
+        .create_run(&CreateRun {
+            task_id: Some(task.id.clone()),
+            board: Some(task.board.clone()),
+            kind: RunKind::Worker,
+            origin: RunOrigin::Managed,
+            device: dev_name.clone(),
+            runner: "acp".to_owned(),
+            agent_id: Some(agent1.clone()),
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(600),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("Legacy ACP worker".to_owned()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(run.state, RunState::Running);
+
+    // Older client omits `task_id` and `park_task_on_detach: false`; server detects the live
+    // managed ACP run anyway!
+    let created = agent1_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-legacy-acp-1".to_owned()),
+            device: dev_name.clone(),
+            agent: Some(agent1.clone()),
+            session: "antigravity_run-legacy-1".to_owned(),
+            label: "Root password".to_owned(),
+            reason: "Check service logs".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: None,
+            ttl_secs: Some(600),
+            prompt_ttl_secs: Some(900),
+            notify_telegram_after_secs: Some(0),
+            task_id: None,
+            park_task_on_detach: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.task_id.as_ref(), Some(&task.id));
+
+    let detached = agent1_client
+        .detach_secret(&created.request_id)
+        .await
+        .unwrap();
+    assert_eq!(detached.status, SecretPromptStatus::Pending);
+    assert_eq!(detached.parked_task.as_ref(), Some(&task.id));
+    assert_eq!(
+        user_client.task(&task.id).await.unwrap().task.status,
+        TaskStatus::Blocked
+    );
+
+    // Even if a second managed ACP worker on the same device runs for the same task and
+    // requests the same secret label while the first detached card is still pending, the
+    // server deduplicates onto the existing request_id and rebinds ownership so wait/detach
+    // succeed without 403 or duplicate cards!
+    let agent2: AgentId = "antigravity:run-legacy-2".parse().unwrap();
+    let agent2_client = Client::new(&base_url, dev_token, Some(agent2.clone()), None).unwrap();
+    agent2_client
+        .register(&RegisterAgent {
+            id: agent2.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev_name.clone(),
+            role: AgentRole::Worker,
+            title: Some("Legacy ACP worker 2".to_owned()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+    daemon_client
+        .create_run(&CreateRun {
+            task_id: Some(task.id.clone()),
+            board: Some(task.board.clone()),
+            kind: RunKind::Worker,
+            origin: RunOrigin::Managed,
+            device: dev_name.clone(),
+            runner: "acp".to_owned(),
+            agent_id: Some(agent2.clone()),
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(600),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("Legacy ACP worker 2".to_owned()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: vec![],
+        })
+        .await
+        .unwrap();
+    let dedup = agent2_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-legacy-acp-2".to_owned()),
+            device: dev_name.clone(),
+            agent: Some(agent2.clone()),
+            session: "antigravity_run-legacy-2".to_owned(),
+            label: "Root password".to_owned(),
+            reason: "Check service logs".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: None,
+            ttl_secs: Some(600),
+            prompt_ttl_secs: Some(900),
+            notify_telegram_after_secs: Some(0),
+            task_id: Some(task.id.clone()),
+            park_task_on_detach: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dedup.request_id, "sec-legacy-acp-1");
+    assert_eq!(
+        user_client.list_secrets().await.unwrap().len(),
+        1,
+        "must not create duplicate pending secret cards for the same task"
+    );
+    // Rebound agent2 can call wait_secret cleanly without 403 Forbidden.
+    let waited = agent2_client
+        .wait_secret(&dedup.request_id, 0)
+        .await
+        .unwrap();
+    assert_eq!(waited.status, SecretPromptStatus::Pending);
+}
+
+#[tokio::test]
+async fn managed_acp_declined_and_timed_out_secrets_keep_task_blocked_without_loop() {
+    let t0: Timestamp = "2026-12-30T00:00:00Z".parse().unwrap();
+    let clock = ManualClock::new(t0);
+    let (base_url, state, _server_dir, _db_path, _server_handle) =
+        start_test_server_with_clock(clock.clone()).await;
+    let dev_name: DeviceName = "worker-box-3".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    // Case A: Declined secret keeps parked task blocked with decision note (no re-dispatch loop).
+    let agent_dec: AgentId = "antigravity:run-dec-1".parse().unwrap();
+    let (user_client, agent_dec_client, task_dec) = setup_board_and_doing_task(
+        &base_url,
+        &dev_name,
+        &dev_token,
+        &user_token,
+        &agent_dec,
+        "dec",
+    )
+    .await;
+    let created_dec = agent_dec_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-managed-dec".to_owned()),
+            device: dev_name.clone(),
+            agent: Some(agent_dec.clone()),
+            session: format!("task_{}", task_dec.id),
+            label: "API token".to_owned(),
+            reason: "Call external API".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: None,
+            ttl_secs: Some(600),
+            prompt_ttl_secs: Some(300),
+            notify_telegram_after_secs: Some(0),
+            task_id: Some(task_dec.id.clone()),
+            park_task_on_detach: true,
+        })
+        .await
+        .unwrap();
+    let det_dec = agent_dec_client
+        .detach_secret(&created_dec.request_id)
+        .await
+        .unwrap();
+    assert_eq!(det_dec.parked_task.as_ref(), Some(&task_dec.id));
+
+    let declined = user_client
+        .decline_secret(&created_dec.request_id)
+        .await
+        .unwrap();
+    assert_eq!(declined.status, SecretPromptStatus::Declined);
+    let after_dec = user_client.task(&task_dec.id).await.unwrap();
+    assert_eq!(
+        after_dec.task.status,
+        TaskStatus::Blocked,
+        "declined secret must keep task blocked so autopilot does not spin"
+    );
+    assert!(
+        after_dec
+            .task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("declined")),
+        "blocked_reason should explain decline, got {:?}",
+        after_dec.task.blocked_reason
+    );
+    assert!(
+        after_dec
+            .notes
+            .iter()
+            .any(|n| n.text.contains("sec-managed-dec") && n.text.contains("declined")),
+        "expected durable decline note, got {:?}",
+        after_dec.notes
+    );
+
+    // Case B: Timed-out secret (swept by sweep_once) keeps parked task blocked with note.
+    let agent_exp: AgentId = "antigravity:run-exp-1".parse().unwrap();
+    let (_, agent_exp_client, task_exp) = setup_board_and_doing_task(
+        &base_url,
+        &dev_name,
+        &dev_token,
+        &user_token,
+        &agent_exp,
+        "exp",
+    )
+    .await;
+    let created_exp = agent_exp_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-managed-exp".to_owned()),
+            device: dev_name.clone(),
+            agent: Some(agent_exp.clone()),
+            session: format!("task_{}", task_exp.id),
+            label: "Sudo password".to_owned(),
+            reason: "Restart daemon".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: None,
+            ttl_secs: Some(600),
+            prompt_ttl_secs: Some(60),
+            notify_telegram_after_secs: Some(0),
+            task_id: Some(task_exp.id.clone()),
+            park_task_on_detach: true,
+        })
+        .await
+        .unwrap();
+    let det_exp = agent_exp_client
+        .detach_secret(&created_exp.request_id)
+        .await
+        .unwrap();
+    assert_eq!(det_exp.parked_task.as_ref(), Some(&task_exp.id));
+
+    // Advance past prompt_ttl_secs (60s) and run sweep_once.
+    clock.advance(TimeDelta::seconds(90));
+    board_server::sweep_once(&state).await;
+
+    let after_exp = user_client.task(&task_exp.id).await.unwrap();
+    assert_eq!(
+        after_exp.task.status,
+        TaskStatus::Blocked,
+        "expired secret prompt must keep task blocked instead of causing a re-dispatch loop"
+    );
+    assert!(
+        after_exp
+            .task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("timed out")),
+        "blocked_reason should explain timeout, got {:?}",
+        after_exp.task.blocked_reason
+    );
+    assert!(
+        after_exp
+            .notes
+            .iter()
+            .any(|n| n.text.contains("sec-managed-exp") && n.text.contains("timed out")),
+        "expected durable timeout note, got {:?}",
+        after_exp.notes
+    );
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test]
+async fn linux_desktop_socket_discovery_finds_xdg_runtime_socket_and_reports_accurate_reason() {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    // 1. Explicit DESKTOP_SOCKET always wins.
+    let explicit = resolve_desktop_socket_path(
+        |k| match k {
+            "DESKTOP_SOCKET" => Some(OsString::from("/custom/desktopd.sock")),
+            "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+            _ => None,
+        },
+        Some(PathBuf::from("/home/tester")),
+        |_| true,
+    );
+    assert_eq!(explicit, Some(PathBuf::from("/custom/desktopd.sock")));
+
+    // 2. XDG_RUNTIME_DIR/agent-desktop/desktopd.sock is preferred on Linux (matching desktopd.service).
+    let xdg_rt = resolve_desktop_socket_path(
+        |k| match k {
+            "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+            _ => None,
+        },
+        Some(PathBuf::from("/home/tester")),
+        |p| p == std::path::Path::new("/run/user/1000/agent-desktop/desktopd.sock"),
+    );
+    assert_eq!(
+        xdg_rt,
+        Some(PathBuf::from("/run/user/1000/agent-desktop/desktopd.sock"))
+    );
+
+    // 3. Falls back to existing state socket if runtime socket is absent.
+    let state_fallback = resolve_desktop_socket_path(
+        |k| match k {
+            "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+            _ => None,
+        },
+        Some(PathBuf::from("/home/tester")),
+        |p| p == std::path::Path::new("/home/tester/.local/state/agent-desktop/desktopd.sock"),
+    );
+    assert_eq!(
+        state_fallback,
+        Some(PathBuf::from(
+            "/home/tester/.local/state/agent-desktop/desktopd.sock"
+        ))
+    );
+
+    // 4. When no socket file exists yet, returns the primary default path so diagnostics report
+    //    "desktopd socket not found at ..." rather than "local desktop socket not configured".
+    let none_exists = resolve_desktop_socket_path(
+        |k| match k {
+            "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+            _ => None,
+        },
+        Some(PathBuf::from("/home/tester")),
+        |_| false,
+    );
+    assert_eq!(
+        none_exists,
+        Some(PathBuf::from("/run/user/1000/agent-desktop/desktopd.sock"))
+    );
+
+    // 5. End-to-end against a mock Linux desktopd socket returning backend_error:
+    //    reports local_prompt=Unavailable with the real backend_error reason (not "not configured").
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "linux-host".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let agent: AgentId = "antigravity:run-linux-1".parse().unwrap();
+    let client = Client::new(&base_url, dev_token, Some(agent.clone()), None).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let sock_dir = dir.path().join("agent-desktop");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    let sock_path = sock_dir.join("desktopd.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut buf = BufReader::new(reader);
+            let mut line = String::new();
+            let _ = buf.read_line(&mut line).await;
+            let err = json!({
+                "id": 1,
+                "ok": "err",
+                "error": {
+                    "code": "backend_error",
+                    "message": "native secret prompt card is not supported on this backend"
+                }
+            });
+            let _ = writer.write_all(format!("{err}\n").as_bytes()).await;
+            let _ = writer.flush().await;
+        }
+    });
+
+    let resolved = resolve_desktop_socket_path(
+        |k| (k == "XDG_RUNTIME_DIR").then(|| dir.path().as_os_str().to_owned()),
+        None,
+        |p| p.exists(),
+    );
+    assert_eq!(resolved.as_deref(), Some(sock_path.as_path()));
+
+    let params = RequestSecretParams::validate(
+        "Sudo password".to_owned(),
+        "Verify Linux desktopd detection".to_owned(),
+        vec![],
+        None,
+        Some(300),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let outcome = execute_request_secret(
+        params,
+        SecretRuntime {
+            vault: SecretVault::at(dir.path().join("secrets")),
+            desktop_socket: resolved,
+            client: Some(client),
+            device: Some(dev_name),
+            agent: Some(agent),
+            config: Config::default(),
+            host: None,
+            sync_wait: Duration::from_millis(60),
+            telegram_delay_secs: 15,
+            prompt_ttl_secs: 900,
+            remote_serve_runtime: None,
+            managed_worker: true,
+            task_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    match outcome {
+        SecretToolOutcome::Pending {
+            request_id,
+            note,
+            local_prompt,
+            local_prompt_reason,
+            parked_task,
+            ..
+        } => {
+            assert_eq!(parked_task, None);
+            assert_eq!(note, format_detached_managed_unparked_note(&request_id));
+            assert_eq!(local_prompt, Some(LocalPromptState::Unavailable));
+            assert!(
+                local_prompt_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("backend_error")
+                        && r.contains("native secret prompt card is not supported")),
+                "expected accurate Linux desktopd backend_error reason, got {local_prompt_reason:?}"
+            );
+        }
+        other => panic!("expected Pending with accurate desktopd reason, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_managed_acp_mcp_request_secret_parks_task_and_reuses_after_answer() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "linux-host".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent: AgentId = "antigravity:run-mcp-acp-1".parse().unwrap();
+    let (user_client, _agent_client, task) = setup_board_and_doing_task(
+        &base_url,
+        &dev_name,
+        &dev_token,
+        &user_token,
+        &agent,
+        "mcpacp",
+    )
+    .await;
+
+    let dir = TempDir::new().unwrap();
+    let dev_home = dir.path().join("dev-home");
+    let secret_dir = dir.path().join("secrets");
+    std::fs::create_dir_all(&dev_home).unwrap();
+    std::fs::write(
+        dev_home.join("config.toml"),
+        format!("server = \"{base_url}\"\ndevice = \"{dev_name}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(dev_home.join("token"), &dev_token).unwrap();
+
+    let missing_sock = dir.path().join("no-desktopd.sock");
+    let bin = env!("CARGO_BIN_EXE_board");
+    let mut mcp = tokio::process::Command::new(bin)
+        .arg("mcp")
+        .env("BOARD_HOME", &dev_home)
+        .env("BOARD_SECRET_DIR", &secret_dir)
+        .env("DESKTOP_SOCKET", &missing_sock)
+        .env("BOARD_SECRET_SYNC_WAIT_MS", "150")
+        .env("BOARD_MANAGED", "1")
+        .env("BOARD_AGENT", agent.as_str())
+        .env("BOARD_TASK", task.id.as_str())
+        .env_remove("T3CODE_THREAD_ID")
+        .env_remove("ORCA_AGENT_SESSION_ID")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+
+    for msg in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "acp-e2e-test", "version": "1.0" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    ] {
+        stdin
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    stdin.flush().await.unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).await.unwrap();
+    assert!(line.contains("\"id\":1"), "init response: {line}");
+
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "request_secret",
+            "arguments": {
+                "label": "Deploy sudo password",
+                "reason": "Restart system service",
+                "sudo_scope": "alice@linux-host"
+            }
+        }
+    });
+    stdin
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let rpc_resp: Value = serde_json::from_str(line.trim()).unwrap();
+    let tool_text = rpc_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("MCP tools/call text payload");
+    let tool_outcome: Value = serde_json::from_str(tool_text).unwrap();
+    assert_eq!(tool_outcome["status"], "pending");
+    assert_eq!(tool_outcome["parked_task"].as_str(), Some(task.id.as_str()));
+    let request_id = tool_outcome["request_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        tool_outcome["note"].as_str(),
+        Some(format_detached_parked_note(&task.id, &request_id).as_str())
+    );
+
+    // Server parked the task as blocked!
+    let detail = user_client.task(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Blocked);
+    assert!(
+        detail
+            .task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(&request_id))
+    );
+
+    // Direct submit while `board mcp` background waiter is still connected saves the 0600 file
+    // under `task_<task_id>/<request_id>` and unblocks the task to `open`!
+    let secret_value = "mcp-acp-e2e-secret-999";
+    let submitted = user_client
+        .submit_secret(
+            &request_id,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), secret_value.to_owned())]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted.status, SecretPromptStatus::Saved);
+
+    let after = user_client.task(&task.id).await.unwrap();
+    assert_eq!(after.task.status, TaskStatus::Open);
+    assert_eq!(after.task.owner, None);
+    assert_eq!(after.task.blocked_reason, None);
+
+    let expected_file = secret_dir
+        .join(format!("task_{}", task.id))
+        .join(&request_id);
+    for _ in 0..40 {
+        if expected_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&expected_file).unwrap(),
+        secret_value
     );
 
     drop(stdin);

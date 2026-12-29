@@ -6097,6 +6097,435 @@ pub(crate) fn commit_surface(
     })
 }
 
+/// Terminal outcome applied to a task previously parked as `blocked` on a detached
+/// `request_secret` prompt. Never carries plaintext secret bytes.
+#[derive(Debug, Clone)]
+pub(crate) enum SecretTaskResolution {
+    Saved {
+        file: Option<String>,
+        expires_at: Option<Timestamp>,
+        answered_locally: bool,
+    },
+    Declined,
+    TimedOut,
+    Cancelled,
+}
+
+/// Canonical `blocked_reason` recorded when a managed task is parked on a pending secret prompt.
+/// Always begins with `waiting on secret request <request_id>` so resolution checks can verify
+/// the task is still parked on this exact secret request before unblocking it.
+pub(crate) fn secret_blocked_reason(request_id: &str, label: &str) -> String {
+    format!("waiting on secret request {request_id} (\"{label}\")")
+}
+
+/// Resolves `(task_id, should_park_on_detach)` for a `POST /v1/secrets` call:
+/// - `should_park_on_detach` is `true` when the caller requested it (`BOARD_MANAGED=1`) OR
+///   when `agent` owns a live managed ACP run (`origin = 'managed' AND runner = 'acp'`).
+/// - `task_id` prefers an existing explicit task id (when owned by `agent` or matching its
+///   active managed run), else the live managed ACP run's `task_id`, else `agent`'s `doing` task.
+pub(crate) fn resolve_secret_task_context(
+    cx: &Ctx<'_>,
+    agent: Option<&AgentId>,
+    explicit_task: Option<&TaskId>,
+    requested_park: bool,
+) -> Result<(Option<TaskId>, bool)> {
+    let live_acp_run: Option<Option<TaskId>> = if let Some(agent_id) = agent {
+        cx.db
+            .prepare_cached(
+                "SELECT task_id FROM runs \
+                 WHERE agent_id = ?1 \
+                   AND origin = 'managed' \
+                   AND runner = 'acp' \
+                   AND state IN ('leased', 'starting', 'running', 'waiting_external') \
+                 ORDER BY updated_at DESC, id DESC \
+                 LIMIT 1",
+            )?
+            .query_row([agent_id.as_str()], |r| {
+                r.get::<_, Option<String>>(0)?
+                    .map(|s| parse_id(&s))
+                    .transpose()
+            })
+            .optional()?
+    } else {
+        None
+    };
+
+    let should_park = requested_park || live_acp_run.is_some();
+    let live_acp_task = live_acp_run.flatten();
+
+    if let Some(tid) = explicit_task
+        && let Ok(task) = get_task(cx, tid)
+    {
+        let owned_or_run =
+            agent.is_none() || task.owner.as_ref() == agent || live_acp_task.as_ref() == Some(tid);
+        if owned_or_run {
+            return Ok((Some(task.id), should_park));
+        }
+    }
+
+    if let Some(tid) = live_acp_task {
+        return Ok((Some(tid), should_park));
+    }
+
+    let doing_task: Option<TaskId> = if let Some(agent_id) = agent {
+        cx.db
+            .prepare_cached(
+                "SELECT id FROM tasks \
+                 WHERE owner = ?1 AND status = 'doing' \
+                 ORDER BY doing_since DESC, id ASC \
+                 LIMIT 1",
+            )?
+            .query_row([agent_id.as_str()], |r| parse_id(&r.get::<_, String>(0)?))
+            .optional()?
+    } else {
+        None
+    };
+
+    Ok((doing_task, should_park))
+}
+
+/// Parks an agent's `doing` task as `blocked` when `request_secret` detaches in a managed ACP
+/// worker, preventing hourly housekeeping release and re-dispatch loops.
+///
+/// Idempotent if the task is already `blocked` waiting on `request_id`. Returns `Ok(Some(id))`
+/// when parked (or already parked on `request_id`), or `Ok(None)` when no eligible `doing` task
+/// exists. Writes Trail Rule `task_updated` event + durable non-secret `Note`.
+pub(crate) fn park_task_for_secret(
+    cx: &mut Ctx<'_>,
+    task_id: Option<&TaskId>,
+    agent: Option<&AgentId>,
+    device: &DeviceName,
+    request_id: &str,
+    label: &str,
+    web_url: Option<&str>,
+) -> Result<Option<TaskId>> {
+    let target_id = match task_id {
+        Some(tid) => tid.clone(),
+        None => {
+            let Some(agent_id) = agent else {
+                return Ok(None);
+            };
+            let Some(found) = cx
+                .db
+                .prepare_cached(
+                    "SELECT id FROM tasks \
+                     WHERE owner = ?1 AND status = 'doing' \
+                     ORDER BY doing_since DESC, id ASC \
+                     LIMIT 1",
+                )?
+                .query_row([agent_id.as_str()], |r| parse_id(&r.get::<_, String>(0)?))
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            found
+        }
+    };
+
+    let task = match get_task(cx, &target_id) {
+        Ok(t) => t,
+        Err(err) if err.code() == Some(ErrorCode::NotFound) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    if task.status == TaskStatus::Blocked
+        && task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(request_id))
+    {
+        return Ok(Some(task.id));
+    }
+
+    if task.status != TaskStatus::Doing {
+        return Ok(None);
+    }
+    if let Some(expected) = agent
+        && task.owner.as_ref() != Some(expected)
+    {
+        return Ok(None);
+    }
+
+    let now = cx.now_ms();
+    let reason = secret_blocked_reason(request_id, label);
+    let updated = cx.db.execute(
+        "UPDATE tasks \
+         SET status = 'blocked', \
+             blocked_reason = ?2, \
+             ready_at = NULL, \
+             version = version + 1, \
+             updated_at = ?3 \
+         WHERE id = ?1 AND status = 'doing' AND version = ?4",
+        params![task.id.as_str(), reason, now, task.version],
+    )?;
+    if updated == 0 {
+        return Ok(None);
+    }
+
+    let actor = agent
+        .map(AgentId::as_str)
+        .or_else(|| task.owner.as_ref().map(AgentId::as_str))
+        .unwrap_or("server");
+    crate::ops::leases::release_for_task(cx, &task.id, &task.board, actor)?;
+    if let Some(ref owner) = task.owner {
+        crate::ops::runs::sync_agent_doing_task(cx, owner)?;
+    }
+
+    let mut payload = serde_json::json!({
+        "fields": ["status", "blocked_reason"],
+        "from": TaskStatus::Doing,
+        "to": TaskStatus::Blocked,
+        "blocked_reason": reason,
+        "secret_request_id": request_id,
+        "device": device,
+        "reason": "secret_request_detached",
+        "cause": "request_secret detached in managed worker",
+        "auto": task.auto,
+    });
+    if let Some(url) = web_url {
+        payload["web_url"] = serde_json::json!(url);
+    }
+    cx.emit(
+        Some(&task.board),
+        actor,
+        EventType::TaskUpdated,
+        Some(&task.id),
+        payload,
+    )?;
+
+    let note_agent = agent
+        .cloned()
+        .or_else(|| task.owner.clone())
+        .or_else(|| format!("dispatch:{device}").parse::<AgentId>().ok());
+    if let Some(note_agent) = note_agent {
+        let url_suffix = web_url.map(|u| format!(" ({u})")).unwrap_or_default();
+        let text = format!(
+            "note: parked blocked waiting on detached secret request {request_id} \
+             (\"{label}\") on device {device}{url_suffix}; will unblock automatically when answered."
+        );
+        insert_note(cx, &task.board, &task.id, &note_agent, NoteKind::Note, text)?;
+    }
+
+    Ok(Some(task.id))
+}
+
+/// Applies the terminal outcome of a secret prompt to a task that was parked `blocked` on it:
+/// - `Saved`: writes a non-secret note (file path + expiry, never plaintext) and unblocks the
+///   task back to `open` (clearing `owner`, `doing_since`, `blocked_reason`, releasing leases)
+///   unless an open `ask_user` or undone blocker still holds it.
+/// - `Declined` / `TimedOut` / `Cancelled`: keeps the task `blocked` (preventing re-dispatch
+///   loops), updates `blocked_reason`, and writes a durable Trail Rule note + event.
+pub(crate) fn resolve_parked_secret_task(
+    cx: &mut Ctx<'_>,
+    task_id: &TaskId,
+    request_id: &str,
+    label: &str,
+    device: &DeviceName,
+    agent: Option<&AgentId>,
+    resolution: SecretTaskResolution,
+) -> Result<bool> {
+    let task = match get_task(cx, task_id) {
+        Ok(t) => t,
+        Err(err) if err.code() == Some(ErrorCode::NotFound) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+
+    if task.status != TaskStatus::Blocked
+        || !task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(request_id))
+    {
+        return Ok(false);
+    }
+
+    let now = cx.now_ms();
+    let note_agent = agent
+        .cloned()
+        .or_else(|| task.owner.clone())
+        .or_else(|| format!("dispatch:{device}").parse::<AgentId>().ok());
+
+    match resolution {
+        SecretTaskResolution::Saved {
+            file,
+            expires_at,
+            answered_locally,
+        } => {
+            let has_open_ask = open_ask(cx, task_id)?.is_some();
+            let has_undone_blocker = !undone_blockers(cx, &task.blockers)?.is_empty();
+            let can_unblock = !has_open_ask && !has_undone_blocker;
+
+            let exp_display = expires_at
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let unblock_suffix = if can_unblock {
+                " Task unblocked to open for dispatch."
+            } else {
+                " Task remains blocked due to an open ask or undone blocker."
+            };
+            let note_text = if let Some(ref path) = file {
+                format!(
+                    "note: secret request {request_id} (\"{label}\") was answered on device \
+                     {device}; saved to 0600 file `{path}` (expires {exp_display}). Pipe this \
+                     file directly into commands and never read or print its contents into \
+                     chat.{unblock_suffix}"
+                )
+            } else if answered_locally {
+                format!(
+                    "note: secret request {request_id} (\"{label}\") was answered locally on \
+                     device {device} (expires {exp_display}).{unblock_suffix}"
+                )
+            } else {
+                format!(
+                    "note: secret request {request_id} (\"{label}\") was answered on device \
+                     {device} (expires {exp_display}).{unblock_suffix}"
+                )
+            };
+
+            if let Some(ref na) = note_agent {
+                insert_note(cx, &task.board, task_id, na, NoteKind::Note, note_text)?;
+            }
+
+            if !can_unblock {
+                return Ok(false);
+            }
+
+            let is_proposal = is_unaccepted_proposal(&task);
+            let ready_at_ms =
+                if task.cooled_at.is_none() && !is_proposal && task.wait_for_device.is_none() {
+                    Some(
+                        task.not_before
+                            .filter(|&nb| nb > cx.now)
+                            .map(|t| t.timestamp_millis())
+                            .unwrap_or(now),
+                    )
+                } else {
+                    None
+                };
+
+            let updated = cx.db.execute(
+                "UPDATE tasks \
+                 SET status = 'open', \
+                     owner = NULL, \
+                     doing_since = NULL, \
+                     blocked_reason = NULL, \
+                     ready_at = ?2, \
+                     version = version + 1, \
+                     updated_at = ?3 \
+                 WHERE id = ?1 AND status = 'blocked' AND version = ?4",
+                params![task_id.as_str(), ready_at_ms, now, task.version],
+            )?;
+            if updated == 0 {
+                return Ok(false);
+            }
+
+            crate::ops::leases::release_for_task(cx, task_id, &task.board, "server")?;
+            if let Some(ref prev_owner) = task.owner {
+                crate::ops::runs::sync_agent_doing_task(cx, prev_owner)?;
+            }
+
+            let mut fields = vec!["status", "blocked_reason"];
+            if task.owner.is_some() {
+                fields.push("owner");
+            }
+            let payload = serde_json::json!({
+                "fields": fields,
+                "from": TaskStatus::Blocked,
+                "to": TaskStatus::Open,
+                "owner": null,
+                "previous_owner": task.owner,
+                "blocked_reason": null,
+                "previous_blocked_reason": task.blocked_reason,
+                "secret_request_id": request_id,
+                "device": device,
+                "reason": "secret_answered",
+                "cause": "secret request answered; task unblocked for dispatch",
+                "auto": task.auto,
+            });
+            cx.emit(
+                Some(&task.board),
+                "server",
+                EventType::TaskUpdated,
+                Some(task_id),
+                payload,
+            )?;
+            Ok(true)
+        }
+        SecretTaskResolution::Declined
+        | SecretTaskResolution::TimedOut
+        | SecretTaskResolution::Cancelled => {
+            let (new_reason, event_reason, cause, note_kind, note_text) = match resolution {
+                SecretTaskResolution::Declined => (
+                    format!("secret request {request_id} (\"{label}\") declined by user"),
+                    "secret_declined",
+                    "secret request was declined by the user; task remains blocked",
+                    NoteKind::Decision,
+                    format!(
+                        "decision: secret request {request_id} (\"{label}\") was declined by the \
+                         user; task remains blocked until reopened or dropped."
+                    ),
+                ),
+                SecretTaskResolution::TimedOut => (
+                    format!("secret request {request_id} (\"{label}\") timed out before answer"),
+                    "secret_timed_out",
+                    "secret request timed out before answer; task remains blocked to avoid re-dispatch loops",
+                    NoteKind::Note,
+                    format!(
+                        "note: secret request {request_id} (\"{label}\") timed out before it was \
+                         answered; task remains blocked to prevent re-dispatch loops. Reopen when \
+                         ready to retry."
+                    ),
+                ),
+                SecretTaskResolution::Cancelled => (
+                    format!("secret request {request_id} (\"{label}\") cancelled"),
+                    "secret_cancelled",
+                    "secret request was cancelled; task remains blocked",
+                    NoteKind::Note,
+                    format!(
+                        "note: secret request {request_id} (\"{label}\") was cancelled; task \
+                         remains blocked until reopened or dropped."
+                    ),
+                ),
+                SecretTaskResolution::Saved { .. } => unreachable!(),
+            };
+
+            let updated = cx.db.execute(
+                "UPDATE tasks \
+                 SET blocked_reason = ?2, \
+                     version = version + 1, \
+                     updated_at = ?3 \
+                 WHERE id = ?1 AND status = 'blocked' AND version = ?4",
+                params![task_id.as_str(), new_reason, now, task.version],
+            )?;
+            if updated == 0 {
+                return Ok(false);
+            }
+
+            if let Some(ref na) = note_agent {
+                insert_note(cx, &task.board, task_id, na, note_kind, note_text)?;
+            }
+
+            cx.emit(
+                Some(&task.board),
+                "server",
+                EventType::TaskUpdated,
+                Some(task_id),
+                serde_json::json!({
+                    "fields": ["blocked_reason"],
+                    "blocked_reason": new_reason,
+                    "previous_blocked_reason": task.blocked_reason,
+                    "secret_request_id": request_id,
+                    "device": device,
+                    "reason": event_reason,
+                    "cause": cause,
+                    "auto": task.auto,
+                }),
+            )?;
+            Ok(true)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::runtime_for_surface_host;

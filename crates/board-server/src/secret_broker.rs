@@ -16,7 +16,7 @@ use board_proto::{
     SECRET_REASON_CHARS_MAX, SECRET_SUDO_TTL_SECS_DEFAULT, SECRET_TELEGRAM_DELAY_SECS_MAX,
     SECRET_TTL_SECS_DEFAULT, SECRET_TTL_SECS_MAX, SECRET_VALUE_BYTES_MAX, SECRET_WAIT_SECS_DEFAULT,
     SECRET_WAIT_SECS_MAX, SecretFieldSpec, SecretPromptStatus, SecretPromptView,
-    SecretWaitResponse, SubmitSecretPrompt, Timestamp, validate_secret_fields,
+    SecretWaitResponse, SubmitSecretPrompt, TaskId, Timestamp, validate_secret_fields,
     validate_secret_request_id, validate_secret_session, validate_secret_url, validate_sudo_scope,
 };
 use chrono::TimeDelta;
@@ -64,6 +64,49 @@ pub(crate) struct SecretDeliveryMeta {
     pub idempotency_key: Option<String>,
     pub ttl_secs: u64,
     pub detached: bool,
+    pub parked_task: Option<TaskId>,
+}
+
+/// Metadata returned for `POST /v1/secrets/{id}/detach` so the server can park an associated
+/// managed worker task in `doing` as `blocked`.
+#[derive(Debug, Clone)]
+pub(crate) struct DetachTaskMeta {
+    pub device: DeviceName,
+    pub agent: Option<AgentId>,
+    pub label: String,
+    pub task_id: Option<TaskId>,
+    pub park_task_on_detach: bool,
+    pub web_url: Option<String>,
+}
+
+/// Terminal outcome returned by [`SecretBroker::record_parked_task`] when a prompt already
+/// reached a terminal state concurrently while SQLite was parking the task.
+#[derive(Debug, Clone)]
+pub(crate) struct ParkedSecretTerminal {
+    pub status: SecretPromptStatus,
+    pub file: Option<String>,
+    pub expires_at: Option<Timestamp>,
+    pub answered_locally: bool,
+}
+
+/// Expired secret prompt that had parked a task as `blocked`, drained by `sweep_once` so
+/// SQLite records a Trail Rule note and updates `blocked_reason` without reopening the task.
+#[derive(Debug, Clone)]
+pub(crate) struct ExpiredParkedSecret {
+    pub request_id: String,
+    pub task_id: TaskId,
+    pub label: String,
+    pub device: DeviceName,
+    pub agent: Option<AgentId>,
+}
+
+/// Outcome of [`SecretBroker::cancel`].
+#[derive(Debug, Clone)]
+pub(crate) struct CancelSecretResult {
+    pub view: SecretPromptView,
+    pub label: String,
+    pub parked_task: Option<TaskId>,
+    pub changed: bool,
 }
 
 /// Metadata used by Telegram to render or update a secret prompt notification.
@@ -104,6 +147,10 @@ struct PromptEntry {
     status: SecretPromptStatus,
     terminal_at: Option<Timestamp>,
     detached: bool,
+    task_id: Option<TaskId>,
+    park_task_on_detach: bool,
+    parked_task: Option<TaskId>,
+    answered_locally: bool,
     file: Option<String>,
     file_expires_at: Option<Timestamp>,
     delivered_by_daemon: bool,
@@ -152,6 +199,7 @@ impl PromptEntry {
             created_at: self.created_at,
             expires_at: self.expires_at,
             web_url,
+            task_id: self.task_id.clone(),
         }
     }
 
@@ -167,6 +215,7 @@ impl PromptEntry {
             idempotency_key: self.idempotency_key.clone(),
             ttl_secs: self.ttl_secs,
             detached: self.detached,
+            parked_task: self.parked_task.clone(),
         }
     }
 
@@ -194,6 +243,7 @@ impl PromptEntry {
             delivered_by_daemon: self.delivered_by_daemon,
             woken: self.woken,
             values,
+            parked_task: self.parked_task.clone(),
         }
     }
 
@@ -206,6 +256,7 @@ impl PromptEntry {
             delivered_by_daemon: false,
             woken: false,
             values: None,
+            parked_task: self.parked_task.clone(),
         }
     }
 }
@@ -225,6 +276,8 @@ pub(crate) struct ValidatedCreateSecret {
     pub ttl_secs: u64,
     pub prompt_ttl_secs: u64,
     pub notify_telegram_after_secs: u64,
+    pub task_id: Option<TaskId>,
+    pub park_task_on_detach: bool,
 }
 
 /// Validates a `POST /v1/secrets` request at the API boundary.
@@ -344,6 +397,8 @@ pub(crate) fn validate_create(req: CreateSecretPrompt) -> Result<ValidatedCreate
         ttl_secs,
         prompt_ttl_secs,
         notify_telegram_after_secs,
+        task_id: req.task_id,
+        park_task_on_detach: req.park_task_on_detach,
     })
 }
 
@@ -443,6 +498,7 @@ pub(crate) fn validate_submission(
 #[derive(Default)]
 struct BrokerInner {
     prompts: HashMap<String, PromptEntry>,
+    expired_parked: Vec<ExpiredParkedSecret>,
 }
 
 /// In-memory broker shared across handlers on [`crate::state::AppState`].
@@ -520,7 +576,8 @@ pub(crate) struct SubmitGuard {
 
 impl SubmitGuard {
     /// Marks the guarded prompt as `Saved` after the target host daemon wrote the `0600` file
-    /// via `device_rpc("secret.deliver")`. Stores zero secret bytes.
+    /// via `device_rpc("secret.deliver")`. Stores zero secret bytes. Returns `(view, parked_task)`
+    /// where `parked_task` was atomically taken under the broker lock so callers unblock at most once.
     pub(crate) fn complete_daemon_delivery(
         mut self,
         file: String,
@@ -528,9 +585,9 @@ impl SubmitGuard {
         woken: bool,
         now: Timestamp,
         public_url: Option<&str>,
-    ) -> Result<SecretPromptView> {
+    ) -> Result<(SecretPromptView, Option<TaskId>)> {
         self.finished = true;
-        let view = {
+        let (view, parked_task) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(entry) = guard.prompts.get_mut(&self.request_id) else {
                 return Err(not_found(
@@ -555,13 +612,14 @@ impl SubmitGuard {
             entry.file_expires_at = Some(file_expires_at);
             entry.delivered_by_daemon = true;
             entry.woken = woken;
+            let parked_task = entry.parked_task.take();
             entry.notify.notify_waiters();
-            entry.view(public_url)
+            (entry.view(public_url), parked_task)
         };
         let _ = self.notices.send(SecretNotice::Resolved {
             request_id: self.request_id.clone(),
         });
-        Ok(view)
+        Ok((view, parked_task))
     }
 
     /// Fallback when `board watch` is offline on the target host: hands off secret values
@@ -571,9 +629,9 @@ impl SubmitGuard {
         mut values: BTreeMap<String, String>,
         now: Timestamp,
         public_url: Option<&str>,
-    ) -> Result<SecretPromptView> {
+    ) -> Result<(SecretPromptView, Option<TaskId>)> {
         self.finished = true;
-        let view = {
+        let (view, parked_task) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(entry) = guard.prompts.get_mut(&self.request_id) else {
                 zeroize_values(&mut values);
@@ -616,13 +674,14 @@ impl SubmitGuard {
             entry.direct_values = Some(values);
             entry.direct_values_deadline =
                 Some(now + TimeDelta::seconds(DIRECT_HANDOFF_GRACE_SECS));
+            let parked_task = entry.parked_task.take();
             entry.notify.notify_waiters();
-            entry.view(public_url)
+            (entry.view(public_url), parked_task)
         };
         let _ = self.notices.send(SecretNotice::Resolved {
             request_id: self.request_id.clone(),
         });
-        Ok(view)
+        Ok((view, parked_task))
     }
 }
 
@@ -669,11 +728,18 @@ impl SecretBroker {
     }
 
     /// Expires past-due pending prompts, clears stale one-shot values, and prunes old tombstones.
+    #[cfg(test)]
     pub(crate) fn sweep(&self, now: Timestamp) {
         self.with_swept_lock(now, |_| {});
     }
 
+    /// Sweeps expired prompts and drains any expired prompts that had parked a task as `blocked`.
+    pub(crate) fn drain_expired_parked(&self, now: Timestamp) -> Vec<ExpiredParkedSecret> {
+        self.with_swept_lock(now, |guard| std::mem::take(&mut guard.expired_parked))
+    }
+
     fn sweep_locked(guard: &mut BrokerInner, now: Timestamp, resolved: &mut Vec<SecretNotice>) {
+        let mut newly_expired_parked = Vec::new();
         for entry in guard.prompts.values_mut() {
             if entry.status == SecretPromptStatus::Pending
                 && !entry.submit_in_flight
@@ -681,6 +747,15 @@ impl SecretBroker {
             {
                 entry.status = SecretPromptStatus::TimedOut;
                 entry.terminal_at = Some(now);
+                if let Some(task_id) = entry.parked_task.take() {
+                    newly_expired_parked.push(ExpiredParkedSecret {
+                        request_id: entry.request_id.clone(),
+                        task_id,
+                        label: entry.label.clone(),
+                        device: entry.device.clone(),
+                        agent: entry.agent.clone(),
+                    });
+                }
                 entry.notify.notify_waiters();
                 resolved.push(SecretNotice::Resolved {
                     request_id: entry.request_id.clone(),
@@ -695,6 +770,7 @@ impl SecretBroker {
                 entry.direct_values_deadline = None;
             }
         }
+        guard.expired_parked.extend(newly_expired_parked);
         let keep = TimeDelta::seconds(TOMBSTONE_KEEP_SECS);
         guard.prompts.retain(|_, entry| {
             if entry.status == SecretPromptStatus::Pending {
@@ -706,23 +782,70 @@ impl SecretBroker {
     }
 
     /// Creates a new in-memory secret prompt (or returns an existing pending prompt with the
-    /// same `(device, session, idempotency_key)`).
+    /// same `(device, session, idempotency_key)` or matching task-scoped key).
     pub(crate) fn create(
         &self,
         req: ValidatedCreateSecret,
         now: Timestamp,
         public_url: Option<&str>,
     ) -> Result<SecretPromptView> {
-        let (view, notice) = self.with_swept_lock(now, |guard| {
+        let (view, notices) = self.with_swept_lock(now, |guard| {
             if let Some(idem) = req.idempotency_key.as_deref()
-                && let Some(existing) = guard.prompts.values().find(|e| {
+                && let Some(existing) = guard.prompts.values_mut().find(|e| {
                     e.status == SecretPromptStatus::Pending
                         && e.device == req.device
                         && e.session == req.session
                         && e.idempotency_key.as_deref() == Some(idem)
                 })
             {
-                return Ok((existing.view(public_url), None));
+                if existing.task_id.is_none() {
+                    existing.task_id = req.task_id.clone();
+                }
+                existing.park_task_on_detach |= req.park_task_on_detach;
+                return Ok((existing.view(public_url), Vec::new()));
+            }
+
+            let mut notices = Vec::new();
+            if let Some(task_id) = req.task_id.as_ref() {
+                let matches_key = |e: &PromptEntry| match (&req.idempotency_key, &req.sudo_scope) {
+                    (Some(idem), _) => e.idempotency_key.as_deref() == Some(idem.as_str()),
+                    (None, Some(scope)) => e.sudo_scope.as_deref() == Some(scope.as_str()),
+                    (None, None) => e.label == req.label,
+                };
+                if let Some(existing) = guard.prompts.values_mut().find(|e| {
+                    e.status == SecretPromptStatus::Pending
+                        && e.task_id.as_ref() == Some(task_id)
+                        && e.device == req.device
+                        && matches_key(e)
+                        && (e.agent == req.agent || e.detached)
+                }) {
+                    if existing.agent != req.agent {
+                        existing.agent = req.agent.clone();
+                        existing.session = req.session.clone();
+                        existing.detached = false;
+                    }
+                    existing.park_task_on_detach |= req.park_task_on_detach;
+                    return Ok((existing.view(public_url), Vec::new()));
+                }
+                // Cancel any superseded detached pending card on another device for the same
+                // task and key so Web UI and Telegram do not accumulate duplicate pending cards.
+                for existing in guard.prompts.values_mut() {
+                    if existing.status == SecretPromptStatus::Pending
+                        && !existing.submit_in_flight
+                        && existing.detached
+                        && existing.task_id.as_ref() == Some(task_id)
+                        && existing.device != req.device
+                        && matches_key(existing)
+                    {
+                        existing.status = SecretPromptStatus::Cancelled;
+                        existing.terminal_at = Some(now);
+                        existing.parked_task = None;
+                        existing.notify.notify_waiters();
+                        notices.push(SecretNotice::Resolved {
+                            request_id: existing.request_id.clone(),
+                        });
+                    }
+                }
             }
 
             if guard.prompts.contains_key(&req.request_id) {
@@ -762,6 +885,10 @@ impl SecretBroker {
                 status: SecretPromptStatus::Pending,
                 terminal_at: None,
                 detached: false,
+                task_id: req.task_id,
+                park_task_on_detach: req.park_task_on_detach,
+                parked_task: None,
+                answered_locally: false,
                 file: None,
                 file_expires_at: None,
                 delivered_by_daemon: false,
@@ -777,14 +904,14 @@ impl SecretBroker {
                 telegram_message: None,
             };
             let view = entry.view(public_url);
-            let notice = SecretNotice::Created {
+            notices.push(SecretNotice::Created {
                 request_id: entry.request_id.clone(),
                 notify_at: telegram_notify_at,
-            };
+            });
             guard.prompts.insert(req.request_id, entry);
-            Ok((view, Some(notice)))
+            Ok((view, notices))
         })?;
-        if let Some(notice) = notice {
+        for notice in notices {
             let _ = self.notices.send(notice);
         }
         Ok(view)
@@ -905,12 +1032,14 @@ impl SecretBroker {
             entry.status = SecretPromptStatus::Declined;
             entry.terminal_at = Some(now);
             entry.wake_pending = true;
+            let mut meta = entry.delivery_meta();
+            meta.parked_task = entry.parked_task.take();
             let decline_guard = DeclineGuard {
                 inner: Arc::clone(&self.inner),
                 request_id: entry.request_id.clone(),
                 finished: false,
             };
-            Ok((entry.view(public_url), entry.delivery_meta(), decline_guard))
+            Ok((entry.view(public_url), meta, decline_guard))
         })?;
         let _ = self.notices.send(SecretNotice::Resolved {
             request_id: id.to_owned(),
@@ -930,7 +1059,7 @@ impl SecretBroker {
         answered_locally: bool,
         now: Timestamp,
         public_url: Option<&str>,
-    ) -> Result<(SecretPromptView, DeviceName, Option<AgentId>)> {
+    ) -> Result<CancelSecretResult> {
         let (out, changed_status) = self.with_swept_lock(now, |guard| {
             let Some(entry) = guard.prompts.get_mut(id) else {
                 return Err(not_found(
@@ -943,21 +1072,24 @@ impl SecretBroker {
             } else {
                 SecretPromptStatus::Cancelled
             };
-            let changed = if entry.status == SecretPromptStatus::Pending && !entry.submit_in_flight
-            {
-                entry.status = new_status;
-                entry.terminal_at = Some(now);
-                entry.notify.notify_waiters();
-                Some(new_status)
-            } else {
-                None
-            };
+            let (changed, parked_task) =
+                if entry.status == SecretPromptStatus::Pending && !entry.submit_in_flight {
+                    entry.status = new_status;
+                    entry.terminal_at = Some(now);
+                    entry.answered_locally = answered_locally;
+                    let parked = entry.parked_task.take();
+                    entry.notify.notify_waiters();
+                    (Some(new_status), parked)
+                } else {
+                    (None, None)
+                };
             Ok((
-                (
-                    entry.view(public_url),
-                    entry.device.clone(),
-                    entry.agent.clone(),
-                ),
+                CancelSecretResult {
+                    view: entry.view(public_url),
+                    label: entry.label.clone(),
+                    parked_task,
+                    changed: changed.is_some(),
+                },
                 changed,
             ))
         })?;
@@ -967,6 +1099,61 @@ impl SecretBroker {
             });
         }
         Ok(out)
+    }
+
+    /// Reads task-parking metadata for `id` (used by `POST /v1/secrets/{id}/detach`).
+    pub(crate) fn detach_task_meta(
+        &self,
+        id: &str,
+        public_url: Option<&str>,
+    ) -> Option<DetachTaskMeta> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.prompts.get(id)?;
+        let web_url = public_url.map(|base| format!("{base}/secrets/{}", entry.request_id));
+        Some(DetachTaskMeta {
+            device: entry.device.clone(),
+            agent: entry.agent.clone(),
+            label: entry.label.clone(),
+            task_id: entry.task_id.clone(),
+            park_task_on_detach: entry.park_task_on_detach,
+            web_url,
+        })
+    }
+
+    /// Linearizably binds `task_id` as the task parked on `id`.
+    ///
+    /// Returns `None` if `id` is still `Pending` (meaning future submit/decline/cancel/expiry
+    /// transitions will observe `parked_task = Some(task_id)` and unblock/update SQLite).
+    /// Returns `Some(ParkedSecretTerminal)` if `id` ALREADY transitioned to a terminal state
+    /// concurrently while SQLite was parking `task_id`, so the caller resolves SQLite at once.
+    pub(crate) fn record_parked_task(
+        &self,
+        id: &str,
+        task_id: TaskId,
+        now: Timestamp,
+    ) -> Option<ParkedSecretTerminal> {
+        self.with_swept_lock(now, |guard| {
+            let Some(entry) = guard.prompts.get_mut(id) else {
+                return Some(ParkedSecretTerminal {
+                    status: SecretPromptStatus::TimedOut,
+                    file: None,
+                    expires_at: None,
+                    answered_locally: false,
+                });
+            };
+            if entry.status == SecretPromptStatus::Pending {
+                entry.task_id = Some(task_id.clone());
+                entry.parked_task = Some(task_id);
+                None
+            } else {
+                Some(ParkedSecretTerminal {
+                    status: entry.status,
+                    file: entry.file.clone(),
+                    expires_at: entry.file_expires_at,
+                    answered_locally: entry.answered_locally,
+                })
+            }
+        })
     }
 
     /// Atomically marks `id` as `detached = true` and returns its wait response.
@@ -1236,6 +1423,8 @@ mod tests {
             ttl_secs: None,
             prompt_ttl_secs: Some(60),
             notify_telegram_after_secs: Some(15),
+            task_id: None,
+            park_task_on_detach: false,
         })
         .unwrap()
     }
@@ -1367,8 +1556,8 @@ mod tests {
 
         // Duplicate decline is rejected, and a racing local cancel does not overwrite Declined.
         assert!(broker.begin_decline("sec-dec-1", t0, None).is_err());
-        let (cancel_view, _, _) = broker.cancel("sec-dec-1", false, t0, None).unwrap();
-        assert_eq!(cancel_view.status, SecretPromptStatus::Declined);
+        let cancel_res = broker.cancel("sec-dec-1", false, t0, None).unwrap();
+        assert_eq!(cancel_res.view.status, SecretPromptStatus::Declined);
 
         // Zero-timeout wait while `wake_pending` must not leak `Declined, woken: false`.
         let poll = broker
@@ -1462,10 +1651,10 @@ mod tests {
 
         // Racing UDS cancel (both answered_locally=false and true) leaves status Pending and
         // does not emit a Resolved notice.
-        let (cancel_view, _, _) = broker.cancel("sec-sub-1", false, t0, None).unwrap();
-        assert_eq!(cancel_view.status, SecretPromptStatus::Pending);
-        let (local_view, _, _) = broker.cancel("sec-sub-1", true, t0, None).unwrap();
-        assert_eq!(local_view.status, SecretPromptStatus::Pending);
+        let cancel_res = broker.cancel("sec-sub-1", false, t0, None).unwrap();
+        assert_eq!(cancel_res.view.status, SecretPromptStatus::Pending);
+        let local_res = broker.cancel("sec-sub-1", true, t0, None).unwrap();
+        assert_eq!(local_res.view.status, SecretPromptStatus::Pending);
         assert!(notices.try_recv().is_err());
 
         // Expiry sweep past expires_at (60s) does not cancel an in-flight delivery.
@@ -1487,7 +1676,7 @@ mod tests {
         assert!(!wait_task.is_finished());
 
         let file_expires = t0 + TimeDelta::seconds(300);
-        let saved = submit_guard
+        let (saved, _) = submit_guard
             .complete_daemon_delivery(
                 "/tmp/sec-sub-1".to_owned(),
                 file_expires,
@@ -1528,8 +1717,8 @@ mod tests {
         let (_, guard2) = broker.begin_submit("sec-sub-rb", t0).unwrap();
         drop(guard2);
 
-        let (cancelled, _, _) = broker.cancel("sec-sub-rb", false, t0, None).unwrap();
-        assert_eq!(cancelled.status, SecretPromptStatus::Cancelled);
+        let cancelled = broker.cancel("sec-sub-rb", false, t0, None).unwrap();
+        assert_eq!(cancelled.view.status, SecretPromptStatus::Cancelled);
 
         // 2. If expiry passed while submit was in flight and the guard drops without completing,
         //    a parked waiter wakes immediately and observes TimedOut.
@@ -1596,7 +1785,7 @@ mod tests {
         assert!(broker.has_waiter("sec-sub-dir"));
 
         let (_, guard2) = broker.begin_submit("sec-sub-dir", t0).unwrap();
-        let view = guard2
+        let (view, _) = guard2
             .complete_direct_waiter_delivery(
                 BTreeMap::from([("password".to_owned(), "pw-2".to_owned())]),
                 t0,

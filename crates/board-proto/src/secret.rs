@@ -10,7 +10,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentId, DeviceName, Timestamp};
+use crate::{AgentId, DeviceName, TaskId, Timestamp};
 
 /// Longest human-facing secret prompt label, in characters.
 pub const SECRET_LABEL_CHARS_MAX: usize = 120;
@@ -111,6 +111,10 @@ pub struct CreateSecretPrompt {
     pub prompt_ttl_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_telegram_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub park_task_on_detach: bool,
 }
 
 /// Metadata-only view of an ephemeral secret prompt (`GET /v1/secrets`, `GET /v1/secrets/{id}`).
@@ -136,6 +140,8 @@ pub struct SecretPromptView {
     pub expires_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
 }
 
 fn default_ttl_secs() -> u64 {
@@ -189,6 +195,8 @@ pub struct SecretWaitResponse {
     pub woken: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub values: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_task: Option<TaskId>,
 }
 
 impl fmt::Debug for SecretWaitResponse {
@@ -201,6 +209,7 @@ impl fmt::Debug for SecretWaitResponse {
             .field("delivered_by_daemon", &self.delivered_by_daemon)
             .field("woken", &self.woken)
             .field("values", &self.values.as_ref().map(|_| "[REDACTED]"))
+            .field("parked_task", &self.parked_task)
             .finish()
     }
 }
