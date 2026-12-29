@@ -11295,9 +11295,20 @@ async fn external_drain_over_hook_sock_blocks_pull_claims_and_completes_when_acp
     let (stopper, mut shutdown) = board::daemon::Shutdown::manual();
     let stub = e.stub.clone();
     let test_driver = async {
-        // Wait briefly for initial follow() startup reconcile, then clear recorded requests.
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        stub.clear();
+        // Wait for initial follow() startup reconcile to issue a pre-drain pull claim,
+        // confirming pull dispatch is active before requesting drain.
+        let mut saw_pre_drain_claim = false;
+        for _ in 0..100 {
+            if !stub.requests_to("POST /v1/dispatch/claim").is_empty() {
+                saw_pre_drain_claim = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_pre_drain_claim,
+            "initial startup reconcile should issue POST /v1/dispatch/claim before drain"
+        );
 
         // 1. Request external drain over hook.sock while ACP run is active.
         let st: DrainStatus = http
@@ -11319,15 +11330,29 @@ async fn external_drain_over_hook_sock_blocks_pull_claims_and_completes_when_acp
         );
         assert_eq!(st.active_acp_runs, vec!["run-acp-live-e2e".to_owned()]);
 
-        // 2. Let at least one reconcile tick pass while draining: zero new pull claims!
-        tokio::time::sleep(Duration::from_millis(260)).await;
+        // Clear recorded requests only AFTER drain mode is acknowledged by the daemon loop,
+        // so neither the startup reconcile nor any in-flight pre-drain reconcile tick can
+        // emit POST /v1/dispatch/claim into the post-clear drain window.
+        stub.clear();
+
+        // 2. Let at least one full reconcile tick complete while draining: zero new pull claims!
+        // Waiting for two post-clear lease renewals proves at least one entire reconcile tick
+        // ran to completion while draining (a single renewal could still be mid-tick).
+        let mut renewed_twice = false;
+        for _ in 0..100 {
+            if stub.requests_to(&patch_route).len() >= 2 {
+                renewed_twice = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            renewed_twice,
+            "active ACP run lease must still be renewed across reconcile ticks while draining"
+        );
         assert!(
             stub.requests_to("POST /v1/dispatch/claim").is_empty(),
             "drain mode must block POST /v1/dispatch/claim while waiting for active ACP runs"
-        );
-        assert!(
-            !stub.requests_to(&patch_route).is_empty(),
-            "active ACP run lease must still be renewed while draining"
         );
 
         // 3. Complete the in-flight ACP run; Step::DrainPoll reaps it within milliseconds.
