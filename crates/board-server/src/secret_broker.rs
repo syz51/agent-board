@@ -648,16 +648,26 @@ impl SecretBroker {
         self.notices.subscribe()
     }
 
-    /// Expires past-due pending prompts, clears stale one-shot values, and prunes old tombstones.
-    pub(crate) fn sweep(&self, now: Timestamp) {
+    /// Locks the broker state, runs [`Self::sweep_locked`], invokes `f`, releases the lock, and
+    /// unconditionally broadcasts every `SecretNotice::Resolved` collected by the sweep before
+    /// returning `f`'s result. Every method that sweeps goes through this helper so early returns
+    /// inside `f` can never drop resolved notices.
+    fn with_swept_lock<R>(&self, now: Timestamp, f: impl FnOnce(&mut BrokerInner) -> R) -> R {
         let mut resolved = Vec::new();
-        {
+        let out = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             Self::sweep_locked(&mut guard, now, &mut resolved);
-        }
+            f(&mut guard)
+        };
         for notice in resolved {
             let _ = self.notices.send(notice);
         }
+        out
+    }
+
+    /// Expires past-due pending prompts, clears stale one-shot values, and prunes old tombstones.
+    pub(crate) fn sweep(&self, now: Timestamp) {
+        self.with_swept_lock(now, |_| {});
     }
 
     fn sweep_locked(guard: &mut BrokerInner, now: Timestamp, resolved: &mut Vec<SecretNotice>) {
@@ -700,11 +710,7 @@ impl SecretBroker {
         now: Timestamp,
         public_url: Option<&str>,
     ) -> Result<SecretPromptView> {
-        let mut resolved = Vec::new();
-        let (view, notice) = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::sweep_locked(&mut guard, now, &mut resolved);
-
+        let (view, notice) = self.with_swept_lock(now, |guard| {
             if let Some(idem) = req.idempotency_key.as_deref()
                 && let Some(existing) = guard.prompts.values().find(|e| {
                     e.status == SecretPromptStatus::Pending
@@ -713,7 +719,7 @@ impl SecretBroker {
                         && e.idempotency_key.as_deref() == Some(idem)
                 })
             {
-                return Ok(existing.view(public_url));
+                return Ok((existing.view(public_url), None));
             }
 
             if guard.prompts.contains_key(&req.request_id) {
@@ -773,12 +779,11 @@ impl SecretBroker {
                 notify_at: telegram_notify_at,
             };
             guard.prompts.insert(req.request_id, entry);
-            (view, notice)
-        };
-        for r in resolved {
-            let _ = self.notices.send(r);
+            Ok((view, Some(notice)))
+        })?;
+        if let Some(notice) = notice {
+            let _ = self.notices.send(notice);
         }
-        let _ = self.notices.send(notice);
         Ok(view)
     }
 
@@ -788,20 +793,14 @@ impl SecretBroker {
         now: Timestamp,
         public_url: Option<&str>,
     ) -> Vec<SecretPromptView> {
-        let mut resolved = Vec::new();
-        let mut views = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::sweep_locked(&mut guard, now, &mut resolved);
+        let mut views = self.with_swept_lock(now, |guard| {
             guard
                 .prompts
                 .values()
                 .filter(|e| e.status == SecretPromptStatus::Pending)
                 .map(|e| e.view(public_url))
                 .collect::<Vec<_>>()
-        };
-        for r in resolved {
-            let _ = self.notices.send(r);
-        }
+        });
         views.sort_by(|a, b| {
             b.created_at
                 .cmp(&a.created_at)
@@ -817,18 +816,12 @@ impl SecretBroker {
         now: Timestamp,
         public_url: Option<&str>,
     ) -> Result<(SecretPromptView, DeviceName, Option<AgentId>)> {
-        let mut resolved = Vec::new();
-        let res = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::sweep_locked(&mut guard, now, &mut resolved);
+        let res = self.with_swept_lock(now, |guard| {
             guard
                 .prompts
                 .get(id)
                 .map(|e| (e.view(public_url), e.device.clone(), e.agent.clone()))
-        };
-        for r in resolved {
-            let _ = self.notices.send(r);
-        }
+        });
         res.ok_or_else(|| {
             not_found(
                 format!("no secret request {id}"),
@@ -846,39 +839,30 @@ impl SecretBroker {
         id: &str,
         now: Timestamp,
     ) -> Result<(SecretDeliveryMeta, SubmitGuard)> {
-        let mut resolved = Vec::new();
-        let res = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::sweep_locked(&mut guard, now, &mut resolved);
-            match guard.prompts.get_mut(id) {
-                None => Err(not_found(
-                    format!("no secret request {id}"),
-                    "the request may have expired or been cancelled",
-                )),
-                Some(entry) if entry.status != SecretPromptStatus::Pending => Err(conflict(
-                    format!("secret request {id} is already {:?}", entry.status),
-                    "no further submission is needed",
-                )),
-                Some(entry) if entry.submit_in_flight => Err(conflict(
-                    format!("secret request {id} submission is already in flight"),
-                    "wait for the in-flight submission to finish",
-                )),
-                Some(entry) => {
-                    entry.submit_in_flight = true;
-                    let submit_guard = SubmitGuard {
-                        inner: Arc::clone(&self.inner),
-                        notices: self.notices.clone(),
-                        request_id: entry.request_id.clone(),
-                        finished: false,
-                    };
-                    Ok((entry.delivery_meta(), submit_guard))
-                }
+        self.with_swept_lock(now, |guard| match guard.prompts.get_mut(id) {
+            None => Err(not_found(
+                format!("no secret request {id}"),
+                "the request may have expired or been cancelled",
+            )),
+            Some(entry) if entry.status != SecretPromptStatus::Pending => Err(conflict(
+                format!("secret request {id} is already {:?}", entry.status),
+                "no further submission is needed",
+            )),
+            Some(entry) if entry.submit_in_flight => Err(conflict(
+                format!("secret request {id} submission is already in flight"),
+                "wait for the in-flight submission to finish",
+            )),
+            Some(entry) => {
+                entry.submit_in_flight = true;
+                let submit_guard = SubmitGuard {
+                    inner: Arc::clone(&self.inner),
+                    notices: self.notices.clone(),
+                    request_id: entry.request_id.clone(),
+                    finished: false,
+                };
+                Ok((entry.delivery_meta(), submit_guard))
             }
-        };
-        for r in resolved {
-            let _ = self.notices.send(r);
-        }
-        res
+        })
     }
 
     /// Whether a live `/wait` long-poll connection is currently waiting on `id`.
@@ -896,10 +880,7 @@ impl SecretBroker {
         now: Timestamp,
         public_url: Option<&str>,
     ) -> Result<(SecretPromptView, SecretDeliveryMeta, DeclineGuard)> {
-        let mut resolved = Vec::new();
-        let out = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::sweep_locked(&mut guard, now, &mut resolved);
+        let out = self.with_swept_lock(now, |guard| {
             let Some(entry) = guard.prompts.get_mut(id) else {
                 return Err(not_found(
                     format!("no secret request {id}"),
@@ -926,11 +907,8 @@ impl SecretBroker {
                 request_id: entry.request_id.clone(),
                 finished: false,
             };
-            (entry.view(public_url), entry.delivery_meta(), decline_guard)
-        };
-        for r in resolved {
-            let _ = self.notices.send(r);
-        }
+            Ok((entry.view(public_url), entry.delivery_meta(), decline_guard))
+        })?;
         let _ = self.notices.send(SecretNotice::Resolved {
             request_id: id.to_owned(),
         });
@@ -950,10 +928,7 @@ impl SecretBroker {
         now: Timestamp,
         public_url: Option<&str>,
     ) -> Result<(SecretPromptView, DeviceName, Option<AgentId>)> {
-        let mut resolved = Vec::new();
-        let (out, changed_status) = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::sweep_locked(&mut guard, now, &mut resolved);
+        let (out, changed_status) = self.with_swept_lock(now, |guard| {
             let Some(entry) = guard.prompts.get_mut(id) else {
                 return Err(not_found(
                     format!("no secret request {id}"),
@@ -974,18 +949,15 @@ impl SecretBroker {
             } else {
                 None
             };
-            (
+            Ok((
                 (
                     entry.view(public_url),
                     entry.device.clone(),
                     entry.agent.clone(),
                 ),
                 changed,
-            )
-        };
-        for r in resolved {
-            let _ = self.notices.send(r);
-        }
+            ))
+        })?;
         if changed_status.is_some() {
             let _ = self.notices.send(SecretNotice::Resolved {
                 request_id: id.to_owned(),
@@ -1002,10 +974,7 @@ impl SecretBroker {
         id: &str,
         now: Timestamp,
     ) -> Result<(SecretWaitResponse, DeviceName, Option<AgentId>)> {
-        let mut resolved = Vec::new();
-        let out = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::sweep_locked(&mut guard, now, &mut resolved);
+        self.with_swept_lock(now, |guard| {
             let Some(entry) = guard.prompts.get_mut(id) else {
                 return Err(not_found(
                     format!("no secret request {id}"),
@@ -1014,12 +983,8 @@ impl SecretBroker {
             };
             entry.detached = true;
             let resp = entry.take_wait_response();
-            (resp, entry.device.clone(), entry.agent.clone())
-        };
-        for r in resolved {
-            let _ = self.notices.send(r);
-        }
-        Ok(out)
+            Ok((resp, entry.device.clone(), entry.agent.clone()))
+        })
     }
 
     /// Long-polls for `id` to reach a terminal state, waiting up to `wait_secs` or until
@@ -1032,44 +997,36 @@ impl SecretBroker {
         now_fn: impl Fn() -> Timestamp,
         stopped: impl Future<Output = ()>,
     ) -> Result<SecretWaitResponse> {
+        enum WaitInit {
+            Immediate(SecretWaitResponse),
+            Park(Arc<Notify>, WaiterGuard),
+        }
+
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
         tokio::pin!(stopped);
 
-        let (notify, _guard) = {
-            let mut resolved = Vec::new();
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::sweep_locked(&mut guard, now_fn(), &mut resolved);
+        let (notify, _guard) = match self.with_swept_lock(now_fn(), |guard| {
             let Some(entry) = guard.prompts.get_mut(id) else {
-                drop(guard);
-                for r in resolved {
-                    let _ = self.notices.send(r);
-                }
                 return Err(not_found(
                     format!("no secret request {id}"),
                     "the request may have expired",
                 ));
             };
             if entry.status != SecretPromptStatus::Pending && !entry.wake_pending {
-                let resp = entry.take_wait_response();
-                drop(guard);
-                for r in resolved {
-                    let _ = self.notices.send(r);
-                }
-                return Ok(resp);
+                return Ok(WaitInit::Immediate(entry.take_wait_response()));
             }
             entry.waiters += 1;
             let notify = Arc::clone(&entry.notify);
-            drop(guard);
-            for r in resolved {
-                let _ = self.notices.send(r);
-            }
-            (
+            Ok(WaitInit::Park(
                 notify,
                 WaiterGuard {
                     inner: Arc::clone(&self.inner),
                     request_id: id.to_owned(),
                 },
-            )
+            ))
+        })? {
+            WaitInit::Immediate(resp) => return Ok(resp),
+            WaitInit::Park(notify, guard) => (notify, guard),
         };
 
         loop {
@@ -1077,11 +1034,8 @@ impl SecretBroker {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            {
-                let mut resolved = Vec::new();
-                let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                Self::sweep_locked(&mut guard, now_fn(), &mut resolved);
-                let res = match guard.prompts.get_mut(id) {
+            if let Some(resp) =
+                self.with_swept_lock(now_fn(), |guard| match guard.prompts.get_mut(id) {
                     None => Err(not_found(
                         format!("no secret request {id}"),
                         "the request may have expired",
@@ -1099,16 +1053,9 @@ impl SecretBroker {
                         }
                     }
                     Some(_) => Ok(None),
-                };
-                drop(guard);
-                for r in resolved {
-                    let _ = self.notices.send(r);
-                }
-                match res {
-                    Ok(Some(resp)) => return Ok(resp),
-                    Ok(None) => {}
-                    Err(err) => return Err(err),
-                }
+                })?
+            {
+                return Ok(resp);
             }
 
             let sleep = tokio::time::sleep_until(deadline);
@@ -1579,5 +1526,136 @@ mod tests {
             resp.values,
             Some(BTreeMap::from([("password".to_owned(), "pw-2".to_owned())]))
         );
+    }
+
+    fn assert_single_resolved(notices: &mut broadcast::Receiver<SecretNotice>, expected_id: &str) {
+        let notice = notices
+            .try_recv()
+            .unwrap_or_else(|e| panic!("expected Resolved({expected_id}), got {e:?}"));
+        assert!(
+            matches!(notice, SecretNotice::Resolved { ref request_id } if request_id == expected_id),
+            "expected Resolved({expected_id}), got {notice:?}"
+        );
+        assert!(
+            notices.try_recv().is_err(),
+            "expected no extra notices after Resolved({expected_id})"
+        );
+    }
+
+    #[test]
+    fn sweep_resolved_notices_flush_on_create_early_returns() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let t30 = t0 + TimeDelta::seconds(30);
+        let t65 = t0 + TimeDelta::seconds(65);
+        let t100 = t0 + TimeDelta::seconds(100);
+        let mut notices = broker.subscribe();
+
+        // 1. Idempotency hit flushes Resolved for an expired prompt without emitting Created.
+        broker
+            .create(sample_create("sec-exp-idem", None), t0, None)
+            .unwrap();
+        broker
+            .create(sample_create("sec-live-idem", Some("idem-key")), t30, None)
+            .unwrap();
+        let _ = notices.try_recv();
+        let _ = notices.try_recv();
+
+        let hit = broker
+            .create(sample_create("sec-new-idem", Some("idem-key")), t65, None)
+            .unwrap();
+        assert_eq!(hit.request_id, "sec-live-idem");
+        assert_single_resolved(&mut notices, "sec-exp-idem");
+
+        // 2. Duplicate request_id conflict (409) flushes Resolved for a newly expired prompt.
+        let err = broker
+            .create(sample_create("sec-live-idem", None), t100, None)
+            .unwrap_err();
+        assert_eq!(err.code(), Some(board_proto::ErrorCode::VersionConflict));
+        assert_single_resolved(&mut notices, "sec-live-idem");
+    }
+
+    #[test]
+    fn sweep_resolved_notices_flush_on_begin_decline_cancel_and_detach_early_returns() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let t30 = t0 + TimeDelta::seconds(30);
+        let t65 = t0 + TimeDelta::seconds(65);
+        let t100 = t0 + TimeDelta::seconds(100);
+        let t165 = t0 + TimeDelta::seconds(165);
+        let t230 = t0 + TimeDelta::seconds(230);
+        let mut notices = broker.subscribe();
+
+        // 1. begin_decline on a prompt that times out in that very sweep_locked call (409).
+        broker
+            .create(sample_create("sec-dec-self", None), t0, None)
+            .unwrap();
+        let _ = notices.try_recv();
+        let err = broker
+            .begin_decline("sec-dec-self", t65, None)
+            .err()
+            .expect("expired prompt decline must conflict");
+        assert_eq!(err.code(), Some(board_proto::ErrorCode::VersionConflict));
+        assert_single_resolved(&mut notices, "sec-dec-self");
+
+        // 2. begin_decline 404 (not_found) flushes Resolved for another expired prompt.
+        broker
+            .create(sample_create("sec-dec-404", None), t30, None)
+            .unwrap();
+        let _ = notices.try_recv();
+        let err = broker
+            .begin_decline("sec-missing", t100, None)
+            .err()
+            .expect("missing prompt decline must return not_found");
+        assert_eq!(err.code(), Some(board_proto::ErrorCode::NotFound));
+        assert_single_resolved(&mut notices, "sec-dec-404");
+
+        // 3. begin_decline 409 (submit_in_flight) flushes Resolved for another expired prompt.
+        broker
+            .create(sample_create("sec-dec-inflight-exp", None), t100, None)
+            .unwrap();
+        broker
+            .create(
+                sample_create("sec-dec-inflight-live", None),
+                t100 + TimeDelta::seconds(30),
+                None,
+            )
+            .unwrap();
+        let _ = notices.try_recv();
+        let _ = notices.try_recv();
+        let (_meta, submit_guard) = broker
+            .begin_submit("sec-dec-inflight-live", t100 + TimeDelta::seconds(30))
+            .unwrap();
+        let err = broker
+            .begin_decline("sec-dec-inflight-live", t165, None)
+            .err()
+            .expect("in-flight submit decline must conflict");
+        assert_eq!(err.code(), Some(board_proto::ErrorCode::VersionConflict));
+        assert_single_resolved(&mut notices, "sec-dec-inflight-exp");
+        drop(submit_guard);
+        let _ = broker
+            .cancel("sec-dec-inflight-live", false, t165, None)
+            .unwrap();
+        assert_single_resolved(&mut notices, "sec-dec-inflight-live");
+
+        // 4. cancel 404 (not_found) flushes Resolved for an expired prompt.
+        broker
+            .create(sample_create("sec-can-404", None), t165, None)
+            .unwrap();
+        let _ = notices.try_recv();
+        let err = broker.cancel("sec-missing", false, t230, None).unwrap_err();
+        assert_eq!(err.code(), Some(board_proto::ErrorCode::NotFound));
+        assert_single_resolved(&mut notices, "sec-can-404");
+
+        // 5. detach 404 (not_found) flushes Resolved for an expired prompt.
+        broker
+            .create(sample_create("sec-det-404", None), t230, None)
+            .unwrap();
+        let _ = notices.try_recv();
+        let err = broker
+            .detach("sec-missing", t230 + TimeDelta::seconds(65))
+            .unwrap_err();
+        assert_eq!(err.code(), Some(board_proto::ErrorCode::NotFound));
+        assert_single_resolved(&mut notices, "sec-det-404");
     }
 }
