@@ -97,10 +97,12 @@ impl Daemon {
         }
 
         let client = self.client().clone();
+        let device = self.ctx.device.clone();
         let thread_check = self.timing.thread_check;
         let mut renew_stream = futures_util::stream::iter(probe_jobs)
             .map(move |(run_id, run, runner, handle)| {
                 let client = client.clone();
+                let device = device.clone();
                 async move {
                     let status =
                         match tokio::time::timeout(thread_check, runner.status(&handle)).await {
@@ -132,7 +134,10 @@ impl Daemon {
                                 && let Some(tid) = run.task_id.as_ref()
                                 && let Some(aid) = run.agent_id.as_ref()
                                 && let WorkerBlockedWait::PausedNoOpenAsk { reason } =
-                                    worker_blocked_wait_with(&client, tid, aid).await
+                                    worker_blocked_wait_with(
+                                        &client, &device, &run_id, tid, aid, now,
+                                    )
+                                    .await
                             {
                                 (false, None, Some(reason))
                             } else {
@@ -156,7 +161,11 @@ impl Daemon {
                                 && let Some(tid) = run.task_id.as_ref()
                                 && let Some(aid) = run.agent_id.as_ref()
                             {
-                                match worker_blocked_wait_with(&client, tid, aid).await {
+                                match worker_blocked_wait_with(
+                                    &client, &device, &run_id, tid, aid, now,
+                                )
+                                .await
+                                {
                                     WorkerBlockedWait::Waiting => {
                                         let state_update = if !run.waiting_external {
                                             Some(RunState::WaitingExternal)
@@ -847,7 +856,7 @@ impl Daemon {
                                     && let Some(tid) = rec.task_id.as_ref()
                                     && let Some(aid) = srv_agent_id.as_ref()
                                     && let WorkerBlockedWait::PausedNoOpenAsk { reason } =
-                                        self.worker_blocked_wait(tid, aid).await
+                                        self.worker_blocked_wait(run_id, tid, aid, now).await
                                 {
                                     Some((
                                         choose_valid_terminal(srv_state, RunState::Cancelled),
@@ -891,7 +900,7 @@ impl Daemon {
                                         && let Some(tid) = rec.task_id.as_ref()
                                         && let Some(aid) = srv_agent_id.as_ref()
                                     {
-                                        Some(self.worker_blocked_wait(tid, aid).await)
+                                        Some(self.worker_blocked_wait(run_id, tid, aid, now).await)
                                     } else {
                                         None
                                     };

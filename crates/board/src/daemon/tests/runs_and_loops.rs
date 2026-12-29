@@ -6843,3 +6843,235 @@ async fn terminal_run_patch_and_pending_sync_sanitize_control_characters_against
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn worker_blocked_wait_with_guards_sticky_wakes_quota_pause_and_lookup_errors() {
+    let srv = UsageStubServer::start().await;
+    let now: Timestamp = "2026-12-29T12:00:00Z".parse().unwrap();
+    let device: DeviceName = "test-mac".parse().unwrap();
+    let run_id: RunId = "run-worker-guard-1".parse().unwrap();
+    let task_id: TaskId = "vps-579".parse().unwrap();
+    let agent_id: AgentId = "antigravity:worker-guard-1".parse().unwrap();
+    let agent_path = format!("/v1/agents/{}", agent_id.as_str().replace(':', "%3A"));
+    let wakes_path = format!("/v1/devices/{device}/wakes");
+
+    let task_detail_json = serde_json::json!({
+        "task": {
+            "id": task_id,
+            "board": "vps",
+            "title": "Paused task",
+            "body": "b",
+            "acceptance": "a",
+            "status": "blocked",
+            "blocked_reason": "paused",
+            "priority": "p2",
+            "owner": agent_id,
+            "owner_stale": false,
+            "created_by": agent_id,
+            "auto": false,
+            "ready": false,
+            "version": 2,
+            "blockers": [],
+            "created_at": now - TimeDelta::minutes(10),
+            "updated_at": now - TimeDelta::minutes(5)
+        },
+        "notes": [],
+        "evidence": [],
+        "blocks": [],
+        "children": [],
+        "asks": [],
+        "history": []
+    });
+    let make_agent_json = |state: &str, paused_until: Option<Timestamp>| {
+        serde_json::json!({
+            "id": agent_id,
+            "handle": "ag:w1",
+            "runtime": "antigravity",
+            "device": device,
+            "role": "worker",
+            "native_ids": {},
+            "state": state,
+            "paused_until": paused_until,
+            "boards": ["vps"],
+            "last_seen": now - TimeDelta::minutes(1),
+            "created_at": now - TimeDelta::minutes(10)
+        })
+    };
+
+    let client = Client::new(&format!("http://{}", srv.addr), "tok".into(), None, None).unwrap();
+
+    // 1. Sticky wake lookup failure (500) must fail safe to `Waiting`.
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("GET".to_owned(), format!("/v1/tasks/{task_id}")),
+            (StatusCode::OK, task_detail_json.clone()),
+        );
+        resps.insert(
+            ("GET".to_owned(), wakes_path.clone()),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "code": "internal", "message": "db busy" }),
+            ),
+        );
+        resps.insert(
+            ("GET".to_owned(), agent_path.clone()),
+            (StatusCode::OK, make_agent_json("idle", None)),
+        );
+    }
+    assert_eq!(
+        wakes::worker_blocked_wait_with(&client, &device, &run_id, &task_id, &agent_id, now).await,
+        wakes::WorkerBlockedWait::Waiting,
+        "wakes lookup error must fail safe to Waiting"
+    );
+
+    // 2. Pending `answered` sticky wake matching `run_id` -> `Waiting`.
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), wakes_path.clone()),
+        (
+            StatusCode::OK,
+            serde_json::json!([
+                {
+                    "id": 10,
+                    "run_id": run_id,
+                    "agent_id": null,
+                    "device": device,
+                    "kind": "answered",
+                    "payload": { "ask_id": 1, "answer": "Resume" },
+                    "created_at": now - TimeDelta::seconds(5),
+                    "delivered_at": null,
+                    "expires_at": null
+                }
+            ]),
+        ),
+    );
+    assert_eq!(
+        wakes::worker_blocked_wait_with(&client, &device, &run_id, &task_id, &agent_id, now).await,
+        wakes::WorkerBlockedWait::Waiting,
+        "pending answered sticky wake for run_id must keep worker Waiting"
+    );
+
+    // 3. Pending `steer` sticky wake matching `agent_id` (null `run_id`) -> `Waiting`.
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), wakes_path.clone()),
+        (
+            StatusCode::OK,
+            serde_json::json!([
+                {
+                    "id": 11,
+                    "run_id": null,
+                    "agent_id": agent_id,
+                    "device": device,
+                    "kind": "steer",
+                    "payload": { "message": "check state" },
+                    "created_at": now - TimeDelta::seconds(3),
+                    "delivered_at": null,
+                    "expires_at": now + TimeDelta::minutes(5)
+                }
+            ]),
+        ),
+    );
+    assert_eq!(
+        wakes::worker_blocked_wait_with(&client, &device, &run_id, &task_id, &agent_id, now).await,
+        wakes::WorkerBlockedWait::Waiting,
+        "pending steer sticky wake for agent_id must keep worker Waiting"
+    );
+
+    // 4. Only `cancel` and expired wakes present, but agent lookup fails (500) -> fail safe `Waiting`.
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("GET".to_owned(), wakes_path.clone()),
+            (
+                StatusCode::OK,
+                serde_json::json!([
+                    {
+                        "id": 12,
+                        "run_id": run_id,
+                        "agent_id": agent_id,
+                        "device": device,
+                        "kind": "cancel",
+                        "payload": {},
+                        "created_at": now - TimeDelta::seconds(5),
+                        "delivered_at": null,
+                        "expires_at": null
+                    },
+                    {
+                        "id": 13,
+                        "run_id": run_id,
+                        "agent_id": agent_id,
+                        "device": device,
+                        "kind": "steer",
+                        "payload": {},
+                        "created_at": now - TimeDelta::minutes(5),
+                        "delivered_at": null,
+                        "expires_at": now - TimeDelta::seconds(1)
+                    }
+                ]),
+            ),
+        );
+        resps.insert(
+            ("GET".to_owned(), agent_path.clone()),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "code": "internal", "message": "agent lookup failed" }),
+            ),
+        );
+    }
+    assert_eq!(
+        wakes::worker_blocked_wait_with(&client, &device, &run_id, &task_id, &agent_id, now).await,
+        wakes::WorkerBlockedWait::Waiting,
+        "agent lookup error must fail safe to Waiting"
+    );
+
+    // 5. Agent `paused` or `ended` with future `paused_until > now` -> `Waiting`.
+    for state in ["paused", "ended"] {
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), agent_path.clone()),
+            (
+                StatusCode::OK,
+                make_agent_json(state, Some(now + TimeDelta::hours(1))),
+            ),
+        );
+        assert_eq!(
+            wakes::worker_blocked_wait_with(&client, &device, &run_id, &task_id, &agent_id, now)
+                .await,
+            wakes::WorkerBlockedWait::Waiting,
+            "agent state={state} with future paused_until must keep worker Waiting"
+        );
+    }
+
+    // 6. Agent `paused` with past `paused_until <= now` -> `PausedNoOpenAsk`.
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), agent_path.clone()),
+        (
+            StatusCode::OK,
+            make_agent_json("paused", Some(now - TimeDelta::seconds(1))),
+        ),
+    );
+    assert!(
+        matches!(
+            wakes::worker_blocked_wait_with(&client, &device, &run_id, &task_id, &agent_id, now)
+                .await,
+            wakes::WorkerBlockedWait::PausedNoOpenAsk { .. }
+        ),
+        "expired paused_until must allow PausedNoOpenAsk"
+    );
+
+    // 7. Agent 404 (`not_found`) with no pending wakes -> `PausedNoOpenAsk`.
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), agent_path.clone()),
+        (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "code": "not_found", "message": "no agent" }),
+        ),
+    );
+    assert!(
+        matches!(
+            wakes::worker_blocked_wait_with(&client, &device, &run_id, &task_id, &agent_id, now)
+                .await,
+            wakes::WorkerBlockedWait::PausedNoOpenAsk { .. }
+        ),
+        "404 agent lookup with no pending wakes must allow PausedNoOpenAsk"
+    );
+}

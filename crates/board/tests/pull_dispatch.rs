@@ -8925,3 +8925,649 @@ async fn renew_runs_cancels_waiting_external_worker_when_task_paused_auto_false_
     assert_eq!(still_paused.task.status, TaskStatus::Blocked);
     assert!(!still_paused.task.auto);
 }
+
+#[tokio::test]
+async fn reconcile_preserves_waiting_worker_on_paused_task_until_pending_sticky_wakes_delivered() {
+    use board::local_db::LocalRunRecord;
+    use board_proto::SteerRunRequest;
+
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("vps", 1).await;
+    let user = server.user_client();
+
+    let mut mac_air = spawn_device_node(&server, "mac-air", 4, 0, None);
+    let t3_runner = FakeRunner::new("t3");
+    let clock_ref = server.clock.clone();
+    let t3_registry = RunnerRegistry::new()
+        .with_runner(Arc::new(mac_air.runner.clone()))
+        .with_runner(Arc::new(t3_runner.clone()));
+    mac_air.daemon = Daemon::new(
+        Ctx {
+            home: Home::at(mac_air._dir.path().join("home")),
+            device: "mac-air".parse().unwrap(),
+            client: server.device_client(&mac_air.token, None),
+            config: Config {
+                server: Some(server.url.clone()),
+                device: Some("mac-air".parse().unwrap()),
+                weight_units: Some(4),
+                reserve_runs: Some(0),
+                projects: BTreeMap::from([(REPO.to_owned(), mac_air.project.clone())]),
+                dispatch_mode: DispatchMode::Auto,
+                ..Config::default()
+            },
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_runner_registry(t3_registry)
+    .with_gh(FakeGh::default())
+    .with_clock(Arc::new(move || clock_ref.now()));
+    mac_air.daemon.send_heartbeat(server.now()).await.unwrap();
+
+    let task_id = server
+        .add_ready_task(&board, "Paused auto=false task with incoming wakes")
+        .await;
+
+    // 1. Daemon claims and spawns a managed ACP worker.
+    server.advance(TimeDelta::seconds(5));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    let spawns = mac_air.runner.spawns();
+    assert_eq!(spawns.len(), 1);
+    let native_id = spawns[0].handle.native_id.clone();
+    let worker_runs = user
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Worker),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(worker_runs.len(), 1);
+    let run_id = worker_runs[0].id.clone();
+    let worker_agent = worker_runs[0]
+        .agent_id
+        .clone()
+        .expect("worker run should carry agent_id");
+
+    // Worker claims task, files an ask, parks task `blocked` with `auto = false`, and goes Idle.
+    let worker_client = server.device_client(&mac_air.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac-air".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("vps worker".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+    let ask = worker_client
+        .create_ask(&CreateAsk {
+            agent: worker_agent.clone(),
+            board: board.clone(),
+            task: Some(task_id.clone()),
+            kind: board_proto::AskKind::Decision,
+            question: "Pause or keep going?".into(),
+            options: vec!["Keep going".into(), "Pause".into()],
+            change: None,
+        })
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &task_id,
+            &UpdateTask {
+                status: Some(TaskStatus::Blocked),
+                auto: Some(false),
+                blocked_reason: Some(format!("waiting on ask #{}", ask.ask.id)),
+                ..update_task_base(worker_agent.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    mac_air.runner.set_status(
+        &native_id,
+        RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runs: Some(1),
+            workdir: None,
+            reason: None,
+            runtime: None,
+        },
+    );
+
+    // Move run to `waiting_external` via full `reconcile(now)` while the ask is open.
+    server.advance(TimeDelta::seconds(15));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.get_run(&run_id).await.unwrap().state,
+        RunState::WaitingExternal
+    );
+
+    // 2. User answers the ask (ask closes, creating an undelivered `answered` sticky wake).
+    //    Full `reconcile(now)` runs `renew_runs` BEFORE `poll_sticky_wakes`: the guard must
+    //    preserve the run during `renew_runs` and deliver the answer in `poll_sticky_wakes`!
+    user.answer(ask.ask.id, "Keep going with fix")
+        .await
+        .unwrap();
+    server.advance(TimeDelta::seconds(15));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.get_run(&run_id).await.unwrap().state,
+        RunState::WaitingExternal,
+        "reconcile(now) must NOT cancel waiting worker before delivering answered sticky wake"
+    );
+    assert!(
+        mac_air.daemon.state.managed_runs.contains_key(&run_id),
+        "worker must stay in managed_runs while answered sticky wake is delivered"
+    );
+    assert!(
+        mac_air.runner.cancels().is_empty(),
+        "runner must NOT be closed before answered sticky wake delivery"
+    );
+    assert!(
+        mac_air
+            .runner
+            .sends()
+            .iter()
+            .any(|s| s.message.text.contains("Keep going with fix")),
+        "expected answered sticky wake to be delivered in the same reconcile tick: {:?}",
+        mac_air.runner.sends()
+    );
+
+    // 3. Steer wake on a `blocked` + `auto = false` task with no open ask: full `reconcile(now)`
+    //    must again preserve the run through `renew_runs` and deliver the steer message!
+    user.steer_run(
+        &run_id,
+        &SteerRunRequest {
+            message: "Please save checkpoint before pausing".into(),
+        },
+    )
+    .await
+    .unwrap();
+    server.advance(TimeDelta::seconds(15));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.get_run(&run_id).await.unwrap().state,
+        RunState::WaitingExternal,
+        "reconcile(now) must NOT cancel waiting worker before delivering steer sticky wake"
+    );
+    assert!(
+        mac_air.runner.sends().iter().any(|s| s
+            .message
+            .text
+            .contains("Please save checkpoint before pausing")),
+        "expected steer sticky wake to be delivered in the same reconcile tick: {:?}",
+        mac_air.runner.sends()
+    );
+
+    // 4. Untracked local run path (`reconcile_stale_local_runs`): a non-ACP worker in
+    //    `local_runs` with a pending steer wake must NOT be cancelled until delivered.
+    let untracked_agent: AgentId = "t3:untracked-wake-worker".parse().unwrap();
+    let untracked_client = server.device_client(&mac_air.token, Some(untracked_agent.clone()));
+    untracked_client
+        .register(&RegisterAgent {
+            id: untracked_agent.clone(),
+            runtime: Runtime::Claude,
+            device: "mac-air".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("untracked wake worker".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+        })
+        .await
+        .unwrap();
+    let untracked_task = server
+        .add_ready_task(&board, "Untracked paused task with steer wake")
+        .await;
+    let ut_claimed = untracked_client
+        .task_action(&untracked_task, "claim")
+        .await
+        .unwrap();
+    untracked_client
+        .update_task(
+            &untracked_task,
+            &UpdateTask {
+                status: Some(TaskStatus::Blocked),
+                auto: Some(false),
+                blocked_reason: Some("paused".into()),
+                ..update_task_base(untracked_agent.clone(), ut_claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    let air_client = server.device_client(&mac_air.token, None);
+    let untracked_run = air_client
+        .create_run(&CreateRun {
+            task_id: Some(untracked_task.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Worker,
+            origin: RunOrigin::Managed,
+            device: "mac-air".parse().unwrap(),
+            runner: "t3".into(),
+            agent_id: Some(untracked_agent.clone()),
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(600),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("untracked t3 worker".into()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+    air_client
+        .update_run(
+            &untracked_run.id,
+            &UpdateRun {
+                state: Some(RunState::WaitingExternal),
+                lease_ttl_secs: Some(600),
+                ..UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    t3_runner.set_status(
+        "t3-session-wake",
+        RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runs: Some(1),
+            workdir: None,
+            reason: None,
+            runtime: None,
+        },
+    );
+    mac_air
+        .daemon
+        .db()
+        .upsert_local_run(&LocalRunRecord {
+            run_id: untracked_run.id.as_str().to_owned(),
+            task_id: Some(untracked_task.clone()),
+            board: board.clone(),
+            kind: "worker".into(),
+            runner: "t3".into(),
+            session_id: Some("t3-session-wake".into()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Running,
+            lease_expires_at: Some(server.now() + TimeDelta::minutes(10)),
+            created_at: server.now() - TimeDelta::seconds(30),
+            updated_at: server.now() - TimeDelta::seconds(5),
+            meta_json: None,
+        })
+        .unwrap();
+    let steer_resp = user
+        .steer_run(
+            &untracked_run.id,
+            &SteerRunRequest {
+                message: "hold until wake acked".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mac_air
+            .daemon
+            .reconcile_stale_local_runs(server.now())
+            .await,
+        0,
+        "reconcile_stale_local_runs must preserve untracked waiting worker while sticky wake is pending"
+    );
+    assert_eq!(
+        user.get_run(&untracked_run.id).await.unwrap().state,
+        RunState::WaitingExternal
+    );
+
+    // Ack the untracked wake; next `reconcile(now)` cancels BOTH the managed paused worker
+    // (no remaining wakes) and the untracked paused worker!
+    user.ack_wake(steer_resp.wake_id).await.unwrap();
+    server.advance(TimeDelta::seconds(15));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.get_run(&run_id).await.unwrap().state,
+        RunState::Cancelled,
+        "once all sticky wakes are delivered, reconcile(now) must cancel paused auto=false worker"
+    );
+    assert!(
+        !mac_air.daemon.state.managed_runs.contains_key(&run_id),
+        "cancelled worker must be removed from managed_runs"
+    );
+    assert_eq!(
+        user.get_run(&untracked_run.id).await.unwrap().state,
+        RunState::Cancelled,
+        "once untracked wake is acked, reconcile(now) must cancel untracked paused worker"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_preserves_quota_paused_waiting_worker_on_blocked_auto_false_task() {
+    use board::local_db::LocalRunRecord;
+
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("vps", 1).await;
+    let user = server.user_client();
+
+    let mut mac_air = spawn_device_node(&server, "mac-air", 4, 0, None);
+    let t3_runner = FakeRunner::new("t3");
+    let clock_ref = server.clock.clone();
+    let t3_registry = RunnerRegistry::new()
+        .with_runner(Arc::new(mac_air.runner.clone()))
+        .with_runner(Arc::new(t3_runner.clone()));
+    mac_air.daemon = Daemon::new(
+        Ctx {
+            home: Home::at(mac_air._dir.path().join("home")),
+            device: "mac-air".parse().unwrap(),
+            client: server.device_client(&mac_air.token, None),
+            config: Config {
+                server: Some(server.url.clone()),
+                device: Some("mac-air".parse().unwrap()),
+                weight_units: Some(4),
+                reserve_runs: Some(0),
+                projects: BTreeMap::from([(REPO.to_owned(), mac_air.project.clone())]),
+                dispatch_mode: DispatchMode::Auto,
+                ..Config::default()
+            },
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_runner_registry(t3_registry)
+    .with_gh(FakeGh::default())
+    .with_clock(Arc::new(move || clock_ref.now()));
+    mac_air.daemon.send_heartbeat(server.now()).await.unwrap();
+
+    let task_id = server
+        .add_ready_task(&board, "Quota-paused worker task")
+        .await;
+
+    // 1. Daemon claims and spawns a managed ACP worker.
+    server.advance(TimeDelta::seconds(5));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    let spawns = mac_air.runner.spawns();
+    assert_eq!(spawns.len(), 1);
+    let native_id = spawns[0].handle.native_id.clone();
+    let worker_runs = user
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Worker),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(worker_runs.len(), 1);
+    let run_id = worker_runs[0].id.clone();
+    let worker_agent = worker_runs[0]
+        .agent_id
+        .clone()
+        .expect("worker run should carry agent_id");
+
+    // Worker claims task, sets task `blocked` with `auto = false` and NO open ask, sets
+    // agent `Paused` with future `paused_until`, and goes Idle.
+    let worker_client = server.device_client(&mac_air.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac-air".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("quota worker".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+    worker_client
+        .update_task(
+            &task_id,
+            &UpdateTask {
+                status: Some(TaskStatus::Blocked),
+                auto: Some(false),
+                blocked_reason: Some("waiting on usage limit reset".into()),
+                ..update_task_base(worker_agent.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    let reset_at = server.now() + TimeDelta::seconds(90);
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Paused,
+                paused_until: Some(reset_at),
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    mac_air.runner.set_status(
+        &native_id,
+        RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runs: Some(1),
+            workdir: None,
+            reason: None,
+            runtime: None,
+        },
+    );
+
+    // 2. Full `reconcile(now)` while `paused_until > now` must preserve the run in
+    //    `WaitingExternal` (NOT cancel it!).
+    server.advance(TimeDelta::seconds(30));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.get_run(&run_id).await.unwrap().state,
+        RunState::WaitingExternal,
+        "reconcile(now) must preserve quota-paused waiting worker while paused_until > now"
+    );
+    assert!(mac_air.daemon.state.managed_runs.contains_key(&run_id));
+    assert!(mac_air.runner.cancels().is_empty());
+
+    // 3. Agent marked `Ended` while future `paused_until` is still preserved on the server:
+    //    full `reconcile(now)` must STILL preserve the run.
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    server.advance(TimeDelta::seconds(30));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.get_run(&run_id).await.unwrap().state,
+        RunState::WaitingExternal,
+        "reconcile(now) must preserve worker when ended agent still has future paused_until"
+    );
+
+    // 4. Untracked local run path (`reconcile_stale_local_runs`): a non-ACP worker whose
+    //    agent has `paused_until > now` must also be preserved.
+    let untracked_agent: AgentId = "t3:untracked-quota-worker".parse().unwrap();
+    let untracked_client = server.device_client(&mac_air.token, Some(untracked_agent.clone()));
+    untracked_client
+        .register(&RegisterAgent {
+            id: untracked_agent.clone(),
+            runtime: Runtime::Claude,
+            device: "mac-air".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("untracked quota worker".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(true),
+        })
+        .await
+        .unwrap();
+    let untracked_task = server
+        .add_ready_task(&board, "Untracked quota-paused task")
+        .await;
+    let ut_claimed = untracked_client
+        .task_action(&untracked_task, "claim")
+        .await
+        .unwrap();
+    untracked_client
+        .update_task(
+            &untracked_task,
+            &UpdateTask {
+                status: Some(TaskStatus::Blocked),
+                auto: Some(false),
+                blocked_reason: Some("waiting on quota reset".into()),
+                ..update_task_base(untracked_agent.clone(), ut_claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    untracked_client
+        .set_state(
+            &untracked_agent,
+            &AgentStateUpdate {
+                state: AgentState::Paused,
+                paused_until: Some(reset_at),
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    let air_client = server.device_client(&mac_air.token, None);
+    let untracked_run = air_client
+        .create_run(&CreateRun {
+            task_id: Some(untracked_task.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Worker,
+            origin: RunOrigin::Managed,
+            device: "mac-air".parse().unwrap(),
+            runner: "t3".into(),
+            agent_id: Some(untracked_agent.clone()),
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(600),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("untracked quota t3 worker".into()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+    air_client
+        .update_run(
+            &untracked_run.id,
+            &UpdateRun {
+                state: Some(RunState::WaitingExternal),
+                lease_ttl_secs: Some(600),
+                ..UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    t3_runner.set_status(
+        "t3-session-quota",
+        RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runs: Some(1),
+            workdir: None,
+            reason: None,
+            runtime: None,
+        },
+    );
+    mac_air
+        .daemon
+        .db()
+        .upsert_local_run(&LocalRunRecord {
+            run_id: untracked_run.id.as_str().to_owned(),
+            task_id: Some(untracked_task.clone()),
+            board: board.clone(),
+            kind: "worker".into(),
+            runner: "t3".into(),
+            session_id: Some("t3-session-quota".into()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Running,
+            lease_expires_at: Some(server.now() + TimeDelta::minutes(10)),
+            created_at: server.now() - TimeDelta::seconds(30),
+            updated_at: server.now() - TimeDelta::seconds(5),
+            meta_json: None,
+        })
+        .unwrap();
+    assert_eq!(
+        mac_air
+            .daemon
+            .reconcile_stale_local_runs(server.now())
+            .await,
+        0,
+        "reconcile_stale_local_runs must preserve untracked quota-paused worker"
+    );
+    assert_eq!(
+        user.get_run(&untracked_run.id).await.unwrap().state,
+        RunState::WaitingExternal
+    );
+
+    // 5. Once `paused_until` has passed (still `blocked`, `auto = false`, no open ask, no
+    //    pending sticky wakes), full `reconcile(now)` cancels both runs and releases capacity.
+    server.advance(TimeDelta::seconds(40));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.get_run(&run_id).await.unwrap().state,
+        RunState::Cancelled,
+        "after paused_until passes, reconcile(now) must cancel paused auto=false worker"
+    );
+    assert!(!mac_air.daemon.state.managed_runs.contains_key(&run_id));
+    assert_eq!(
+        user.get_run(&untracked_run.id).await.unwrap().state,
+        RunState::Cancelled,
+        "after paused_until passes, reconcile(now) must cancel untracked paused worker"
+    );
+}

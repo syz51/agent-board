@@ -478,8 +478,9 @@ pub fn wake_marker(digest: &str) -> String {
 }
 
 /// Whether a managed worker's task is actively waiting on external input (`Waiting`),
-/// explicitly paused with `auto=false` and no open ask (`PausedNoOpenAsk`), or not blocked
-/// under that worker (`NotBlocked`).
+/// explicitly paused with `auto=false`, no open ask, no pending non-cancel sticky wake,
+/// and no future usage-limit `paused_until` (`PausedNoOpenAsk`), or not blocked under that
+/// worker (`NotBlocked`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum WorkerBlockedWait {
     Waiting,
@@ -489,8 +490,11 @@ pub(super) enum WorkerBlockedWait {
 
 pub(super) async fn worker_blocked_wait_with(
     client: &Client,
+    device: &DeviceName,
+    run_id: &RunId,
     task_id: &TaskId,
     agent_id: &AgentId,
+    now: Timestamp,
 ) -> WorkerBlockedWait {
     match client.task(task_id).await {
         Ok(detail)
@@ -501,12 +505,54 @@ pub(super) async fn worker_blocked_wait_with(
                 .asks
                 .iter()
                 .any(|a| a.status == board_proto::AskStatus::Open);
-            if !detail.task.auto && !has_open_ask {
-                WorkerBlockedWait::PausedNoOpenAsk {
-                    reason: format!("task {task_id} is blocked with auto=false and no open ask"),
+            if detail.task.auto || has_open_ask {
+                return WorkerBlockedWait::Waiting;
+            }
+            // Match server `sweep_paused_waiting_worker_runs` guards before cancelling:
+            // 1. Preserve runs with an undelivered, unexpired non-cancel sticky wake
+            //    (e.g. answered ask or steer message waiting for `poll_sticky_wakes`,
+            //    which runs later in `reconcile_pull`). Fail safe to `Waiting` on lookup
+            //    error so transient errors never drop an incoming wake.
+            match client.list_device_wakes(device).await {
+                Ok(wakes) => {
+                    let has_pending_wake = wakes.iter().any(|w| {
+                        w.kind != "cancel"
+                            && w.delivered_at.is_none()
+                            && w.expires_at.is_none_or(|exp| exp > now)
+                            && (w.run_id.as_ref() == Some(run_id)
+                                || w.agent_id.as_ref() == Some(agent_id))
+                    });
+                    if has_pending_wake {
+                        return WorkerBlockedWait::Waiting;
+                    }
                 }
-            } else {
-                WorkerBlockedWait::Waiting
+                Err(err) => {
+                    tracing::warn!(
+                        "checking pending sticky wakes for paused worker {run_id} ({agent_id}) on {task_id}: {err:#}; keeping run waiting"
+                    );
+                    return WorkerBlockedWait::Waiting;
+                }
+            }
+            // 2. Preserve runs whose agent is waiting on a future usage-limit reset
+            //    (`paused_until > now`), failing safe to `Waiting` on lookup error.
+            match client.agent_info(agent_id).await {
+                Ok(info) => {
+                    if matches!(info.state, AgentState::Paused | AgentState::Ended)
+                        && info.paused_until.is_some_and(|until| until > now)
+                    {
+                        return WorkerBlockedWait::Waiting;
+                    }
+                }
+                Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "checking agent pause state for paused worker {run_id} ({agent_id}) on {task_id}: {err:#}; keeping run waiting"
+                    );
+                    return WorkerBlockedWait::Waiting;
+                }
+            }
+            WorkerBlockedWait::PausedNoOpenAsk {
+                reason: format!("task {task_id} is blocked with auto=false and no open ask"),
             }
         }
         _ => WorkerBlockedWait::NotBlocked,
@@ -724,10 +770,20 @@ impl Daemon {
 
     pub(super) async fn worker_blocked_wait(
         &self,
+        run_id: &RunId,
         task_id: &TaskId,
         agent_id: &AgentId,
+        now: Timestamp,
     ) -> WorkerBlockedWait {
-        worker_blocked_wait_with(self.client(), task_id, agent_id).await
+        worker_blocked_wait_with(
+            self.client(),
+            &self.ctx.device,
+            run_id,
+            task_id,
+            agent_id,
+            now,
+        )
+        .await
     }
 
     pub(super) fn is_sticky_wake_unsure(&self, wake_id: i64) -> bool {
