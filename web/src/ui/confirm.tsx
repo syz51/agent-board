@@ -19,7 +19,7 @@ export function ConfirmDialog({
   onCancel,
 }: {
   open: boolean;
-  title: string;
+  title: ReactNode;
   children: ReactNode;
   confirmLabel: string;
   onConfirm: () => void | Promise<void>;

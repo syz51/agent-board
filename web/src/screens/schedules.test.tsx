@@ -56,6 +56,75 @@ describe("SchedulesScreen", () => {
     expect(container.querySelectorAll("[style]").length).toBe(0);
   });
 
+  test("renders hostile HTML-like tags in job.name, job.last_error, and history error_summary as inert raw-tag chips", async () => {
+    const base = state.schedules(new URLSearchParams());
+    const baseHistory = state.scheduleHistory("mac-pro:launchd:com.example.storage.prune");
+    const hostileJobKey = "mac-pro:launchd:com.example.storage.prune";
+    const hostileSchedules = {
+      ...base,
+      jobs: base.jobs.map((job) =>
+        job.job_key === hostileJobKey
+          ? {
+              ...job,
+              name: "Prune <script>alert(1)</script>",
+              last_error: 'Lock </board> <img src=x onerror="alert(2)">',
+              schedule_raw: "StartInterval=900",
+              schedule_human: "every 15m",
+              expected_interval_secs: 900,
+            }
+          : job,
+      ),
+    };
+    const hostileHistory = {
+      ...baseHistory,
+      entries: baseHistory.entries.map((entry, idx) =>
+        idx === 0 ? { ...entry, error_summary: "Exit <history-tag> failed" } : entry,
+      ),
+    };
+
+    const { container } = await renderRoute("/schedules", {
+      seed(client) {
+        seed(client);
+        client.setQueryData(queries.schedules({}).queryKey, hostileSchedules);
+        client.setQueryData(queries.scheduleHistory(hostileJobKey).queryKey, hostileHistory);
+      },
+    });
+
+    expect(container.querySelector("script, img")).toBeNull();
+    const rawTagsIn = (el: Element | null) =>
+      [...(el?.querySelectorAll("code.raw-tag") ?? [])].map((node) => node.textContent);
+
+    // Table row job.name button and inline job.last_error
+    const rowButton = screen.getByRole("button", { name: /^Prune / });
+    expect(rowButton.textContent).toBe("Prune <script>alert(1)</script>");
+    expect(rawTagsIn(rowButton)).toEqual(["<script>", "</script>"]);
+    const row = rowButton.closest("tr");
+    expect(rawTagsIn(row)).toEqual([
+      "<script>",
+      "</script>",
+      "</board>",
+      '<img src=x onerror="alert(2)">',
+    ]);
+
+    // Open detail drawer and check DialogTitle + history error_summary
+    fireEvent.click(rowButton);
+    const dialog = await screen.findByRole("dialog");
+    expect(rawTagsIn(dialog.querySelector("h2"))).toEqual(["<script>", "</script>"]);
+    expect(rawTagsIn(dialog)).toContain("<history-tag>");
+    expect(container.querySelector("script, img")).toBeNull();
+
+    // Switch to 24h timeline view and check periodic pill job.name
+    fireEvent.click(screen.getByRole("button", { name: "Close job details" }));
+    fireEvent.click(screen.getByRole("tab", { name: "24h Timeline" }));
+    const periodicHeading = await screen.findByRole("heading", {
+      name: /Periodic \/ interval jobs/,
+    });
+    const periodicCard = periodicHeading.closest("div");
+    expect(rawTagsIn(periodicCard)).toContain("<script>");
+    expect(rawTagsIn(periodicCard)).toContain("</script>");
+    expect(container.querySelector("script, img")).toBeNull();
+  });
+
   test("safeJobLink preserves T3 links and generalizes non-T3 interactive harness links", () => {
     const bases = new Map([["env-1", "https://t3.example/threads/"]]);
     expect(safeJobLink("t3://thread/abc", bases)).toEqual({

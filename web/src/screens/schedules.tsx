@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils.ts";
 import { fetching, invalidateTags, queries } from "@/live/query.ts";
 import { tags } from "@/live/refresh.ts";
 import { useNow } from "@/live/runtime.ts";
-import { safeHref } from "@/text/markdown.tsx";
+import { PlainText, safeHref } from "@/text/markdown.tsx";
 import {
   isT3ThreadWebUrl,
   type ThreadBases,
@@ -379,7 +379,10 @@ function Timeline24hView({
                 className="inline-flex cursor-pointer items-center gap-2 rounded-md border bg-muted/60 px-2.5 py-1.5 text-left text-xs hover:bg-muted"
               >
                 <ScheduleStatePill state={job.state} />
-                <span className="font-medium text-foreground">{job.name}</span>
+                <PlainText
+                  className="font-medium whitespace-normal text-foreground"
+                  text={job.name}
+                />
                 <span className="font-mono text-muted-foreground">{job.host}</span>
                 <span className="text-muted-foreground">· {job.schedule_human}</span>
               </button>
@@ -439,7 +442,9 @@ function JobDetailDrawer({
                     )
                   )}
                 </div>
-                <DialogTitle className="text-title">{job.name}</DialogTitle>
+                <DialogTitle className="text-title">
+                  <PlainText className="whitespace-normal" text={job.name} />
+                </DialogTitle>
                 <DialogDescription className="font-mono text-xs">
                   {job.host} · {job.id}
                 </DialogDescription>
@@ -570,7 +575,10 @@ function JobDetailDrawer({
                                 </span>
                                 {entry.error_summary && (
                                   <p className="mt-0.5 truncate font-mono text-2xs text-error">
-                                    {entry.error_summary}
+                                    <PlainText
+                                      className="whitespace-nowrap"
+                                      text={entry.error_summary}
+                                    />
                                   </p>
                                 )}
                               </td>
@@ -948,7 +956,7 @@ export function SchedulesScreen() {
                                   }}
                                   className="cursor-pointer text-left font-medium text-foreground hover:text-link hover:underline"
                                 >
-                                  {job.name}
+                                  <PlainText className="whitespace-normal" text={job.name} />
                                 </button>
                                 <Badge variant="secondary" shape="tag" className="font-mono">
                                   {job.source}
@@ -971,7 +979,13 @@ export function SchedulesScreen() {
                               <p className="mt-0.5 max-w-[340px] truncate font-mono text-2xs text-muted-foreground">
                                 {job.id}
                                 {job.last_error && (
-                                  <span className="ml-2 text-error">— {job.last_error}</span>
+                                  <span className="ml-2 text-error">
+                                    —{" "}
+                                    <PlainText
+                                      className="whitespace-nowrap"
+                                      text={job.last_error}
+                                    />
+                                  </span>
                                 )}
                               </p>
                             </td>

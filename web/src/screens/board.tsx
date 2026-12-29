@@ -499,10 +499,13 @@ export function BoardScreen() {
 
   return (
     <>
-      <Crumbs current={name}>
+      <Crumbs current={<PlainText className="whitespace-normal" text={name} />}>
         <Link to="/">Home</Link>
       </Crumbs>
-      <PageHeader title={name} sub={board?.goal && <PlainText text={board.goal} />}>
+      <PageHeader
+        title={<PlainText className="whitespace-normal" text={name} />}
+        sub={board?.goal && <PlainText text={board.goal} />}
+      >
         {board && board.title !== slug && (
           <span className="ident text-meta text-muted-foreground">{slug}</span>
         )}

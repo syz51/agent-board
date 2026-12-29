@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils.ts";
 import { fetching, invalidateTags, queries } from "@/live/query.ts";
 import { tags } from "@/live/refresh.ts";
 import { useNow } from "@/live/runtime.ts";
+import { PlainText } from "@/text/markdown.tsx";
 import {
   AbsTime,
   Empty,
@@ -1153,7 +1154,10 @@ export function HealthScreen() {
               <span className="font-semibold">
                 {overview.posture === "incident" ? "Incident cause:" : "Degraded cause:"}
               </span>
-              <span>{overview.posture_reasons.join(" · ")}</span>
+              <PlainText
+                className="whitespace-normal"
+                text={overview.posture_reasons.join(" · ")}
+              />
             </div>
           )}
 
@@ -1314,7 +1318,7 @@ export function HealthScreen() {
                             </Badge>
                           </td>
                           <td className="max-w-sm truncate px-3.5 py-2 text-muted-foreground">
-                            {row.detail}
+                            <PlainText className="whitespace-nowrap" text={row.detail} />
                           </td>
                           <td className="px-3.5 py-2 text-right whitespace-nowrap text-muted-foreground tabular-nums">
                             {row.extra}
@@ -1673,7 +1677,9 @@ export function HealthScreen() {
                               label={`${s.name} storage ${pct.toFixed(1)}%`}
                             />
                             {s.detail && (
-                              <p className="text-2xs text-muted-foreground">{s.detail}</p>
+                              <p className="text-2xs text-muted-foreground">
+                                <PlainText className="whitespace-normal" text={s.detail} />
+                              </p>
                             )}
                           </div>
                         );
@@ -1714,7 +1720,7 @@ export function HealthScreen() {
                               {b.target}
                               {b.detail && (
                                 <p className="text-xs font-normal text-muted-foreground">
-                                  {b.detail}
+                                  <PlainText className="whitespace-normal" text={b.detail} />
                                 </p>
                               )}
                             </td>
@@ -1787,7 +1793,9 @@ export function HealthScreen() {
                           <td className="px-3.5 py-2 text-xs whitespace-nowrap text-muted-foreground">
                             {a.active_since ? <RelTime at={a.active_since} /> : "—"}
                           </td>
-                          <td className="px-3.5 py-2 text-muted-foreground">{a.summary}</td>
+                          <td className="px-3.5 py-2 text-muted-foreground">
+                            <PlainText className="whitespace-normal" text={a.summary} />
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -1822,7 +1830,11 @@ export function HealthScreen() {
                           </span>
                         )}
                       </div>
-                      {v.detail && <p className="text-meta text-muted-foreground">{v.detail}</p>}
+                      {v.detail && (
+                        <p className="text-meta text-muted-foreground">
+                          <PlainText className="whitespace-normal" text={v.detail} />
+                        </p>
+                      )}
                     </article>
                   ))}
 
@@ -1859,7 +1871,11 @@ export function HealthScreen() {
                           </span>
                         )}
                       </div>
-                      {c.detail && <p className="text-meta text-muted-foreground">{c.detail}</p>}
+                      {c.detail && (
+                        <p className="text-meta text-muted-foreground">
+                          <PlainText className="whitespace-normal" text={c.detail} />
+                        </p>
+                      )}
                     </article>
                   ))}
                 </div>
@@ -1910,7 +1926,13 @@ export function HealthScreen() {
                               "—"
                             )}
                           </td>
-                          <td className="px-3.5 py-2 text-muted-foreground">{c.detail ?? "—"}</td>
+                          <td className="px-3.5 py-2 text-muted-foreground">
+                            {c.detail ? (
+                              <PlainText className="whitespace-normal" text={c.detail} />
+                            ) : (
+                              "—"
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
