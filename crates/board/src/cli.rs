@@ -1534,7 +1534,9 @@ pub struct UpdateArgs {
         allow_hyphen_values = true,
         help = at_most(
             "Why it is blocked, only with --status blocked or on a blocked task (leave it out \
-             otherwise), or with --status dropped why it is dropped",
+             otherwise), or with --status dropped why it is dropped. A blocked reason blocks \
+             other agents from claiming even after blockers complete; use --status open with \
+             --blockers if waiting only on blockers",
             limits().note_chars,
         )
     )]
@@ -4780,6 +4782,13 @@ mod tests {
         assert!(
             !update_help.contains("--blocked_reason"),
             "underscore alias should stay hidden from --help: {update_help}"
+        );
+        let help_words = update_help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help_words.contains(
+                "blocks other agents from claiming even after blockers complete; use --status open with --blockers if waiting only on blockers"
+            ),
+            "{update_help}"
         );
     }
 
