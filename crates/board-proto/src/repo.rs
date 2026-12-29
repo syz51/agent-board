@@ -136,6 +136,462 @@ pub fn normalize_repo(raw: &str) -> Option<String> {
     normalize_remote_repo(raw)
 }
 
+/// Extracts unique normalized repository keys from `lease_created` events in a task's history,
+/// preserving first-seen order.
+pub fn lease_repos_from_history(history: &[crate::Event]) -> Vec<String> {
+    let mut repos = Vec::new();
+    for event in history {
+        if event.event_type != crate::EventType::LeaseCreated {
+            continue;
+        }
+        let Some(raw) = event.payload.get("repo").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let key = normalize_repo(raw).unwrap_or_else(|| raw.to_ascii_lowercase());
+        if !repos.contains(&key) {
+            repos.push(key);
+        }
+    }
+    repos
+}
+
+/// Resolves the effective target repository for a task on a board:
+/// 1. Explicit `task_repo` when set.
+/// 2. Unambiguous inference from `board_repos` via [`infer_task_repo`] when `board_repos` has
+///    multiple repositories.
+/// 3. Fallback to `board_repos.first()`.
+pub fn resolve_task_repo<'a>(
+    task_repo: Option<&'a str>,
+    board_repos: &'a [String],
+    title: &str,
+    body: &str,
+    acceptance: &str,
+    lease_repos: &[String],
+) -> Option<&'a str> {
+    if let Some(repo) = task_repo {
+        return Some(repo);
+    }
+    if let Some(inferred) = infer_task_repo(board_repos, title, body, acceptance, lease_repos) {
+        return Some(inferred);
+    }
+    board_repos.first().map(String::as_str)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TierMatch {
+    None,
+    One(usize),
+    Ambiguous,
+}
+
+impl TierMatch {
+    fn from_indices(iter: impl IntoIterator<Item = usize>) -> Self {
+        let mut found: Option<usize> = None;
+        for idx in iter {
+            match found {
+                None => found = Some(idx),
+                Some(prev) if prev == idx => {}
+                Some(_) => return Self::Ambiguous,
+            }
+        }
+        match found {
+            Some(idx) => Self::One(idx),
+            None => Self::None,
+        }
+    }
+}
+
+struct RepoCandidate {
+    norm: String,
+    scp_form: Option<String>,
+    owner_name: Option<String>,
+    short_name: Option<String>,
+}
+
+fn build_repo_candidates(board_repos: &[String]) -> Vec<RepoCandidate> {
+    let norms: Vec<String> = board_repos
+        .iter()
+        .map(|r| normalize_repo(r).unwrap_or_else(|| r.to_ascii_lowercase()))
+        .collect();
+
+    let raw_owners: Vec<Option<String>> = norms
+        .iter()
+        .map(|norm| {
+            if is_local_repo_key(norm) {
+                return None;
+            }
+            let (_, rest) = norm.split_once('/')?;
+            rest.contains('/').then(|| rest.to_owned())
+        })
+        .collect();
+
+    let raw_shorts: Vec<Option<String>> = norms
+        .iter()
+        .map(|norm| {
+            let short = if let Some(local) = norm.strip_prefix(LOCAL_REPO_PREFIX) {
+                local
+            } else {
+                norm.rsplit_once('/').map(|(_, tail)| tail)?
+            };
+            (short.len() >= 2).then(|| short.to_owned())
+        })
+        .collect();
+
+    norms
+        .into_iter()
+        .enumerate()
+        .map(|(i, norm)| {
+            let scp_form = if is_local_repo_key(&norm) {
+                None
+            } else {
+                norm.split_once('/')
+                    .map(|(host, path)| format!("{host}:{path}"))
+            };
+            let owner_name = raw_owners[i].as_ref().and_then(|o| {
+                let unique = raw_owners
+                    .iter()
+                    .enumerate()
+                    .all(|(j, other)| j == i || other.as_deref() != Some(o.as_str()));
+                unique.then(|| o.clone())
+            });
+            let short_name = raw_shorts[i].as_ref().and_then(|s| {
+                let unique = raw_shorts
+                    .iter()
+                    .enumerate()
+                    .all(|(j, other)| j == i || other.as_deref() != Some(s.as_str()));
+                unique.then(|| s.clone())
+            });
+            RepoCandidate {
+                norm,
+                scp_form,
+                owner_name,
+                short_name,
+            }
+        })
+        .collect()
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn contains_ident_ci(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = haystack_lower[offset..].find(needle_lower) {
+        let start = offset + rel;
+        let end = start + needle_lower.len();
+        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = haystack_lower[start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    false
+}
+
+fn matches_repo_key_or_owner(text_lower: &str, cand: &RepoCandidate) -> bool {
+    contains_ident_ci(text_lower, &cand.norm)
+        || cand
+            .scp_form
+            .as_deref()
+            .is_some_and(|s| contains_ident_ci(text_lower, s))
+        || cand
+            .owner_name
+            .as_deref()
+            .is_some_and(|o| contains_ident_ci(text_lower, o))
+}
+
+fn strip_title_boilerplate(mut title: &str) -> &str {
+    loop {
+        let trimmed = title.trim_start();
+        let has_prefix = trimmed.is_char_boundary(9)
+            && (trimmed[..9].eq_ignore_ascii_case("proposal:")
+                || trimmed[..9].eq_ignore_ascii_case("feedback:"));
+        if has_prefix {
+            title = &trimmed[9..];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn match_title_scope_prefix(title: &str, candidates: &[RepoCandidate]) -> Option<usize> {
+    let trimmed = strip_title_boilerplate(title);
+    let prefix = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']').map(|(p, _)| p.trim())
+    } else if let Some(rest) = trimmed.strip_prefix('(') {
+        rest.split_once(')').map(|(p, _)| p.trim())
+    } else {
+        let mut candidate_prefix = None;
+        for sep in [":", " - ", " — ", " – ", "/"] {
+            if let Some((head, _)) = trimmed.split_once(sep) {
+                let head = head.trim_matches(['`', '"', '\'']);
+                if !head.is_empty() && !head.chars().any(char::is_whitespace) {
+                    candidate_prefix = Some(head);
+                    break;
+                }
+            }
+        }
+        candidate_prefix
+    }?;
+    let prefix_lower = prefix.to_ascii_lowercase();
+    candidates
+        .iter()
+        .position(|c| c.short_name.as_deref() == Some(prefix_lower.as_str()))
+}
+
+fn contains_backticked_ident(text_lower: &str, short_name: &str) -> bool {
+    let needle = format!("`{short_name}`");
+    let bytes = text_lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = text_lower[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0 || bytes[start - 1] != b'`';
+        let after_ok = end == bytes.len() || bytes[end] != b'`';
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn contains_explicit_repo_phrase(text_lower: &str, short_name: &str) -> bool {
+    // Explicit `repo:` / `repository:` / `target repo:` forms (optionally quoted/backticked).
+    for prefix in [
+        "target repo:",
+        "repository:",
+        "repository=",
+        "repo:",
+        "repo=",
+    ] {
+        let mut offset = 0;
+        while let Some(rel) = text_lower[offset..].find(prefix) {
+            let start = offset + rel;
+            let before_ok = start == 0 || !is_ident_byte(text_lower.as_bytes()[start - 1]);
+            if before_ok {
+                let after = text_lower[start + prefix.len()..].trim_start();
+                let after = after.trim_start_matches(['`', '"', '\'']);
+                if let Some(rest) = after.strip_prefix(short_name) {
+                    let next_ok = rest.as_bytes().first().is_none_or(|b| !is_ident_byte(*b));
+                    if next_ok {
+                        return true;
+                    }
+                }
+            }
+            offset = start + prefix.len();
+        }
+    }
+    // Natural phrases naming a repo explicitly: `<name> repo`, `<name> repository`,
+    // `<name> worktree`, `<name> checkout`.
+    for suffix in [" repo", " repository", " worktree", " checkout"] {
+        let phrase = format!("{short_name}{suffix}");
+        if contains_ident_ci(text_lower, &phrase) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_path_wrappers(raw: &str) -> &str {
+    raw.trim_matches([
+        '`', '\'', '"', '(', ')', '[', ']', '<', '>', ',', ';', ':', '!', '?',
+    ])
+    .trim_end_matches('.')
+}
+
+fn is_url_like(tok: &str) -> bool {
+    tok.starts_with("http://")
+        || tok.starts_with("https://")
+        || tok.starts_with("mailto:")
+        || tok.starts_with("file://")
+        || tok.starts_with("ssh://")
+        || tok.starts_with("git://")
+        || tok.starts_with("git@")
+}
+
+fn match_path_token(raw_lower: &str, candidates: &[RepoCandidate]) -> Option<usize> {
+    let tok = strip_path_wrappers(raw_lower);
+    if tok.is_empty() || is_url_like(tok) {
+        return None;
+    }
+    // Absolute or home-relative path (`~/...` or `/...`): take the first path segment matching
+    // any candidate short name so nested subdirectories inside a repo (such as
+    // `~/code/agentprof/docs/papers/foo.md`) resolve to the outer repo root.
+    if tok.starts_with("~/") || tok.starts_with('/') {
+        for seg in tok.split('/').skip(1) {
+            if seg.is_empty() || seg == "~" {
+                continue;
+            }
+            if let Some(idx) = candidates
+                .iter()
+                .position(|c| c.short_name.as_deref() == Some(seg))
+            {
+                return Some(idx);
+            }
+        }
+        return None;
+    }
+    // Relative path starting with `<short_name>/...` or `./<short_name>/...`.
+    let rel = tok.strip_prefix("./").unwrap_or(tok);
+    let (first, rest) = rel.split_once('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .position(|c| c.short_name.as_deref() == Some(first))
+}
+
+fn collect_path_matches(text_lower: &str, candidates: &[RepoCandidate], out: &mut Vec<usize>) {
+    for raw in text_lower.split_whitespace() {
+        if let Some((label, target)) = raw.split_once("](") {
+            if let Some(idx) = match_path_token(label, candidates) {
+                out.push(idx);
+            }
+            if let Some(idx) = match_path_token(target, candidates) {
+                out.push(idx);
+            }
+            continue;
+        }
+        for part in raw.split(',') {
+            if let Some(idx) = match_path_token(part, candidates) {
+                out.push(idx);
+            } else if let Some((_, rhs)) = part.split_once('=')
+                && let Some(idx) = match_path_token(rhs, candidates)
+            {
+                out.push(idx);
+            }
+        }
+    }
+}
+
+/// Infers the target repository from `board_repos` for a task whose explicit `task.repo` is
+/// unset, using `lease_repos` (active or prior leases on the task) and the task's `title`,
+/// `body`, and `acceptance`.
+///
+/// Returns `Some(repo)` only when a single repository in `board_repos` matches unambiguously
+/// in the highest-precedence matching tier:
+/// 1. `lease_repos` matching `board_repos`
+/// 2. Full repo key, git URL, or unique `owner/name` in `title`
+/// 3. Title scope prefix (`[repo]`, `(repo)`, `repo:`, `repo -`, `repo/`) or unique short
+///    repo name in `title`
+/// 4. Full repo key, git URL, or unique `owner/name` in `body` or `acceptance`
+/// 5. Explicit repo phrases (`repo: <name>`, `<name> repo`), backticked `` `<name>` ``, or
+///    path references (`<name>/...`, `~/.../<name>`) in `body` or `acceptance`
+///
+/// Returns `None` when `board_repos` has fewer than 2 entries, when no repository matches, or
+/// when multiple repositories match in the same signal tier (ambiguous / multi-repo task).
+pub fn infer_task_repo<'a>(
+    board_repos: &'a [String],
+    title: &str,
+    body: &str,
+    acceptance: &str,
+    lease_repos: &[String],
+) -> Option<&'a str> {
+    if board_repos.len() < 2 {
+        return None;
+    }
+    let candidates = build_repo_candidates(board_repos);
+
+    // Tier 1: active or prior lease repos recorded for the task.
+    if !lease_repos.is_empty() {
+        let lease_matches = lease_repos.iter().filter_map(|raw| {
+            let norm = normalize_repo(raw).unwrap_or_else(|| raw.to_ascii_lowercase());
+            candidates.iter().position(|c| c.norm == norm)
+        });
+        match TierMatch::from_indices(lease_matches) {
+            TierMatch::One(idx) => return Some(board_repos[idx].as_str()),
+            TierMatch::Ambiguous => return None,
+            TierMatch::None => {}
+        }
+    }
+
+    let title_lower = title.to_ascii_lowercase();
+
+    // Tier 2: full repo key / git URL / unique `owner/name` in title.
+    let title_key_matches = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches_repo_key_or_owner(&title_lower, c))
+        .map(|(i, _)| i);
+    match TierMatch::from_indices(title_key_matches) {
+        TierMatch::One(idx) => return Some(board_repos[idx].as_str()),
+        TierMatch::Ambiguous => return None,
+        TierMatch::None => {}
+    }
+
+    // Tier 3a: explicit title scope prefix (`[repo]`, `repo:`, `(repo)`, `repo - `, `repo/`).
+    if let Some(idx) = match_title_scope_prefix(title, &candidates) {
+        return Some(board_repos[idx].as_str());
+    }
+
+    // Tier 3b: unique short repo name in title on identifier boundaries.
+    let title_short_matches = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.short_name
+                .as_deref()
+                .is_some_and(|s| contains_ident_ci(&title_lower, s))
+        })
+        .map(|(i, _)| i);
+    match TierMatch::from_indices(title_short_matches) {
+        TierMatch::One(idx) => return Some(board_repos[idx].as_str()),
+        TierMatch::Ambiguous => return None,
+        TierMatch::None => {}
+    }
+
+    let body_lower = body.to_ascii_lowercase();
+    let acceptance_lower = acceptance.to_ascii_lowercase();
+
+    // Tier 4: full repo key / git URL / unique `owner/name` in body or acceptance.
+    let body_key_matches = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            matches_repo_key_or_owner(&body_lower, c)
+                || matches_repo_key_or_owner(&acceptance_lower, c)
+        })
+        .map(|(i, _)| i);
+    match TierMatch::from_indices(body_key_matches) {
+        TierMatch::One(idx) => return Some(board_repos[idx].as_str()),
+        TierMatch::Ambiguous => return None,
+        TierMatch::None => {}
+    }
+
+    // Tier 5: explicit repo phrases, backticked identifiers, or paths in body/acceptance.
+    let mut strong_matches = Vec::new();
+    for (i, c) in candidates.iter().enumerate() {
+        let Some(short) = c.short_name.as_deref() else {
+            continue;
+        };
+        if contains_explicit_repo_phrase(&body_lower, short)
+            || contains_explicit_repo_phrase(&acceptance_lower, short)
+            || contains_backticked_ident(&body_lower, short)
+            || contains_backticked_ident(&acceptance_lower, short)
+        {
+            strong_matches.push(i);
+        }
+    }
+    collect_path_matches(&body_lower, &candidates, &mut strong_matches);
+    collect_path_matches(&acceptance_lower, &candidates, &mut strong_matches);
+    match TierMatch::from_indices(strong_matches) {
+        TierMatch::One(idx) => Some(board_repos[idx].as_str()),
+        TierMatch::Ambiguous | TierMatch::None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +832,218 @@ mod tests {
         let max_key = local_repo_key(&max_name).unwrap();
         assert_eq!(max_key.len(), REPO_KEY_MAX);
         assert!(is_local_repo_key(&max_key));
+    }
+
+    fn multi_repos() -> Vec<String> {
+        vec![
+            "github.com/acme/research-lab".to_owned(),
+            "github.com/acme/profiler".to_owned(),
+            "github.com/acme/claimcheck".to_owned(),
+            "github.com/acme/papers".to_owned(),
+        ]
+    }
+
+    #[test]
+    fn resolve_task_repo_prefers_explicit_repo_and_handles_small_boards() {
+        let repos = multi_repos();
+        assert_eq!(
+            resolve_task_repo(
+                Some("github.com/acme/claimcheck"),
+                &repos,
+                "profiler: fix crash",
+                "in github.com/acme/profiler",
+                "",
+                &["github.com/acme/profiler".to_owned()],
+            ),
+            Some("github.com/acme/claimcheck")
+        );
+        assert_eq!(
+            resolve_task_repo(None, &[], "profiler: fix", "", "", &[]),
+            None
+        );
+        let single = vec!["github.com/acme/only".to_owned()];
+        assert_eq!(
+            resolve_task_repo(None, &single, "anything", "", "", &[]),
+            Some("github.com/acme/only")
+        );
+        assert_eq!(infer_task_repo(&single, "only", "", "", &[]), None);
+    }
+
+    #[test]
+    fn infer_task_repo_uses_leases_and_respects_ambiguity() {
+        let repos = multi_repos();
+        assert_eq!(
+            infer_task_repo(
+                &repos,
+                "Fix empty trace handling",
+                "Crashes on zero-byte files",
+                "",
+                &["github.com/acme/profiler".to_owned()],
+            ),
+            Some("github.com/acme/profiler")
+        );
+        // Leases in two board repos are ambiguous and stop inference.
+        assert_eq!(
+            infer_task_repo(
+                &repos,
+                "profiler: sync schemas",
+                "",
+                "",
+                &[
+                    "github.com/acme/profiler".to_owned(),
+                    "github.com/acme/claimcheck".to_owned(),
+                ],
+            ),
+            None
+        );
+        // Lease in an unrelated repo is ignored so text signals still work.
+        assert_eq!(
+            infer_task_repo(
+                &repos,
+                "profiler: fix parser",
+                "",
+                "",
+                &["github.com/other/unrelated".to_owned()],
+            ),
+            Some("github.com/acme/profiler")
+        );
+    }
+
+    #[test]
+    fn infer_task_repo_matches_title_prefixes_keys_and_short_names() {
+        let repos = multi_repos();
+        for title in [
+            "profiler: fix crash on empty log",
+            "[profiler] fix crash on empty log",
+            "(profiler) fix crash on empty log",
+            "Proposal: profiler: export JSON for research-lab runner",
+            "profiler - add summary flag",
+            "profiler/src/main.rs: fix panic",
+            "Fix profiler session parser",
+            "Fix github.com/acme/profiler session parser",
+            "Fix acme/profiler session parser",
+        ] {
+            assert_eq!(
+                infer_task_repo(&repos, title, "", "", &[]),
+                Some("github.com/acme/profiler"),
+                "title={title:?}"
+            );
+        }
+        // Ambiguous title mentioning two repos without a scope prefix returns None.
+        assert_eq!(
+            infer_task_repo(
+                &repos,
+                "Sync profiler and claimcheck schemas",
+                "Edit profiler/src/lib.rs",
+                "",
+                &[],
+            ),
+            None
+        );
+        // Task IDs sharing the primary board/repo name (`research-lab-845`) must not
+        // collide with the repo name `research-lab`.
+        assert_eq!(
+            infer_task_repo(
+                &repos,
+                "Fix research-lab-845 regression in profiler",
+                "",
+                "",
+                &[],
+            ),
+            Some("github.com/acme/profiler")
+        );
+    }
+
+    #[test]
+    fn infer_task_repo_matches_body_and_avoids_prose_false_positives() {
+        let repos = multi_repos();
+        for body in [
+            "In github.com/acme/profiler, src/main.rs panics on empty trace.",
+            "Remote git@github.com:acme/profiler.git needs a parser guard.",
+            "See acme/profiler for the failing fixture.",
+            "Repo: profiler\nFix empty trace handling.",
+            "In the profiler repo, add a guard for empty traces.",
+            "Edit `profiler` so empty traces do not panic.",
+            "Edit profiler/src/parser.rs and add a test.",
+            "Checkout at ~/code/profiler/docs/papers/note.md needs cleanup.",
+            "See [parser](profiler/src/parser.rs) for the bug.",
+            "Follow-up to research-lab-840; fix in profiler/src/lib.rs.",
+        ] {
+            assert_eq!(
+                infer_task_repo(&repos, "Fix empty trace crash", body, "", &[]),
+                Some("github.com/acme/profiler"),
+                "body={body:?}"
+            );
+        }
+        // Common prose words or nested subdirs or unrelated URLs must NOT false-match `papers`.
+        for prose in [
+            "When summarizing papers, cache extracted text in SQLite.",
+            "Read docs/papers/2026.md before changing the schema.",
+            "Fetch metadata from https://example.org/papers/1234.",
+            "Update research-lab-845 and research-lab-846 after deploy.",
+        ] {
+            assert_eq!(
+                infer_task_repo(&repos, "Add PDF summary cache", prose, "", &[]),
+                None,
+                "prose={prose:?}"
+            );
+            assert_eq!(
+                resolve_task_repo(None, &repos, "Add PDF summary cache", prose, "", &[]),
+                Some("github.com/acme/research-lab"),
+                "prose={prose:?}"
+            );
+        }
+        // Duplicate short names across different orgs cannot match by short name alone,
+        // only by full key or unique owner/name.
+        let dup_short = vec![
+            "github.com/org-a/tool".to_owned(),
+            "github.com/org-b/tool".to_owned(),
+        ];
+        assert_eq!(
+            infer_task_repo(&dup_short, "tool: fix bug", "", "", &[]),
+            None
+        );
+        assert_eq!(
+            infer_task_repo(&dup_short, "Fix org-b/tool bug", "", "", &[]),
+            Some("github.com/org-b/tool")
+        );
+    }
+
+    #[test]
+    fn lease_repos_from_history_extracts_unique_normalized_lease_repos() {
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let history = vec![
+            crate::Event {
+                seq: 1,
+                at: now,
+                board: None,
+                actor: "t3:a".to_owned(),
+                event_type: crate::EventType::TaskCreated,
+                task: None,
+                payload: serde_json::json!({}),
+            },
+            crate::Event {
+                seq: 2,
+                at: now,
+                board: None,
+                actor: "t3:a".to_owned(),
+                event_type: crate::EventType::LeaseCreated,
+                task: None,
+                payload: serde_json::json!({"repo": "https://github.com/Acme/Profiler.git"}),
+            },
+            crate::Event {
+                seq: 3,
+                at: now,
+                board: None,
+                actor: "t3:a".to_owned(),
+                event_type: crate::EventType::LeaseCreated,
+                task: None,
+                payload: serde_json::json!({"repo": "github.com/acme/profiler"}),
+            },
+        ];
+        assert_eq!(
+            lease_repos_from_history(&history),
+            vec!["github.com/acme/profiler".to_owned()]
+        );
     }
 }

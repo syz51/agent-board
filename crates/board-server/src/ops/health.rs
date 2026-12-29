@@ -2255,7 +2255,12 @@ fn build_deploy_trains(cx: &Ctx<'_>, active_boards: &[&Board]) -> Result<Vec<Dep
         let Some(ready_at_ms) = after_merge_ready_at(cx, &task.id, pass_note.id)? else {
             continue;
         };
-        let repo = task.repo.clone().or_else(|| board.repos.first().cloned());
+        let lease_repos = if task.repo.is_none() && board.repos.len() > 1 {
+            crate::ops::dispatch::load_single_task_lease_repos(cx, &task.id)?
+        } else {
+            Vec::new()
+        };
+        let repo = crate::ops::dispatch::effective_task_repo(task, board, &lease_repos);
         groups
             .entry((task.board.clone(), repo))
             .or_default()

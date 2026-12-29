@@ -1980,7 +1980,16 @@ impl Daemon {
         board: &Board,
         task: Option<&Task>,
     ) -> Option<(Option<String>, PathBuf)> {
-        project_for_task_config(&self.ctx.config, board, task)
+        self.project_for_run_with_leases(board, task, &[])
+    }
+
+    fn project_for_run_with_leases(
+        &self,
+        board: &Board,
+        task: Option<&Task>,
+        lease_repos: &[String],
+    ) -> Option<(Option<String>, PathBuf)> {
+        project_for_task_config_with_leases(&self.ctx.config, board, task, lease_repos)
     }
 
     /// Resolves the [`Runner`] and [`RunHandle`] responsible for `agent`, checking active
@@ -2030,10 +2039,20 @@ impl Daemon {
         board: &Board,
         task: Option<&Task>,
     ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
+        self.host_project_for_run_with_leases(board, task, &[])
+    }
+
+    fn host_project_for_run_with_leases(
+        &self,
+        board: &Board,
+        task: Option<&Task>,
+        lease_repos: &[String],
+    ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
         let config_path = self.ctx.home.config_path();
-        let Some((repo, project)) = self.project_for_run(board, task) else {
+        let Some((repo, project)) = self.project_for_run_with_leases(board, task, lease_repos)
+        else {
             return Err(MissingLocalProject::Unconfigured {
-                detail: no_project_for_run_at(board, task, &config_path),
+                detail: no_project_for_run_at(board, task, lease_repos, &config_path),
             });
         };
         if folder_gone(&project) {

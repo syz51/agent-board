@@ -20,8 +20,8 @@ pub use limits::*;
 pub use model::*;
 pub use redact::{redact_secrets, redact_tail};
 pub use repo::{
-    LOCAL_REPO_PREFIX, REPO_KEY_MAX, is_local_repo_key, local_repo_key, normalize_remote_repo,
-    normalize_repo,
+    LOCAL_REPO_PREFIX, REPO_KEY_MAX, infer_task_repo, is_local_repo_key, lease_repos_from_history,
+    local_repo_key, normalize_remote_repo, normalize_repo, resolve_task_repo,
 };
 pub use secret::*;
 

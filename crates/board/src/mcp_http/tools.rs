@@ -943,6 +943,14 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
+                (
+                    "repo",
+                    s(
+                        "Target repository URL or key (overrides board.repos on multi-repo boards).",
+                        board_proto::REPO_KEY_MAX,
+                    ),
+                    false,
+                ),
             ]
         },
     },
@@ -1066,6 +1074,14 @@ const TOOLS: &[ToolSpec] = &[
                     s(
                         "Park waiting for this device name to heartbeat online, or 'none' to clear.",
                         SLUG_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "repo",
+                    s(
+                        "Target repository URL or key (overrides board.repos), or 'none' to clear.",
+                        board_proto::REPO_KEY_MAX,
                     ),
                     false,
                 ),
@@ -1635,6 +1651,7 @@ impl FleetMcp {
                     prefer_warm_repo: false,
                     preferred_devices: Vec::new(),
                 });
+                let repo = a.repo.as_deref().map(ops::repo_key).transpose()?;
                 let body = CreateTask {
                     board: a.board,
                     agent: self.agent_id.clone(),
@@ -1647,7 +1664,7 @@ impl FleetMcp {
                     auto: a.auto,
                     not_before,
                     claim: false,
-                    repo: None,
+                    repo,
                     weight: a.weight,
                     resource_units: None,
                     requires: a.requires,
@@ -1724,6 +1741,7 @@ impl FleetMcp {
                 let current = self.user_client.task(&a.id).await?;
                 let not_before = ops::parse_not_before(a.not_before.as_deref())?;
                 let wait_for_device = ops::parse_wait_for_device(a.wait_for_device.as_deref())?;
+                let repo = ops::parse_repo_change(a.repo.as_deref())?;
                 let nudge = {
                     let mut checked: Vec<(&str, &str, usize, usize)> = Vec::new();
                     if let Some(ref v) = a.title {
@@ -1780,7 +1798,7 @@ impl FleetMcp {
                     rank: None,
                     owner: None,
                     reason: a.reason,
-                    repo: None,
+                    repo,
                     weight: None,
                     resource_units: None,
                     requires: a.requires,
@@ -2915,6 +2933,7 @@ struct TaskAddArgs {
     #[serde(default)]
     requires: Vec<String>,
     preferred_device: Option<DeviceName>,
+    repo: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2942,6 +2961,7 @@ struct TaskUpdateArgs {
     requires: Option<Vec<String>>,
     not_before: Option<String>,
     wait_for_device: Option<String>,
+    repo: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -1410,8 +1410,8 @@ pub struct AddArgs {
     title: String,
     #[arg(long)]
     board: Option<BoardSlug>,
-    /// The repository whose board gets the task (its URL or key), in place of --board.
-    #[arg(long, conflicts_with = "board")]
+    /// Target repository URL or key; sets task.repo and also resolves the board when --board is omitted.
+    #[arg(long)]
     repo: Option<String>,
     #[arg(long, default_value = "", allow_hyphen_values = true, help = at_most(
         &format!("Markdown that stands alone. Aim for about {BODY_AIM_CHARS} characters"),
@@ -1582,6 +1582,9 @@ pub struct UpdateArgs {
     /// Set or clear proposal status (`true` or `false`; clearing an unaccepted proposal requires a user session or a non-proposer `verdict: accept` decision note).
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
     proposal: Option<bool>,
+    /// Target repository URL or key (overrides board.repos on multi-repo boards); none clears it.
+    #[arg(long)]
+    repo: Option<String>,
     /// Skip the pre-review git checks (`git diff --check` and `git merge-tree --write-tree`
     /// against `origin/<base>`) when setting `--status review`, for non-code or offline edge
     /// cases.
@@ -2724,6 +2727,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 after: a.after,
                 expedited: a.expedite,
                 wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?,
+                repo: ops::parse_repo_change(a.repo.as_deref())?,
                 proposal: a.proposal,
             };
             ops::task_update(&ctx()?, &a.id, changes).await?

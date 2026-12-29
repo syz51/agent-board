@@ -312,10 +312,33 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
         stub.requests_to("POST /v1/tasks")[1].body["board"],
         "factory"
     );
+    assert_eq!(
+        stub.requests_to("POST /v1/tasks")[1].body["repo"],
+        "github.com/acme/factory"
+    );
     assert!(
         text(&added).contains("likely duplicates on factory;")
             && text(&added).contains("\n  factory-7 "),
         "{added}"
+    );
+    // task_add accepts board + repo together to target a secondary repo on a multi-repo board.
+    let added_both = mcp.call(
+        42,
+        "task_add",
+        json!({
+            "board": "factory",
+            "title": "Fix profiler parser",
+            "repo": "https://github.com/Acme/Profiler.git"
+        }),
+    );
+    assert_ne!(added_both["isError"], true, "{added_both}");
+    assert_eq!(
+        stub.requests_to("POST /v1/tasks")[2].body["board"],
+        "factory"
+    );
+    assert_eq!(
+        stub.requests_to("POST /v1/tasks")[2].body["repo"],
+        "github.com/acme/profiler"
     );
     stub.on("POST /v1/tasks", &doing);
 
@@ -364,6 +387,27 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
         [None, None, None, Some(&json!(2)), Some(&Value::Null)]
     );
 
+    // repo normalizes URLs/keys, and null or "none" clears it.
+    let base_patches = stub.requests_to("PATCH /v1/tasks/factory-12").len();
+    for (id, args) in [
+        (
+            11,
+            json!({"id": "factory-12", "repo": "git@github.com:Acme/Profiler.git"}),
+        ),
+        (12, json!({"id": "factory-12", "repo": null})),
+        (13, json!({"id": "factory-12", "repo": "none"})),
+    ] {
+        let updated = mcp.call(id, "task_update", args);
+        assert_ne!(updated["isError"], true, "{updated}");
+    }
+    let patches = stub.requests_to("PATCH /v1/tasks/factory-12");
+    assert_eq!(
+        patches[base_patches].body["repo"],
+        "github.com/acme/profiler"
+    );
+    assert_eq!(patches[base_patches + 1].body["repo"], Value::Null);
+    assert_eq!(patches[base_patches + 2].body["repo"], Value::Null);
+
     // owner hands the task over; a server that ignores it is reported, not trusted.
     let mut handed = task_fixture("factory-12", "Fix the parser");
     handed.status = board_proto::TaskStatus::Doing;
@@ -376,7 +420,10 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
     );
     assert_ne!(updated["isError"], true, "{updated}");
     assert_eq!(
-        stub.requests_to("PATCH /v1/tasks/factory-12")[5].body["owner"],
+        stub.requests_to("PATCH /v1/tasks/factory-12")
+            .last()
+            .unwrap()
+            .body["owner"],
         "t3:child"
     );
     stub.on(

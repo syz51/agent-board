@@ -2520,13 +2520,18 @@ impl Daemon {
             };
             match reviewed(&detail, agent) {
                 Reviewed::Passed(pass) => {
+                    let lease_repos = board_proto::lease_repos_from_history(&detail.history);
+                    let task_project = self
+                        .host_project_for_run_with_leases(board, Some(&detail.task), &lease_repos)
+                        .map(|(_, p)| p)
+                        .unwrap_or_else(|_| project.clone());
                     let running_reviews = at_work.running_tasks(JudgeKind::Review);
                     match self
                         .close_reviewed(
                             board,
                             agent,
                             &client,
-                            &project,
+                            &task_project,
                             &detail,
                             pass,
                             &running_reviews,
@@ -2560,13 +2565,22 @@ impl Daemon {
                 }
                 Reviewed::NeedsAfterMerge(pass) => {
                     if board.deploy_mode == board_proto::DeployMode::Manual {
+                        let lease_repos = board_proto::lease_repos_from_history(&detail.history);
+                        let task_project = self
+                            .host_project_for_run_with_leases(
+                                board,
+                                Some(&detail.task),
+                                &lease_repos,
+                            )
+                            .map(|(_, p)| p)
+                            .unwrap_or_else(|_| project.clone());
                         let running_reviews = at_work.running_tasks(JudgeKind::Review);
                         if let Err(err) = self
                             .close_reviewed(
                                 board,
                                 agent,
                                 &client,
-                                &project,
+                                &task_project,
                                 &detail,
                                 pass,
                                 &running_reviews,
@@ -2899,8 +2913,24 @@ impl Daemon {
                 break;
             }
             let names = want.title.clone();
+            let (judge_repo_key, judge_project) = if want.kind == JudgeKind::Review
+                && let Some(tid) = want.tasks.first()
+            {
+                let review_task = in_review.iter().find(|t| t.id == *tid);
+                self.host_project_for_run(board, review_task)
+                    .unwrap_or_else(|_| (repo_key.clone(), project.clone()))
+            } else {
+                (repo_key.clone(), project.clone())
+            };
             match self
-                .start_judge(board, &client, repo_key.as_deref(), &project, want, now)
+                .start_judge(
+                    board,
+                    &client,
+                    judge_repo_key.as_deref(),
+                    &judge_project,
+                    want,
+                    now,
+                )
                 .await
             {
                 Ok(StartOutcome::Started) => {
@@ -2920,13 +2950,14 @@ impl Daemon {
                     self.hold_ended("review_wait", &names);
                     tracing::warn!("starting the judge `{names}`: {err:#}");
                     if let Some(refusal) = crate::worktree::privacy_refusal(&err) {
-                        let repo_keys = super::repo_keys_for_run(repo_key.as_deref(), board, None);
+                        let repo_keys =
+                            super::repo_keys_for_run(judge_repo_key.as_deref(), board, None);
                         self.record_tcc_repo_backoff(
                             &board.slug,
                             None,
                             None,
                             &repo_keys,
-                            &project,
+                            &judge_project,
                             &refusal.detail,
                             now,
                         );
