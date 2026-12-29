@@ -246,11 +246,6 @@ pub const TELEMETRY_KIND_TRANSCRIPT_ARCHIVE: &str = "transcript_archive";
 pub(super) const ARCHIVE_RETRY_FIRST_SECS: i64 = 30;
 /// Maximum retry delay (seconds) for exponential backoff in `telemetry_outbox` (1 hour).
 pub(super) const ARCHIVE_RETRY_MAX_SECS: i64 = 3600;
-/// Timeout for one invocation of the configured `[archive] command`.
-/// Timeout for a single transcript archival command invocation, bounded well below
-/// `device_stale_secs` (90s) and `RUN_LEASE_TTL_SECS_DEFAULT` (180s) so a hung upload never
-/// starves heartbeats or run lease renewals.
-pub(super) const ARCHIVE_CMD_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum due `telemetry_outbox` items attempted in a single flush tick.
 pub(super) const ARCHIVE_MAX_PER_TICK: u32 = 4;
 /// Maximum validated length of a `transcript_uri` recorded via `PATCH /v1/runs/{id}`.
