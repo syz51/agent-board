@@ -97,9 +97,12 @@ pub fn is_managed_env() -> bool {
     })
 }
 
+/// Metadata keys checked in priority order when resolving an assigned board task id.
+const BOARD_TASK_METADATA_KEYS: [&str; 3] = [BOARD_TASK_ENV, "task", "task_id"];
+
 /// Resolves an assigned board task id from `spec.metadata` (`BOARD_TASK`, `task`, `task_id`).
 fn resolve_spec_metadata_board_task(spec: &RunSpec) -> Option<String> {
-    ["BOARD_TASK", "task", "task_id"].iter().find_map(|key| {
+    BOARD_TASK_METADATA_KEYS.iter().find_map(|key| {
         spec.metadata
             .get(*key)
             .map(|v| v.trim())
@@ -772,33 +775,50 @@ impl AcpRunner {
                     .and_then(|rid| ws.managed_runs.get(&rid).map(|m| m.last_event_seq))
             })
             .unwrap_or(0);
+        let meta_value = rec
+            .meta_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
         let board_agent = handle
             .agent_id
             .as_ref()
             .map(ToString::to_string)
             .or_else(|| {
-                rec.meta_json
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .and_then(|v| {
-                        ["agent_id", "BOARD_AGENT", "board_agent"]
-                            .iter()
-                            .find_map(|key| {
-                                v.get(*key)
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                            })
-                    })
+                meta_value.as_ref().and_then(|v| {
+                    ["agent_id", "BOARD_AGENT", "board_agent"]
+                        .iter()
+                        .find_map(|key| {
+                            v.get(*key)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                })
             })
             .or_else(|| handle.resolve_agent_id().ok().map(|id| id.to_string()));
+        let board_task = rec
+            .task_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .or_else(|| {
+                meta_value.as_ref().and_then(|v| {
+                    BOARD_TASK_METADATA_KEYS.iter().find_map(|key| {
+                        v.get(*key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                })
+            });
         let slot = Arc::new(SessionSlot {
             shared: Mutex::new(SessionShared {
                 run_id: rec.run_id,
                 handle_native_id: handle.native_id.clone(),
                 active_session_id: active_session_id.clone(),
                 board_agent,
+                board_task,
                 workdir,
                 model: None,
                 state,
@@ -852,6 +872,7 @@ struct SessionShared {
     handle_native_id: String,
     active_session_id: String,
     board_agent: Option<String>,
+    board_task: Option<String>,
     workdir: PathBuf,
     model: Option<ThreadModel>,
     state: RunnerState,
@@ -1525,10 +1546,7 @@ impl AcpRunner {
             .get("board")
             .and_then(|raw| raw.parse::<BoardSlug>().ok())
             .unwrap_or_else(|| "local".parse().expect("valid fallback board slug"));
-        let task_id = spec
-            .metadata
-            .get("task_id")
-            .and_then(|raw| raw.parse().ok());
+        let task_id = resolve_spec_metadata_board_task(spec).and_then(|raw| raw.parse().ok());
         let kind = spec
             .metadata
             .get("kind")
@@ -1699,6 +1717,7 @@ impl Runner for AcpRunner {
                     handle_native_id: session_id.clone(),
                     active_session_id: session_id.clone(),
                     board_agent: resolved_board_agent,
+                    board_task: spec_board_task,
                     workdir: workdir.to_path_buf(),
                     model: spec.model.clone(),
                     state: RunnerState::Running,
@@ -1873,6 +1892,7 @@ impl Runner for AcpRunner {
                 run_id,
                 prev_session_id,
                 board_agent,
+                board_task,
                 workdir,
                 model,
                 state,
@@ -1888,6 +1908,7 @@ impl Runner for AcpRunner {
                         .board_agent
                         .clone()
                         .or_else(|| handle.resolve_agent_id().ok().map(|id| id.to_string())),
+                    shared.board_task.clone(),
                     handle
                         .workdir
                         .clone()
@@ -1938,7 +1959,12 @@ impl Runner for AcpRunner {
 
             // Respawn official binary and resume via session/load WITHOUT holding `slot.control`,
             // racing against `cancel_rx` so `cancel()`/`close()` abort a stalled handshake at once.
-            let mut proc = self.spawn_child(&workdir, &run_id, board_agent.as_deref(), None)?;
+            let mut proc = self.spawn_child(
+                &workdir,
+                &run_id,
+                board_agent.as_deref(),
+                board_task.as_deref(),
+            )?;
             let mut handshake_events = Vec::new();
             let resume_fut = async {
                 let supports_load = self
@@ -6223,6 +6249,7 @@ done
                 handle_native_id: "sess-reap-retry".to_owned(),
                 active_session_id: "sess-reap-retry".to_owned(),
                 board_agent: None,
+                board_task: None,
                 workdir: dir.path().to_path_buf(),
                 model: None,
                 state: RunnerState::Idle,
@@ -7335,6 +7362,7 @@ done
                 handle_native_id: "sess-close-race".to_owned(),
                 active_session_id: "sess-close-race".to_owned(),
                 board_agent: None,
+                board_task: None,
                 workdir: dir.path().to_path_buf(),
                 model: None,
                 state: RunnerState::Idle,
@@ -7425,6 +7453,7 @@ done
                 handle_native_id: "sess-close-preserve".to_owned(),
                 active_session_id: "sess-close-preserve".to_owned(),
                 board_agent: None,
+                board_task: None,
                 workdir: dir.path().to_path_buf(),
                 model: None,
                 state: RunnerState::Cancelled,
@@ -7467,6 +7496,7 @@ done
                 handle_native_id: "sess-close-notify".to_owned(),
                 active_session_id: "sess-close-notify".to_owned(),
                 board_agent: None,
+                board_task: None,
                 workdir: dir.path().to_path_buf(),
                 model: None,
                 state: RunnerState::Idle,
@@ -7502,5 +7532,284 @@ done
             .expect("close() must notify active cancel_tx waiters")
             .unwrap();
         assert_eq!(observed.as_deref(), Some("closed"));
+    }
+
+    #[test]
+    fn recover_slot_from_db_restores_board_task_from_task_id_or_meta_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let now: Timestamp = "2026-12-29T20:00:00Z".parse().unwrap();
+
+        struct Case<'a> {
+            run_id: &'a str,
+            session_id: &'a str,
+            task_id: Option<&'a str>,
+            meta_json: Option<&'a str>,
+            expected: Option<&'a str>,
+        }
+
+        let cases = [
+            Case {
+                run_id: "run-rec-task-id",
+                session_id: "sess-rec-task-id",
+                task_id: Some("agent-board-101"),
+                meta_json: Some(r#"{"BOARD_TASK":"agent-board-999","task":"agent-board-888"}"#),
+                expected: Some("agent-board-101"),
+            },
+            Case {
+                run_id: "run-rec-meta-env",
+                session_id: "sess-rec-meta-env",
+                task_id: None,
+                meta_json: Some(
+                    r#"{"BOARD_TASK":" agent-board-102 ","task":"agent-board-103","task_id":"agent-board-104"}"#,
+                ),
+                expected: Some("agent-board-102"),
+            },
+            Case {
+                run_id: "run-rec-meta-task",
+                session_id: "sess-rec-meta-task",
+                task_id: None,
+                meta_json: Some(
+                    r#"{"BOARD_TASK":"   ","task":"agent-board-103","task_id":"agent-board-104"}"#,
+                ),
+                expected: Some("agent-board-103"),
+            },
+            Case {
+                run_id: "run-rec-meta-task-id",
+                session_id: "sess-rec-meta-task-id",
+                task_id: None,
+                meta_json: Some(r#"{"task":"","task_id":"agent-board-104"}"#),
+                expected: Some("agent-board-104"),
+            },
+            Case {
+                run_id: "run-rec-none",
+                session_id: "sess-rec-none",
+                task_id: None,
+                meta_json: None,
+                expected: None,
+            },
+        ];
+
+        for case in &cases {
+            db.upsert_local_run(&LocalRunRecord {
+                run_id: case.run_id.to_owned(),
+                task_id: case.task_id.map(|s| s.parse().unwrap()),
+                board: board.clone(),
+                kind: "worker".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some(case.session_id.to_owned()),
+                worktree_path: Some(dir.path().to_path_buf()),
+                branch: None,
+                cost_units: 2,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+                meta_json: case.meta_json.map(str::to_owned),
+            })
+            .unwrap();
+        }
+
+        let runner = AcpRunner::new(AcpRunnerConfig::default(), home, db);
+        for case in &cases {
+            let handle = RunHandle::new("acp", case.session_id).with_workdir(dir.path());
+            let slot = runner
+                .recover_slot_from_db(&handle)
+                .unwrap()
+                .expect("slot should recover from local_runs");
+            let actual = slot.shared.lock().unwrap().board_task.clone();
+            assert_eq!(
+                actual.as_deref(),
+                case.expected,
+                "recovered board_task mismatch for {}",
+                case.session_id
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_runner_propagates_board_task_across_idle_respawn_and_restart_and_persists_task_meta()
+     {
+        const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let spawn_count_file = dir.path().join("spawns");
+        let env_log_file = dir.path().join("board-task.log");
+        let script_path = dir.path().join("mock-acp-task.sh");
+        let script = format!(
+            r#"#!/bin/sh
+count=0
+if [ -f "{spawns}" ]; then count=$(cat "{spawns}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "{spawns}"
+printf '%s:%s\n' "$count" "$BOARD_TASK" >> "{env_log}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-task-1"}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":${{id}},\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            spawns = spawn_count_file.display(),
+            env_log = env_log_file.display(),
+        );
+        crate::test_script::write_script(&script_path, &script);
+
+        let cfg = AcpRunnerConfig {
+            bin: Some(script_path),
+            cancel_grace_secs: 1,
+            ..AcpRunnerConfig::default()
+        };
+        let runner = AcpRunner::new(cfg.clone(), home.clone(), db.clone());
+
+        let spec = RunSpec {
+            run_id: "run-board-task-1".to_owned(),
+            title: "board task propagation".to_owned(),
+            prompt: "turn 1".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::from([
+                ("board".to_owned(), "agent-board".to_owned()),
+                ("task".to_owned(), "agent-board-1154".to_owned()),
+            ]),
+        };
+        let handle = runner.spawn(&spec, dir.path()).await.unwrap();
+
+        let wait_idle_finished =
+            |runner: &AcpRunner, db: &LocalDb, run_id: &str, handle: &RunHandle, min_runs: u64| {
+                let runner = runner.clone();
+                let db = db.clone();
+                let run_id = run_id.to_owned();
+                let handle = handle.clone();
+                async move {
+                    let deadline = tokio::time::Instant::now() + SYNC_TIMEOUT;
+                    loop {
+                        let st = runner.status(&handle).await.unwrap();
+                        let db_finished = db
+                            .get_local_run(&run_id)
+                            .unwrap()
+                            .is_some_and(|r| r.state == LocalRunState::Finished && r.pid.is_none());
+                        let supervisor_finished = match runner.lookup_slot(&handle.native_id) {
+                            Some(slot) => {
+                                let control = slot.control.lock().await;
+                                control.supervisor.as_ref().is_none_or(|t| t.is_finished())
+                            }
+                            None => false,
+                        };
+                        if st.state == RunnerState::Idle
+                            && !st.busy
+                            && st.runs.unwrap_or(0) >= min_runs
+                            && db_finished
+                            && supervisor_finished
+                        {
+                            return;
+                        }
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for idle finished state on {run_id}: {st:?}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            };
+
+        // Turn 1: initial spawn persists `task_id` from metadata key `"task"` and injects BOARD_TASK.
+        wait_idle_finished(&runner, &db, "run-board-task-1", &handle, 1).await;
+        let persisted = db
+            .get_local_run("run-board-task-1")
+            .unwrap()
+            .expect("local_runs row must be persisted on spawn");
+        assert_eq!(
+            persisted.task_id.as_ref().map(|t| t.as_str()),
+            Some("agent-board-1154"),
+            "persist_spawn_in_db must resolve task_id from metadata key \"task\""
+        );
+
+        // Turn 2: in-memory idle respawn via send() -> session/load preserves BOARD_TASK.
+        runner
+            .send(&handle, &SteerMessage::new("turn 2 idle respawn"))
+            .await
+            .unwrap();
+        wait_idle_finished(&runner, &db, "run-board-task-1", &handle, 2).await;
+
+        // Turn 3: fresh AcpRunner (simulating daemon restart) rehydrates from LocalRunRecord.task_id
+        // and injects BOARD_TASK on send() -> session/load.
+        let restarted = AcpRunner::new(cfg.clone(), home.clone(), db.clone());
+        restarted
+            .send(&handle, &SteerMessage::new("turn 3 post-restart"))
+            .await
+            .unwrap();
+        wait_idle_finished(&restarted, &db, "run-board-task-1", &handle, 2).await;
+
+        // Turn 4: fresh AcpRunner rehydrates BOARD_TASK from meta_json fallback when task_id is None.
+        let now: Timestamp = "2026-12-29T20:05:00Z".parse().unwrap();
+        db.upsert_local_run(&LocalRunRecord {
+            run_id: "run-board-task-meta-fallback".to_owned(),
+            task_id: None,
+            board: "agent-board".parse().unwrap(),
+            kind: "worker".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some("sess-task-meta-fallback".to_owned()),
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Finished,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: Some(r#"{"task":"agent-board-2222"}"#.to_owned()),
+        })
+        .unwrap();
+        let fallback_handle =
+            RunHandle::new("acp", "sess-task-meta-fallback").with_workdir(dir.path());
+        restarted
+            .send(
+                &fallback_handle,
+                &SteerMessage::new("turn 4 meta_json fallback"),
+            )
+            .await
+            .unwrap();
+        wait_idle_finished(
+            &restarted,
+            &db,
+            "run-board-task-meta-fallback",
+            &fallback_handle,
+            2,
+        )
+        .await;
+
+        let log = std::fs::read_to_string(&env_log_file).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "1:agent-board-1154",
+                "2:agent-board-1154",
+                "3:agent-board-1154",
+                "4:agent-board-2222",
+            ],
+            "BOARD_TASK must be injected on spawn, idle respawn, post-restart task_id rehydrate, and meta_json fallback"
+        );
     }
 }
