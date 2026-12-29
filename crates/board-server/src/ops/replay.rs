@@ -80,6 +80,7 @@ struct SimBoard {
     repos: Vec<String>,
     parallel_tasks: u32,
     home_devices: Vec<DeviceName>,
+    requires: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -270,20 +271,34 @@ fn load_baseline_policy(conn: &Connection) -> Result<(String, SchedulerWeights)>
 
 fn load_sim_boards(conn: &Connection) -> Result<BTreeMap<BoardSlug, SimBoard>> {
     let mut out = BTreeMap::new();
-    let mut stmt =
-        conn.prepare("SELECT slug, repos, parallel_tasks, home_devices FROM boards ORDER BY slug")?;
+    let has_requires = column_exists(conn, "boards", "requires_json")?;
+    let requires_col = if has_requires {
+        "requires_json"
+    } else {
+        "NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT slug, repos, parallel_tasks, home_devices, {requires_col} FROM boards ORDER BY slug"
+    ))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let slug: BoardSlug = parse_id(&r.get::<_, String>(0)?)?;
         let repos: Vec<String> = parse_json(&r.get::<_, String>(1)?)?;
         let parallel_tasks: u32 = r.get::<_, i64>(2)?.clamp(1, 32) as u32;
         let home_devices: Vec<DeviceName> = parse_json(&r.get::<_, String>(3)?)?;
+        let requires: Vec<String> = r
+            .get::<_, Option<String>>(4)?
+            .as_deref()
+            .map(parse_json)
+            .transpose()?
+            .unwrap_or_default();
         out.insert(
             slug,
             SimBoard {
                 repos,
                 parallel_tasks,
                 home_devices,
+                requires,
             },
         );
     }
@@ -704,7 +719,10 @@ fn load_sim_items(
                 requires: if matches!(kind, RunKind::Merge | RunKind::Housekeeping) {
                     Vec::new()
                 } else {
-                    meta.map(|m| m.requires.clone()).unwrap_or_default()
+                    board_proto::merge_requires(
+                        &board.requires,
+                        meta.map(|m| m.requires.as_slice()).unwrap_or(&[]),
+                    )
                 },
                 tolerations: meta.map(|m| m.tolerations.clone()).unwrap_or_default(),
                 affinity: meta.and_then(|m| m.affinity.clone()),
@@ -762,7 +780,7 @@ fn load_sim_items(
             weight_tier,
             repo,
             needs_local_repo: true,
-            requires: meta.requires.clone(),
+            requires: board_proto::merge_requires(&board.requires, &meta.requires),
             tolerations: meta.tolerations.clone(),
             affinity: meta.affinity.clone(),
             preferred_runner: meta.preferred_runner.clone(),
@@ -1287,6 +1305,7 @@ mod tests {
                 repos: vec![repo.clone()],
                 parallel_tasks: 4,
                 home_devices: vec![],
+                requires: vec![],
             },
         );
 

@@ -1284,6 +1284,14 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
+                (
+                    "requires",
+                    strings(
+                        "Required runner capabilities enforced on all tasks/runs for this board (e.g. os:macos). Empty list clears.",
+                        64,
+                    ),
+                    false,
+                ),
             ]
         },
     },
@@ -1940,6 +1948,7 @@ impl FleetMcp {
                     kind: None,
                     curate_every_secs: None,
                     deploy_mode,
+                    requires: a.requires,
                 };
                 let board = self.user_client.update_board(&a.board, &body).await?;
                 if let Some(wanted) = body.deploy_mode
@@ -1951,6 +1960,22 @@ impl FleetMcp {
                          predates per-board deploy_mode. Upgrade the server, then retry.",
                         a.board
                     );
+                }
+                if let Some(ref wanted) = body.requires {
+                    let mut expected: Vec<String> = Vec::new();
+                    for item in wanted {
+                        let clean = item.trim().to_owned();
+                        if !expected.contains(&clean) {
+                            expected.push(clean);
+                        }
+                    }
+                    if board.requires != expected {
+                        bail!(
+                            "updated board {}, but the server ignored requires: it predates \
+                             per-board capability requirements. Upgrade the server, then retry.",
+                            a.board
+                        );
+                    }
                 }
                 let mut out = format!("updated {}", render::board_line(&board));
                 if let Some(hint) = nudge {
@@ -2987,6 +3012,7 @@ struct BoardUpdateArgs {
     usage_stop_at: Option<u32>,
     reserve_exempt: Option<bool>,
     deploy_mode: Option<board_proto::DeployMode>,
+    requires: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]

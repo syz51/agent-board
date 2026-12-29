@@ -424,6 +424,10 @@ struct Candidate {
     needs_local_repo: bool,
     zero_llm: bool,
     requires: Vec<String>,
+    /// Candidate/task-level requirements prior to merging `board.requires`. `Some(...)` marks
+    /// run kinds that inherit `board.requires` (re-merged in `commit_claim` if the board changes);
+    /// `None` marks deterministic board/GitHub control runs (`Merge`, `Housekeeping`).
+    base_requires: Option<Vec<String>>,
     tolerations: Vec<TaintToleration>,
     affinity: Option<TaskAffinity>,
     preferred_runner: Option<String>,
@@ -925,11 +929,17 @@ pub(crate) fn commit_claim(
         boards_map.insert(b.slug.clone(), b);
     }
 
-    // Refresh derived `repo:<repo>:write` conflict key caps if `board.parallel_tasks` changed
-    // between `prepare_claim` and `commit_claim`.
+    // Refresh board-level capability requirements and derived `repo:<repo>:write` conflict key
+    // caps if `board.requires` or `board.parallel_tasks` changed between `prepare_claim` and
+    // `commit_claim`.
     for pc in &mut ready.candidates {
+        let Some(board) = boards_map.get(&pc.cand.board) else {
+            continue;
+        };
+        if let Some(ref base_requires) = pc.cand.base_requires {
+            pc.cand.requires = board_proto::merge_requires(&board.requires, base_requires);
+        }
         if pc.cand.kind == RunKind::Worker
-            && let Some(board) = boards_map.get(&pc.cand.board)
             && pc.cand.read_board_parallel_tasks != Some(board.parallel_tasks)
         {
             let derived = pc.cand.repo.as_ref().map(|r| ConflictKeySpec {
@@ -3014,12 +3024,13 @@ fn revalidate_candidate_db(
             }
             if cand.task_version.is_some_and(|v| v != row.version) {
                 let eff_repo = row.repo.or_else(|| board.repos.first().cloned());
-                let requires: Vec<String> = row
+                let task_requires: Vec<String> = row
                     .requires_json
                     .as_deref()
                     .map(parse_json)
                     .transpose()?
                     .unwrap_or_default();
+                let requires = board_proto::merge_requires(&board.requires, &task_requires);
                 let tolerations: Vec<TaintToleration> = row
                     .tolerations_json
                     .as_deref()
@@ -5018,7 +5029,8 @@ fn enumerate_candidates(
             repo,
             needs_local_repo: true,
             zero_llm: false,
-            requires: task.requires,
+            requires: board_proto::merge_requires(&board.requires, &task.requires),
+            base_requires: Some(task.requires),
             tolerations: task.tolerations,
             affinity: task.affinity,
             preferred_runner: managed_llm_preferred_runner(task.preferred_runner),
@@ -5160,9 +5172,11 @@ fn enumerate_candidates(
                     {
                         continue;
                     }
+                    let effective_requires =
+                        board_proto::merge_requires(&board.requires, &task.requires);
                     let targeted_devices = after_merge_targeted_devices(
                         &pass_note.text,
-                        &task.requires,
+                        &effective_requires,
                         &registered_device_names,
                     );
                     let offline_desc =
@@ -5262,7 +5276,8 @@ fn enumerate_candidates(
                 repo,
                 needs_local_repo: true,
                 zero_llm: false,
-                requires: task.requires.clone(),
+                requires: board_proto::merge_requires(&board.requires, &task.requires),
+                base_requires: Some(task.requires.clone()),
                 tolerations: task.tolerations.clone(),
                 affinity: task.affinity.clone(),
                 preferred_runner: managed_llm_preferred_runner(task.preferred_runner.clone()),
@@ -5401,6 +5416,7 @@ fn enumerate_candidates(
             needs_local_repo: false,
             zero_llm: true,
             requires: Vec::new(),
+            base_requires: None,
             tolerations: task.tolerations.clone(),
             affinity: task.affinity.clone(),
             preferred_runner: Some("deterministic".to_owned()),
@@ -5537,6 +5553,7 @@ fn enumerate_candidates(
             needs_local_repo: true,
             zero_llm: true,
             requires: vec![DEPLOY_UPGRADE_CONF_CAPABILITY.to_owned()],
+            base_requires: None,
             tolerations: first.task.tolerations.clone(),
             affinity: first.task.affinity.clone(),
             preferred_runner: Some("deterministic".to_owned()),
@@ -5589,7 +5606,7 @@ fn enumerate_candidates(
         let max_fanout = entries.iter().map(|e| e.blocker_fanout).max().unwrap_or(0);
         let train_expedited = entries.iter().any(|e| e.task.expedited);
         let mut extra_keys: Vec<ConflictKeySpec> = Vec::new();
-        let mut requires: Vec<String> = Vec::new();
+        let mut base_requires: Vec<String> = Vec::new();
         let mut required_online_devices: Vec<DeviceName> = Vec::new();
         for e in &entries {
             extra_keys.push(ConflictKeySpec {
@@ -5598,8 +5615,8 @@ fn enumerate_candidates(
             });
             extra_keys.extend(e.task.conflict_keys.iter().cloned());
             for req in &e.task.requires {
-                if !requires.contains(req) {
-                    requires.push(req.clone());
+                if !base_requires.contains(req) {
+                    base_requires.push(req.clone());
                 }
             }
             for dev in &e.required_online_devices {
@@ -5608,6 +5625,11 @@ fn enumerate_candidates(
                 }
             }
         }
+        let board_requires = boards_map
+            .get(&board_slug)
+            .map(|b| b.requires.as_slice())
+            .unwrap_or(&[]);
+        let requires = board_proto::merge_requires(board_requires, &base_requires);
         let derived = repo.as_ref().map(|r| ConflictKeySpec {
             key: format!("repo:{r}:deploy"),
             max: 1,
@@ -5649,6 +5671,7 @@ fn enumerate_candidates(
             needs_local_repo: true,
             zero_llm: false,
             requires,
+            base_requires: Some(base_requires),
             tolerations: first.task.tolerations.clone(),
             affinity: first.task.affinity.clone(),
             preferred_runner: managed_llm_preferred_runner(first.task.preferred_runner.clone()),
@@ -5858,7 +5881,8 @@ fn enumerate_candidates(
                 repo,
                 needs_local_repo: true,
                 zero_llm: false,
-                requires: Vec::new(),
+                requires: board.requires.clone(),
+                base_requires: Some(Vec::new()),
                 tolerations: first.tolerations.clone(),
                 affinity: first.affinity.clone(),
                 preferred_runner: managed_llm_preferred_runner(first.preferred_runner.clone()),
@@ -5982,7 +6006,8 @@ fn enumerate_candidates(
                 repo,
                 needs_local_repo: true,
                 zero_llm: false,
-                requires: Vec::new(),
+                requires: fb_board.requires.clone(),
+                base_requires: Some(Vec::new()),
                 tolerations: item.tolerations,
                 affinity: item.affinity,
                 preferred_runner: managed_llm_preferred_runner(item.preferred_runner),
@@ -6077,7 +6102,8 @@ fn enumerate_candidates(
                 repo,
                 needs_local_repo: true,
                 zero_llm: false,
-                requires: Vec::new(),
+                requires: fb_board.requires.clone(),
+                base_requires: Some(Vec::new()),
                 tolerations: first.tolerations.clone(),
                 affinity: first.affinity.clone(),
                 preferred_runner: managed_llm_preferred_runner(first.preferred_runner.clone()),
@@ -6183,7 +6209,8 @@ fn enumerate_candidates(
             repo: board.repos.first().cloned(),
             needs_local_repo: true,
             zero_llm: false,
-            requires: Vec::new(),
+            requires: board.requires.clone(),
+            base_requires: Some(Vec::new()),
             tolerations: Vec::new(),
             affinity: None,
             preferred_runner: managed_llm_preferred_runner(None),
@@ -6354,7 +6381,8 @@ fn enumerate_candidates(
             repo: board.repos.first().cloned(),
             needs_local_repo: true,
             zero_llm: false,
-            requires: Vec::new(),
+            requires: board.requires.clone(),
+            base_requires: Some(Vec::new()),
             tolerations: Vec::new(),
             affinity: None,
             preferred_runner: managed_llm_preferred_runner(None),
@@ -6414,7 +6442,7 @@ fn enumerate_candidates(
             rank,
             size,
             report_count,
-            requires,
+            task_requires,
             tolerations,
             affinity,
             conflict_keys,
@@ -6442,6 +6470,7 @@ fn enumerate_candidates(
                 Vec::new(),
             ),
         };
+        let requires = board_proto::merge_requires(&board.requires, &task_requires);
         out.push(Candidate {
             key: format!("command:{}", run.id),
             kind: RunKind::Command,
@@ -6467,6 +6496,7 @@ fn enumerate_candidates(
             needs_local_repo: !zero_llm,
             zero_llm,
             requires,
+            base_requires: Some(task_requires),
             tolerations,
             affinity,
             preferred_runner: Some(run.runner.clone()),
@@ -6728,6 +6758,7 @@ fn enumerate_housekeeping(
             needs_local_repo: false,
             zero_llm: true,
             requires: Vec::new(),
+            base_requires: None,
             tolerations: Vec::new(),
             affinity: None,
             preferred_runner: Some("deterministic".to_owned()),
@@ -6891,6 +6922,7 @@ fn enumerate_housekeeping(
             needs_local_repo: false,
             zero_llm: true,
             requires: Vec::new(),
+            base_requires: None,
             tolerations: Vec::new(),
             affinity: None,
             preferred_runner: Some("deterministic".to_owned()),

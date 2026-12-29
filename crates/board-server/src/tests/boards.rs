@@ -1588,3 +1588,86 @@ async fn board_deploy_mode_defaults_updates_audits_and_rejects_unknown() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[1]["payload"]["deploy_mode"], "auto");
 }
+
+#[tokio::test]
+async fn board_requires_updates_validates_clears_and_audits() {
+    let t = T::new();
+    let created = t
+        .ok(
+            "POST",
+            "/v1/boards",
+            None,
+            Some(json!({ "slug": "orca-plugins", "title": "orca-plugins" })),
+        )
+        .await;
+    assert!(
+        created.get("requires").is_none(),
+        "empty board requires should be omitted on the wire: {created}"
+    );
+
+    // Reject empty, whitespace, and over-limit entries with 400 invalid.
+    for bad in [
+        json!([""]),
+        json!(["os:mac os"]),
+        json!((0..21).map(|i| format!("cap:{i}")).collect::<Vec<_>>()),
+    ] {
+        let (status, code, err) = t
+            .fail(
+                "PATCH",
+                "/v1/boards/orca-plugins",
+                None,
+                Some(json!({ "requires": bad })),
+            )
+            .await;
+        assert_eq!((status, code.as_str()), (400, "invalid"), "{err}");
+    }
+
+    // Set requires (trim + deduplicate preserving order) and verify audit trail.
+    let updated = t
+        .ok(
+            "PATCH",
+            "/v1/boards/orca-plugins",
+            None,
+            Some(json!({ "requires": [" os:macos ", "arch:arm64", "os:macos"] })),
+        )
+        .await;
+    assert_eq!(updated["requires"], json!(["os:macos", "arch:arm64"]));
+
+    let fetched = t.ok("GET", "/v1/boards/orca-plugins", None, None).await;
+    assert_eq!(fetched["requires"], json!(["os:macos", "arch:arm64"]));
+
+    let events = board_updates(&t).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["payload"]["fields"], json!(["requires"]));
+    assert_eq!(
+        events[0]["payload"]["requires"],
+        json!(["os:macos", "arch:arm64"])
+    );
+
+    // Restating the same values emits no duplicate audit event.
+    let same = t
+        .ok(
+            "PATCH",
+            "/v1/boards/orca-plugins",
+            None,
+            Some(json!({ "requires": ["os:macos", "arch:arm64"] })),
+        )
+        .await;
+    assert_eq!(same["requires"], json!(["os:macos", "arch:arm64"]));
+    assert_eq!(board_updates(&t).await.len(), 1);
+
+    // Clearing with [] removes requires and records the change.
+    let cleared = t
+        .ok(
+            "PATCH",
+            "/v1/boards/orca-plugins",
+            None,
+            Some(json!({ "requires": [] })),
+        )
+        .await;
+    assert!(cleared.get("requires").is_none(), "{cleared}");
+    let events = board_updates(&t).await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["payload"]["fields"], json!(["requires"]));
+    assert_eq!(events[1]["payload"]["requires"], json!([]));
+}

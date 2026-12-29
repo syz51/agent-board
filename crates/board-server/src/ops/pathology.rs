@@ -152,6 +152,7 @@ pub(crate) fn sweep_pathologies(cx: &mut Ctx<'_>) -> Result<PathologySweepSummar
 fn device_matches_worker_task(
     device: &DeviceEntry,
     task: &Task,
+    effective_requires: &[String],
     repo: Option<&str>,
     cost_units: u32,
 ) -> bool {
@@ -161,7 +162,7 @@ fn device_matches_worker_task(
             return false;
         }
     }
-    for req_cap in &task.requires {
+    for req_cap in effective_requires {
         if !board_proto::device_has_capability(&device.name, &device.capabilities, req_cap) {
             return false;
         }
@@ -209,6 +210,7 @@ fn device_matches_worker_task(
 fn sleeping_device_matches_worker_task(
     device: &DeviceEntry,
     task: &Task,
+    effective_requires: &[String],
     repo: Option<&str>,
     cost_units: u32,
 ) -> bool {
@@ -216,7 +218,7 @@ fn sleeping_device_matches_worker_task(
         return false;
     }
     if device.heartbeat_at.is_some() {
-        return device_matches_worker_task(device, task, repo, cost_units);
+        return device_matches_worker_task(device, task, effective_requires, repo, cost_units);
     }
     let taints = effective_device_taints(device);
     for taint in &taints {
@@ -225,7 +227,9 @@ fn sleeping_device_matches_worker_task(
         }
     }
     let expected = board_proto::device_capability(&device.name);
-    task.requires.iter().any(|req_cap| req_cap == &expected)
+    effective_requires
+        .iter()
+        .any(|req_cap| req_cap == &expected)
 }
 
 /// 1. `signal:scheduler:unschedulable` — ready `auto` task on an active autopilot board
@@ -282,15 +286,16 @@ fn detect_unschedulable(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Re
             .as_deref()
             .or_else(|| board.repos.first().map(String::as_str));
         let (_, cost_units) = task_weight_and_units(&task);
-        let any_match = online_devices
-            .iter()
-            .any(|dev| device_matches_worker_task(dev, &task, repo, cost_units));
+        let effective_requires = board_proto::merge_requires(&board.requires, &task.requires);
+        let any_match = online_devices.iter().any(|dev| {
+            device_matches_worker_task(dev, &task, &effective_requires, repo, cost_units)
+        });
         if any_match {
             continue;
         }
-        let waited_on_sleeping = sleeping_devices
-            .iter()
-            .any(|dev| sleeping_device_matches_worker_task(dev, &task, repo, cost_units));
+        let waited_on_sleeping = sleeping_devices.iter().any(|dev| {
+            sleeping_device_matches_worker_task(dev, &task, &effective_requires, repo, cost_units)
+        });
         if waited_on_sleeping {
             continue;
         }
@@ -322,10 +327,10 @@ fn detect_unschedulable(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Re
         }
 
         let waited_mins = waited_ms / 60_000;
-        let reqs = if task.requires.is_empty() {
+        let reqs = if effective_requires.is_empty() {
             "none".to_owned()
         } else {
-            task.requires.join(", ")
+            effective_requires.join(", ")
         };
         let title = format!(
             "scheduler: {} unschedulable for {}m (0/{} online devices match)",
@@ -553,9 +558,10 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
             .as_deref()
             .or_else(|| board.repos.first().map(String::as_str));
         let (_, cost_units) = task_weight_and_units(&task);
-        let any_match = online_devices
-            .iter()
-            .any(|dev| device_matches_worker_task(dev, &task, repo, cost_units));
+        let effective_requires = board_proto::merge_requires(&board.requires, &task.requires);
+        let any_match = online_devices.iter().any(|dev| {
+            device_matches_worker_task(dev, &task, &effective_requires, repo, cost_units)
+        });
         if !any_match {
             continue;
         }

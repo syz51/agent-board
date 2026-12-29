@@ -26165,3 +26165,275 @@ async fn housekeeping_answers_gone_review_judge_ask_on_blocked_task_and_skips_pa
     assert_eq!(claimed[0]["housekeeping_action"]["ask_id"], ask_am);
     assert_eq!(claimed[0]["housekeeping_action"]["asker"], am_judge);
 }
+
+#[tokio::test]
+async fn dispatch_claim_enforces_board_requires_alongside_task_requires() {
+    let t = T::new();
+    let linux_tok = create_device(&t, "intel-mbp").await;
+    let mac_tok = create_device(&t, "mac-air").await;
+    let mac_xcode_tok = create_device(&t, "mac-pro").await;
+
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    autopilot_board(&t, "orca-plugins", &[REPO], 4).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/orca-plugins",
+        None,
+        Some(json!({ "requires": ["os:macos"] })),
+    )
+    .await;
+
+    // Task 1 has no task-level requires (inherits board `os:macos`).
+    let task_plain = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "agent": WORKER,
+                "board": "orca-plugins",
+                "title": "Run orca CLI verify",
+                "auto": true,
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Task 2 adds task-level `tool:xcode` on top of board `os:macos`.
+    let task_xcode = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "agent": WORKER,
+                "board": "orca-plugins",
+                "title": "Build macOS Swift helper",
+                "auto": true,
+                "requires": ["tool:xcode"],
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Task 3 is parked in `review` awaiting pre-merge review (no task-level requires).
+    let task_review = make_reviewed_task(&t, "orca-plugins", "Review macOS plugin", None).await;
+
+    // Task 4 has a passing pre-merge review and awaits deterministic `merge` (GitHub API only).
+    let task_merge = make_reviewed_task(
+        &t,
+        "orca-plugins",
+        "Merge reviewed plugin",
+        Some("review: pass. All checks passed.\ncheck: bun run verify => 0\npr: https://github.com/example/repo/pull/401"),
+    )
+    .await;
+
+    // Heartbeat Linux runner online so pathology and dispatch observe it.
+    let (s, _) = send_as(
+        &t,
+        &linux_tok,
+        "PUT",
+        "/v1/devices/intel-mbp/heartbeat",
+        None,
+        Some(json!({
+            "capacity": { "max_runs": 4, "weight_units": 8 },
+            "free_units": 8,
+            "capabilities": ["os:linux", "arch:x86_64"],
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+        })),
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    // 1. Linux runner MUST NOT claim worker or review runs from `orca-plugins`, and gets
+    //    `requires` holds naming `os:macos`.
+    let (s, linux_resp) = claim_as(
+        &t,
+        &linux_tok,
+        json!({
+            "device": "intel-mbp",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:linux", "arch:x86_64"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "review"],
+            "max_claims": 4,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{linux_resp}");
+    assert!(
+        linux_resp["claimed"].as_array().unwrap().is_empty(),
+        "Linux runner must not claim os:macos board tasks: {linux_resp}"
+    );
+    let holds = linux_resp["holds_summary"].as_array().unwrap();
+    assert!(
+        holds.iter().any(|h| {
+            h["reason"] == "requires"
+                && h["count"].as_u64().unwrap_or(0) >= 3
+                && h["detail"].as_str().unwrap_or("").contains("os:macos")
+        }),
+        "expected os:macos requires hold for workers + review on Linux: {holds:?}"
+    );
+
+    // 2. Deterministic pre-merge `merge` (GitHub API only) is NOT blocked by board `requires`.
+    let (s, linux_merge) = claim_as(
+        &t,
+        &linux_tok,
+        json!({
+            "device": "intel-mbp",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:linux", "arch:x86_64"],
+            "repos": [REPO],
+            "supported_kinds": ["merge"],
+            "max_claims": 2,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{linux_merge}");
+    assert_eq!(
+        linux_merge["claimed"].as_array().unwrap().len(),
+        1,
+        "{linux_merge}"
+    );
+    assert_eq!(linux_merge["claimed"][0]["run"]["kind"], "merge");
+    assert_eq!(linux_merge["claimed"][0]["run"]["task_id"], task_merge);
+
+    // 3. Unschedulable pathology sweep recognizes board `requires` when only Linux is online.
+    t.state
+        .db()
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            crate::ops::pathology::sweep_pathologies,
+        )
+        .unwrap();
+    t.advance(TimeDelta::minutes(61));
+    let (s, _) = send_as(
+        &t,
+        &linux_tok,
+        "PUT",
+        "/v1/devices/intel-mbp/heartbeat",
+        None,
+        Some(json!({
+            "capacity": { "max_runs": 4, "weight_units": 8 },
+            "free_units": 8,
+            "capabilities": ["os:linux", "arch:x86_64"],
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+        })),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let summary = t
+        .state
+        .db()
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            crate::ops::pathology::sweep_pathologies,
+        )
+        .unwrap();
+    assert!(
+        !summary.filed.is_empty(),
+        "expected board-level os:macos tasks to trigger unschedulable when only Linux is online: {summary:?}"
+    );
+    let fb_tasks = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await;
+    let unsched_body = fb_tasks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item["title"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&format!("{task_plain} unschedulable"))
+        })
+        .expect("unschedulable feedback item for task_plain")["body"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        unsched_body.contains("Requires: os:macos"),
+        "unschedulable body should report effective board requires: {unsched_body}"
+    );
+
+    // 4. macOS runner WITHOUT `tool:xcode` claims `task_plain` and `task_review`, while
+    //    `task_xcode` is held for missing `tool:xcode`.
+    let (s, mac_resp) = claim_as(
+        &t,
+        &mac_tok,
+        json!({
+            "device": "mac-air",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos", "arch:arm64"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "review"],
+            "max_claims": 4,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{mac_resp}");
+    let mac_claimed: Vec<&str> = mac_resp["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["run"]["task_id"].as_str())
+        .collect();
+    assert!(
+        mac_claimed.contains(&task_plain.as_str()),
+        "expected mac-air to claim {task_plain}: {mac_resp}"
+    );
+    assert!(
+        mac_claimed.contains(&task_review.as_str()),
+        "expected mac-air to claim review for {task_review}: {mac_resp}"
+    );
+    assert!(
+        !mac_claimed.contains(&task_xcode.as_str()),
+        "mac-air without tool:xcode must not claim {task_xcode}: {mac_resp}"
+    );
+    assert!(
+        mac_resp["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| {
+                h["reason"] == "requires"
+                    && h["detail"].as_str().unwrap_or("").contains("tool:xcode")
+            }),
+        "expected tool:xcode hold on mac-air: {mac_resp}"
+    );
+
+    // 5. macOS runner WITH `tool:xcode` claims `task_xcode`.
+    let (s, pro_resp) = claim_as(
+        &t,
+        &mac_xcode_tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos", "arch:arm64", "tool:xcode"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{pro_resp}");
+    assert_eq!(
+        pro_resp["claimed"].as_array().unwrap().len(),
+        1,
+        "{pro_resp}"
+    );
+    assert_eq!(pro_resp["claimed"][0]["run"]["task_id"], task_xcode);
+}

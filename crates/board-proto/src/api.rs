@@ -177,6 +177,11 @@ pub struct UpdateBoard {
     /// A server that predates it ignores it, so a client checks the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_mode: Option<DeployMode>,
+    /// Hard capability predicates required on runner devices for this board's tasks/runs
+    /// (e.g. `os:macos`). Absent leaves it unchanged; `[]` clears it.
+    /// A server that predates it ignores it, so a client checks the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<Vec<String>>,
 }
 
 /// `PUT /v1/usage`: a device daemon reports the account usage it read. The server keeps
@@ -2607,6 +2612,11 @@ mod tests {
             "older servers run automatic verdict judges off autopilot"
         );
         assert_eq!(update.verdict_judges, None);
+        assert!(
+            board.requires.is_empty(),
+            "older servers default board requires to empty"
+        );
+        assert_eq!(update.requires, None);
         // Older servers reject no field they do not know, and an unset one is not sent.
         let unset = serde_json::to_value(UpdateBoard::default()).unwrap();
         assert_eq!(unset["parallel_tasks"], serde_json::Value::Null);
@@ -2614,16 +2624,26 @@ mod tests {
         assert_eq!(unset["usage_stop_at"], serde_json::Value::Null);
         assert!(unset.get("reserve_exempt").is_none());
         assert!(unset.get("verdict_judges").is_none());
+        assert!(unset.get("requires").is_none());
         let set: UpdateBoard = serde_json::from_value(serde_json::json!({
             "dispatch": "daemon",
             "reserve_exempt": true,
             "verdict_judges": false,
+            "requires": ["os:macos"],
         }))
         .unwrap();
         assert_eq!(set.dispatch, Some(Dispatch::Daemon));
         assert_eq!(set.reserve_exempt, Some(true));
         assert_eq!(set.verdict_judges, Some(false));
+        assert_eq!(set.requires, Some(vec!["os:macos".to_owned()]));
         assert_eq!(serde_json::to_value(&set).unwrap()["reserve_exempt"], true);
+        assert_eq!(
+            serde_json::to_value(&set).unwrap()["requires"],
+            serde_json::json!(["os:macos"])
+        );
+        let cleared: UpdateBoard =
+            serde_json::from_value(serde_json::json!({ "requires": [] })).unwrap();
+        assert_eq!(cleared.requires, Some(Vec::new()));
     }
 
     #[test]

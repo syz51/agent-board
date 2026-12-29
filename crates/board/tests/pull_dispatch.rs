@@ -5929,6 +5929,7 @@ async fn legacy_review_skips_judge_on_conflicting_pr_and_reopens_for_rework() {
                 kind: None,
                 curate_every_secs: None,
                 deploy_mode: None,
+                requires: None,
                 dispatch: None,
             },
         )

@@ -1771,6 +1771,18 @@ pub enum BoardCommand {
         /// or manual (merge PRs and close tasks immediately; skip per-PR deploys).
         #[arg(long, value_parser = enum_arg_hiding::<board_proto::DeployMode>(&["unknown"]))]
         deploy_mode: Option<board_proto::DeployMode>,
+        /// Replace the board's required runner capabilities (e.g. os:macos), enforced on all
+        /// tasks/runs alongside task-level requires; repeat for more. Pass `--clear-requires`
+        /// (or `--requires ""`) to clear them.
+        #[arg(
+            long = "requires",
+            value_name = "CAPABILITY",
+            conflicts_with = "clear_requires"
+        )]
+        requires: Vec<String>,
+        /// Clear all required runner capabilities from the board.
+        #[arg(long, conflicts_with = "requires")]
+        clear_requires: bool,
     },
     /// Delete a closed board without open asks, with its tasks, notes, asks and history.
     /// User tokens only; it cannot be undone.
@@ -2902,10 +2914,21 @@ async fn dispatch(cli: Cli) -> Result<()> {
             kind,
             curate_every,
             deploy_mode,
+            requires,
+            clear_requires,
         }) => {
             let ctx = ctx()?;
             let until =
                 ops::resolve_until(&ctx, until.as_deref(), until_reset, chrono::Utc::now()).await?;
+            let requires = if clear_requires {
+                Some(Vec::new())
+            } else if requires.is_empty() {
+                None
+            } else if requires.len() == 1 && requires[0].trim().is_empty() {
+                Some(Vec::new())
+            } else {
+                Some(requires)
+            };
             let body = UpdateBoard {
                 title,
                 goal,
@@ -2924,6 +2947,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 kind: ops::parse_board_kind(kind)?,
                 curate_every_secs: ops::parse_curate_every(curate_every.as_deref())?,
                 deploy_mode: ops::parse_deploy_mode(deploy_mode)?,
+                requires,
             };
             ops::board_update(&ctx, &slug, body).await?
         }
@@ -3884,6 +3908,65 @@ mod tests {
                 "factory-12",
                 "--requires",
                 "custody:vps-operator",
+                "--clear-requires",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn board_update_requires_flags_parse_and_conflict_cleanly() {
+        let cli = Cli::try_parse_from([
+            "board",
+            "board",
+            "update",
+            "orca-plugins",
+            "--requires",
+            "os:macos",
+            "--requires",
+            "arch:arm64",
+        ])
+        .unwrap();
+        let Command::Board(BoardCommand::Update {
+            slug,
+            requires,
+            clear_requires,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected board update");
+        };
+        assert_eq!(slug.as_str(), "orca-plugins");
+        assert_eq!(requires, vec!["os:macos", "arch:arm64"]);
+        assert!(!clear_requires);
+
+        let cli = Cli::try_parse_from([
+            "board",
+            "board",
+            "update",
+            "orca-plugins",
+            "--clear-requires",
+        ])
+        .unwrap();
+        let Command::Board(BoardCommand::Update {
+            requires,
+            clear_requires,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected board update");
+        };
+        assert!(requires.is_empty());
+        assert!(clear_requires);
+
+        assert!(
+            Cli::try_parse_from([
+                "board",
+                "board",
+                "update",
+                "orca-plugins",
+                "--requires",
+                "os:macos",
                 "--clear-requires",
             ])
             .is_err()

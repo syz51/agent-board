@@ -1191,13 +1191,31 @@ async fn streamable_http_mcp_fleet_tools_end_to_end() {
                 "method": "tools/call",
                 "params": {
                     "name": "board_update",
-                    "arguments": {"board": "demo", "status": "paused"}
+                    "arguments": {"board": "demo", "status": "paused", "requires": ["os:macos"]}
                 }
             }),
         )
         .await;
     let paused_txt = paused["result"]["content"][0]["text"].as_str().unwrap();
     assert!(paused_txt.contains("paused"), "{paused_txt}");
+    assert!(paused_txt.contains("requires os:macos"), "{paused_txt}");
+
+    let cleared = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 111,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_update",
+                    "arguments": {"board": "demo", "requires": []}
+                }
+            }),
+        )
+        .await;
+    let cleared_txt = cleared["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!cleared_txt.contains("requires"), "{cleared_txt}");
 
     // 7. Unknown argument is rejected cleanly.
     let bad_arg = h

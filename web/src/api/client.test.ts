@@ -363,12 +363,19 @@ describe("api client parsing", () => {
 
   test("decodes v2 additive board and task fields and tolerates older servers omitting them", async () => {
     const baseBoard = state.board("factory");
-    const { kind: _bk, curate_every_secs: _bc, deploy_mode: _bd, ...legacyBoard } = baseBoard;
+    const {
+      kind: _bk,
+      curate_every_secs: _bc,
+      deploy_mode: _bd,
+      requires: _br,
+      ...legacyBoard
+    } = baseBoard;
     const v2Board = {
       ...legacyBoard,
       kind: "inbox",
       curate_every_secs: 43_200,
       deploy_mode: "manual",
+      requires: ["os:macos"],
     };
     const futureBoard = {
       ...legacyBoard,
@@ -416,10 +423,12 @@ describe("api client parsing", () => {
     });
 
     const decodedBoards = await api.boards();
-    expect(decodedBoards.map((b) => [b.kind, b.curate_every_secs, b.deploy_mode])).toEqual([
-      [null, null, "auto"],
-      ["inbox", 43_200, "manual"],
-      ["unknown", null, "unknown"],
+    expect(
+      decodedBoards.map((b) => [b.kind, b.curate_every_secs, b.deploy_mode, b.requires]),
+    ).toEqual([
+      [null, null, "auto", []],
+      ["inbox", 43_200, "manual", ["os:macos"]],
+      ["unknown", null, "unknown", []],
     ]);
 
     const decodedTasks = await api.tasks({ board: "factory" });

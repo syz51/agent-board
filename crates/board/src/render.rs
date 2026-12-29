@@ -1149,6 +1149,13 @@ pub fn board_line(board: &Board) -> String {
     if board.deploy_mode == board_proto::DeployMode::Manual {
         line.push_str(" · manual deploy");
     }
+    if !board.requires.is_empty() {
+        let _ = write!(
+            line,
+            " · requires {}",
+            escape_angles(&board.requires.join(","))
+        );
+    }
     if let Some(secs) = board.goal_review_every_secs {
         if secs == 0 {
             line.push_str(" · goal review off");
@@ -3030,6 +3037,44 @@ mod tests {
         let shown = task_detail(&angled, false);
         assert!(shown.contains("requires cap:\\u003ctag\\u003e"), "{shown}");
         assert!(!shown.contains('<') && !shown.contains('>'), "{shown}");
+    }
+
+    #[test]
+    fn board_line_displays_non_empty_requires_and_omits_empty() {
+        let at = "2026-11-25T10:00:00Z";
+        let make_board = |requires: Vec<&str>| -> board_proto::Board {
+            serde_json::from_value(json!({
+                "slug": "orca-plugins", "title": "orca-plugins", "goal": "", "status": "active",
+                "repos": [], "autopilot": false, "coordinator": null, "home_devices": [],
+                "requires": requires,
+                "counts": { "open": 0, "doing": 0, "blocked": 0, "review": 0, "done": 0,
+                            "dropped": 0, "ready": 0 },
+                "open_asks": 0,
+                "created_at": at, "updated_at": at,
+            }))
+            .unwrap()
+        };
+
+        let empty = make_board(vec![]);
+        assert!(!board_line(&empty).contains("requires"));
+
+        let pinned = make_board(vec!["os:macos", "arch:arm64"]);
+        assert!(
+            board_line(&pinned).contains(" · requires os:macos,arch:arm64"),
+            "{}",
+            board_line(&pinned)
+        );
+
+        let angled = make_board(vec!["cap:<tag>"]);
+        let rendered = board_line(&angled);
+        assert!(
+            rendered.contains(" · requires cap:\\u003ctag\\u003e"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains('<') && !rendered.contains('>'),
+            "{rendered}"
+        );
     }
 
     #[test]
