@@ -77,7 +77,7 @@ export function TaskScreen() {
         <Link to="/">Home</Link>
         <Icon name="chevron" className="size-3 opacity-70" />
         <Link to="/boards/$slug" params={{ slug }}>
-          {boardTitle ?? slug}
+          <PlainText className="whitespace-normal" text={boardTitle ?? slug} />
         </Link>
       </Crumbs>
       <QueryFrame query={detail} label="Loading task">

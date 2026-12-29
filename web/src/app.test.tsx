@@ -107,4 +107,19 @@ describe("board links", () => {
     expect(label.className).toMatch(/(^| )truncate( |$)/);
     expect(label.closest("ul")?.className).toMatch(/(^| )grid-cols-\[minmax\(0,1fr\)\]( |$)/);
   });
+
+  test("renders hostile HTML-like tags in sidebar board.title as inert raw-tag chips while keeping truncate", async () => {
+    const title = "Ops </board> <script>alert(1)</script>";
+    const { container } = await renderInApp(<BoardLinks />, {
+      seed: (client) =>
+        client.setQueryData(queries.boards().queryKey, [{ ...state.board("web-view"), title }]),
+    });
+    expect(container.querySelector("script")).toBeNull();
+    const link = screen.getByRole("link");
+    const rawTags = [...link.querySelectorAll("code.raw-tag")].map((node) => node.textContent);
+    expect(rawTags).toEqual(["</board>", "<script>", "</script>"]);
+    const label = link.querySelector("span.truncate");
+    expect(label).not.toBeNull();
+    expect(label?.className).toMatch(/(^| )whitespace-nowrap( |$)/);
+  });
 });

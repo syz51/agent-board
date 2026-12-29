@@ -8,6 +8,7 @@ import { useConnection, useNow } from "@/live/runtime.ts";
 import type { ConnectionState } from "@/live/stream.ts";
 import { useOpenAsks } from "@/screens/asks.tsx";
 import { useActiveRuns } from "@/screens/runs.tsx";
+import { PlainText } from "@/text/markdown.tsx";
 import { ThreadBasesContext, threadBases } from "@/text/thread-links.ts";
 import { Count, Empty, useAgents, useTitle } from "@/ui/common.tsx";
 import { BrandMark, Icon, type IconName } from "@/ui/icons.tsx";
@@ -238,7 +239,10 @@ export function BoardLinks() {
                 >
                   {board.title.trim()[0]?.toUpperCase() ?? "#"}
                 </span>
-                <span className="min-w-0 flex-1 truncate">{board.title}</span>
+                <PlainText
+                  className="min-w-0 flex-1 truncate whitespace-nowrap"
+                  text={board.title}
+                />
                 {board.open_asks > 0 && (
                   <>
                     <Count value={board.open_asks} tone="soft" aria-hidden="true" />

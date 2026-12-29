@@ -260,4 +260,70 @@ describe("HealthScreen", () => {
       globalThis.fetch = original;
     }
   });
+
+  test("renders hostile HTML-like tags in posture reasons, alert summary, and host/infra details as inert raw-tag chips", async () => {
+    const baseOverview = state.healthOverview(new URLSearchParams());
+    const hostileOverview = {
+      ...baseOverview,
+      posture: "degraded" as const,
+      posture_reasons: ["Posture <posture-tag> degraded"],
+      hosts: baseOverview.hosts.map((h, idx) =>
+        idx === 0
+          ? {
+              ...h,
+              containers: h.containers.map((c, cIdx) =>
+                cIdx === 0 ? { ...c, status_text: "Up <container-tag> healthy" } : c,
+              ),
+              services: h.services.map((s, sIdx) =>
+                sIdx === 0 ? { ...s, detail: "Daemon <service-tag> active" } : s,
+              ),
+            }
+          : h,
+      ),
+      storage: baseOverview.storage.map((s, idx) =>
+        idx === 0 ? { ...s, detail: "Pool <storage-tag> near quota" } : s,
+      ),
+      backups: baseOverview.backups.map((b, idx) =>
+        idx === 0 ? { ...b, detail: "Snapshot <backup-tag> ok" } : b,
+      ),
+      alerts: baseOverview.alerts.map((a) =>
+        !a.is_watchdog && a.name.toLowerCase() !== "watchdog"
+          ? { ...a, summary: "Quota <script>alert(1)</script> exceeded" }
+          : a,
+      ),
+      vault: baseOverview.vault.map((v, idx) =>
+        idx === 0 ? { ...v, detail: "Seal <vault-tag> clear" } : v,
+      ),
+      ci: baseOverview.ci.map((c, idx) =>
+        idx === 0 ? { ...c, detail: "Queue <ci-tag> idle" } : c,
+      ),
+      certs: baseOverview.certs.map((c, idx) =>
+        idx === 0 ? { ...c, detail: "Issuer <cert-tag> valid" } : c,
+      ),
+    };
+
+    const { container } = await renderRoute("/health", {
+      seed(client) {
+        seed(client);
+        client.setQueryData(queries.healthOverview(7).queryKey, hostileOverview);
+      },
+    });
+
+    expect(container.querySelector("script, img")).toBeNull();
+    const rawTags = [...container.querySelectorAll("code.raw-tag")].map((node) => node.textContent);
+    for (const expectedTag of [
+      "<posture-tag>",
+      "<container-tag>",
+      "<service-tag>",
+      "<storage-tag>",
+      "<backup-tag>",
+      "<script>",
+      "</script>",
+      "<vault-tag>",
+      "<ci-tag>",
+      "<cert-tag>",
+    ]) {
+      expect(rawTags).toContain(expectedTag);
+    }
+  });
 });

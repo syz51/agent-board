@@ -327,4 +327,31 @@ describe("Operator 4-tier Board UI", () => {
     );
     expect(within(proposalsRegion).getByText("Cache rendered markdown per note")).toBeTruthy();
   });
+
+  test("renders hostile HTML-like tags in board title as inert raw-tag chips in crumbs and page header", async () => {
+    const { state, seed } = setupServer();
+    const hostileTitle = "Ops </board> <script>alert(1)</script>";
+    const { container } = await renderRoute("/boards/web-view", {
+      seed(client) {
+        seed(client);
+        client.setQueryData(
+          queries.boards().queryKey,
+          state
+            .boards()
+            .map((board) =>
+              board.slug === "web-view" ? { ...board, title: hostileTitle } : board,
+            ),
+        );
+      },
+    });
+
+    const heading = await waitFor(() => screen.getByRole("heading", { level: 1 }));
+    expect(container.querySelector("script")).toBeNull();
+    const rawTagsIn = (el: Element | null) =>
+      [...(el?.querySelectorAll("code.raw-tag") ?? [])].map((node) => node.textContent);
+
+    expect(rawTagsIn(heading)).toEqual(["</board>", "<script>", "</script>"]);
+    const breadcrumb = screen.getByRole("navigation", { name: "Breadcrumb" });
+    expect(rawTagsIn(breadcrumb)).toEqual(["</board>", "<script>", "</script>"]);
+  });
 });

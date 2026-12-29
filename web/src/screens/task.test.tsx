@@ -497,4 +497,25 @@ describe("a task's page", () => {
       }),
     ).toThrow(/open or blocked/);
   });
+
+  test("renders hostile HTML-like tags in board breadcrumb title as inert raw-tag chips", async () => {
+    const hostileTitle = "Factory </board> <script>alert(1)</script>";
+    const { container } = await renderRoute("/tasks/factory-12", {
+      seed(client) {
+        seed("factory-12")(client);
+        client.setQueryData(
+          queries.boards().queryKey,
+          state
+            .boards()
+            .map((board) => (board.slug === "factory" ? { ...board, title: hostileTitle } : board)),
+        );
+      },
+    });
+
+    const breadcrumb = await waitFor(() => screen.getByRole("navigation", { name: "Breadcrumb" }));
+    expect(container.querySelector("script")).toBeNull();
+    const boardLink = within(breadcrumb).getByRole("link", { name: /Factory/ });
+    const rawTags = [...boardLink.querySelectorAll("code.raw-tag")].map((node) => node.textContent);
+    expect(rawTags).toEqual(["</board>", "<script>", "</script>"]);
+  });
 });

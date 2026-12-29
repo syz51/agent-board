@@ -134,6 +134,24 @@ describe("Who", () => {
     expect(screen.getByText(agent.title!)).toBeTruthy();
   });
 
+  test("renders hostile HTML-like tags in agent.title as inert raw-tag chips when withTitle is set", async () => {
+    const hostileAgent: Agent = {
+      ...agents[0]!,
+      id: "herder:hostile-1",
+      handle: "herder:dead",
+      title: "Deploy </board> <script>alert(1)</script>",
+      native_ids: {},
+    };
+    const map = agentIndex([...agents, hostileAgent]);
+    const { container } = await renderInApp(<Who id={hostileAgent.id} agents={map} withTitle />);
+    expect(container.querySelector("script")).toBeNull();
+    const link = screen.getByRole("link", { name: /herder:dead/ });
+    const rawTags = [...link.querySelectorAll("code.raw-tag")].map((node) => node.textContent);
+    expect(rawTags).toEqual(["</board>", "<script>", "</script>"]);
+    const titleSpan = link.querySelector("span.line-clamp-2");
+    expect(titleSpan?.className).toContain("whitespace-normal");
+  });
+
   test("an unknown agent and the user are plain text", async () => {
     await renderInApp(
       <>

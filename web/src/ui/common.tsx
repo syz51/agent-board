@@ -412,9 +412,10 @@ export function Who({
       <span className={cn("grid min-w-0", withTitle && title && "gap-0.5")}>
         <span className="truncate text-meta font-medium tabular-nums">{handle}</span>
         {withTitle && title && (
-          <span className="line-clamp-2 text-xs font-normal whitespace-normal text-muted-foreground">
-            {title}
-          </span>
+          <PlainText
+            className="line-clamp-2 text-xs font-normal whitespace-normal text-muted-foreground"
+            text={title}
+          />
         )}
       </span>
     </>

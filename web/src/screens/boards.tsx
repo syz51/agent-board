@@ -411,7 +411,12 @@ function AutopilotSwitch({ board }: { board: Board }) {
       </Switch>
       <ConfirmDialog
         open={confirming}
-        title={`Turn autopilot ${turningOn ? "on" : "off"} for ${board.title}?`}
+        title={
+          <>
+            Turn autopilot {turningOn ? "on" : "off"} for{" "}
+            <PlainText className="whitespace-normal" text={board.title} />?
+          </>
+        }
         confirmLabel={turningOn ? "Turn on" : "Turn off"}
         onConfirm={() => {
           setConfirming(false);

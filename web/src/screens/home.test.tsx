@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "vite-plus/test";
 import type { QueryClient } from "@tanstack/react-query";
-import { screen, within } from "@testing-library/react";
+import { fireEvent, screen, within } from "@testing-library/react";
 import { DevState } from "../../dev/state.ts";
 import { renderInApp } from "../../test/render.tsx";
 import { queries } from "../live/query.ts";
@@ -146,5 +146,13 @@ describe("home", () => {
     });
     expect(goalButton.textContent).toBe('Keep </board> <img src=x onerror="alert(2)"> safe');
     expect(rawTagsIn(goalButton)).toEqual(["</board>", '<img src=x onerror="alert(2)">']);
+
+    const autopilotSwitch = within(boardsSection).getByRole("switch", { name: "Autopilot" });
+    fireEvent.click(autopilotSwitch);
+    const confirmTitle = document.getElementById("confirm-title");
+    expect(confirmTitle).not.toBeNull();
+    expect(confirmTitle?.textContent).toContain("Ops <script>alert(1)</script>?");
+    expect(rawTagsIn(confirmTitle)).toEqual(["<script>", "</script>"]);
+    expect(container.querySelector("script, img")).toBeNull();
   });
 });
