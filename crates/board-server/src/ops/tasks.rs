@@ -6341,7 +6341,10 @@ pub(crate) fn park_task_for_secret(
 /// Applies the terminal outcome of a secret prompt to a task that was parked `blocked` on it:
 /// - `Saved`: writes a non-secret note (file path + expiry, never plaintext) and unblocks the
 ///   task back to `open` (clearing `owner`, `doing_since`, `blocked_reason`, releasing leases)
-///   unless an open `ask_user` or undone blocker still holds it.
+///   unless an open `ask_user` or undone blocker still holds it, in which case it keeps
+///   `status = blocked`, replaces the stale secret `blocked_reason` (noting the open ask, or
+///   clearing it to `None` when undone blockers alone hold the task), and emits a Trail Rule
+///   `task_updated` event.
 /// - `Declined` / `TimedOut` / `Cancelled`: keeps the task `blocked` (preventing re-dispatch
 ///   loops), updates `blocked_reason`, and writes a durable Trail Rule note + event.
 pub(crate) fn resolve_parked_secret_task(
@@ -6380,9 +6383,9 @@ pub(crate) fn resolve_parked_secret_task(
             expires_at,
             answered_locally,
         } => {
-            let has_open_ask = open_ask(cx, task_id)?.is_some();
-            let has_undone_blocker = !undone_blockers(cx, &task.blockers)?.is_empty();
-            let can_unblock = !has_open_ask && !has_undone_blocker;
+            let open_ask_id = open_ask(cx, task_id)?;
+            let undone = undone_blockers(cx, &task.blockers)?;
+            let can_unblock = open_ask_id.is_none() && undone.is_empty();
 
             let exp_display = expires_at
                 .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
@@ -6411,12 +6414,66 @@ pub(crate) fn resolve_parked_secret_task(
                 )
             };
 
-            if let Some(ref na) = note_agent {
-                insert_note(cx, &task.board, task_id, na, NoteKind::Note, note_text)?;
-            }
-
             if !can_unblock {
-                return Ok(false);
+                let new_reason = open_ask_id.map(|ask_id| format!("waiting on ask #{ask_id}"));
+                let cause = match (open_ask_id, undone.is_empty()) {
+                    (Some(ask_id), true) => format!(
+                        "secret request answered; task remains blocked on open ask #{ask_id}"
+                    ),
+                    (Some(ask_id), false) => format!(
+                        "secret request answered; task remains blocked on open ask #{ask_id} and \
+                         undone blockers: {}",
+                        undone.join(", ")
+                    ),
+                    (None, false) => format!(
+                        "secret request answered; task remains blocked on undone blockers: {}",
+                        undone.join(", ")
+                    ),
+                    (None, true) => {
+                        unreachable!("!can_unblock requires an open ask or undone blocker")
+                    }
+                };
+
+                let updated = cx.db.execute(
+                    "UPDATE tasks \
+                     SET blocked_reason = ?2, \
+                         version = version + 1, \
+                         updated_at = ?3 \
+                     WHERE id = ?1 AND status = 'blocked' AND version = ?4",
+                    params![task_id.as_str(), new_reason, now, task.version],
+                )?;
+                if updated == 0 {
+                    return Ok(false);
+                }
+
+                if let Some(ref na) = note_agent {
+                    insert_note(cx, &task.board, task_id, na, NoteKind::Note, note_text)?;
+                }
+
+                let mut payload = serde_json::json!({
+                    "fields": ["blocked_reason"],
+                    "blocked_reason": new_reason,
+                    "previous_blocked_reason": task.blocked_reason,
+                    "secret_request_id": request_id,
+                    "device": device,
+                    "reason": "secret_answered_still_blocked",
+                    "cause": cause,
+                    "auto": task.auto,
+                });
+                if let Some(ask_id) = open_ask_id {
+                    payload["open_ask"] = serde_json::json!(ask_id);
+                }
+                if !undone.is_empty() {
+                    payload["undone_blockers"] = serde_json::json!(undone);
+                }
+                cx.emit(
+                    Some(&task.board),
+                    "server",
+                    EventType::TaskUpdated,
+                    Some(task_id),
+                    payload,
+                )?;
+                return Ok(true);
             }
 
             let is_proposal = is_unaccepted_proposal(&task);
@@ -6446,6 +6503,10 @@ pub(crate) fn resolve_parked_secret_task(
             )?;
             if updated == 0 {
                 return Ok(false);
+            }
+
+            if let Some(ref na) = note_agent {
+                insert_note(cx, &task.board, task_id, na, NoteKind::Note, note_text)?;
             }
 
             crate::ops::leases::release_for_task(cx, task_id, &task.board, "server")?;

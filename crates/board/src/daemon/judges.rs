@@ -5175,6 +5175,7 @@ pub(crate) fn has_live_host_or_deploy_acceptance(acceptance: &str) -> bool {
 pub(crate) fn evaluate_tier0_review_fast_path(
     detail: &TaskDetail,
     board_repos: &[String],
+    board_requires: &[String],
     pr: Option<&PullRequest>,
     diff: &Tier0DiffSummary<'_>,
     dispatch_agent: &AgentId,
@@ -5237,10 +5238,9 @@ pub(crate) fn evaluate_tier0_review_fast_path(
         return Tier0Decision::Skip("live_host_acceptance");
     }
     if detail.task.wait_for_device.is_some()
-        || detail
-            .task
-            .requires
+        || board_requires
             .iter()
+            .chain(detail.task.requires.iter())
             .any(|r| r.starts_with(board_proto::DEVICE_CAPABILITY_PREFIX))
     {
         return Tier0Decision::Skip("device_targeted");
@@ -8562,7 +8562,7 @@ mod tests {
         let pr = base_pr();
         let files_xs = vec!["crates/board/src/render.rs".to_owned()];
         let diff_xs = make_diff(&files_xs, 20, 20); // exact 40-line boundary
-        match evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_xs, &dispatch) {
+        match evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_xs, &dispatch) {
             Tier0Decision::Pass(ev) => {
                 assert_eq!(ev.basis, Tier0Basis::XsSize);
                 assert_eq!(ev.pr_url, pr.url);
@@ -8580,7 +8580,7 @@ mod tests {
         draft_ok.merge_state = MergeState::Waits;
         draft_ok.draft_mergeable = true;
         assert!(matches!(
-            evaluate_tier0_review_fast_path(&d, &repos, Some(&draft_ok), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&draft_ok), &diff_xs, &dispatch),
             Tier0Decision::Pass(_)
         ));
 
@@ -8590,7 +8590,14 @@ mod tests {
         d_docs.task.title = "Clarify quickstart docs".to_owned();
         let files_docs = vec!["README.md".to_owned(), "docs/notes.txt".to_owned()];
         let diff_docs = make_diff(&files_docs, 15, 5);
-        match evaluate_tier0_review_fast_path(&d_docs, &repos, Some(&pr), &diff_docs, &dispatch) {
+        match evaluate_tier0_review_fast_path(
+            &d_docs,
+            &repos,
+            &[],
+            Some(&pr),
+            &diff_docs,
+            &dispatch,
+        ) {
             Tier0Decision::Pass(ev) => assert_eq!(ev.basis, Tier0Basis::DocsOnly),
             other => panic!("expected Tier0 Pass on docs-only PR, got {other:?}"),
         }
@@ -8607,7 +8614,7 @@ mod tests {
             let f = vec![prompt_path.to_owned()];
             let diff = make_diff(&f, 2, 1);
             assert_eq!(
-                evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff, &dispatch),
+                evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff, &dispatch),
                 Tier0Decision::Skip("excluded_path"),
                 "prompt path {prompt_path} must be excluded from Tier 0"
             );
@@ -8632,7 +8639,7 @@ mod tests {
         ] {
             let f = vec![bad_path.to_owned()];
             let diff = make_diff(&f, 2, 1);
-            let res = evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff, &dispatch);
+            let res = evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff, &dispatch);
             assert!(
                 matches!(
                     res,
@@ -8645,31 +8652,38 @@ mod tests {
         // 4. Size limits: >40 changed lines or >2 changed files or truncated/binary/unverified.
         let diff_41 = make_diff(&files_xs, 21, 20);
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_41, &dispatch),
+            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_41, &dispatch),
             Tier0Decision::Skip("too_many_lines")
         );
         let files_3 = vec!["a.rs".into(), "b.rs".into(), "c.rs".into()];
         let diff_3 = make_diff(&files_3, 3, 0);
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_3, &dispatch),
+            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_3, &dispatch),
             Tier0Decision::Skip("too_many_files")
         );
         let mut diff_trunc = make_diff(&files_xs, 2, 1);
         diff_trunc.files_truncated = true;
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_trunc, &dispatch),
+            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_trunc, &dispatch),
             Tier0Decision::Skip("diff_truncated_or_unverified")
         );
         let mut diff_unverified = make_diff(&files_xs, 2, 1);
         diff_unverified.head_oid_verified = false;
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_unverified, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                Some(&pr),
+                &diff_unverified,
+                &dispatch
+            ),
             Tier0Decision::Skip("diff_truncated_or_unverified")
         );
         let mut diff_bin = make_diff(&files_xs, 2, 1);
         diff_bin.line_counts = None;
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr), &diff_bin, &dispatch),
+            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_bin, &dispatch),
             Tier0Decision::Skip("diff_empty_or_binary")
         );
 
@@ -8677,13 +8691,27 @@ mod tests {
         let mut pr_no_checks = base_pr();
         pr_no_checks.passed_checks.clear();
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr_no_checks), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                Some(&pr_no_checks),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Skip("no_passing_checks")
         );
         let mut pr_pending = base_pr();
         pr_pending.checks = Checks::Pending;
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr_pending), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                Some(&pr_pending),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Skip("no_passing_checks")
         );
         for bad_state in [
@@ -8695,7 +8723,14 @@ mod tests {
             let mut pr_bad = base_pr();
             pr_bad.merge_state = bad_state;
             assert_eq!(
-                evaluate_tier0_review_fast_path(&d, &repos, Some(&pr_bad), &diff_xs, &dispatch),
+                evaluate_tier0_review_fast_path(
+                    &d,
+                    &repos,
+                    &[],
+                    Some(&pr_bad),
+                    &diff_xs,
+                    &dispatch
+                ),
                 Tier0Decision::Skip("merge_state_not_clean"),
                 "merge_state={bad_state:?} must fail Tier 0"
             );
@@ -8709,6 +8744,7 @@ mod tests {
             evaluate_tier0_review_fast_path(
                 &d,
                 &repos,
+                &[],
                 Some(&pr_draft_blocked),
                 &diff_xs,
                 &dispatch
@@ -8718,7 +8754,14 @@ mod tests {
         let mut pr_req_rev = base_pr();
         pr_req_rev.review_decision = ReviewDecision::ReviewRequired;
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, Some(&pr_req_rev), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                Some(&pr_req_rev),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Skip("review_decision_blocked")
         );
 
@@ -8732,7 +8775,14 @@ mod tests {
             "2026-12-25T10:00:00Z",
         ));
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d_pr_none, &repos, Some(&pr), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d_pr_none,
+                &repos,
+                &[],
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Skip("pr_none")
         );
 
@@ -8745,7 +8795,14 @@ mod tests {
             "2026-12-25T10:00:00Z",
         ));
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d_finding, &repos, Some(&pr), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d_finding,
+                &repos,
+                &[],
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Skip("prior_fail_or_finding")
         );
 
@@ -8758,14 +8815,14 @@ mod tests {
             "2026-12-25T10:00:00Z",
         ));
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d_fail, &repos, Some(&pr), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(&d_fail, &repos, &[], Some(&pr), &diff_xs, &dispatch),
             Tier0Decision::Skip("prior_fail_or_finding")
         );
 
         let mut d_after = base_detail();
         d_after.task.acceptance = "after merge: check service health".to_owned();
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d_after, &repos, Some(&pr), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(&d_after, &repos, &[], Some(&pr), &diff_xs, &dispatch),
             Tier0Decision::Skip("after_merge_check")
         );
 
@@ -8778,7 +8835,7 @@ mod tests {
             let mut d_rc = base_detail();
             d_rc.task.title = title.to_owned();
             assert_eq!(
-                evaluate_tier0_review_fast_path(&d_rc, &repos, Some(&pr), &diff_xs, &dispatch),
+                evaluate_tier0_review_fast_path(&d_rc, &repos, &[], Some(&pr), &diff_xs, &dispatch),
                 Tier0Decision::Skip("revisit_or_climb"),
                 "title {title:?} must fail Tier 0"
             );
@@ -8797,7 +8854,14 @@ mod tests {
             let mut d_live = base_detail();
             d_live.task.acceptance = acc.to_owned();
             assert_eq!(
-                evaluate_tier0_review_fast_path(&d_live, &repos, Some(&pr), &diff_xs, &dispatch),
+                evaluate_tier0_review_fast_path(
+                    &d_live,
+                    &repos,
+                    &[],
+                    Some(&pr),
+                    &diff_xs,
+                    &dispatch
+                ),
                 Tier0Decision::Skip("live_host_acceptance"),
                 "acceptance {acc:?} must fail Tier 0"
             );
@@ -8807,7 +8871,14 @@ mod tests {
         d_safe_words.task.acceptance =
             "Project pair logic handles what the user said cleanly; cargo test passes".to_owned();
         assert!(matches!(
-            evaluate_tier0_review_fast_path(&d_safe_words, &repos, Some(&pr), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d_safe_words,
+                &repos,
+                &[],
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Pass(_)
         ));
 
@@ -8815,8 +8886,60 @@ mod tests {
         let mut d_small = base_detail();
         d_small.task.size = Some(TaskSize::S);
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d_small, &repos, Some(&pr), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(&d_small, &repos, &[], Some(&pr), &diff_xs, &dispatch),
             Tier0Decision::Skip("not_xs_or_docs_only")
+        );
+
+        // 8. Device capabilities from either board.requires or task.requires skip Tier 0,
+        // while non-device board requirements (e.g. os:macos) still allow Tier 0 pass.
+        let board_device_req = vec!["device:laptop-air".to_owned()];
+        assert_eq!(
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &board_device_req,
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
+            Tier0Decision::Skip("device_targeted")
+        );
+        let board_mixed_req = vec!["os:macos".to_owned(), "device:laptop-air".to_owned()];
+        assert_eq!(
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &board_mixed_req,
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
+            Tier0Decision::Skip("device_targeted")
+        );
+        let board_non_device_req = vec!["os:macos".to_owned()];
+        assert!(matches!(
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &board_non_device_req,
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
+            Tier0Decision::Pass(_)
+        ));
+        let mut d_task_device = base_detail();
+        d_task_device.task.requires = vec!["device:laptop-air".to_owned()];
+        assert_eq!(
+            evaluate_tier0_review_fast_path(
+                &d_task_device,
+                &repos,
+                &[],
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
+            Tier0Decision::Skip("device_targeted")
         );
     }
 

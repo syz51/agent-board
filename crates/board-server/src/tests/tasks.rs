@@ -13592,3 +13592,369 @@ async fn sweep_once_reconciles_orphaned_secret_parked_tasks_after_server_restart
     assert_eq!(reopened["blocked_reason"], Value::Null);
     assert_eq!(reopened["ready"], true);
 }
+
+#[tokio::test]
+async fn saved_secret_with_open_ask_or_undone_blocker_updates_blocked_reason_without_restart_false_positive()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let t = T::over(crate::Db::open(&db_path).unwrap(), |_| {});
+    t.register(A, Some(REPO), Some("main")).await;
+    t.register(B, Some(REPO), Some("main")).await;
+    t.register(C, Some(REPO), Some("main")).await;
+    t.board("factory", &[REPO]).await;
+
+    let dep_id = t.task(A, "factory", "Undone prerequisite").await;
+
+    // Case A: Saved secret while an open ask holds the task -> blocked_reason moves from the
+    // stale secret wait prefix to `waiting on ask #<id>` with a Trail Rule task_updated event.
+    let ask_task = t.task(A, "factory", "Needs secret and user decision").await;
+    assert!(t.claim(A, &ask_task).await.0.is_success());
+    let ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "task": ask_task,
+                "kind": "decision",
+                "question": "Pick target environment?",
+                "options": ["staging", "prod"],
+            })),
+        )
+        .await;
+    let ask_id = ask["id"].as_i64().unwrap();
+
+    t.ok(
+        "POST",
+        "/v1/secrets",
+        Some(A),
+        Some(json!({
+            "request_id": "sec-saved-ask",
+            "device": "mac",
+            "agent": A,
+            "session": "t3_saved_ask",
+            "label": "Deploy token",
+            "reason": "Authenticate deploy",
+            "prompt_ttl_secs": 600,
+            "task_id": ask_task,
+            "park_task_on_detach": true,
+        })),
+    )
+    .await;
+    let det_ask = t
+        .ok("POST", "/v1/secrets/sec-saved-ask/detach", Some(A), None)
+        .await;
+    assert_eq!(det_ask["parked_task"], ask_task);
+    let ask_parked = t.get_task(&ask_task).await;
+    assert_eq!(
+        ask_parked["blocked_reason"],
+        "waiting on secret request sec-saved-ask (\"Deploy token\")"
+    );
+
+    let saved_ask = t
+        .ok(
+            "POST",
+            "/v1/secrets/sec-saved-ask/cancel",
+            Some(A),
+            Some(json!({ "answered_locally": true })),
+        )
+        .await;
+    assert_eq!(saved_ask["status"], "saved");
+
+    let ask_after_detail = t
+        .ok("GET", &format!("/v1/tasks/{ask_task}"), None, None)
+        .await;
+    let ask_after = &ask_after_detail["task"];
+    assert_eq!(ask_after["status"], "blocked");
+    assert_eq!(
+        ask_after["version"],
+        ask_parked["version"].as_i64().unwrap() + 1
+    );
+    let expected_ask_reason = format!("waiting on ask #{ask_id}");
+    assert_eq!(ask_after["blocked_reason"], expected_ask_reason);
+    assert!(
+        ask_after_detail["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| {
+                let text = n["text"].as_str().unwrap_or("");
+                text.contains("sec-saved-ask") && text.contains("answered locally")
+            }),
+        "expected answered secret note: {ask_after_detail}"
+    );
+    let ask_events = events_of(&t, &ask_task).await;
+    let ask_ev = ask_events
+        .iter()
+        .find(|(ty, p)| ty == "task_updated" && p["reason"] == "secret_answered_still_blocked")
+        .expect("secret_answered_still_blocked event on ask_task");
+    assert_eq!(ask_ev.1["fields"], json!(["blocked_reason"]));
+    assert_eq!(ask_ev.1["blocked_reason"], expected_ask_reason);
+    assert_eq!(
+        ask_ev.1["previous_blocked_reason"],
+        ask_parked["blocked_reason"]
+    );
+    assert_eq!(ask_ev.1["secret_request_id"], "sec-saved-ask");
+    assert_eq!(ask_ev.1["open_ask"], ask_id);
+
+    // Subsequent metadata PATCH on the still-blocked task remains valid.
+    let (patch_status, patched_ask) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{ask_task}"),
+            Some(json!({ "priority": "p1", "version": ask_after["version"] })),
+        )
+        .await;
+    assert!(patch_status.is_success(), "{patched_ask}");
+    assert_eq!(patched_ask["blocked_reason"], expected_ask_reason);
+
+    // Case B: Saved secret while an undone blocker holds the task (no open ask) ->
+    // blocked_reason is cleared to null since the undone blocker justifies status=blocked.
+    let blocker_task = t.task(B, "factory", "Needs secret and prerequisite").await;
+    assert!(t.claim(B, &blocker_task).await.0.is_success());
+    let (add_blk_status, with_blk) = t
+        .patch(B, &blocker_task, json!({ "blockers": [dep_id] }))
+        .await;
+    assert!(add_blk_status.is_success(), "{with_blk}");
+
+    t.ok(
+        "POST",
+        "/v1/secrets",
+        Some(B),
+        Some(json!({
+            "request_id": "sec-saved-blocker",
+            "device": "mac",
+            "agent": B,
+            "session": "t3_saved_blocker",
+            "label": "DB password",
+            "reason": "Run migration",
+            "prompt_ttl_secs": 600,
+            "task_id": blocker_task,
+            "park_task_on_detach": true,
+        })),
+    )
+    .await;
+    let det_blk = t
+        .ok(
+            "POST",
+            "/v1/secrets/sec-saved-blocker/detach",
+            Some(B),
+            None,
+        )
+        .await;
+    assert_eq!(det_blk["parked_task"], blocker_task);
+    let blk_parked = t.get_task(&blocker_task).await;
+    assert_eq!(
+        blk_parked["blocked_reason"],
+        "waiting on secret request sec-saved-blocker (\"DB password\")"
+    );
+
+    let saved_blk = t
+        .ok(
+            "POST",
+            "/v1/secrets/sec-saved-blocker/cancel",
+            Some(B),
+            Some(json!({ "answered_locally": true })),
+        )
+        .await;
+    assert_eq!(saved_blk["status"], "saved");
+
+    let blk_after_detail = t
+        .ok("GET", &format!("/v1/tasks/{blocker_task}"), None, None)
+        .await;
+    let blk_after = &blk_after_detail["task"];
+    assert_eq!(blk_after["status"], "blocked");
+    assert_eq!(
+        blk_after["version"],
+        blk_parked["version"].as_i64().unwrap() + 1
+    );
+    assert_eq!(blk_after["blocked_reason"], Value::Null);
+    let blk_events = events_of(&t, &blocker_task).await;
+    let blk_ev = blk_events
+        .iter()
+        .find(|(ty, p)| ty == "task_updated" && p["reason"] == "secret_answered_still_blocked")
+        .expect("secret_answered_still_blocked event on blocker_task");
+    assert_eq!(blk_ev.1["fields"], json!(["blocked_reason"]));
+    assert_eq!(blk_ev.1["blocked_reason"], Value::Null);
+    assert_eq!(
+        blk_ev.1["previous_blocked_reason"],
+        blk_parked["blocked_reason"]
+    );
+    assert_eq!(blk_ev.1["secret_request_id"], "sec-saved-blocker");
+    assert_eq!(
+        blk_ev.1["undone_blockers"],
+        json!([format!("{dep_id} (open)")])
+    );
+
+    // Subsequent metadata PATCH on the blocker-held task remains valid with null blocked_reason.
+    let (patch_blk_status, patched_blk) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{blocker_task}"),
+            Some(json!({ "priority": "p1", "version": blk_after["version"] })),
+        )
+        .await;
+    assert!(patch_blk_status.is_success(), "{patched_blk}");
+    assert_eq!(patched_blk["blocked_reason"], Value::Null);
+
+    // Case C: Both an open ask and an undone blocker hold the task -> blocked_reason names the
+    // open ask and the Trail Rule event records both open_ask and undone_blockers.
+    let both_task = t.task(C, "factory", "Needs secret, ask, and blocker").await;
+    assert!(t.claim(C, &both_task).await.0.is_success());
+    assert!(
+        t.patch(C, &both_task, json!({ "blockers": [dep_id] }))
+            .await
+            .0
+            .is_success()
+    );
+    let both_ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(C),
+            Some(json!({
+                "agent": C,
+                "board": "factory",
+                "task": both_task,
+                "kind": "decision",
+                "question": "Proceed after prerequisite?",
+                "options": ["yes", "no"],
+            })),
+        )
+        .await;
+    let both_ask_id = both_ask["id"].as_i64().unwrap();
+    t.ok(
+        "POST",
+        "/v1/secrets",
+        Some(C),
+        Some(json!({
+            "request_id": "sec-saved-both",
+            "device": "mac",
+            "agent": C,
+            "session": "t3_saved_both",
+            "label": "API key",
+            "reason": "Call upstream",
+            "prompt_ttl_secs": 600,
+            "task_id": both_task,
+            "park_task_on_detach": true,
+        })),
+    )
+    .await;
+    t.ok("POST", "/v1/secrets/sec-saved-both/detach", Some(C), None)
+        .await;
+    let saved_both = t
+        .ok(
+            "POST",
+            "/v1/secrets/sec-saved-both/cancel",
+            Some(C),
+            Some(json!({ "answered_locally": true })),
+        )
+        .await;
+    assert_eq!(saved_both["status"], "saved");
+    let both_after = t.get_task(&both_task).await;
+    let expected_both_reason = format!("waiting on ask #{both_ask_id}");
+    assert_eq!(both_after["status"], "blocked");
+    assert_eq!(both_after["blocked_reason"], expected_both_reason);
+    let both_events = events_of(&t, &both_task).await;
+    let both_ev = both_events
+        .iter()
+        .find(|(ty, p)| ty == "task_updated" && p["reason"] == "secret_answered_still_blocked")
+        .expect("secret_answered_still_blocked event on both_task");
+    assert_eq!(both_ev.1["open_ask"], both_ask_id);
+    assert_eq!(
+        both_ev.1["undone_blockers"],
+        json!([format!("{dep_id} (open)")])
+    );
+
+    let snap_versions = [
+        (
+            ask_task.clone(),
+            patched_ask["version"].clone(),
+            json!(expected_ask_reason),
+        ),
+        (
+            blocker_task.clone(),
+            patched_blk["version"].clone(),
+            Value::Null,
+        ),
+        (
+            both_task.clone(),
+            both_after["version"].clone(),
+            json!(expected_both_reason),
+        ),
+    ];
+    let snap_counts: Vec<(usize, usize)> = {
+        let mut out = Vec::new();
+        for (tid, _, _) in &snap_versions {
+            let d = t.ok("GET", &format!("/v1/tasks/{tid}"), None, None).await;
+            let n = d["notes"].as_array().unwrap().len();
+            let e = events_of(&t, tid).await.len();
+            out.push((n, e));
+        }
+        out
+    };
+
+    // Advance past SecretBroker TOMBSTONE_KEEP_SECS (300s) so all three tombstones are evicted,
+    // then run sweep_once: none of the tasks may be flagged as secret_lost_on_restart.
+    t.advance(TimeDelta::seconds(360));
+    for req_id in ["sec-saved-ask", "sec-saved-blocker", "sec-saved-both"] {
+        let (code, _, _) = t
+            .fail("GET", &format!("/v1/secrets/{req_id}"), Some(A), None)
+            .await;
+        assert_eq!(code, 404, "tombstone for {req_id} should be evicted");
+    }
+    crate::sweep_once(&t.state).await;
+
+    for ((tid, expected_ver, expected_reason), (expected_notes, expected_events)) in
+        snap_versions.iter().zip(&snap_counts)
+    {
+        let d = t.ok("GET", &format!("/v1/tasks/{tid}"), None, None).await;
+        assert_eq!(d["task"]["status"], "blocked", "{tid}");
+        assert_eq!(d["task"]["version"], *expected_ver, "{tid}");
+        assert_eq!(d["task"]["blocked_reason"], *expected_reason, "{tid}");
+        assert_eq!(
+            d["notes"].as_array().unwrap().len(),
+            *expected_notes,
+            "{tid}"
+        );
+        let evs = events_of(&t, tid).await;
+        assert_eq!(evs.len(), *expected_events, "{tid}");
+        assert!(
+            !evs.iter()
+                .any(|(ty, p)| ty == "task_updated" && p["reason"] == "secret_lost_on_restart"),
+            "unexpected secret_lost_on_restart after tombstone expiry for {tid}: {evs:?}"
+        );
+    }
+
+    // Simulated board-server restart over the same SQLite DB + sweep_once must likewise emit
+    // no secret_lost_on_restart event or mutation.
+    let restarted = t.restart(crate::Db::open(&db_path).unwrap());
+    restarted.advance(TimeDelta::seconds(60));
+    crate::sweep_once(&restarted.state).await;
+
+    for ((tid, expected_ver, expected_reason), (expected_notes, expected_events)) in
+        snap_versions.iter().zip(&snap_counts)
+    {
+        let d = restarted
+            .ok("GET", &format!("/v1/tasks/{tid}"), None, None)
+            .await;
+        assert_eq!(d["task"]["status"], "blocked", "{tid}");
+        assert_eq!(d["task"]["version"], *expected_ver, "{tid}");
+        assert_eq!(d["task"]["blocked_reason"], *expected_reason, "{tid}");
+        assert_eq!(
+            d["notes"].as_array().unwrap().len(),
+            *expected_notes,
+            "{tid}"
+        );
+        let evs = events_of(&restarted, tid).await;
+        assert_eq!(evs.len(), *expected_events, "{tid}");
+        assert!(
+            !evs.iter()
+                .any(|(ty, p)| ty == "task_updated" && p["reason"] == "secret_lost_on_restart"),
+            "unexpected secret_lost_on_restart after server restart for {tid}: {evs:?}"
+        );
+    }
+}

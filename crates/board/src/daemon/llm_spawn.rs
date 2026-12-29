@@ -1090,6 +1090,7 @@ impl Daemon {
                         match judges::evaluate_tier0_review_fast_path(
                             detail,
                             &board.repos,
+                            &board.requires,
                             pr_view.as_deref(),
                             &diff_summary,
                             &dispatch_agent,
