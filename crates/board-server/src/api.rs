@@ -2678,7 +2678,15 @@ async fn detach_secret(
             .secret_broker()
             .get(&id, state.now(), state.public_url())?;
     require_secret_owner_or_user(&caller, &owner_device, owner_agent.as_ref())?;
-    let (resp, _, _) = state.secret_broker().detach(&id, state.now())?;
+    let resp = state
+        .secret_broker()
+        .detach(
+            &id,
+            secret_broker::DETACH_SETTLE_TIMEOUT,
+            || state.now(),
+            state.stopped(),
+        )
+        .await?;
     Ok(Json(resp))
 }
 
