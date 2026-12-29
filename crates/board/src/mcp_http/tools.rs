@@ -1019,7 +1019,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "blocked_reason",
                     s(
-                        "Reason when moving to blocked.",
+                        "Reason when moving to blocked. Blocks other agents from claiming even after blockers finish; use status=open with blockers if waiting only on blockers.",
                         crate::ops::limits().note_chars,
                     ),
                     false,
@@ -1755,6 +1755,8 @@ impl FleetMcp {
                     }
                     ops::soft_aim_nudge(&checked)
                 };
+                let touches_blocked_state =
+                    a.status.is_some() || a.blockers.is_some() || a.blocked_reason.is_some();
                 let body = UpdateTask {
                     agent: Some(self.agent_id.clone().into()),
                     version: current.task.version,
@@ -1788,6 +1790,12 @@ impl FleetMcp {
                 };
                 let updated = self.agent_client.update_task(&a.id, &body).await?;
                 let mut out = format!("updated {}", render::task_line(&updated));
+                if let Some(warning) =
+                    ops::blocked_reason_with_blockers_warning(&updated, touches_blocked_state)
+                {
+                    out.push('\n');
+                    out.push_str(&warning);
+                }
                 if let Some(hint) = nudge {
                     out.push('\n');
                     out.push_str(&hint);
@@ -3258,5 +3266,130 @@ mod tests {
         );
         assert!(compact.contains("mcp-http token-only control"), "{compact}");
         assert!(!compact.contains("offline"), "{compact}");
+    }
+
+    #[test]
+    fn task_update_blocked_reason_schema_notes_claim_hold() {
+        let all = tools();
+        let update = all
+            .iter()
+            .find(|t| t.name == "task_update")
+            .expect("task_update tool must exist");
+        let desc = update.input_schema["properties"]["blocked_reason"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            desc.contains("Blocks other agents from claiming even after blockers finish")
+                && desc.contains("status=open"),
+            "{desc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_update_warns_when_blocked_task_has_both_blockers_and_blocked_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_db = dir.path().join("board.sqlite");
+        let db = board_server::Db::open(&server_db).unwrap();
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let token = board_server::create_device(&server_db, &device, true).unwrap();
+        let srv_cfg = board_server::ServerConfig::new(&server_db);
+        let clock = Arc::new(board_server::ManualClock::new(
+            "2026-12-29T12:00:00Z".parse().unwrap(),
+        ));
+        let state = board_server::AppState::new(db, &srv_cfg, clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        let server_url = format!("http://{addr}");
+
+        let user_client = Client::new(&server_url, token, None, None).unwrap();
+        let slug: BoardSlug = "demo".parse().unwrap();
+        user_client
+            .create_board(&board_proto::CreateBoard {
+                slug: slug.clone(),
+                title: "Demo".to_owned(),
+                goal: String::new(),
+                repos: Vec::new(),
+                autopilot: true,
+                home_devices: Vec::new(),
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        let mcp = FleetMcp::new(user_client, "antigravity:mcp-http".parse().unwrap(), device);
+        let blocker_out = mcp
+            .call(
+                "task_add",
+                json!({"board": "demo", "title": "Blocker task", "priority": "p2"}),
+            )
+            .await
+            .unwrap();
+        assert!(blocker_out.contains("demo-1"), "{blocker_out}");
+        let target_out = mcp
+            .call(
+                "task_add",
+                json!({"board": "demo", "title": "Target task", "priority": "p2"}),
+            )
+            .await
+            .unwrap();
+        assert!(target_out.contains("demo-2"), "{target_out}");
+
+        // 1. status=blocked + blockers + blocked_reason -> warns.
+        let out = mcp
+            .call(
+                "task_update",
+                json!({
+                    "id": "demo-2",
+                    "status": "blocked",
+                    "blockers": ["demo-1"],
+                    "blocked_reason": "Waiting on demo-1"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.contains("both blockers and blocked_reason")
+                && out.contains("task_update demo-2 status=open"),
+            "{out}"
+        );
+
+        // 2. Updating only title on that blocked task -> no warning.
+        let out = mcp
+            .call(
+                "task_update",
+                json!({"id": "demo-2", "title": "Target task updated"}),
+            )
+            .await
+            .unwrap();
+        assert!(!out.contains("both blockers and blocked_reason"), "{out}");
+
+        // 3. Clearing blockers while keeping blocked_reason -> no warning.
+        let out = mcp
+            .call("task_update", json!({"id": "demo-2", "blockers": []}))
+            .await
+            .unwrap();
+        assert!(!out.contains("both blockers and blocked_reason"), "{out}");
+
+        // 4. Moving to status=open with blockers (no blocked_reason) -> no warning.
+        let out = mcp
+            .call(
+                "task_update",
+                json!({"id": "demo-2", "status": "open", "blockers": ["demo-1"]}),
+            )
+            .await
+            .unwrap();
+        assert!(!out.contains("both blockers and blocked_reason"), "{out}");
+
+        // 5. status=blocked with only blockers (no blocked_reason) -> no warning.
+        let out = mcp
+            .call("task_update", json!({"id": "demo-2", "status": "blocked"}))
+            .await
+            .unwrap();
+        assert!(!out.contains("both blockers and blocked_reason"), "{out}");
+
+        server_task.abort();
     }
 }

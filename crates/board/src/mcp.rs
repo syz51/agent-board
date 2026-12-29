@@ -486,7 +486,7 @@ const TOOLS: &[ToolSpec] = &[
                     "blocked_reason",
                     s(
                         &format!(
-                            "Why it is blocked; at most {} characters. Only for status=blocked or a blocked task; omit it otherwise (a drop's reason goes in reason).",
+                            "Why it is blocked; at most {} characters. Only for status=blocked or a blocked task; omit it otherwise (a drop's reason goes in reason). Blocks other agents from claiming even after blockers finish; use status=open with blockers if waiting only on blockers.",
                             limits().note_chars
                         ),
                         limits().note_chars,
@@ -2137,6 +2137,16 @@ mod tests {
         assert!(
             update_desc.contains("task_claim") && update_desc.contains("review"),
             "task_update description must mention task_claim for open->doing/review: {update_desc}"
+        );
+        let blocked_reason_desc =
+            update.input_schema["properties"]["blocked_reason"]["description"]
+                .as_str()
+                .unwrap();
+        assert!(
+            blocked_reason_desc
+                .contains("Blocks other agents from claiming even after blockers finish")
+                && blocked_reason_desc.contains("status=open"),
+            "{blocked_reason_desc}"
         );
         let done = tools.iter().find(|t| t.name == "task_done").unwrap();
         assert!(
