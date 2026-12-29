@@ -929,7 +929,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "request_secret",
         description: ToolDescription::Static(
-            "Request a secret (password/token/PIN) without plaintext entering chat. Saves to a 0600 file; detaches past 45s and wakes when answered.",
+            "Request a secret (password/token/PIN) without plaintext entering chat. Saves to a 0600 file; detaches past 45s (wakes interactive sessions, or parks managed ACP tasks as blocked until answered).",
         ),
         params: || {
             vec![

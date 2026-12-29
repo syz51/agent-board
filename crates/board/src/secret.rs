@@ -23,8 +23,8 @@ use board_proto::{
     AgentId, CancelSecretPrompt, CreateSecretPrompt, DeviceName, SECRET_IDEMPOTENCY_KEY_CHARS_MAX,
     SECRET_LABEL_CHARS_MAX, SECRET_REASON_CHARS_MAX, SECRET_SUDO_TTL_SECS_DEFAULT,
     SECRET_SYNC_WAIT_SECS_DEFAULT, SECRET_TTL_SECS_DEFAULT, SECRET_TTL_SECS_MAX,
-    SECRET_WAIT_SECS_DEFAULT, SecretDelivery, SecretFieldSpec, SecretPromptStatus, Timestamp,
-    sanitize_secret_session, validate_secret_fields, validate_secret_request_id,
+    SECRET_WAIT_SECS_DEFAULT, SecretDelivery, SecretFieldSpec, SecretPromptStatus, TaskId,
+    Timestamp, sanitize_secret_session, validate_secret_fields, validate_secret_request_id,
     validate_secret_session, validate_secret_url, validate_sudo_scope,
 };
 use chrono::{TimeDelta, Utc};
@@ -56,9 +56,29 @@ const UDS_FAST_PROBE_MS: u64 = 150;
 /// preventing a concurrent `write_secret` from having its newly written secret deleted before
 /// its metadata rename lands.
 const ORPHAN_GRACE_SECS: i64 = 5;
-/// Exact note text returned when `request_secret` detaches after the synchronous wait window.
+/// Exact note text returned when `request_secret` detaches after the synchronous wait window
+/// in an interactive session that can be woken automatically.
 pub const PENDING_DETACH_NOTE: &str =
     "Secret card is still open. End your turn now; you will be woken automatically when answered.";
+
+/// Formats detached guidance when `request_secret` parked a managed worker's task as `blocked`.
+pub fn format_detached_parked_note(task_id: &TaskId, request_id: &str) -> String {
+    format!(
+        "Secret card is still open and {task_id} has been parked as blocked waiting on secret \
+         request {request_id}. End your turn now without retrying request_secret; once answered, \
+         the secret file will be saved and {task_id} will be unblocked for dispatch."
+    )
+}
+
+/// Formats detached guidance for a managed worker when no task could be auto-parked by the
+/// server (for example before claiming a task or against an older server).
+pub fn format_detached_managed_unparked_note(request_id: &str) -> String {
+    format!(
+        "Secret card is still open. In a managed ACP run, ending your turn terminates this \
+         process with no live session to wake; park any doing task as blocked waiting on secret \
+         request {request_id} before ending your turn so housekeeping does not re-dispatch it."
+    )
+}
 
 /// Zeroizes every string value in `values` and clears the map.
 pub fn zeroize_values(values: &mut BTreeMap<String, String>) {
@@ -518,17 +538,50 @@ fn random_hex_12() -> String {
     out
 }
 
-/// Resolves the `agent-desktop` UDS socket path (`$DESKTOP_SOCKET` or macOS default).
+/// Resolves the `agent-desktop` UDS socket path (`$DESKTOP_SOCKET`, macOS default, or Linux
+/// XDG runtime/state defaults matching `desktopd`).
 pub fn default_desktop_socket_path() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os(DESKTOP_SOCKET_ENV).filter(|v| !v.is_empty()) {
+    resolve_desktop_socket_path(|k| std::env::var_os(k), dirs::home_dir(), |p| p.exists())
+}
+
+/// Pure, testable socket path resolver backing [`default_desktop_socket_path`].
+pub fn resolve_desktop_socket_path(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(raw) = env(DESKTOP_SOCKET_ENV).filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(raw));
     }
     #[cfg(target_os = "macos")]
     {
-        dirs::home_dir().map(|h| h.join("Library/Application Support/agent-desktop/desktopd.sock"))
+        let _ = exists;
+        home.map(|h| h.join("Library/Application Support/agent-desktop/desktopd.sock"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let mut candidates = Vec::new();
+        if let Some(runtime_dir) = env("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(runtime_dir).join("agent-desktop/desktopd.sock"));
+        }
+        if let Some(state_dir) = env("DESKTOP_STATE_DIR").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(state_dir).join("desktopd.sock"));
+        }
+        if let Some(xdg_state) = env("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(xdg_state).join("agent-desktop/desktopd.sock"));
+        }
+        if let Some(h) = home {
+            candidates.push(h.join(".local/state/agent-desktop/desktopd.sock"));
+        }
+        candidates
+            .iter()
+            .find(|p| exists(p))
+            .cloned()
+            .or_else(|| candidates.into_iter().next())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (home, exists);
         None
     }
 }
@@ -983,6 +1036,8 @@ pub enum SecretToolOutcome {
         local_prompt: Option<LocalPromptState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         local_prompt_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parked_task: Option<TaskId>,
     },
     Declined,
     TimedOut,
@@ -1004,6 +1059,12 @@ pub struct SecretRuntime {
     /// Non-empty remote host runtime name (e.g. `"orcad"` from `ORCA_SERVE_RUNTIME`) when the
     /// interactive client is connected remotely rather than viewing this host's display.
     pub remote_serve_runtime: Option<String>,
+    /// True when executing inside a daemon-managed ACP worker (`BOARD_MANAGED=1`) that ends
+    /// its process when the turn finishes rather than staying alive for `InteractiveHost::wake`.
+    pub managed_worker: bool,
+    /// Optional assigned board task id (from `BOARD_TASK`), used for task-scoped vault reuse
+    /// and server-side task parking on detach.
+    pub task_id: Option<TaskId>,
 }
 
 impl SecretRuntime {
@@ -1020,6 +1081,10 @@ impl SecretRuntime {
         } else {
             LOCAL_UDS_TELEGRAM_DELAY_SECS
         };
+        let managed_worker = crate::acp_runner::is_managed_env();
+        let task_id = std::env::var(crate::acp_runner::BOARD_TASK_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<TaskId>().ok());
         Ok(Self {
             vault,
             desktop_socket: default_desktop_socket_path(),
@@ -1032,6 +1097,8 @@ impl SecretRuntime {
             telegram_delay_secs,
             prompt_ttl_secs: board_proto::SECRET_PROMPT_TTL_SECS_DEFAULT,
             remote_serve_runtime,
+            managed_worker,
+            task_id,
         })
     }
 }
@@ -1146,10 +1213,16 @@ pub async fn execute_request_secret(
     let now = Utc::now();
     runtime.vault.sweep_expired(now);
 
-    let session = match (&runtime.agent, &runtime.device) {
-        (Some(agent), _) => sanitize_secret_session(agent.as_str()),
-        (None, Some(dev)) => sanitize_secret_session(&format!("device_{dev}")),
-        (None, None) => "default".to_owned(),
+    let session = if runtime.managed_worker
+        && let Some(task_id) = runtime.task_id.as_ref()
+    {
+        sanitize_secret_session(&format!("task_{task_id}"))
+    } else {
+        match (&runtime.agent, &runtime.device) {
+            (Some(agent), _) => sanitize_secret_session(agent.as_str()),
+            (None, Some(dev)) => sanitize_secret_session(&format!("device_{dev}")),
+            (None, None) => "default".to_owned(),
+        }
     };
 
     if let Some(idem) = params.idempotency_key.as_deref()
@@ -1330,6 +1403,8 @@ pub async fn execute_request_secret(
                     0
                 },
             ),
+            task_id: runtime.task_id.clone(),
+            park_task_on_detach: runtime.managed_worker,
         };
         match client.create_secret(&create).await {
             Ok(view) => {
@@ -1402,6 +1477,7 @@ pub async fn execute_request_secret(
     let bg_agent = runtime.agent.clone();
     let bg_config = runtime.config.clone();
     let bg_host = runtime.host.clone();
+    let bg_managed_worker = runtime.managed_worker;
     let bg_session = session.clone();
     let bg_request_id = request_id.clone();
     let bg_params = params.clone();
@@ -1464,7 +1540,7 @@ pub async fn execute_request_secret(
             }
         };
 
-        if should_wake && !already_woken {
+        if should_wake && !already_woken && (!bg_managed_worker || bg_host.is_some()) {
             let (status, file, expires_at) = match &outcome {
                 SecretToolOutcome::Saved { file, expires_at } => (
                     SecretPromptStatus::Saved,
@@ -1511,55 +1587,43 @@ pub async fn execute_request_secret(
             let detach_guard = DetachPhaseGuard::new(Arc::clone(&gate));
 
             // Inform `board-server` that this request has detached so a subsequent Web UI
-            // delivery via `board watch` triggers `InteractiveHost::wake` directly.
+            // delivery via `board watch` triggers `InteractiveHost::wake` directly (or, for
+            // managed ACP workers, parks the task as `blocked` until answered).
+            let mut parked_task: Option<TaskId> = None;
             if web_open
                 && let Some(client) = runtime.client.as_ref()
                 && let Ok(Ok(mut resp)) =
                     tokio::time::timeout(Duration::from_secs(2), client.detach_secret(&request_id))
                         .await
-                && resp.status != SecretPromptStatus::Pending
             {
-                let outcome = if resp.status == SecretPromptStatus::Saved
-                    && !resp.delivered_by_daemon
-                    && resp.values.is_none()
-                {
-                    // Another local surface (background `wait_secret` or local UDS) already
-                    // consumed the payload and is writing the 0600 file; wait briefly for it.
-                    if let Some(coord_outcome) =
-                        wait_for_gate_resolved(&gate, &resolved_notify, Duration::from_secs(2))
-                            .await
-                    {
-                        coord_outcome
-                    } else {
-                        finish_web_response(
-                            Some(resp),
-                            &runtime.vault,
-                            &session,
-                            &request_id,
-                            &params,
-                        )
-                        .await
-                        .0
-                    }
-                } else if resp.status == SecretPromptStatus::Saved && resp.values.is_some() {
-                    // `detach_secret` consumed the one-shot `direct_values`; write the 0600
-                    // file and zeroize `resp.values` right here.
-                    finish_web_response(Some(resp), &runtime.vault, &session, &request_id, &params)
-                        .await
-                        .0
+                if resp.status == SecretPromptStatus::Pending {
+                    parked_task = resp.parked_task;
                 } else {
-                    let existing = {
-                        let g = gate.lock().unwrap_or_else(PoisonError::into_inner);
-                        g.resolved.as_ref().map(|(o, _)| o.clone())
-                    };
-                    if let Some(outcome) = existing
-                        && !matches!(resp.status, SecretPromptStatus::Saved)
+                    let outcome = if resp.status == SecretPromptStatus::Saved
+                        && !resp.delivered_by_daemon
+                        && resp.values.is_none()
                     {
-                        if let Some(ref mut vals) = resp.values {
-                            zeroize_values(vals);
+                        // Another local surface (background `wait_secret` or local UDS) already
+                        // consumed the payload and is writing the 0600 file; wait briefly for it.
+                        if let Some(coord_outcome) =
+                            wait_for_gate_resolved(&gate, &resolved_notify, Duration::from_secs(2))
+                                .await
+                        {
+                            coord_outcome
+                        } else {
+                            finish_web_response(
+                                Some(resp),
+                                &runtime.vault,
+                                &session,
+                                &request_id,
+                                &params,
+                            )
+                            .await
+                            .0
                         }
-                        outcome
-                    } else {
+                    } else if resp.status == SecretPromptStatus::Saved && resp.values.is_some() {
+                        // `detach_secret` consumed the one-shot `direct_values`; write the 0600
+                        // file and zeroize `resp.values` right here.
                         finish_web_response(
                             Some(resp),
                             &runtime.vault,
@@ -1569,23 +1633,46 @@ pub async fn execute_request_secret(
                         )
                         .await
                         .0
-                    }
-                };
+                    } else {
+                        let existing = {
+                            let g = gate.lock().unwrap_or_else(PoisonError::into_inner);
+                            g.resolved.as_ref().map(|(o, _)| o.clone())
+                        };
+                        if let Some(outcome) = existing
+                            && !matches!(resp.status, SecretPromptStatus::Saved)
+                        {
+                            if let Some(ref mut vals) = resp.values {
+                                zeroize_values(vals);
+                            }
+                            outcome
+                        } else {
+                            finish_web_response(
+                                Some(resp),
+                                &runtime.vault,
+                                &session,
+                                &request_id,
+                                &params,
+                            )
+                            .await
+                            .0
+                        }
+                    };
 
-                // Returning terminal outcome synchronously: suppress any background wake and
-                // dismiss any still-open local UDS card.
-                detach_guard.finish_sync();
-                if let Some(abort) = uds_abort_handle {
-                    let was_open = !abort.is_finished();
-                    abort.abort();
-                    if was_open
-                        && uds_active
-                        && let Some(sock) = runtime.desktop_socket.as_deref()
-                    {
-                        desktop_cancel_secret_prompt(sock, &request_id).await;
+                    // Returning terminal outcome synchronously: suppress any background wake and
+                    // dismiss any still-open local UDS card.
+                    detach_guard.finish_sync();
+                    if let Some(abort) = uds_abort_handle {
+                        let was_open = !abort.is_finished();
+                        abort.abort();
+                        if was_open
+                            && uds_active
+                            && let Some(sock) = runtime.desktop_socket.as_deref()
+                        {
+                            desktop_cancel_secret_prompt(sock, &request_id).await;
+                        }
                     }
+                    return Ok(outcome);
                 }
-                return Ok(outcome);
             }
 
             if let Some(outcome) = detach_guard.finish_detached_or_take_resolved() {
@@ -1595,13 +1682,21 @@ pub async fn execute_request_secret(
                 let g = uds_diag.lock().unwrap_or_else(PoisonError::into_inner);
                 (Some(g.0), g.1.clone())
             };
+            let note = if let Some(ref tid) = parked_task {
+                format_detached_parked_note(tid, &request_id)
+            } else if runtime.managed_worker {
+                format_detached_managed_unparked_note(&request_id)
+            } else {
+                PENDING_DETACH_NOTE.to_owned()
+            };
             Ok(SecretToolOutcome::Pending {
                 request_id,
-                note: PENDING_DETACH_NOTE.to_owned(),
+                note,
                 web_url,
                 device: device_name,
                 local_prompt,
                 local_prompt_reason,
+                parked_task,
             })
         }
     }
@@ -1644,6 +1739,7 @@ async fn coordinate_ui_surfaces(
                             delivered_by_daemon: false,
                             woken: false,
                             values: None,
+                            parked_task: None,
                         });
                     }
                 }
@@ -1657,6 +1753,7 @@ async fn coordinate_ui_surfaces(
                             delivered_by_daemon: false,
                             woken: false,
                             values: None,
+                            parked_task: None,
                         });
                     }
                     tokio::time::sleep(Duration::from_secs(2)).await;
