@@ -34,10 +34,122 @@ pub(super) fn compute_file_sha256(path: &Path) -> Result<String> {
     Ok(crate::config::hex(&hasher.finalize()))
 }
 
+/// Grace window between `SIGTERM` and `SIGKILL` when tearing down a timed-out archive
+/// command's Unix process group.
+#[cfg(unix)]
+const ARCHIVE_SIGTERM_GRACE: Duration = Duration::from_millis(500);
+/// Maximum wait after `SIGKILL` for the archive process group to leave the OS process table.
+#[cfg(unix)]
+const ARCHIVE_SIGKILL_WAIT: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+fn signal_archive_process_group(pgid: u32, signal: rustix::process::Signal) -> bool {
+    let Some(raw) = i32::try_from(pgid).ok().filter(|&p| p > 0) else {
+        return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    rustix::process::kill_process_group(pid, signal).is_ok()
+}
+
+/// Drops any remaining Unix process group for an in-flight archive command if its future is
+/// cancelled or unwound before explicit teardown completes.
+struct ArchiveProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+impl ArchiveProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self { pgid }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ArchiveProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let _ = signal_archive_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        #[cfg(not(unix))]
+        let _ = self.pgid.take();
+    }
+}
+
+async fn teardown_archive_process_group(child: &mut tokio::process::Child, pgid: Option<u32>) {
+    let mut child_reaped = child.try_wait().ok().flatten().is_some();
+
+    #[cfg(unix)]
+    {
+        if child_reaped && !pgid.is_some_and(crate::process_identity::raw_process_group_exists) {
+            return;
+        }
+        // 1. Send SIGTERM to the entire process group so children (`storagectl`/`rclone`) can
+        // clean up temporary state before exiting.
+        if let Some(pg) = pgid {
+            let _ = signal_archive_process_group(pg, rustix::process::Signal::TERM);
+        }
+        let term_deadline = tokio::time::Instant::now() + ARCHIVE_SIGTERM_GRACE;
+        if !child_reaped {
+            let rem = term_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(Ok(_)) = tokio::time::timeout(rem, child.wait()).await {
+                child_reaped = true;
+            }
+        }
+        if child_reaped {
+            while pgid.is_some_and(crate::process_identity::raw_process_group_exists)
+                && tokio::time::Instant::now() < term_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            if !pgid.is_some_and(crate::process_identity::raw_process_group_exists) {
+                return;
+            }
+        }
+        // 2. Escalate to SIGKILL across the entire process group and reap the direct child.
+        if let Some(pg) = pgid {
+            let _ = signal_archive_process_group(pg, rustix::process::Signal::KILL);
+        }
+        if !child_reaped {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        let kill_deadline = tokio::time::Instant::now() + ARCHIVE_SIGKILL_WAIT;
+        while pgid.is_some_and(crate::process_identity::raw_process_group_exists)
+            && tokio::time::Instant::now() < kill_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        if !child_reaped {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
 pub(super) async fn run_archive_command(
     cfg: &ArchiveConfig,
     job: &TranscriptArchiveJob,
 ) -> Result<String> {
+    run_archive_command_with_timeout(cfg, job, cfg.timeout()).await
+}
+
+pub(super) async fn run_archive_command_with_timeout(
+    cfg: &ArchiveConfig,
+    job: &TranscriptArchiveJob,
+    timeout: Duration,
+) -> Result<String> {
+    use tokio::io::AsyncReadExt as _;
+
     let board_seg = job
         .board
         .as_ref()
@@ -62,35 +174,81 @@ pub(super) async fn run_archive_command(
     };
     let program = substitute(&template[0]);
     let args: Vec<String> = template[1..].iter().map(|a| substitute(a)).collect();
-    let output = tokio::time::timeout(
-        ARCHIVE_CMD_TIMEOUT,
-        tokio::process::Command::new(&program)
-            .args(&args)
-            .kill_on_drop(true)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "archive command {:?} timed out after {}s",
-            program,
-            ARCHIVE_CMD_TIMEOUT.as_secs()
-        )
-    })?
-    .with_context(|| format!("spawning archive command {program:?}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning archive command {program:?}"))?;
+    let pgid = child.id();
+    // Declared after `child` so cancellation/unwind drops `pg_guard` before `child` is reaped,
+    // killing the entire process group while `pgid` is still guaranteed to belong to this child.
+    let mut pg_guard = ArchiveProcessGroupGuard::new(pgid);
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .context("archive command stdout not piped")?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .context("archive command stderr not piped")?;
+
+    let wait_io = async {
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let (stdout_res, stderr_res) = tokio::join!(
+            stdout_pipe.read_to_end(&mut stdout_buf),
+            stderr_pipe.read_to_end(&mut stderr_buf),
+        );
+        stdout_res.with_context(|| format!("reading archive command {program:?} stdout"))?;
+        stderr_res.with_context(|| format!("reading archive command {program:?} stderr"))?;
+        let status = child
+            .wait()
+            .await
+            .with_context(|| format!("waiting for archive command {program:?}"))?;
+        Ok::<_, anyhow::Error>((status, stdout_buf, stderr_buf))
+    };
+
+    let (status, stdout_buf, stderr_buf) = match tokio::time::timeout(timeout, wait_io).await {
+        Ok(Ok(out)) => {
+            pg_guard.disarm();
+            out
+        }
+        Ok(Err(err)) => {
+            teardown_archive_process_group(&mut child, pgid).await;
+            pg_guard.disarm();
+            return Err(err);
+        }
+        Err(_) => {
+            teardown_archive_process_group(&mut child, pgid).await;
+            pg_guard.disarm();
+            let timeout_label = if timeout.subsec_nanos() == 0 {
+                format!("{}s", timeout.as_secs())
+            } else {
+                format!("{}ms", timeout.as_millis())
+            };
+            anyhow::bail!("archive command {program:?} timed out after {timeout_label}");
+        }
+    };
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
         let snippet: String = stderr.trim().chars().take(300).collect();
         anyhow::bail!(
             "archive command {:?} exited with {}: {}",
             program,
-            output.status,
+            status,
             snippet
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_buf);
     let printed_uri = stdout
         .lines()
         .map(str::trim)
@@ -665,10 +823,11 @@ impl Daemon {
             return Ok(0);
         };
         let due = self.db.due_telemetry(now, ARCHIVE_MAX_PER_TICK)?;
-        let deadline = tokio::time::Instant::now() + ARCHIVE_CMD_TIMEOUT;
+        let deadline = tokio::time::Instant::now().checked_add(archive_cfg.timeout());
         let mut flushed = 0usize;
+        let mut attempted = 0usize;
         for item in due {
-            if flushed > 0 && tokio::time::Instant::now() >= deadline {
+            if attempted > 0 && deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                 break;
             }
             if item.kind != TELEMETRY_KIND_TRANSCRIPT_ARCHIVE {
@@ -719,6 +878,7 @@ impl Daemon {
                         let _ = self.db.mark_telemetry_sent(item.id);
                         continue;
                     }
+                    attempted += 1;
                     match run_archive_command(&archive_cfg, &job).await {
                         Ok(uri) if valid_transcript_uri(&uri) => {
                             job.uploaded_uri = Some(uri.clone());
@@ -753,6 +913,7 @@ impl Daemon {
                 }
             };
 
+            attempted += 1;
             match self
                 .client()
                 .update_run(
@@ -833,5 +994,168 @@ impl Daemon {
             }
         }
         Ok(flushed)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn test_archive_job(dir: &Path) -> TranscriptArchiveJob {
+        let file = dir.join("run-test-archive.jsonl");
+        std::fs::write(&file, b"{\"seq\":1}\n").unwrap();
+        TranscriptArchiveJob {
+            run_id: "run-0123456789abcdef01234567".parse().unwrap(),
+            board: Some("agent-board".parse().unwrap()),
+            file,
+            sha256: "0".repeat(64),
+            uploaded_uri: None,
+        }
+    }
+
+    fn read_pid_pair(path: &Path) -> (u32, u32) {
+        let text = std::fs::read_to_string(path).expect("pid file written by archive script");
+        let mut parts = text.split_whitespace();
+        let sh_pid: u32 = parts.next().expect("sh pid").parse().expect("sh pid u32");
+        let grandchild_pid: u32 = parts
+            .next()
+            .expect("grandchild pid")
+            .parse()
+            .expect("grandchild pid u32");
+        (sh_pid, grandchild_pid)
+    }
+
+    #[tokio::test]
+    async fn run_archive_command_kills_process_group_grandchild_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let job = test_archive_job(dir.path());
+        let script = format!(
+            "sleep 60 &\n\
+             child=$!\n\
+             printf '%s %s\\n' \"$$\" \"$child\" > \"{tmp}\"\n\
+             mv \"{tmp}\" \"{pid}\"\n\
+             wait\n",
+            tmp = dir.path().join("pids.tmp").display(),
+            pid = pid_file.display(),
+        );
+        let cfg = ArchiveConfig {
+            enabled: true,
+            command: Some(vec!["sh".into(), "-c".into(), script]),
+            uri_prefix: Some("cloud:archive/runs".into()),
+            timeout_secs: Some(1),
+        };
+
+        let err = run_archive_command(&cfg, &job)
+            .await
+            .expect_err("hung archive command must time out");
+        assert!(
+            err.to_string().contains("timed out after 1s"),
+            "unexpected timeout error: {err:#}"
+        );
+
+        let (sh_pid, grandchild_pid) = read_pid_pair(&pid_file);
+        assert!(
+            !crate::process_identity::raw_process_exists(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived archive command timeout"
+        );
+        assert!(
+            !crate::process_identity::raw_process_group_exists(sh_pid),
+            "process group {sh_pid} survived archive command timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_archive_command_escalates_to_sigkill_for_sigterm_ignoring_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let job = test_archive_job(dir.path());
+        // Direct `sh` exits on SIGTERM while grandchild ignores SIGTERM before writing its
+        // PID file, forcing teardown to escalate to SIGKILL on the process group.
+        let script = format!(
+            "sh -c 'trap \"\" TERM; printf \"%s %s\\n\" \"$1\" \"$$\" > \"{tmp}\"; mv \"{tmp}\" \"{pid}\"; while :; do sleep 1; done' _ \"$$\" &\n\
+             wait\n",
+            tmp = dir.path().join("pids.tmp").display(),
+            pid = pid_file.display(),
+        );
+        let cfg = ArchiveConfig {
+            enabled: true,
+            command: Some(vec!["sh".into(), "-c".into(), script]),
+            uri_prefix: Some("cloud:archive/runs".into()),
+            timeout_secs: None,
+        };
+
+        let err = run_archive_command_with_timeout(&cfg, &job, Duration::from_millis(500))
+            .await
+            .expect_err("hung archive command must time out");
+        assert!(
+            err.to_string().contains("timed out after 500ms"),
+            "unexpected timeout error: {err:#}"
+        );
+
+        let (sh_pid, grandchild_pid) = read_pid_pair(&pid_file);
+        assert!(
+            !crate::process_identity::raw_process_exists(grandchild_pid),
+            "SIGTERM-ignoring grandchild pid {grandchild_pid} survived SIGKILL escalation"
+        );
+        assert!(
+            !crate::process_identity::raw_process_group_exists(sh_pid),
+            "process group {sh_pid} survived SIGKILL escalation"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_archive_command_kills_process_group_on_future_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let job = test_archive_job(dir.path());
+        let script = format!(
+            "sleep 60 &\n\
+             child=$!\n\
+             printf '%s %s\\n' \"$$\" \"$child\" > \"{tmp}\"\n\
+             mv \"{tmp}\" \"{pid}\"\n\
+             wait\n",
+            tmp = dir.path().join("pids.tmp").display(),
+            pid = pid_file.display(),
+        );
+        let cfg = ArchiveConfig {
+            enabled: true,
+            command: Some(vec!["sh".into(), "-c".into(), script]),
+            uri_prefix: Some("cloud:archive/runs".into()),
+            timeout_secs: Some(30),
+        };
+
+        let mut fut = Box::pin(run_archive_command(&cfg, &job));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pid_file.is_file() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for archive script to spawn grandchild"
+            );
+            tokio::select! {
+                res = &mut fut => panic!("archive command exited unexpectedly: {res:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        let (sh_pid, grandchild_pid) = read_pid_pair(&pid_file);
+        assert!(crate::process_identity::raw_process_exists(grandchild_pid));
+
+        drop(fut);
+
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while (crate::process_identity::raw_process_exists(grandchild_pid)
+            || crate::process_identity::raw_process_group_exists(sh_pid))
+            && tokio::time::Instant::now() < kill_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !crate::process_identity::raw_process_exists(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived future drop"
+        );
+        assert!(
+            !crate::process_identity::raw_process_group_exists(sh_pid),
+            "process group {sh_pid} survived future drop"
+        );
     }
 }
