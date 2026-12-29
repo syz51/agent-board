@@ -34,6 +34,9 @@ const TOMBSTONE_KEEP_SECS: i64 = 300;
 /// Maximum time a direct waiter handoff value can sit in memory before eviction if the
 /// waiter drops unexpectedly.
 const DIRECT_HANDOFF_GRACE_SECS: i64 = 30;
+/// Maximum time `POST /v1/secrets/{id}/detach` waits for an in-flight submit or decline
+/// RPC to settle before returning `Pending` so callers do not hang indefinitely.
+pub(crate) const DETACH_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// In-memory notification sent to the Telegram notifier when a secret prompt is created or
 /// reaches a terminal state. Never carries secret bytes.
@@ -966,15 +969,30 @@ impl SecretBroker {
         Ok(out)
     }
 
-    /// Atomically marks `id` as `detached = true` and returns its current wait response (if
-    /// it already transitioned to a terminal state right before detach, the caller receives
-    /// that terminal response immediately instead of detaching).
-    pub(crate) fn detach(
+    /// Atomically marks `id` as `detached = true` and returns its wait response.
+    ///
+    /// If the prompt already reached a terminal state with no pending decline wake, returns
+    /// that terminal response immediately. If `submit_secret` (`submit_in_flight`) or
+    /// `begin_decline` (`wake_pending`) is currently in flight, waits up to `settle_timeout`
+    /// (or until `stopped` resolves) via `entry.notify` so callers receive the finalized
+    /// `Saved`/`Declined` response with accurate `woken` state instead of a premature
+    /// `Pending` or `Declined(woken = false)`.
+    pub(crate) async fn detach(
         &self,
         id: &str,
-        now: Timestamp,
-    ) -> Result<(SecretWaitResponse, DeviceName, Option<AgentId>)> {
-        self.with_swept_lock(now, |guard| {
+        settle_timeout: Duration,
+        now_fn: impl Fn() -> Timestamp,
+        stopped: impl Future<Output = ()>,
+    ) -> Result<SecretWaitResponse> {
+        enum DetachInit {
+            Immediate(SecretWaitResponse),
+            Park(Arc<Notify>),
+        }
+
+        let deadline = tokio::time::Instant::now() + settle_timeout;
+        tokio::pin!(stopped);
+
+        let notify = match self.with_swept_lock(now_fn(), |guard| {
             let Some(entry) = guard.prompts.get_mut(id) else {
                 return Err(not_found(
                     format!("no secret request {id}"),
@@ -982,9 +1000,64 @@ impl SecretBroker {
                 ));
             };
             entry.detached = true;
-            let resp = entry.take_wait_response();
-            Ok((resp, entry.device.clone(), entry.agent.clone()))
-        })
+            if !entry.submit_in_flight && !entry.wake_pending {
+                return Ok(DetachInit::Immediate(entry.take_wait_response()));
+            }
+            Ok(DetachInit::Park(Arc::clone(&entry.notify)))
+        })? {
+            DetachInit::Immediate(resp) => return Ok(resp),
+            DetachInit::Park(notify) => notify,
+        };
+
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(resp) =
+                self.with_swept_lock(now_fn(), |guard| match guard.prompts.get_mut(id) {
+                    None => Err(not_found(
+                        format!("no secret request {id}"),
+                        "the request may have expired",
+                    )),
+                    Some(entry) if !entry.submit_in_flight && !entry.wake_pending => {
+                        Ok(Some(entry.take_wait_response()))
+                    }
+                    Some(entry)
+                        if settle_timeout.is_zero() || tokio::time::Instant::now() >= deadline =>
+                    {
+                        Ok(Some(entry.pending_wait_response()))
+                    }
+                    Some(_) => Ok(None),
+                })?
+            {
+                return Ok(resp);
+            }
+
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+            tokio::select! {
+                () = &mut notified => {}
+                () = &mut sleep => {
+                    return self.with_swept_lock(now_fn(), |guard| match guard.prompts.get_mut(id) {
+                        Some(entry) => {
+                            if entry.submit_in_flight || entry.wake_pending {
+                                Ok(entry.pending_wait_response())
+                            } else {
+                                Ok(entry.take_wait_response())
+                            }
+                        }
+                        None => Err(not_found(
+                            format!("no secret request {id}"),
+                            "the request may have expired",
+                        )),
+                    });
+                }
+                () = &mut stopped => {
+                    return Err(Error::Internal("board server is shutting down".into()));
+                }
+            }
+        }
     }
 
     /// Long-polls for `id` to reach a terminal state, waiting up to `wait_secs` or until
@@ -1277,7 +1350,15 @@ mod tests {
         broker
             .create(sample_create("sec-dec-1", None), t0, None)
             .unwrap();
-        broker.detach("sec-dec-1", t0).unwrap();
+        broker
+            .detach(
+                "sec-dec-1",
+                DETACH_SETTLE_TIMEOUT,
+                || t0,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
 
         let (view, meta, guard) = broker.begin_decline("sec-dec-1", t0, None).unwrap();
         assert_eq!(view.status, SecretPromptStatus::Declined);
@@ -1320,7 +1401,15 @@ mod tests {
         broker
             .create(sample_create("sec-dec-2", None), t0, None)
             .unwrap();
-        broker.detach("sec-dec-2", t0).unwrap();
+        broker
+            .detach(
+                "sec-dec-2",
+                DETACH_SETTLE_TIMEOUT,
+                || t0,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
         let (_, _, drop_guard) = broker.begin_decline("sec-dec-2", t0, None).unwrap();
         let broker_bg2 = broker.clone();
         let wait_task2 = tokio::spawn(async move {
@@ -1528,6 +1617,254 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn detach_waits_for_in_flight_submit_completion_and_rollback() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+
+        // 1. Detach racing an in-flight submit waits for completion and receives Saved instead
+        //    of a premature Pending response.
+        broker
+            .create(sample_create("sec-det-sub-1", None), t0, None)
+            .unwrap();
+        let (meta, submit_guard) = broker.begin_submit("sec-det-sub-1", t0).unwrap();
+        assert!(!meta.detached);
+
+        let broker_bg = broker.clone();
+        let detach_task = tokio::spawn(async move {
+            broker_bg
+                .detach(
+                    "sec-det-sub-1",
+                    Duration::from_secs(5),
+                    || t0,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!detach_task.is_finished());
+
+        let file_expires = t0 + TimeDelta::seconds(300);
+        submit_guard
+            .complete_daemon_delivery(
+                "/tmp/sec-det-sub-1".to_owned(),
+                file_expires,
+                false,
+                t0 + TimeDelta::seconds(1),
+                None,
+            )
+            .unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(1), detach_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status, SecretPromptStatus::Saved);
+        assert!(resp.delivered_by_daemon);
+        assert!(!resp.woken);
+        assert_eq!(resp.file.as_deref(), Some("/tmp/sec-det-sub-1"));
+        assert_eq!(resp.expires_at, Some(file_expires));
+
+        // 2. If the in-flight submit rolls back (guard drop), detach unblocks with Pending and
+        //    retains detached = true so any subsequent submit wakes the session.
+        broker
+            .create(sample_create("sec-det-sub-rb", None), t0, None)
+            .unwrap();
+        let (_, rb_guard) = broker.begin_submit("sec-det-sub-rb", t0).unwrap();
+
+        let broker_bg2 = broker.clone();
+        let detach_rb = tokio::spawn(async move {
+            broker_bg2
+                .detach(
+                    "sec-det-sub-rb",
+                    Duration::from_secs(5),
+                    || t0,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!detach_rb.is_finished());
+
+        drop(rb_guard);
+        let rb_resp = tokio::time::timeout(Duration::from_secs(1), detach_rb)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rb_resp.status, SecretPromptStatus::Pending);
+
+        let (retry_meta, retry_guard) = broker.begin_submit("sec-det-sub-rb", t0).unwrap();
+        assert!(retry_meta.detached);
+        drop(retry_guard);
+
+        // 3. If the prompt expired while submit was in flight and the guard drops, detach
+        //    observes TimedOut immediately upon rollback.
+        broker
+            .create(sample_create("sec-det-sub-exp", None), t0, None)
+            .unwrap();
+        let (_, exp_guard) = broker.begin_submit("sec-det-sub-exp", t0).unwrap();
+        let clock = Arc::new(Mutex::new(t0));
+        let broker_bg3 = broker.clone();
+        let clock_bg = Arc::clone(&clock);
+        let detach_exp = tokio::spawn(async move {
+            broker_bg3
+                .detach(
+                    "sec-det-sub-exp",
+                    Duration::from_secs(5),
+                    || *clock_bg.lock().unwrap(),
+                    std::future::pending(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!detach_exp.is_finished());
+
+        *clock.lock().unwrap() = t0 + TimeDelta::seconds(65);
+        drop(exp_guard);
+
+        let exp_resp = tokio::time::timeout(Duration::from_secs(1), detach_exp)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exp_resp.status, SecretPromptStatus::TimedOut);
+
+        // 4. Short settle_timeout returns Pending cleanly if submit remains in flight.
+        broker
+            .create(sample_create("sec-det-sub-to", None), t0, None)
+            .unwrap();
+        let (_meta_to, _to_guard) = broker.begin_submit("sec-det-sub-to", t0).unwrap();
+        let to_resp = broker
+            .detach(
+                "sec-det-sub-to",
+                Duration::from_millis(20),
+                || t0,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_resp.status, SecretPromptStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn detach_waits_for_in_flight_decline_wake_pending_and_respects_shutdown() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+
+        // 1. Detach racing DeclineGuard waits until finish(true) records woken = true.
+        broker
+            .create(sample_create("sec-det-dec-1", None), t0, None)
+            .unwrap();
+        let (_, _, decline_guard) = broker.begin_decline("sec-det-dec-1", t0, None).unwrap();
+
+        // Zero-timeout detach while wake_pending must not leak Declined(woken = false).
+        let zero_resp = broker
+            .detach(
+                "sec-det-dec-1",
+                Duration::ZERO,
+                || t0,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero_resp.status, SecretPromptStatus::Pending);
+        assert!(!zero_resp.woken);
+
+        let broker_bg = broker.clone();
+        let detach_task = tokio::spawn(async move {
+            broker_bg
+                .detach(
+                    "sec-det-dec-1",
+                    Duration::from_secs(5),
+                    || t0,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!detach_task.is_finished());
+
+        decline_guard.finish(true);
+        let resp = tokio::time::timeout(Duration::from_secs(1), detach_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status, SecretPromptStatus::Declined);
+        assert!(resp.woken);
+
+        // 2. Dropping DeclineGuard without calling finish unblocks detach with woken = false.
+        broker
+            .create(sample_create("sec-det-dec-drop", None), t0, None)
+            .unwrap();
+        let (_, _, drop_guard) = broker.begin_decline("sec-det-dec-drop", t0, None).unwrap();
+        let broker_bg2 = broker.clone();
+        let detach_drop = tokio::spawn(async move {
+            broker_bg2
+                .detach(
+                    "sec-det-dec-drop",
+                    Duration::from_secs(5),
+                    || t0,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!detach_drop.is_finished());
+
+        drop(drop_guard);
+        let drop_resp = tokio::time::timeout(Duration::from_secs(1), detach_drop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(drop_resp.status, SecretPromptStatus::Declined);
+        assert!(!drop_resp.woken);
+
+        // 3. Timed-out detach while wake_pending returns Pending without leaking Declined(woken=false).
+        broker
+            .create(sample_create("sec-det-dec-to", None), t0, None)
+            .unwrap();
+        let (_, _, _to_guard) = broker.begin_decline("sec-det-dec-to", t0, None).unwrap();
+        let to_resp = broker
+            .detach(
+                "sec-det-dec-to",
+                Duration::from_millis(20),
+                || t0,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_resp.status, SecretPromptStatus::Pending);
+        assert!(!to_resp.woken);
+
+        // 4. Shutdown signal cancels a parked detach cleanly.
+        broker
+            .create(sample_create("sec-det-stop", None), t0, None)
+            .unwrap();
+        let (_, _stop_guard) = broker.begin_submit("sec-det-stop", t0).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker_bg3 = broker.clone();
+        let detach_stop = tokio::spawn(async move {
+            broker_bg3
+                .detach("sec-det-stop", Duration::from_secs(5), || t0, async move {
+                    let _ = stop_rx.await;
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!detach_stop.is_finished());
+
+        let _ = stop_tx.send(());
+        let stop_res = tokio::time::timeout(Duration::from_secs(1), detach_stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(stop_res, Err(Error::Internal(_))));
+    }
+
     fn assert_single_resolved(notices: &mut broadcast::Receiver<SecretNotice>, expected_id: &str) {
         let notice = notices
             .try_recv()
@@ -1575,8 +1912,8 @@ mod tests {
         assert_single_resolved(&mut notices, "sec-live-idem");
     }
 
-    #[test]
-    fn sweep_resolved_notices_flush_on_begin_decline_cancel_and_detach_early_returns() {
+    #[tokio::test]
+    async fn sweep_resolved_notices_flush_on_begin_decline_cancel_and_detach_early_returns() {
         let broker = SecretBroker::new();
         let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
         let t30 = t0 + TimeDelta::seconds(30);
@@ -1653,7 +1990,13 @@ mod tests {
             .unwrap();
         let _ = notices.try_recv();
         let err = broker
-            .detach("sec-missing", t230 + TimeDelta::seconds(65))
+            .detach(
+                "sec-missing",
+                DETACH_SETTLE_TIMEOUT,
+                || t230 + TimeDelta::seconds(65),
+                std::future::pending(),
+            )
+            .await
             .unwrap_err();
         assert_eq!(err.code(), Some(board_proto::ErrorCode::NotFound));
         assert_single_resolved(&mut notices, "sec-det-404");

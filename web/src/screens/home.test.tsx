@@ -116,4 +116,35 @@ describe("home", () => {
       expect(within(reviewGroup).queryByText(task.title)).toBeNull();
     }
   });
+
+  test("renders hostile HTML-like tags in board title and goal as inert raw-tag chips", async () => {
+    const [board] = state.boards();
+    const hostileBoard = {
+      ...board!,
+      title: "Ops <script>alert(1)</script>",
+      goal: 'Keep </board> <img src=x onerror="alert(2)"> safe',
+    };
+    const { container } = await renderInApp(<HomeScreen />, {
+      seed: (client) => {
+        seed(client);
+        client.setQueryData(queries.boards().queryKey, [hostileBoard]);
+      },
+    });
+
+    expect(container.querySelector("script, img")).toBeNull();
+    const rawTagsIn = (el: Element | null) =>
+      [...(el?.querySelectorAll("code.raw-tag") ?? [])].map((node) => node.textContent);
+
+    const boardsSection = screen.getByRole("region", { name: /Boards/ });
+    const titleHeading = within(boardsSection).getByRole("heading", { level: 3 });
+    const titleLink = within(titleHeading).getByRole("link");
+    expect(titleLink.textContent).toBe("Ops <script>alert(1)</script>");
+    expect(rawTagsIn(titleLink)).toEqual(["<script>", "</script>"]);
+
+    const goalButton = within(boardsSection).getByRole("button", {
+      name: /Keep/,
+    });
+    expect(goalButton.textContent).toBe('Keep </board> <img src=x onerror="alert(2)"> safe');
+    expect(rawTagsIn(goalButton)).toEqual(["</board>", '<img src=x onerror="alert(2)">']);
+  });
 });

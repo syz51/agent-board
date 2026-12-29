@@ -157,6 +157,23 @@ describe("ExpandableLine", () => {
     expect(line.getAttribute("aria-expanded")).toBe("true");
     expect(line.className).not.toContain("line-clamp");
   });
+
+  test("renders hostile HTML-like tags as inert raw-tag chips while collapsed and expanded", () => {
+    const { container } = render(
+      <ExpandableLine text="Keep </board> <script>alert(1)</script> safe" lines={2} />,
+    );
+    expect(container.querySelector("script")).toBeNull();
+    const line = screen.getByRole("button");
+    const rawTags = () =>
+      [...line.querySelectorAll("code.raw-tag")].map((node) => node.textContent);
+    expect(rawTags()).toEqual(["</board>", "<script>", "</script>"]);
+    expect(line.querySelector("span")?.className).toContain("[white-space:inherit]");
+
+    fireEvent.click(line);
+    expect(line.getAttribute("aria-expanded")).toBe("true");
+    expect(rawTags()).toEqual(["</board>", "<script>", "</script>"]);
+    expect(container.querySelector("script")).toBeNull();
+  });
 });
 
 describe("formatRelative", () => {

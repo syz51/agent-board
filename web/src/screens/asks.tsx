@@ -422,7 +422,7 @@ export function AnswerForm({ ask }: { ask: Ask }) {
                             form.setFieldValue("text", "");
                           }}
                         />
-                        <span className="whitespace-pre-wrap">{option}</span>
+                        <PlainText text={option} />
                         {index === 0 && (
                           // Neutral, so it reads apart from the violet of a decision.
                           <Badge variant="outline" shape="tag" className="gap-1">
@@ -493,7 +493,7 @@ export function AnswerForm({ ask }: { ask: Ask }) {
                 </Button>
                 {answer && !mutation.isPending ? (
                   <span className="line-clamp-2 min-w-0 flex-1 text-meta [overflow-wrap:anywhere] text-muted-foreground">
-                    Sends “{answer}”
+                    Sends “<PlainText className="whitespace-normal" text={answer} />”
                   </span>
                 ) : (
                   <span

@@ -2,6 +2,7 @@
 
 import type { Agent, BoardEvent } from "@/api/schema.ts";
 import { cn } from "@/lib/utils.ts";
+import { PlainText } from "@/text/markdown.tsx";
 import { RelTime, Who } from "@/ui/common.tsx";
 import { Icon, type IconName, STATUS_COLOR, StatusIcon, type StatusKey } from "@/ui/icons.tsx";
 
@@ -130,7 +131,9 @@ export function EventLine({ event, agents }: { event: BoardEvent; agents: Map<st
           {suffix && <span>{suffix}</span>}
         </p>
         {summary && (
-          <p className="text-meta [overflow-wrap:anywhere] text-muted-foreground">{summary}</p>
+          <p className="text-meta [overflow-wrap:anywhere] text-muted-foreground">
+            <PlainText className="whitespace-normal" text={summary} />
+          </p>
         )}
       </div>
       <span className="inline-flex gap-2 pt-1.25 text-meta whitespace-nowrap text-muted-foreground tabular-nums max-[520px]:col-start-2 max-[520px]:pt-0">
