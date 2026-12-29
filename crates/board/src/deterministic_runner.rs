@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use board_proto::{
-    AgentId, AgentSource, AgentState, Board, DoneTask, EVIDENCE_VALUE_CHARS_MAX, ErrorCode,
-    EvidenceKind, HousekeepingAction, NewEvidence, Note, NoteKind, Run, RunFilter, RunKind,
-    RunOrigin, RunState, Task, TaskDetail, TaskId, TaskStatus, Timestamp, UpdateTask,
+    AgentId, AgentSource, AgentState, AskStatus, Board, DoneTask, EVIDENCE_VALUE_CHARS_MAX,
+    ErrorCode, EventType, EvidenceKind, HousekeepingAction, NewEvidence, Note, NoteKind, Run,
+    RunFilter, RunKind, RunOrigin, RunState, Task, TaskDetail, TaskId, TaskStatus, Timestamp,
+    UpdateTask,
 };
 use futures_util::future::{BoxFuture, join_all, try_join_all};
 use serde_json::{Value, json};
@@ -23,12 +24,13 @@ use crate::client::{Client, error_code};
 use crate::daemon::judges::{
     AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE,
     MERGE_REASON_ALREADY_IN_PROGRESS, MERGE_REASON_COMPUTING_MERGEABILITY, Merge, PassedPr,
-    ReviewVerdict, SharedPrGateOutcome, UnclearPrAction, advance_pr, after_merge_checks,
-    after_merge_loop_detected, after_merge_ready_info, check_shared_pr_merge_gate,
-    collect_pass_checks, decision_review_verdict, format_after_merge_ready_note,
-    handle_dispatch_ask_answer, handle_unclear_pr, has_after_merge_ready_note_after,
-    invalidates_review_pass, is_rereview_void_note, parked_in_review_at, passed_head, passed_pr,
-    passed_summary, reopen_passed_task,
+    REVIEW_VOID_REREVIEW_PREFIX, ReviewVerdict, SharedPrGateOutcome, UnclearPrAction, advance_pr,
+    after_merge_checks, after_merge_loop_detected, after_merge_ready_info, answer_requests_reopen,
+    answer_requests_rereview, check_shared_pr_merge_gate, collect_pass_checks,
+    decision_review_verdict, format_after_merge_ready_note, handle_dispatch_ask_answer,
+    handle_unclear_pr, has_after_merge_ready_note_after, invalidates_review_pass,
+    is_rereview_void_note, parked_in_review_at, passed_head, passed_pr, passed_summary,
+    reopen_passed_task,
 };
 use crate::daemon::{Worker, add_note, clip_note, reopen_held_task};
 use crate::gh::{Checks, Gh, PrState, PullRequest};
@@ -53,6 +55,130 @@ pub const DET_AFTER_MERGE_SKIPPED_PREFIX: &str =
 /// the repository's `ci.yml` has no automatic `push`/`schedule` trigger on `main`.
 pub const DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX: &str =
     "note: deterministic after-merge deploy waiting passively for manual main CI image";
+
+/// Returns `true` when `detail.task` is currently `blocked` with an owner and its latest
+/// transition into `blocked` came from `review` (e.g. a pre-merge or after-merge review
+/// judge blocked the task while asking the user).
+pub(crate) fn blocked_from_review(detail: &TaskDetail) -> bool {
+    detail.task.status == TaskStatus::Blocked
+        && detail.task.owner.is_some()
+        && detail
+            .history
+            .iter()
+            .rev()
+            .find(|e| {
+                e.event_type == EventType::TaskUpdated
+                    && e.payload["to"].as_str() == Some("blocked")
+            })
+            .is_some_and(|e| e.payload["from"].as_str() == Some("review"))
+}
+
+/// Handles an answered ask filed by a gone non-owner review/after-merge judge on a task
+/// moved `review -> blocked`:
+/// - Writes a Trail Rule `decision` note recording the user's answer (unless `noted` is
+///   already true).
+/// - When the answer requests reopening (`reopen…`), voids the pass and moves the task to
+///   `open` for a new worker.
+/// - When the answer requests re-running review (`re-run review…`), writes an in-place
+///   re-review void note and moves `blocked -> review`.
+/// - Otherwise returns `blocked -> review` as `dispatch:<device>`, preserving any standing
+///   `review: pass` and `AFTER_MERGE_READY_NOTE` so the server re-queues the after-merge
+///   (or pre-merge) review check immediately.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resume_review_after_gone_judge_ask(
+    client: &Client,
+    agent: &AgentId,
+    detail: &TaskDetail,
+    ask_id: i64,
+    asker_id: &AgentId,
+    answer: &str,
+    noted: &mut bool,
+) -> Result<DispatchAskOutcome> {
+    let task = &detail.task;
+    if task.status != TaskStatus::Blocked {
+        return Ok(DispatchAskOutcome::Noop(format!(
+            "{} is no longer blocked",
+            task.id
+        )));
+    }
+    if detail.asks.iter().any(|a| a.status == AskStatus::Open) {
+        return Ok(DispatchAskOutcome::Noop(format!(
+            "{} still has another open ask",
+            task.id
+        )));
+    }
+    let reopen_for_worker = answer_requests_reopen(answer) || task.owner.is_none();
+    let rereview = !reopen_for_worker && answer_requests_rereview(answer);
+    if !*noted {
+        let text = if reopen_for_worker {
+            clip_note(format!(
+                "decision: review: void. The user answered ask #{ask_id} from {asker_id}, which cannot be woken: {answer}. Setting task open for a new worker."
+            ))
+        } else if rereview {
+            clip_note(format!(
+                "{REVIEW_VOID_REREVIEW_PREFIX} The user answered ask #{ask_id} from {asker_id}, which cannot be woken: {answer}. Returning task to review for a fresh review judge."
+            ))
+        } else {
+            clip_note(format!(
+                "decision: the user answered ask #{ask_id} from {asker_id}, which cannot be woken: {answer}"
+            ))
+        };
+        add_note(client, &task.id, agent, NoteKind::Decision, text).await?;
+        *noted = true;
+    }
+    if reopen_for_worker {
+        reopen_held_task(client, agent, task)
+            .await
+            .with_context(|| format!("setting {} open after ask #{ask_id}", task.id))?;
+        tracing::info!(
+            "{}: ask #{ask_id} from gone review judge {asker_id} answered with reopen; set open",
+            task.id
+        );
+        return Ok(DispatchAskOutcome::Reopened);
+    }
+    client
+        .update_task(
+            &task.id,
+            &UpdateTask {
+                agent: Some(agent.clone().into()),
+                version: task.version,
+                status: Some(TaskStatus::Review),
+                title: None,
+                body: None,
+                acceptance: None,
+                priority: None,
+                blockers: None,
+                blocked_reason: None,
+                auto: None,
+                not_before: None,
+                rank: None,
+                owner: None,
+                reason: None,
+                repo: None,
+                weight: None,
+                resource_units: None,
+                requires: None,
+                tolerations: None,
+                conflict_keys: None,
+                affinity: None,
+                preferred_runner: None,
+                size: None,
+                cooled: None,
+                before: None,
+                after: None,
+                expedited: None,
+                wait_for_device: None,
+                proposal: None,
+            },
+        )
+        .await
+        .with_context(|| format!("moving {} back to review after ask #{ask_id}", task.id))?;
+    tracing::info!(
+        "{}: ask #{ask_id} from gone review judge {asker_id} answered; returned to review",
+        task.id
+    );
+    Ok(DispatchAskOutcome::ResumedReview)
+}
 
 /// Trail Rule `note` prefix posted once per `review: pass` when deterministic after-merge
 /// deploy defers on transient server upgrade lock contention (such as a concurrent manual
@@ -2871,6 +2997,48 @@ impl DeterministicRunner {
                             Ok(HousekeepingOutcome::Noop { reason })
                         }
                     };
+                }
+                if detail.task.status == TaskStatus::Blocked {
+                    if !detail.task.auto && detail.task.owner.is_some() {
+                        return Ok(HousekeepingOutcome::Noop {
+                            reason: format!(
+                                "{target_task} is blocked with auto=false; leaving paused"
+                            ),
+                        });
+                    }
+                    if detail.asks.iter().any(|a| a.status == AskStatus::Open) {
+                        return Ok(HousekeepingOutcome::Noop {
+                            reason: format!("{target_task} still has another open ask"),
+                        });
+                    }
+                    if blocked_from_review(&detail) && detail.task.owner.as_ref() != Some(&asker_id)
+                    {
+                        return match resume_review_after_gone_judge_ask(
+                            client,
+                            agent,
+                            &detail,
+                            *ask_id,
+                            &asker_id,
+                            &answer,
+                            &mut already_noted,
+                        )
+                        .await?
+                        {
+                            DispatchAskOutcome::Reopened => Ok(HousekeepingOutcome::Opened {
+                                task_id: target_task,
+                                action: "answer_gone_review_judge_ask",
+                            }),
+                            DispatchAskOutcome::ResumedReview => {
+                                Ok(HousekeepingOutcome::ResumedReview {
+                                    task_id: target_task,
+                                    action: "answer_gone_review_judge_ask",
+                                })
+                            }
+                            DispatchAskOutcome::Noop(reason) => {
+                                Ok(HousekeepingOutcome::Noop { reason })
+                            }
+                        };
+                    }
                 }
                 if !already_noted {
                     let text = clip_note(format!(
