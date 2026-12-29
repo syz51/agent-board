@@ -6111,11 +6111,35 @@ pub(crate) enum SecretTaskResolution {
     Cancelled,
 }
 
+const SECRET_BLOCKED_REASON_PREFIX: &str = "waiting on secret request ";
+
 /// Canonical `blocked_reason` recorded when a managed task is parked on a pending secret prompt.
 /// Always begins with `waiting on secret request <request_id>` so resolution checks can verify
 /// the task is still parked on this exact secret request before unblocking it.
 pub(crate) fn secret_blocked_reason(request_id: &str, label: &str) -> String {
-    format!("waiting on secret request {request_id} (\"{label}\")")
+    format!("{SECRET_BLOCKED_REASON_PREFIX}{request_id} (\"{label}\")")
+}
+
+/// Parses a `blocked_reason` written by [`secret_blocked_reason`] (or a bare
+/// `waiting on secret request <request_id>`) into `(request_id, optional_label)`.
+///
+/// Returns `None` for any other `blocked_reason` (including reconciled/timed-out reasons and
+/// free-form prose such as `"waiting on secret request from Alice"`).
+fn parse_secret_blocked_reason(reason: &str) -> Option<(&str, Option<&str>)> {
+    let rest = reason.strip_prefix(SECRET_BLOCKED_REASON_PREFIX)?;
+    let (raw_id, tail) = match rest.split_once(char::is_whitespace) {
+        Some((id, tail)) => (id, tail.trim()),
+        None => (rest, ""),
+    };
+    board_proto::validate_secret_request_id(raw_id).ok()?;
+    if tail.is_empty() {
+        return Some((raw_id, None));
+    }
+    let label = tail
+        .strip_prefix("(\"")
+        .and_then(|s| s.strip_suffix("\")"))?;
+    let label = (!label.is_empty()).then_some(label);
+    Some((raw_id, label))
 }
 
 /// Resolves `(task_id, should_park_on_detach)` for a `POST /v1/secrets` call:
@@ -6530,9 +6554,130 @@ pub(crate) fn resolve_parked_secret_task(
     }
 }
 
+/// Reconciles `blocked` tasks still pointing at an in-memory secret request (`waiting on secret
+/// request <id>...`) whose `<id>` is no longer tracked by [`crate::secret_broker::SecretBroker`]
+/// (for example after a `board-server` restart cleared the strictly in-memory broker).
+///
+/// Keeps `status = 'blocked'` (matching `TimedOut`/`Cancelled` semantics so server restarts never
+/// trigger blind re-dispatch loops), rewrites `blocked_reason` to explain the restart eviction
+/// and how to reopen, and writes a Trail Rule `Note` and `task_updated` event. Idempotent on
+/// repeat sweeps because reconciled tasks no longer begin with `waiting on secret request `.
+pub(crate) fn reconcile_orphaned_secret_tasks(
+    cx: &mut Ctx<'_>,
+    is_tracked: impl Fn(&str) -> bool,
+) -> Result<usize> {
+    struct Candidate {
+        id: TaskId,
+        board: BoardSlug,
+        blocked_reason: String,
+        version: i64,
+        auto: bool,
+    }
+
+    let candidates: Vec<Candidate> = {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT id, board, blocked_reason, version, auto \
+             FROM tasks \
+             WHERE status = 'blocked' \
+               AND blocked_reason GLOB 'waiting on secret request *' \
+             ORDER BY id ASC",
+        )?;
+        stmt.query_map([], |r| {
+            let id_raw: String = r.get(0)?;
+            let board_raw: String = r.get(1)?;
+            let blocked_reason: String = r.get(2)?;
+            let version: i64 = r.get(3)?;
+            let auto: bool = r.get::<_, i64>(4)? != 0;
+            Ok((id_raw, board_raw, blocked_reason, version, auto))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|(id_raw, board_raw, blocked_reason, version, auto)| {
+            Ok(Candidate {
+                id: parse_id(&id_raw)?,
+                board: parse_id(&board_raw)?,
+                blocked_reason,
+                version,
+                auto,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?
+    };
+
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let now = cx.now_ms();
+    let note_agent: AgentId = "dispatch:server"
+        .parse()
+        .expect("dispatch:server is a valid AgentId");
+    let mut reconciled = 0;
+
+    for row in candidates {
+        let Some((request_id, label)) = parse_secret_blocked_reason(&row.blocked_reason) else {
+            continue;
+        };
+        if is_tracked(request_id) {
+            continue;
+        }
+        let label_suffix = label.map(|l| format!(" (\"{l}\")")).unwrap_or_default();
+        let new_reason = format!(
+            "secret request {request_id}{label_suffix} was lost on board-server restart; \
+             reopen task (`board update {} --status open`) to re-request",
+            row.id
+        );
+        let updated = cx.db.execute(
+            "UPDATE tasks \
+             SET blocked_reason = ?2, \
+                 version = version + 1, \
+                 updated_at = ?3 \
+             WHERE id = ?1 AND status = 'blocked' AND version = ?4",
+            params![row.id.as_str(), new_reason, now, row.version],
+        )?;
+        if updated == 0 {
+            continue;
+        }
+
+        let note_text = format!(
+            "note: secret request {request_id}{label_suffix} was lost when board-server \
+             restarted (ephemeral in-memory SecretBroker cleared); task remains blocked to \
+             prevent re-dispatch loops. Reopen (`board update {} --status open`) when ready to \
+             re-request.",
+            row.id
+        );
+        insert_note(
+            cx,
+            &row.board,
+            &row.id,
+            &note_agent,
+            NoteKind::Note,
+            note_text,
+        )?;
+        cx.emit(
+            Some(&row.board),
+            "server",
+            EventType::TaskUpdated,
+            Some(&row.id),
+            serde_json::json!({
+                "fields": ["blocked_reason"],
+                "blocked_reason": new_reason,
+                "previous_blocked_reason": row.blocked_reason,
+                "secret_request_id": request_id,
+                "reason": "secret_lost_on_restart",
+                "cause": "in-memory secret prompt missing after board-server restart; task remains blocked to avoid re-dispatch loops",
+                "auto": row.auto,
+            }),
+        )?;
+        reconciled += 1;
+    }
+
+    Ok(reconciled)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::runtime_for_surface_host;
+    use super::{parse_secret_blocked_reason, runtime_for_surface_host, secret_blocked_reason};
     use board_proto::Runtime;
 
     #[test]
@@ -6545,5 +6690,42 @@ mod tests {
         assert_eq!(runtime_for_surface_host("pi"), Runtime::Pi);
         assert_eq!(runtime_for_surface_host("opencode"), Runtime::Opencode);
         assert_eq!(runtime_for_surface_host("unknown"), Runtime::Acp);
+    }
+
+    #[test]
+    fn parse_secret_blocked_reason_extracts_canonical_and_bare_ids_and_rejects_non_matches() {
+        let canonical = secret_blocked_reason("sec-0123abcd", "Prod API token (v2)");
+        assert_eq!(
+            parse_secret_blocked_reason(&canonical),
+            Some(("sec-0123abcd", Some("Prod API token (v2)")))
+        );
+        assert_eq!(
+            parse_secret_blocked_reason("waiting on secret request sec-bare_1.2"),
+            Some(("sec-bare_1.2", None))
+        );
+        assert_eq!(
+            parse_secret_blocked_reason("waiting on secret request sec-empty (\"\")"),
+            Some(("sec-empty", None))
+        );
+        assert_eq!(
+            parse_secret_blocked_reason("waiting on secret request from Alice"),
+            None
+        );
+        assert_eq!(
+            parse_secret_blocked_reason("waiting on secret request ../bad (\"x\")"),
+            None
+        );
+        assert_eq!(
+            parse_secret_blocked_reason(
+                "secret request sec-0123abcd (\"Prod\") was lost on board-server restart; reopen"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_secret_blocked_reason(
+                "secret request sec-0123abcd (\"Prod\") timed out before answer"
+            ),
+            None
+        );
     }
 }

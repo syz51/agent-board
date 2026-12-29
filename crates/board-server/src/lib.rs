@@ -142,7 +142,9 @@ pub async fn sweep_once(state: &AppState) {
         return;
     }
     let expired_parked_secrets = state.secret_broker().drain_expired_parked(state.now());
-    // Phase 1: fast lease/run/limit/reserve expirations and expired parked secret tasks.
+    let secret_broker = state.secret_broker().clone();
+    // Phase 1: fast lease/run/limit/reserve expirations, expired parked secret tasks,
+    // and orphaned secret-parked tasks whose in-memory prompts were lost on server restart.
     let swept = state
         .write(move |cx| {
             for expired in expired_parked_secrets {
@@ -156,6 +158,9 @@ pub async fn sweep_once(state: &AppState) {
                     ops::tasks::SecretTaskResolution::TimedOut,
                 )?;
             }
+            ops::tasks::reconcile_orphaned_secret_tasks(cx, |request_id| {
+                secret_broker.has_request(request_id)
+            })?;
             ops::leases::sweep_expired(cx)?;
             ops::runs::sweep_expired(cx)?;
             ops::boards::resume_feedback_board(cx)?;

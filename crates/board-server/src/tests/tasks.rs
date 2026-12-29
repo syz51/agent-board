@@ -13395,3 +13395,200 @@ async fn non_t3_delegating_grandparent_stands_in_for_idle_child_via_parent_agent
     assert_eq!(status.as_u16(), 200, "{taken}");
     assert_eq!(taken["owner"], grandparent);
 }
+
+#[tokio::test]
+async fn sweep_once_reconciles_orphaned_secret_parked_tasks_after_server_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let t = T::over(crate::Db::open(&db_path).unwrap(), |_| {});
+    t.register(A, Some(REPO), Some("main")).await;
+    t.board("factory", &[REPO]).await;
+
+    let parked_id = t.task(A, "factory", "Needs prod token").await;
+    assert!(t.claim(A, &parked_id).await.0.is_success());
+
+    // An unrelated blocked task whose prose starts similarly must never be misclassified.
+    let prose_id = t.task(A, "factory", "Waiting on teammate").await;
+    assert!(
+        t.patch(
+            A,
+            &prose_id,
+            json!({
+                "status": "blocked",
+                "blocked_reason": "waiting on secret request from Alice",
+            }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let prose_before = t.get_task(&prose_id).await;
+
+    // Create a detached secret prompt that parks `parked_id` in SQLite while keeping prompt state
+    // strictly in SecretBroker memory.
+    let created = t
+        .ok(
+            "POST",
+            "/v1/secrets",
+            Some(A),
+            Some(json!({
+                "request_id": "sec-restart-1",
+                "device": "mac",
+                "agent": A,
+                "session": "t3_alpha",
+                "label": "Prod API token",
+                "reason": "Authenticate deploy command",
+                "prompt_ttl_secs": 600,
+                "task_id": parked_id,
+                "park_task_on_detach": true,
+            })),
+        )
+        .await;
+    assert_eq!(created["request_id"], "sec-restart-1");
+
+    let detached = t
+        .ok("POST", "/v1/secrets/sec-restart-1/detach", Some(A), None)
+        .await;
+    assert_eq!(detached["status"], "pending");
+    assert_eq!(detached["parked_task"], parked_id);
+
+    let parked_detail = t
+        .ok("GET", &format!("/v1/tasks/{parked_id}"), None, None)
+        .await;
+    let parked_before = &parked_detail["task"];
+    assert_eq!(parked_before["status"], "blocked");
+    assert_eq!(
+        parked_before["blocked_reason"],
+        "waiting on secret request sec-restart-1 (\"Prod API token\")"
+    );
+    let notes_before = parked_detail["notes"].as_array().unwrap().len();
+    let events_before = events_of(&t, &parked_id).await.len();
+
+    // (a) Active in-memory prompt: sweep_once leaves the parked task completely untouched.
+    t.advance(TimeDelta::seconds(30));
+    crate::sweep_once(&t.state).await;
+    let after_active_detail = t
+        .ok("GET", &format!("/v1/tasks/{parked_id}"), None, None)
+        .await;
+    let after_active_sweep = &after_active_detail["task"];
+    assert_eq!(after_active_sweep["status"], "blocked");
+    assert_eq!(
+        after_active_sweep["blocked_reason"],
+        parked_before["blocked_reason"]
+    );
+    assert_eq!(after_active_sweep["version"], parked_before["version"]);
+    assert_eq!(
+        after_active_detail["notes"].as_array().unwrap().len(),
+        notes_before
+    );
+    assert_eq!(events_of(&t, &parked_id).await.len(), events_before);
+
+    // (b) Simulated board-server restart over the same SQLite DB: fresh empty SecretBroker.
+    let restarted = t.restart(crate::Db::open(&db_path).unwrap());
+    let (missing_status, _, _) = restarted
+        .fail("GET", "/v1/secrets/sec-restart-1", Some(A), None)
+        .await;
+    assert_eq!(missing_status, 404);
+
+    restarted.advance(TimeDelta::seconds(60));
+    crate::sweep_once(&restarted.state).await;
+
+    let reconciled_detail = restarted
+        .ok("GET", &format!("/v1/tasks/{parked_id}"), None, None)
+        .await;
+    let reconciled = &reconciled_detail["task"];
+    assert_eq!(reconciled["status"], "blocked");
+    assert_eq!(
+        reconciled["version"],
+        parked_before["version"].as_i64().unwrap() + 1
+    );
+    let reason = reconciled["blocked_reason"]
+        .as_str()
+        .expect("reconciled blocked_reason");
+    assert!(
+        !reason.starts_with("waiting on secret request "),
+        "reconciled reason must not re-match the waiting prefix: {reason}"
+    );
+    assert!(reason.contains("sec-restart-1"), "{reason}");
+    assert!(reason.contains("Prod API token"), "{reason}");
+    assert!(reason.contains("restart"), "{reason}");
+    assert!(
+        reason.contains(&format!("board update {parked_id} --status open")),
+        "{reason}"
+    );
+
+    // Trail Rule Note recorded on the task.
+    let notes_arr = reconciled_detail["notes"].as_array().unwrap();
+    assert_eq!(notes_arr.len(), notes_before + 1, "{reconciled_detail}");
+    let last_note = notes_arr.last().unwrap();
+    assert_eq!(last_note["kind"], "note");
+    assert_eq!(last_note["agent"], "dispatch:server");
+    let note_text = last_note["text"].as_str().unwrap();
+    assert!(note_text.contains("sec-restart-1"), "{note_text}");
+    assert!(note_text.contains("Prod API token"), "{note_text}");
+    assert!(note_text.contains("restarted"), "{note_text}");
+    assert!(
+        note_text.contains(&format!("board update {parked_id} --status open")),
+        "{note_text}"
+    );
+
+    // Trail Rule task_updated event recorded on the event stream.
+    let events_after = events_of(&restarted, &parked_id).await;
+    let restart_ev = events_after
+        .iter()
+        .find(|(ty, payload)| ty == "task_updated" && payload["reason"] == "secret_lost_on_restart")
+        .expect("secret_lost_on_restart task_updated event");
+    assert_eq!(restart_ev.1["fields"], json!(["blocked_reason"]));
+    assert_eq!(restart_ev.1["secret_request_id"], "sec-restart-1");
+    assert_eq!(
+        restart_ev.1["previous_blocked_reason"],
+        parked_before["blocked_reason"]
+    );
+    assert_eq!(restart_ev.1["blocked_reason"], reason);
+
+    // Unrelated prose-blocked task stayed untouched.
+    let prose_after = restarted.get_task(&prose_id).await;
+    assert_eq!(
+        prose_after["blocked_reason"],
+        prose_before["blocked_reason"]
+    );
+    assert_eq!(prose_after["version"], prose_before["version"]);
+
+    // (c) Idempotency: repeat sweeps emit no further version bumps, notes, or events.
+    let version_after_reconcile = reconciled["version"].clone();
+    let note_count_after_reconcile = notes_arr.len();
+    let event_count_after_reconcile = events_after.len();
+    restarted.advance(TimeDelta::seconds(60));
+    crate::sweep_once(&restarted.state).await;
+    restarted.advance(TimeDelta::seconds(60));
+    crate::sweep_once(&restarted.state).await;
+
+    let after_repeat_detail = restarted
+        .ok("GET", &format!("/v1/tasks/{parked_id}"), None, None)
+        .await;
+    let after_repeat = &after_repeat_detail["task"];
+    assert_eq!(after_repeat["status"], "blocked");
+    assert_eq!(after_repeat["version"], version_after_reconcile);
+    assert_eq!(after_repeat["blocked_reason"], reason);
+    assert_eq!(
+        after_repeat_detail["notes"].as_array().unwrap().len(),
+        note_count_after_reconcile
+    );
+    assert_eq!(
+        events_of(&restarted, &parked_id).await.len(),
+        event_count_after_reconcile
+    );
+
+    // Reopening via PATCH status=open clears blocked_reason and makes the task ready again.
+    let (reopen_status, reopened) = restarted
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{parked_id}"),
+            Some(json!({ "status": "open", "version": version_after_reconcile })),
+        )
+        .await;
+    assert!(reopen_status.is_success(), "{reopened}");
+    assert_eq!(reopened["status"], "open");
+    assert_eq!(reopened["blocked_reason"], Value::Null);
+    assert_eq!(reopened["ready"], true);
+}
