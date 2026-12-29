@@ -2511,6 +2511,9 @@ fn load_active_merge_heads_by_repo(
         struct HeadRow {
             board_raw: String,
             task_repo: Option<String>,
+            title: String,
+            body: String,
+            acceptance: String,
             prio_raw: String,
             rank: Option<u32>,
             updated_at_ms: i64,
@@ -2518,22 +2521,28 @@ fn load_active_merge_heads_by_repo(
         let row: Option<HeadRow> = cx
             .db
             .prepare_cached(
-                "SELECT board, repo, priority, rank, updated_at FROM tasks \
-                 WHERE id = ?1 AND status = 'review'",
+                "SELECT board, repo, title, body, acceptance, priority, rank, updated_at \
+                 FROM tasks WHERE id = ?1 AND status = 'review'",
             )?
             .query_row([tid.as_str()], |r| {
                 Ok(HeadRow {
                     board_raw: r.get(0)?,
                     task_repo: r.get(1)?,
-                    prio_raw: r.get(2)?,
-                    rank: r.get(3)?,
-                    updated_at_ms: r.get(4)?,
+                    title: r.get(2)?,
+                    body: r.get(3)?,
+                    acceptance: r.get(4)?,
+                    prio_raw: r.get(5)?,
+                    rank: r.get(6)?,
+                    updated_at_ms: r.get(7)?,
                 })
             })
             .optional()?;
         let Some(HeadRow {
             board_raw,
             task_repo,
+            title,
+            body,
+            acceptance,
             prio_raw,
             rank,
             updated_at_ms,
@@ -2545,7 +2554,20 @@ fn load_active_merge_heads_by_repo(
         let Some(board) = boards_map.get(&board_slug) else {
             continue;
         };
-        let Some(repo) = task_repo.or_else(|| board.repos.first().cloned()) else {
+        let lease_repos = if task_repo.is_none() && board.repos.len() > 1 {
+            load_single_task_lease_repos(cx, tid)?
+        } else {
+            Vec::new()
+        };
+        let Some(repo) = board_proto::resolve_task_repo(
+            task_repo.as_deref(),
+            &board.repos,
+            &title,
+            &body,
+            &acceptance,
+            &lease_repos,
+        )
+        .map(ToOwned::to_owned) else {
             continue;
         };
         let prio: Priority = parse_enum(&prio_raw)?;
@@ -3023,7 +3045,20 @@ fn revalidate_candidate_db(
                 return Ok(false);
             }
             if cand.task_version.is_some_and(|v| v != row.version) {
-                let eff_repo = row.repo.or_else(|| board.repos.first().cloned());
+                let lease_repos = if row.repo.is_none() && board.repos.len() > 1 {
+                    load_single_task_lease_repos(cx, tid)?
+                } else {
+                    Vec::new()
+                };
+                let eff_repo = board_proto::resolve_task_repo(
+                    row.repo.as_deref(),
+                    &board.repos,
+                    &row.title,
+                    &row.body,
+                    &row.acceptance,
+                    &lease_repos,
+                )
+                .map(ToOwned::to_owned);
                 let task_requires: Vec<String> = row
                     .requires_json
                     .as_deref()
@@ -3821,6 +3856,97 @@ fn normalize_prior_glob(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let clean = trimmed.strip_prefix("./").unwrap_or(trimmed);
     (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+/// Batch-loads active (else historical `lease_created`) repository keys for tasks that lack
+/// an explicit `task.repo` on multi-repo boards.
+pub(crate) fn load_task_lease_repos(
+    cx: &Ctx<'_>,
+    tasks: &[Task],
+    boards_map: &HashMap<BoardSlug, Board>,
+) -> Result<HashMap<TaskId, Vec<String>>> {
+    let target_ids: Vec<&str> = tasks
+        .iter()
+        .filter(|t| t.repo.is_none() && boards_map.get(&t.board).is_some_and(|b| b.repos.len() > 1))
+        .map(|t| t.id.as_str())
+        .collect();
+    load_lease_repos_for_ids(cx, &target_ids)
+}
+
+pub(crate) fn load_single_task_lease_repos(cx: &Ctx<'_>, task_id: &TaskId) -> Result<Vec<String>> {
+    let mut map = load_lease_repos_for_ids(cx, &[task_id.as_str()])?;
+    Ok(map.remove(task_id).unwrap_or_default())
+}
+
+fn load_lease_repos_for_ids(
+    cx: &Ctx<'_>,
+    task_ids: &[&str],
+) -> Result<HashMap<TaskId, Vec<String>>> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json_ids = crate::store::json_ids(task_ids.iter().copied());
+    let now = cx.now_ms();
+    let mut out: HashMap<TaskId, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT task, repo FROM leases \
+             WHERE task IN (SELECT value FROM json_each(?1)) \
+               AND expires_at > ?2 \
+             ORDER BY created_at, id",
+        )?;
+        let mut rows = stmt.query(params![&json_ids, now])?;
+        while let Some(r) = rows.next()? {
+            let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+            let repo: String = r.get(1)?;
+            let entry = out.entry(tid).or_default();
+            if !entry.contains(&repo) {
+                entry.push(repo);
+            }
+        }
+    }
+    let missing_ids: Vec<&str> = task_ids
+        .iter()
+        .copied()
+        .filter(|id| !out.keys().any(|tid| tid.as_str() == *id))
+        .collect();
+    if !missing_ids.is_empty() {
+        let missing_json = crate::store::json_ids(missing_ids.into_iter());
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT task, json_extract(payload, '$.repo') FROM events \
+             WHERE task IN (SELECT value FROM json_each(?1)) \
+               AND type = 'lease_created' \
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query([&missing_json])?;
+        while let Some(r) = rows.next()? {
+            let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+            let Some(repo) = r.get::<_, Option<String>>(1)? else {
+                continue;
+            };
+            let entry = out.entry(tid).or_default();
+            if !entry.contains(&repo) {
+                entry.push(repo);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn effective_task_repo(
+    task: &Task,
+    board: &Board,
+    lease_repos: &[String],
+) -> Option<String> {
+    board_proto::resolve_task_repo(
+        task.repo.as_deref(),
+        &board.repos,
+        &task.title,
+        &task.body,
+        &task.acceptance,
+        lease_repos,
+    )
+    .map(ToOwned::to_owned)
 }
 
 /// Batch-loads prior `lease_created` globs recorded for `tasks` (for retry overlap avoidance),
@@ -4965,6 +5091,7 @@ fn enumerate_candidates(
         rework_wip_since,
     } = load_worker_notes_and_rework(cx, &ready_auto)?;
     let prior_globs_map = load_prior_lease_globs(cx, &ready_auto)?;
+    let worker_lease_repos_map = load_task_lease_repos(cx, &ready_auto, boards_map)?;
     let mut yield_suppressions = load_lease_yield_suppressions(cx, &ready_auto)?;
     for task in ready_auto {
         boards_with_ready_auto.insert(task.board.clone());
@@ -4977,7 +5104,11 @@ fn enumerate_candidates(
         let Some(board) = boards_map.get(&task.board) else {
             continue;
         };
-        let repo = task.repo.clone().or_else(|| board.repos.first().cloned());
+        let lease_repos = worker_lease_repos_map
+            .get(&task.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let repo = effective_task_repo(&task, board, lease_repos);
         let (weight_tier, cost_units) = task_weight_and_units(&task);
         let derived = repo.as_ref().map(|r| ConflictKeySpec {
             key: format!("repo:{r}:write"),
@@ -5089,6 +5220,7 @@ fn enumerate_candidates(
         wip_age_promotion: Option<WipAgePromotion>,
     }
     let mut pre_merge_entries: Vec<PreMergeEntry<'_>> = Vec::new();
+    let review_lease_repos_map = load_task_lease_repos(cx, review_tasks, boards_map)?;
     for task in review_tasks {
         if task.wait_for_device.is_some() {
             continue;
@@ -5097,7 +5229,11 @@ fn enumerate_candidates(
         let Some(board) = boards_map.get(&task.board) else {
             continue;
         };
-        let repo = task.repo.clone().or_else(|| board.repos.first().cloned());
+        let lease_repos = review_lease_repos_map
+            .get(&task.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let repo = effective_task_repo(task, board, lease_repos);
         let eff_prio = task.effective_priority.unwrap_or(task.priority);
         let blocker_fanout = review_blocker_fanout.get(&task.id).copied().unwrap_or(0);
         let wip_since_ms = review_wip_since
@@ -5749,6 +5885,7 @@ fn enumerate_candidates(
         candidate_proposals.push(p);
     }
     let latest_verdict_runs = load_latest_succeeded_verdict_runs(cx, &candidate_proposals)?;
+    let verdict_lease_repos_map = load_task_lease_repos(cx, &candidate_proposals, boards_map)?;
     let mut by_board_parent: BTreeMap<(BoardSlug, Option<TaskId>), Vec<Task>> = BTreeMap::new();
     for p in candidate_proposals {
         if let Some(latest) = latest_verdict_runs.get(&p.id)
@@ -5833,7 +5970,11 @@ fn enumerate_candidates(
             {
                 continue;
             }
-            let repo = first.repo.clone().or_else(|| board.repos.first().cloned());
+            let lease_repos = verdict_lease_repos_map
+                .get(&first.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let repo = effective_task_repo(first, board, lease_repos);
             let key = if is_expedited {
                 format!("{lock_key}:expedited")
             } else {
@@ -5960,6 +6101,7 @@ fn enumerate_candidates(
                     .then_with(|| a.id.cmp(&b.id))
             });
         };
+        let triage_lease_repos_map = load_task_lease_repos(cx, &fb_items, boards_map)?;
         let (mut exp_items, mut norm_items): (Vec<Task>, Vec<Task>) =
             fb_items.into_iter().partition(|t| t.expedited);
         sort_fb(&mut exp_items);
@@ -5968,10 +6110,11 @@ fn enumerate_candidates(
         // Expedited feedback items always run as singletons and skip batch debounce.
         for item in exp_items {
             let priority = item.effective_priority.unwrap_or(item.priority);
-            let repo = item
-                .repo
-                .clone()
-                .or_else(|| fb_board.repos.first().cloned());
+            let lease_repos = triage_lease_repos_map
+                .get(&item.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let repo = effective_task_repo(&item, fb_board, lease_repos);
             let lock_key = format!("triage:{}", item.id);
             let ready_at = crate::ops::runs::last_ready_ms_for_run(
                 cx,
@@ -6055,10 +6198,11 @@ fn enumerate_candidates(
             {
                 continue;
             }
-            let repo = first
-                .repo
-                .clone()
-                .or_else(|| fb_board.repos.first().cloned());
+            let lease_repos = triage_lease_repos_map
+                .get(&first.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let repo = effective_task_repo(first, fb_board, lease_repos);
             let conflict_keys = chunk
                 .iter()
                 .map(|t| ConflictKeySpec {
@@ -6424,10 +6568,18 @@ fn enumerate_candidates(
             Some(tid) => crate::store::find_task(cx, tid)?,
             None => None,
         };
-        let repo = linked_task
-            .as_ref()
-            .and_then(|t| t.repo.clone())
-            .or_else(|| board.repos.first().cloned());
+        let repo = match linked_task.as_ref() {
+            Some(t) => {
+                let lease_repos = if t.repo.is_none() && board.repos.len() > 1 {
+                    load_single_task_lease_repos(cx, &t.id)?
+                } else {
+                    Vec::new()
+                };
+                effective_task_repo(t, board, &lease_repos)
+            }
+            None => None,
+        }
+        .or_else(|| board.repos.first().cloned());
         let zero_llm = run.runner == "deterministic";
         let weight_tier = if run.cost_units >= 4 {
             ResourceWeight::Heavy
@@ -10322,6 +10474,7 @@ fn grant_candidate(
             score_breakdown: breakdown,
             conflict_keys: cand.conflict_keys.clone(),
             housekeeping_action: cand.housekeeping_action.clone(),
+            repo: cand.repo.clone(),
         },
         event_seq,
     ))

@@ -19903,7 +19903,8 @@ async fn cross_repo_lease_yield_suppression_and_zero_commit_worker_cooldown() {
             WORKER,
             json!({
                 "board": "xrepo",
-                "title": "Edit src/main.rs in secondary",
+                "repo": primary_repo,
+                "title": "Edit src/main.rs",
                 "body": "Update CLI in src/main.rs",
                 "priority": "p1",
                 "rank": 1
@@ -26436,4 +26437,568 @@ async fn dispatch_claim_enforces_board_requires_alongside_task_requires() {
         "{pro_resp}"
     );
     assert_eq!(pro_resp["claimed"][0]["run"]["task_id"], task_xcode);
+}
+
+#[tokio::test]
+async fn multi_repo_board_dispatch_selects_target_repo_from_explicit_field_text_and_leases() {
+    let t = T::new();
+    const PRIMARY_REPO: &str = "github.com/acme/research-lab";
+    const SECONDARY_REPO: &str = "github.com/acme/profiler";
+    const PAPERS_REPO: &str = "github.com/acme/papers";
+
+    let primary_tok = create_device(&t, "mac-primary").await;
+    let secondary_tok = create_device(&t, "mac-secondary").await;
+    t.register(WORKER, Some(PRIMARY_REPO), None).await;
+    autopilot_board(&t, "multi", &[PRIMARY_REPO, SECONDARY_REPO, PAPERS_REPO], 4).await;
+
+    for (dev, tok, repo) in [
+        ("mac-primary", &primary_tok, PRIMARY_REPO),
+        ("mac-secondary", &secondary_tok, SECONDARY_REPO),
+    ] {
+        assert_eq!(
+            send_as(
+                &t,
+                tok,
+                "PUT",
+                &format!("/v1/devices/{dev}/heartbeat"),
+                None,
+                Some(json!({
+                    "os": "macos",
+                    "arch": "arm64",
+                    "capacity": { "weight_units": 8, "mem_gib": 32, "cpu_cores": 8 },
+                    "free_units": 8,
+                    "capabilities": ["os:macos"],
+                    "runners": ["acp", "deterministic"],
+                    "repos": [repo],
+                })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    // 1. Explicit `task.repo` targeting SECONDARY_REPO.
+    let explicit_body = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "multi",
+                "agent": WORKER,
+                "title": "Fix zero-byte trace crash",
+                "body": "Handles empty input gracefully.",
+                "repo": SECONDARY_REPO,
+                "auto": true,
+            })),
+        )
+        .await;
+    let t_explicit = explicit_body["id"].as_str().unwrap().to_owned();
+
+    // 2. Unset `task.repo`, title prefix targets SECONDARY_REPO.
+    let title_body = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "multi",
+                "agent": WORKER,
+                "title": "profiler: fix parser panic on empty log",
+                "body": "Follow-up to multi-1.",
+                "auto": true,
+            })),
+        )
+        .await;
+    let t_title = title_body["id"].as_str().unwrap().to_owned();
+
+    // 3. Unset `task.repo`, body path targets SECONDARY_REPO.
+    let body_path = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "multi",
+                "agent": WORKER,
+                "title": "Guard parser on empty file",
+                "body": "Edit profiler/src/parser.rs to return an empty summary.",
+                "auto": true,
+            })),
+        )
+        .await;
+    let t_body = body_path["id"].as_str().unwrap().to_owned();
+
+    // 4. Unset `task.repo`, generic text, historical lease targets SECONDARY_REPO.
+    let lease_task_body = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "multi",
+                "agent": WORKER,
+                "title": "Fix empty input panic",
+                "body": "Add guard in src/lib.rs.",
+                "auto": true,
+            })),
+        )
+        .await;
+    let t_lease = lease_task_body["id"].as_str().unwrap().to_owned();
+    let lbody = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(WORKER),
+            Some(json!({
+                "agent": WORKER,
+                "repo": SECONDARY_REPO,
+                "task": t_lease,
+                "globs": ["src/lib.rs"],
+                "ttl_secs": 300,
+            })),
+        )
+        .await;
+    let lease_id = lbody["leases"][0]["id"].as_i64().unwrap();
+    t.ok(
+        "DELETE",
+        &format!("/v1/leases/{lease_id}"),
+        Some(WORKER),
+        None,
+    )
+    .await;
+
+    // 5. Primary-repo task whose body mentions ordinary English "papers" must NOT
+    //    false-match PAPERS_REPO; it falls back to PRIMARY_REPO.
+    let primary_task_body = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "multi",
+                "agent": WORKER,
+                "title": "Add PDF summary cache",
+                "body": "When summarizing papers, cache extracted text in SQLite.",
+                "auto": true,
+            })),
+        )
+        .await;
+    let t_primary = primary_task_body["id"].as_str().unwrap().to_owned();
+
+    // `mac-primary` (only PRIMARY_REPO warm) must claim ONLY `t_primary`, and hold the four
+    // SECONDARY_REPO tasks due to missing SECONDARY_REPO.
+    let (s, p_resp) = claim_as(
+        &t,
+        &primary_tok,
+        json!({
+            "device": "mac-primary",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [PRIMARY_REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 4,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{p_resp}");
+    let p_claimed: Vec<&str> = p_resp["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["task_id"].as_str())
+        .collect();
+    assert_eq!(
+        p_claimed,
+        vec![t_primary.as_str()],
+        "primary-only host must claim only the primary-repo task: {p_resp}"
+    );
+    assert!(
+        p_resp["holds_summary"].as_array().unwrap().iter().any(|h| {
+            h["reason"] == "repo" && h["detail"].as_str().unwrap_or("").contains(SECONDARY_REPO)
+        }),
+        "expected missing secondary repo hold on mac-primary: {p_resp}"
+    );
+
+    // Release `multi-5`'s leased run so all 4 board `parallel_tasks` slots are free for `mac-secondary`.
+    let p_run_id = p_resp["claimed"][0]["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        send_as(
+            &t,
+            &primary_tok,
+            "PATCH",
+            &format!("/v1/runs/{p_run_id}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // `mac-secondary` (only SECONDARY_REPO warm) claims the secondary-repo tasks with
+    // `repo:github.com/acme/profiler:write` conflict locks (not PRIMARY_REPO).
+    let (s, s_resp) = claim_as(
+        &t,
+        &secondary_tok,
+        json!({
+            "device": "mac-secondary",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [SECONDARY_REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 4,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{s_resp}");
+    let s_claimed = s_resp["claimed"].as_array().unwrap();
+    let s_ids: Vec<&str> = s_claimed
+        .iter()
+        .filter_map(|c| c["task_id"].as_str())
+        .collect();
+    assert!(
+        s_ids.contains(&t_explicit.as_str())
+            && s_ids.contains(&t_title.as_str())
+            && s_ids.contains(&t_body.as_str())
+            && s_ids.contains(&t_lease.as_str()),
+        "secondary host should claim explicit, title-, body-, and lease-inferred tasks: {s_resp}"
+    );
+    for c in s_claimed {
+        assert_eq!(
+            c["repo"].as_str(),
+            Some(SECONDARY_REPO),
+            "claimed run must carry server-resolved target repo: {c}"
+        );
+        let keys: Vec<&str> = c["conflict_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|k| k["key"].as_str())
+            .collect();
+        assert!(
+            keys.contains(&format!("repo:{SECONDARY_REPO}:write").as_str()),
+            "expected secondary repo write lock on {}: {keys:?}",
+            c["task_id"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_repo_dispatch_honors_leases_for_verdict_triage_command_and_uses_primary_for_goal() {
+    let t = T::new();
+    const PRIMARY_REPO: &str = "github.com/acme/research-lab";
+    const SECONDARY_REPO: &str = "github.com/acme/profiler";
+
+    let primary_tok = create_device(&t, "mac-primary").await;
+    let secondary_tok = create_device(&t, "mac-secondary").await;
+    t.register(WORKER, Some(PRIMARY_REPO), None).await;
+    autopilot_board(&t, "multi", &[PRIMARY_REPO, SECONDARY_REPO], 4).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/multi",
+            Some(json!({ "goal": "Ship multi-repo milestones", "verdict_judges": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    for (dev, tok, repo) in [
+        ("mac-primary", &primary_tok, PRIMARY_REPO),
+        ("mac-secondary", &secondary_tok, SECONDARY_REPO),
+    ] {
+        assert_eq!(
+            send_as(
+                &t,
+                tok,
+                "PUT",
+                &format!("/v1/devices/{dev}/heartbeat"),
+                None,
+                Some(json!({
+                    "os": "macos",
+                    "arch": "arm64",
+                    "capacity": { "weight_units": 8, "mem_gib": 32, "cpu_cores": 8 },
+                    "free_units": 8,
+                    "capabilities": ["os:macos"],
+                    "runners": ["acp", "deterministic"],
+                    "repos": [repo],
+                })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    // 1. Verdict: proposal with generic text and a lease in SECONDARY_REPO must route to
+    //    `mac-secondary` with `claimed[0].repo == SECONDARY_REPO`.
+    let prop_body = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "multi",
+                "agent": WORKER,
+                "title": "Proposal: guard empty trace buffer",
+                "body": "Avoid panic in src/lib.rs.",
+                "auto": false,
+                "priority": "p1",
+                "proposal": true,
+            })),
+        )
+        .await;
+    let prop_id = prop_body["id"].as_str().unwrap().to_owned();
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "repo": SECONDARY_REPO,
+            "task": prop_id,
+            "globs": ["src/lib.rs"],
+            "ttl_secs": 300,
+        })),
+    )
+    .await;
+
+    let (s, p_verdict) = claim_as(
+        &t,
+        &primary_tok,
+        json!({
+            "device": "mac-primary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [PRIMARY_REPO],
+            "supported_kinds": ["verdict"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{p_verdict}");
+    assert!(
+        p_verdict["claimed"].as_array().unwrap().is_empty(),
+        "primary-only host must not claim secondary-repo verdict: {p_verdict}"
+    );
+    let (s, s_verdict) = claim_as(
+        &t,
+        &secondary_tok,
+        json!({
+            "device": "mac-secondary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [SECONDARY_REPO],
+            "supported_kinds": ["verdict"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{s_verdict}");
+    assert_eq!(s_verdict["claimed"][0]["run"]["kind"], "verdict");
+    assert_eq!(s_verdict["claimed"][0]["task_id"], prop_id);
+    assert_eq!(s_verdict["claimed"][0]["repo"], SECONDARY_REPO);
+    let verdict_run_id = s_verdict["claimed"][0]["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        send_as(
+            &t,
+            &secondary_tok,
+            "PATCH",
+            &format!("/v1/runs/{verdict_run_id}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2. Command: queued LLM command run linked to a task with a lease in SECONDARY_REPO must
+    //    route to `mac-secondary` with `claimed[0].repo == SECONDARY_REPO`.
+    let cmd_run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "board": "multi",
+                "task_id": prop_id,
+                "kind": "command",
+                "device": "mac",
+                "runner": "acp",
+                "state": "queued",
+                "title": "Verify secondary repo build",
+                "cost_units": 1,
+            })),
+        )
+        .await;
+    let cmd_id = cmd_run["id"].as_str().unwrap().to_owned();
+    let (s, p_cmd) = claim_as(
+        &t,
+        &primary_tok,
+        json!({
+            "device": "mac-primary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [PRIMARY_REPO],
+            "supported_kinds": ["command"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{p_cmd}");
+    assert!(
+        p_cmd["claimed"].as_array().unwrap().is_empty(),
+        "primary-only host must not claim secondary-repo command run: {p_cmd}"
+    );
+    let (s, s_cmd) = claim_as(
+        &t,
+        &secondary_tok,
+        json!({
+            "device": "mac-secondary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [SECONDARY_REPO],
+            "supported_kinds": ["command"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{s_cmd}");
+    assert_eq!(s_cmd["claimed"][0]["run"]["id"], cmd_id);
+    assert_eq!(s_cmd["claimed"][0]["repo"], SECONDARY_REPO);
+    assert_eq!(
+        send_as(
+            &t,
+            &secondary_tok,
+            "PATCH",
+            &format!("/v1/runs/{cmd_id}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 3. Triage: feedback item on a multi-repo `board-feedback` board with a lease in
+    //    SECONDARY_REPO must route to `mac-secondary` with `claimed[0].repo == SECONDARY_REPO`.
+    let fb = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "board", "text": "Slow check\ndetails in src/lib.rs" })),
+        )
+        .await;
+    let fb_id = fb["task"]["id"].as_str().unwrap().to_owned();
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/board-feedback",
+            Some(json!({
+                "autopilot": true,
+                "repos": [PRIMARY_REPO, SECONDARY_REPO],
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "repo": SECONDARY_REPO,
+            "task": fb_id,
+            "globs": ["src/lib.rs"],
+            "ttl_secs": 300,
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::seconds(91));
+    let (s, p_triage) = claim_as(
+        &t,
+        &primary_tok,
+        json!({
+            "device": "mac-primary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [PRIMARY_REPO],
+            "supported_kinds": ["triage"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{p_triage}");
+    assert!(
+        p_triage["claimed"].as_array().unwrap().is_empty(),
+        "primary-only host must not claim secondary-repo triage: {p_triage}"
+    );
+    let (s, s_triage) = claim_as(
+        &t,
+        &secondary_tok,
+        json!({
+            "device": "mac-secondary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [SECONDARY_REPO],
+            "supported_kinds": ["triage"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{s_triage}");
+    assert_eq!(s_triage["claimed"][0]["run"]["kind"], "triage");
+    assert_eq!(s_triage["claimed"][0]["task_id"], fb_id);
+    assert_eq!(s_triage["claimed"][0]["repo"], SECONDARY_REPO);
+
+    // 4. Goal: drop the proposal and finish a task targeting SECONDARY_REPO so `last_done_task`
+    //    belongs to SECONDARY_REPO; `RunKind::Goal` must still resolve `PRIMARY_REPO`.
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{prop_id}"),
+            Some(json!({ "status": "dropped", "version": 1 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let done_secondary = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "multi",
+                "agent": WORKER,
+                "title": "Finish secondary milestone",
+                "repo": SECONDARY_REPO,
+                "auto": true,
+            })),
+        )
+        .await;
+    let done_id = done_secondary["id"].as_str().unwrap().to_owned();
+    assert_eq!(t.claim(WORKER, &done_id).await.0, 200);
+    assert_eq!(t.done(WORKER, &done_id, check(0)).await.0.as_u16(), 200);
+
+    let (s, goal_resp) = claim_as(
+        &t,
+        &primary_tok,
+        json!({
+            "device": "mac-primary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [PRIMARY_REPO],
+            "supported_kinds": ["goal"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{goal_resp}");
+    assert_eq!(goal_resp["claimed"][0]["run"]["kind"], "goal");
+    assert_eq!(goal_resp["claimed"][0]["task_id"], done_id);
+    assert_eq!(goal_resp["claimed"][0]["repo"], PRIMARY_REPO);
 }

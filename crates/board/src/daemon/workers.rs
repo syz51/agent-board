@@ -826,7 +826,10 @@ impl Daemon {
                 self.sync_resource_ledger(now);
                 if matches!(outcome, Followed::Left | Followed::Unclaimed)
                     && let Some(branch) = worker.branch.clone()
-                    && let Ok((repo_key, project)) = self.host_project(board)
+                    && let Ok((repo_key, project)) = match worker.project.clone() {
+                        Some(project) => Ok((worker.repo.clone(), project)),
+                        None => self.host_project(board),
+                    }
                 {
                     let base = self
                         .ctx
@@ -975,7 +978,10 @@ impl Daemon {
         if worker.runner.as_deref().unwrap_or("t3") != host.kind() {
             return Ok(None);
         }
-        let project = self.host_folder(board)?;
+        let project = match worker.project.clone() {
+            Some(project) => project,
+            None => self.host_folder(board)?,
+        };
         let found = host
             .sessions_titled(&project, &worker.title)
             .await
@@ -1162,8 +1168,12 @@ impl Daemon {
         now: Timestamp,
     ) -> Result<()> {
         let task = &detail.task;
-        let (repo_key, project) = self.host_project(board)?;
-        let repo_keys = repo_keys_for_run(repo_key.as_deref(), board, Some(task));
+        let lease_repos = board_proto::lease_repos_from_history(&detail.history);
+        let (repo_key, project) = self
+            .host_project_for_run_with_leases(board, Some(task), &lease_repos)
+            .map_err(|missing| anyhow::anyhow!("{}", missing.detail()))?;
+        let repo_keys =
+            repo_keys_for_run_with_leases(repo_key.as_deref(), board, Some(task), &lease_repos);
         let base_branch = self
             .ctx
             .config
@@ -1249,6 +1259,8 @@ impl Daemon {
             thread: None,
             title: title.clone(),
             branch: intended_branch.clone(),
+            repo: repo_key.clone(),
+            project: Some(project.clone()),
             runner: Some(self.runner.kind().to_owned()),
             agent_id: preassigned_agent_id.clone(),
             worktree_id: None,

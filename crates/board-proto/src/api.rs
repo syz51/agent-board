@@ -1842,6 +1842,11 @@ pub struct ClaimedRun {
     pub conflict_keys: Vec<ConflictKeySpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub housekeeping_action: Option<HousekeepingAction>,
+    /// Server-resolved target repository key for this run (when the run targets a specific
+    /// repository on a board). Absent from older servers; daemons fall back to local
+    /// resolution when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// Answer to `POST /v1/dispatch/claim`.

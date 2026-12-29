@@ -246,11 +246,19 @@ impl Daemon {
         board_slug: &BoardSlug,
         task: &Task,
     ) -> Option<String> {
-        let repo_key = task.repo.as_deref().or_else(|| {
-            self.boards
-                .get(board_slug)
-                .and_then(|b| b.repos.first().map(String::as_str))
-        });
+        let board_repos = self
+            .boards
+            .get(board_slug)
+            .map(|b| b.repos.as_slice())
+            .unwrap_or(&[]);
+        let repo_key = board_proto::resolve_task_repo(
+            task.repo.as_deref(),
+            board_repos,
+            &task.title,
+            &task.body,
+            &task.acceptance,
+            &[],
+        );
         self.ctx
             .config
             .base_branch(board_slug, repo_key)

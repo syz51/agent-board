@@ -9462,6 +9462,8 @@ async fn legacy_watch_state_workers_without_runner_field_still_resolve_as_t3() {
             thread: Some("legacy-thread-1".to_owned()),
             title: "factory-9 Legacy".to_owned(),
             branch: Some("task/factory-9".to_owned()),
+            repo: None,
+            project: None,
             runner: None,
             agent_id: None,
             worktree_id: None,
@@ -10461,6 +10463,7 @@ async fn pull_dispatch_cancels_claimed_worker_when_task_is_no_longer_ready() {
         score_breakdown: ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     stub.once(
         "POST /v1/dispatch/claim",
@@ -10550,6 +10553,7 @@ async fn pull_dispatch_cancels_claimed_worker_when_task_is_no_longer_ready() {
         score_breakdown: ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     stub.once(
         "POST /v1/dispatch/claim",
@@ -11758,6 +11762,7 @@ async fn run_pull_worker_dispatch(
         score_breakdown: ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     stub.once(
         "POST /v1/dispatch/claim",
@@ -12533,6 +12538,8 @@ async fn reconcile_local_t3_agents_skips_task_queries_without_local_idle_t3_agen
             thread: Some(managed_tid.to_owned()),
             title: "factory-77 Managed".to_owned(),
             branch: Some("task/factory-77".to_owned()),
+            repo: None,
+            project: None,
             runner: None,
             agent_id: Some(managed_agent_id.clone()),
             worktree_id: None,

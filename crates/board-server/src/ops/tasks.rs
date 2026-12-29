@@ -5696,7 +5696,12 @@ pub(crate) fn prepare_surface(
         })
         .or_else(|| task_runs.first());
 
-    let repo = task.repo.clone().or_else(|| board.repos.first().cloned());
+    let lease_repos = if task.repo.is_none() && board.repos.len() > 1 {
+        crate::ops::dispatch::load_single_task_lease_repos(cx, &task.id)?
+    } else {
+        Vec::new()
+    };
+    let repo = crate::ops::dispatch::effective_task_repo(task, &board, &lease_repos);
 
     let preferred_device = latest_run
         .map(|r| r.device.clone())

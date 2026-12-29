@@ -322,7 +322,10 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "repo",
-                    s("Or repo URL/key for its board.", board_proto::REPO_KEY_MAX),
+                    s(
+                        "Target repo URL/key (also picks board if omitted).",
+                        board_proto::REPO_KEY_MAX,
+                    ),
                     false,
                 ),
                 (
@@ -507,6 +510,14 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "wait_for_device",
                     s("Device to wait for; none clears.", SLUG_MAX),
+                    false,
+                ),
+                (
+                    "repo",
+                    s(
+                        "Target repo URL/key; none clears.",
+                        board_proto::REPO_KEY_MAX,
+                    ),
                     false,
                 ),
                 (
@@ -1427,6 +1438,7 @@ impl BoardMcp {
                     after: a.after,
                     expedited: None,
                     wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?,
+                    repo: ops::parse_repo_change(a.repo.as_deref())?,
                     proposal: a.proposal,
                 };
                 ops::task_update(&ctx, &a.id, changes).await?
@@ -1866,6 +1878,9 @@ struct UpdateArgs {
     /// `null` clears it, as `none` does.
     #[serde(default, deserialize_with = "null_as_none")]
     wait_for_device: Option<String>,
+    /// `null` clears it, as `none` does.
+    #[serde(default, deserialize_with = "null_as_none")]
+    repo: Option<String>,
     /// `null` clears it.
     #[serde(default, deserialize_with = "board_proto::present")]
     rank: Option<Option<u32>>,

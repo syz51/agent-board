@@ -277,14 +277,23 @@ fn detect_unschedulable(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Re
     let ready_tasks = load_tasks(cx, &filter, &Vec::new())?;
 
     let mut active_unschedulable_sigs: HashSet<String> = HashSet::new();
+    let lease_repos_map = crate::ops::dispatch::load_task_lease_repos(cx, &ready_tasks, &boards)?;
     for task in ready_tasks {
         let Some(board) = boards.get(&task.board) else {
             continue;
         };
-        let repo = task
-            .repo
-            .as_deref()
-            .or_else(|| board.repos.first().map(String::as_str));
+        let lease_repos = lease_repos_map
+            .get(&task.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let repo = board_proto::resolve_task_repo(
+            task.repo.as_deref(),
+            &board.repos,
+            &task.title,
+            &task.body,
+            &task.acceptance,
+            lease_repos,
+        );
         let (_, cost_units) = task_weight_and_units(&task);
         let effective_requires = board_proto::merge_requires(&board.requires, &task.requires);
         let any_match = online_devices.iter().any(|dev| {
@@ -553,10 +562,19 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
         {
             continue;
         }
-        let repo = task
-            .repo
-            .as_deref()
-            .or_else(|| board.repos.first().map(String::as_str));
+        let lease_repos = if task.repo.is_none() && board.repos.len() > 1 {
+            crate::ops::dispatch::load_single_task_lease_repos(cx, &task.id)?
+        } else {
+            Vec::new()
+        };
+        let repo = board_proto::resolve_task_repo(
+            task.repo.as_deref(),
+            &board.repos,
+            &task.title,
+            &task.body,
+            &task.acceptance,
+            &lease_repos,
+        );
         let (_, cost_units) = task_weight_and_units(&task);
         let effective_requires = board_proto::merge_requires(&board.requires, &task.requires);
         let any_match = online_devices.iter().any(|dev| {

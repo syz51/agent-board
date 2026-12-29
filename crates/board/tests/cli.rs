@@ -4101,7 +4101,7 @@ fn a_repository_names_its_board_and_add_names_likely_duplicates() {
         stdout(&out)
     );
 
-    // A repository without one active board, or with a board too, is refused before the add.
+    // A repository without one active board is refused before the add when --board is omitted.
     let sent = e.stub.requests_to("POST /v1/tasks").len();
     let out = e.run(&["add", "Fix it", "--repo", "github.com/acme/none"]);
     assert_eq!(out.status.code(), Some(1));
@@ -4110,16 +4110,46 @@ fn a_repository_names_its_board_and_add_names_likely_duplicates() {
         "{}",
         stderr(&out)
     );
+    assert_eq!(e.stub.requests_to("POST /v1/tasks").len(), sent);
+
+    // Passing --board and --repo together succeeds and sets both board and normalized task.repo
+    // (needed when targeting a secondary repo on a multi-repo board).
     let out = e.run(&[
         "add",
         "Fix it",
         "--repo",
-        "github.com/acme/tool",
+        "https://github.com/Acme/Tool.git",
         "--board",
         "tool",
     ]);
-    assert!(!out.status.success());
-    assert_eq!(e.stub.requests_to("POST /v1/tasks").len(), sent);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let created = &e.stub.requests_to("POST /v1/tasks")[sent];
+    assert_eq!(created.body["board"], "tool");
+    assert_eq!(created.body["repo"], "github.com/acme/tool");
+
+    // `board update --repo` sets a normalized repo key and `--repo none` clears it.
+    e.stub.on(
+        "GET /v1/tasks/tool-9",
+        json!({
+            "task": task_fixture("tool-9", "Fix the parser"),
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+        }),
+    );
+    e.stub.on(
+        "PATCH /v1/tasks/tool-9",
+        task_fixture("tool-9", "Fix the parser"),
+    );
+    let out = e.run(&["update", "tool-9", "--repo", "git@github.com:Acme/Tool.git"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = e.run(&["update", "tool-9", "--repo", "none"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let patches = e.stub.requests_to("PATCH /v1/tasks/tool-9");
+    assert_eq!(patches[0].body["repo"], "github.com/acme/tool");
+    assert_eq!(patches[1].body["repo"], json!(null));
 }
 
 #[test]

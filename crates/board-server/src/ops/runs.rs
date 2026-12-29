@@ -525,20 +525,46 @@ fn reacquire_repo_write_locks_on_resume(cx: &Ctx<'_>, run: &Run) -> Result<Vec<S
     let Some(ref task_id) = run.task_id else {
         return Ok(Vec::new());
     };
-    type TaskLockRow = (Option<String>, Option<String>, Option<String>, Option<u32>);
+    type TaskLockRow = (
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<u32>,
+    );
     let row: Option<TaskLockRow> = cx
         .db
         .prepare_cached(
-            "SELECT t.repo, t.conflict_keys_json, b.repos, b.parallel_tasks \
+            "SELECT t.repo, t.title, t.body, t.acceptance, t.conflict_keys_json, \
+                    b.repos, b.parallel_tasks \
              FROM tasks t \
              LEFT JOIN boards b ON b.slug = t.board \
              WHERE t.id = ?1",
         )?
         .query_row([task_id.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
         })
         .optional()?;
-    let Some((task_repo, task_keys_json, board_repos_json, board_parallel)) = row else {
+    let Some((
+        task_repo,
+        task_title,
+        task_body,
+        task_acceptance,
+        task_keys_json,
+        board_repos_json,
+        board_parallel,
+    )) = row
+    else {
         return Ok(Vec::new());
     };
 
@@ -557,9 +583,19 @@ fn reacquire_repo_write_locks_on_resume(cx: &Ctx<'_>, run: &Run) -> Result<Vec<S
             .map(parse_json)
             .transpose()?
             .unwrap_or_default();
-        let repo = task_repo
-            .as_deref()
-            .or_else(|| board_repos.first().map(String::as_str));
+        let lease_repos = if task_repo.is_none() && board_repos.len() > 1 {
+            crate::ops::dispatch::load_single_task_lease_repos(cx, task_id)?
+        } else {
+            Vec::new()
+        };
+        let repo = board_proto::resolve_task_repo(
+            task_repo.as_deref(),
+            &board_repos,
+            &task_title,
+            &task_body,
+            &task_acceptance,
+            &lease_repos,
+        );
         if let Some(repo) = repo {
             specs_by_key.insert(format!("repo:{repo}:write"), parallel_tasks.max(1));
         }

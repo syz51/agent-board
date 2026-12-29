@@ -548,6 +548,7 @@ async fn tcc_repo_backoff_records_trail_omits_repo_from_claims_and_cancels_prech
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     let mut merge_deferred = BTreeMap::new();
     let exec = daemon
@@ -713,6 +714,7 @@ fn llm_spawn_backoff_exponential_schedule_and_older_server_hold_clear() {
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: Vec::new(),
         housekeeping_action: None,
+        repo: None,
     };
     let stamp = Some((t0, 10));
     let mut backoff = LlmSpawnBackoff::default();
@@ -935,6 +937,7 @@ async fn runner_auth_backoff_omits_acp_device_wide_until_expiry_and_clears_on_su
             score_breakdown: board_proto::ScoreBreakdown::default(),
             conflict_keys: vec![],
             housekeeping_action: None,
+            repo: None,
         }
     };
 
@@ -1470,6 +1473,7 @@ async fn runner_auth_backoff_precheck_cancel_retries_patch_on_transient_502() {
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: Vec::new(),
         housekeeping_action: None,
+        repo: None,
     };
 
     srv.responses.lock().unwrap().insert(
@@ -1617,6 +1621,7 @@ async fn runner_auth_backoff_precheck_cancel_retries_patch_on_transient_502() {
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: Vec::new(),
         housekeeping_action: None,
+        repo: None,
     };
     srv.responses.lock().unwrap().insert(
         ("PATCH".to_owned(), format!("/v1/runs/{settled_id}")),
@@ -1695,6 +1700,7 @@ async fn transient_502_on_fail_cancel_and_renew_retries_patch_on_next_reconcile(
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: Vec::new(),
         housekeeping_action: None,
+        repo: None,
     };
 
     let run_json = |id: &RunId, state: &str| {
@@ -2124,10 +2130,9 @@ async fn missing_local_project_cancels_run_records_trail_drop_holds_repo_and_nev
         .insert(healthy_repo.clone(), healthy_dir.clone());
     cfg.projects.insert(gone_repo.clone(), missing_dir.clone());
 
-    let runner = FakeRunner::new("acp");
-    let mut daemon = srv
-        .make_daemon(&home, cfg, UsageSource::Server)
-        .with_runner(runner.clone());
+    let runner = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
+    daemon.runners = RunnerRegistry::new().with_runner(Arc::clone(&runner) as Arc<dyn Runner>);
     daemon.set_dispatch_claim_supported(true);
 
     // Heartbeat never advertises unimplemented `git:cloneable`, while initially listing
@@ -2173,6 +2178,7 @@ async fn missing_local_project_cancels_run_records_trail_drop_holds_repo_and_nev
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     let mut merge_deferred = BTreeMap::new();
     let exec1 = daemon
@@ -2238,6 +2244,7 @@ async fn missing_local_project_cancels_run_records_trail_drop_holds_repo_and_nev
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     let exec2 = daemon
         .execute_claimed_run(claimed_gone, t0, &mut merge_deferred)
@@ -2962,6 +2969,7 @@ async fn gh_auth_backoff_records_trail_withholds_merge_expires_and_clears_on_suc
             score_breakdown: board_proto::ScoreBreakdown::default(),
             conflict_keys: vec![],
             housekeeping_action: None,
+            repo: None,
         }
     };
 
@@ -3250,4 +3258,202 @@ async fn gh_auth_backoff_records_trail_withholds_merge_expires_and_clears_on_suc
         .await
         .unwrap();
     assert!(!daemon.is_gh_auth_backed_off(t3 + TimeDelta::seconds(35)));
+}
+
+#[tokio::test]
+async fn goal_run_from_older_server_without_claimed_repo_uses_primary_repo() {
+    use crate::runner::FakeRunner;
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let primary_dir = dir.path().join("primary");
+    std::fs::create_dir_all(&primary_dir).unwrap();
+    let t0: Timestamp = "2026-12-22T09:05:00Z".parse().unwrap();
+    let board_slug: BoardSlug = "research".parse().unwrap();
+    let task_id: TaskId = "research-1".parse().unwrap();
+    let run_id: RunId = "run-goal-old-srv".parse().unwrap();
+    let primary_repo = "github.com/acme/research-lab".to_owned();
+    let secondary_repo = "github.com/acme/profiler".to_owned();
+
+    {
+        let mut resp = srv.responses.lock().unwrap();
+        resp.insert(
+            ("GET".to_owned(), format!("/v1/boards/{board_slug}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "slug": board_slug,
+                    "title": "Research",
+                    "goal": "Ship multi-repo milestones",
+                    "repos": [primary_repo, secondary_repo],
+                    "status": "active",
+                    "autopilot": true,
+                    "coordinator": null,
+                    "home_devices": ["test-mac"],
+                    "counts": {
+                        "open": 0, "doing": 0, "blocked": 0, "review": 0,
+                        "done": 1, "dropped": 0, "ready": 0, "ready_auto": 0,
+                    },
+                    "open_asks": 0,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        resp.insert(
+            ("GET".to_owned(), format!("/v1/tasks/{task_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "task": {
+                        "id": task_id,
+                        "board": board_slug,
+                        "title": "profiler: finish trace fix",
+                        "body": "Done in secondary repo.",
+                        "acceptance": "",
+                        "status": "done",
+                        "priority": "p2",
+                        "auto": true,
+                        "ready": false,
+                        "owner": null,
+                        "owner_stale": false,
+                        "blockers": [],
+                        "repo": secondary_repo,
+                        "created_by": "t3:a",
+                        "version": 1,
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t0.to_rfc3339(),
+                    },
+                    "notes": [],
+                    "evidence": [],
+                    "blocks": [],
+                    "children": [],
+                    "history": [],
+                }),
+            ),
+        );
+        resp.insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": run_id,
+                    "board": board_slug,
+                    "task_id": task_id,
+                    "device": "test-dev",
+                    "kind": "goal",
+                    "origin": "managed",
+                    "runner": "acp",
+                    "state": "running",
+                    "cost_units": 1,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        resp.insert(
+            ("POST".to_owned(), format!("/v1/tasks/{task_id}/notes")),
+            (
+                StatusCode::CREATED,
+                serde_json::json!({
+                    "id": 1,
+                    "task": task_id,
+                    "agent": "dispatch:test-dev",
+                    "kind": "note",
+                    "text": "ok",
+                    "at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        resp.insert(
+            ("GET".to_owned(), "/v1/tasks".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        resp.insert(
+            ("POST".to_owned(), "/v1/agents".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": "dispatch:test-dev",
+                    "handle": "dispatch:test-dev",
+                    "device": "test-dev",
+                    "runtime": "antigravity",
+                    "role": "coordinator",
+                    "state": "running",
+                    "last_seen": t0.to_rfc3339(),
+                    "stale": false,
+                }),
+            ),
+        );
+    }
+
+    // Host ONLY has `primary_repo` configured (NOT `secondary_repo`).
+    let mut cfg = Config {
+        dispatch_mode: DispatchMode::Pull,
+        runners: vec!["acp".to_owned()],
+        ..Config::default()
+    };
+    cfg.projects.insert(primary_repo, primary_dir.clone());
+
+    let runner = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
+    daemon.runners = RunnerRegistry::new().with_runner(Arc::clone(&runner) as Arc<dyn Runner>);
+
+    // Simulate an older server that omits `ClaimedRun.repo` (`repo: None`) on a `Goal` run
+    // whose `task_id` is `last_done_task` in `secondary_repo`.
+    let claimed = ClaimedRun {
+        run: board_proto::Run {
+            id: run_id.clone(),
+            board: Some(board_slug.clone()),
+            task_id: Some(task_id.clone()),
+            agent_id: None,
+            device: "test-mac".parse().unwrap(),
+            kind: RunKind::Goal,
+            origin: board_proto::RunOrigin::Managed,
+            runner: "acp".to_owned(),
+            state: RunState::Leased,
+            cost_units: 1,
+            policy_version: None,
+            title: Some("goal review research".to_owned()),
+            worktree_branch: None,
+            cwd: None,
+            attach_hint: None,
+            transcript_uri: None,
+            transcript_sha256: None,
+            reason: None,
+            conflict_locks: vec![],
+            outcome: None,
+            lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+            started_at: None,
+            ended_at: None,
+            created_at: t0,
+            updated_at: t0,
+        },
+        board: board_slug,
+        task_id: Some(task_id),
+        tasks: vec![],
+        score: 1.0,
+        score_breakdown: board_proto::ScoreBreakdown::default(),
+        conflict_keys: vec![],
+        housekeeping_action: None,
+        repo: None,
+    };
+    let mut merge_deferred = BTreeMap::new();
+    let exec = daemon
+        .execute_claimed_run(claimed, t0, &mut merge_deferred)
+        .await;
+    assert!(
+        !exec.missing_project_held,
+        "Goal run must NOT trigger missing_local_project hold when primary repo is configured"
+    );
+    let spawns = runner.spawns();
+    assert_eq!(
+        spawns.len(),
+        1,
+        "Goal run must spawn on primary repo even when last_done_task targeted secondary repo; requests={:?}, bodies={:?}",
+        srv.requests.lock().unwrap(),
+        srv.bodies.lock().unwrap(),
+    );
+    assert_eq!(spawns[0].workdir, primary_dir);
 }

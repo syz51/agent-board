@@ -2507,6 +2507,7 @@ impl Daemon {
         self.state
             .merges
             .retain(|task, _| task.board() != *slug || in_review.iter().any(|t| t.id == *task));
+        let mut review_lease_repos: BTreeMap<TaskId, Vec<String>> = BTreeMap::new();
         for task in &in_review {
             if at_work.judges(JudgeKind::Review, &task.id) {
                 continue;
@@ -2518,15 +2519,44 @@ impl Daemon {
                     continue;
                 }
             };
+            let lease_repos = board_proto::lease_repos_from_history(&detail.history);
+            review_lease_repos.insert(task.id.clone(), lease_repos.clone());
             match reviewed(&detail, agent) {
                 Reviewed::Passed(pass) => {
+                    let task_project = match self.host_project_for_run_with_leases(
+                        board,
+                        Some(&detail.task),
+                        &lease_repos,
+                    ) {
+                        Ok((_, p)) => p,
+                        Err(missing) => {
+                            let detail_msg = missing.detail().to_owned();
+                            self.record_drop(
+                                "review_close_missing_project",
+                                Some(slug),
+                                Some(&task.id),
+                                Some(agent),
+                                &detail_msg,
+                                serde_json::json!({
+                                    "task": task.id,
+                                    "error": detail_msg,
+                                }),
+                                now,
+                            );
+                            tracing::warn!(
+                                "{slug}: skipping close_reviewed for {}: {detail_msg}",
+                                task.id
+                            );
+                            continue;
+                        }
+                    };
                     let running_reviews = at_work.running_tasks(JudgeKind::Review);
                     match self
                         .close_reviewed(
                             board,
                             agent,
                             &client,
-                            &project,
+                            &task_project,
                             &detail,
                             pass,
                             &running_reviews,
@@ -2560,13 +2590,40 @@ impl Daemon {
                 }
                 Reviewed::NeedsAfterMerge(pass) => {
                     if board.deploy_mode == board_proto::DeployMode::Manual {
+                        let task_project = match self.host_project_for_run_with_leases(
+                            board,
+                            Some(&detail.task),
+                            &lease_repos,
+                        ) {
+                            Ok((_, p)) => p,
+                            Err(missing) => {
+                                let detail_msg = missing.detail().to_owned();
+                                self.record_drop(
+                                    "review_close_missing_project",
+                                    Some(slug),
+                                    Some(&task.id),
+                                    Some(agent),
+                                    &detail_msg,
+                                    serde_json::json!({
+                                        "task": task.id,
+                                        "error": detail_msg,
+                                    }),
+                                    now,
+                                );
+                                tracing::warn!(
+                                    "{slug}: skipping close_reviewed for {}: {detail_msg}",
+                                    task.id
+                                );
+                                continue;
+                            }
+                        };
                         let running_reviews = at_work.running_tasks(JudgeKind::Review);
                         if let Err(err) = self
                             .close_reviewed(
                                 board,
                                 agent,
                                 &client,
-                                &project,
+                                &task_project,
                                 &detail,
                                 pass,
                                 &running_reviews,
@@ -2899,8 +2956,48 @@ impl Daemon {
                 break;
             }
             let names = want.title.clone();
+            let (judge_repo_key, judge_project) = if want.kind == JudgeKind::Review
+                && let Some(tid) = want.tasks.first()
+            {
+                let review_task = in_review.iter().find(|t| t.id == *tid);
+                let lease_repos = review_lease_repos
+                    .get(tid)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                match self.host_project_for_run_with_leases(board, review_task, lease_repos) {
+                    Ok(found) => found,
+                    Err(missing) => {
+                        let detail_msg = missing.detail().to_owned();
+                        self.record_drop(
+                            "judge_missing_project",
+                            Some(slug),
+                            Some(tid),
+                            Some(agent),
+                            &detail_msg,
+                            serde_json::json!({
+                                "kind": "review",
+                                "task": tid,
+                                "title": names,
+                                "error": detail_msg,
+                            }),
+                            now,
+                        );
+                        tracing::warn!("{slug}: skipping review judge `{names}`: {detail_msg}");
+                        continue;
+                    }
+                }
+            } else {
+                (repo_key.clone(), project.clone())
+            };
             match self
-                .start_judge(board, &client, repo_key.as_deref(), &project, want, now)
+                .start_judge(
+                    board,
+                    &client,
+                    judge_repo_key.as_deref(),
+                    &judge_project,
+                    want,
+                    now,
+                )
                 .await
             {
                 Ok(StartOutcome::Started) => {
@@ -2920,13 +3017,14 @@ impl Daemon {
                     self.hold_ended("review_wait", &names);
                     tracing::warn!("starting the judge `{names}`: {err:#}");
                     if let Some(refusal) = crate::worktree::privacy_refusal(&err) {
-                        let repo_keys = super::repo_keys_for_run(repo_key.as_deref(), board, None);
+                        let repo_keys =
+                            super::repo_keys_for_run(judge_repo_key.as_deref(), board, None);
                         self.record_tcc_repo_backoff(
                             &board.slug,
                             None,
                             None,
                             &repo_keys,
-                            &project,
+                            &judge_project,
                             &refusal.detail,
                             now,
                         );
@@ -4453,7 +4551,8 @@ impl Daemon {
             .await
             .with_context(|| format!("finishing {}", task.id))?;
         self.state.merges.remove(&task.id);
-        let slug = match self.host_project_for_run(board, Some(task)) {
+        let lease_repos = board_proto::lease_repos_from_history(&detail.history);
+        let slug = match self.host_project_for_run_with_leases(board, Some(task), &lease_repos) {
             Ok((repo_key, host_project)) => {
                 crate::worktree::repo_slug(repo_key.as_deref(), &host_project)
             }

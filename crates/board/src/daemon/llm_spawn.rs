@@ -232,48 +232,74 @@ impl Daemon {
             .await;
             return Ok(ClaimedExecution::default());
         }
-        let (repo_key, project) =
-            match self.host_project_for_run(&board, task_detail.as_ref().map(|d| &d.task)) {
-                Ok(found) => found,
-                Err(missing) => {
-                    let repo_keys =
-                        repo_keys_for_run(None, &board, task_detail.as_ref().map(|d| &d.task));
-                    let (until, trail_path) = self.record_missing_project_hold(
-                        &board.slug,
-                        claimed,
-                        &runner_kind,
-                        &repo_keys,
-                        &missing,
-                        now,
-                    );
-                    let trail_note = if trail_path.is_some() {
-                        "; trail: state/daemon-drops.jsonl"
-                    } else {
-                        ""
-                    };
-                    let reason = clip_run_reason(&format!(
-                        "{} (holding on {} until {}{trail_note})",
-                        missing.detail(),
-                        self.ctx.device,
-                        until.to_rfc3339()
-                    ));
-                    tracing::info!(
-                        "{}: {reason}; cancelling claimed {} run {run_id}",
-                        claimed.board,
-                        run_kind_str(claimed.run.kind)
-                    );
-                    self.cancel_claimed_run(claimed, &reason, now).await;
-                    return Ok(ClaimedExecution {
-                        stop_pull_tick: true,
-                        missing_project_held: true,
-                        ..ClaimedExecution::default()
-                    });
-                }
-            };
-        let repo_keys = repo_keys_for_run(
-            repo_key.as_deref(),
+        // Board-level runs (`Goal`, `Curate`) always target the board's primary repo even when
+        // `Goal` carries `last_done_task` in `claimed.task_id`, matching server dispatch.
+        // For task-scoped runs, honor the server-resolved `claimed.repo` when present and fall
+        // back to local task/lease inference when talking to older servers.
+        let is_board_scoped = matches!(claimed.run.kind, RunKind::Goal | RunKind::Curate);
+        let task_for_repo = (!is_board_scoped)
+            .then(|| task_detail.as_ref().map(|d| &d.task))
+            .flatten();
+        let lease_repos = if is_board_scoped {
+            Vec::new()
+        } else {
+            task_detail
+                .as_ref()
+                .map(|d| board_proto::lease_repos_from_history(&d.history))
+                .unwrap_or_default()
+        };
+        let explicit_repo = claimed.repo.as_deref();
+        let (repo_key, project) = match self.host_project_for_run_target(
             &board,
-            task_detail.as_ref().map(|d| &d.task),
+            explicit_repo,
+            task_for_repo,
+            &lease_repos,
+        ) {
+            Ok(found) => found,
+            Err(missing) => {
+                let repo_keys = repo_keys_for_run_with_leases(
+                    explicit_repo,
+                    &board,
+                    task_for_repo,
+                    &lease_repos,
+                );
+                let (until, trail_path) = self.record_missing_project_hold(
+                    &board.slug,
+                    claimed,
+                    &runner_kind,
+                    &repo_keys,
+                    &missing,
+                    now,
+                );
+                let trail_note = if trail_path.is_some() {
+                    "; trail: state/daemon-drops.jsonl"
+                } else {
+                    ""
+                };
+                let reason = clip_run_reason(&format!(
+                    "{} (holding on {} until {}{trail_note})",
+                    missing.detail(),
+                    self.ctx.device,
+                    until.to_rfc3339()
+                ));
+                tracing::info!(
+                    "{}: {reason}; cancelling claimed {} run {run_id}",
+                    claimed.board,
+                    run_kind_str(claimed.run.kind)
+                );
+                self.cancel_claimed_run(claimed, &reason, now).await;
+                return Ok(ClaimedExecution {
+                    stop_pull_tick: true,
+                    missing_project_held: true,
+                    ..ClaimedExecution::default()
+                });
+            }
+        };
+        let repo_keys = repo_keys_for_run_with_leases(
+            repo_key.as_deref().or(explicit_repo),
+            &board,
+            task_for_repo,
+            &lease_repos,
         );
         self.missing_project_backoffs
             .clear_for(&board.slug, &repo_keys, &project);

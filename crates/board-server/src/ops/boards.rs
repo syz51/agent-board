@@ -744,13 +744,18 @@ fn sync_worker_write_locks(
         key: String,
         run_id: String,
         cur_max: u32,
+        task_id: String,
         task_repo: Option<String>,
+        task_title: String,
+        task_body: String,
+        task_acceptance: String,
         task_keys_json: Option<String>,
     }
     let rows: Vec<WorkerWriteLock> = cx
         .db
         .prepare_cached(
-            "SELECT cl.key, cl.run_id, cl.max_holders, t.repo, t.conflict_keys_json \
+            "SELECT cl.key, cl.run_id, cl.max_holders, t.id, t.repo, t.title, t.body, \
+                    t.acceptance, t.conflict_keys_json \
              FROM conflict_locks cl \
              JOIN runs r ON r.id = cl.run_id \
              JOIN tasks t ON t.id = r.task_id \
@@ -764,8 +769,12 @@ fn sync_worker_write_locks(
                 key: r.get(0)?,
                 run_id: r.get(1)?,
                 cur_max: r.get(2)?,
-                task_repo: r.get(3)?,
-                task_keys_json: r.get(4)?,
+                task_id: r.get(3)?,
+                task_repo: r.get(4)?,
+                task_title: r.get(5)?,
+                task_body: r.get(6)?,
+                task_acceptance: r.get(7)?,
+                task_keys_json: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -773,13 +782,32 @@ fn sync_worker_write_locks(
         key,
         run_id,
         cur_max,
+        task_id,
         task_repo,
+        task_title,
+        task_body,
+        task_acceptance,
         task_keys_json,
     } in rows
     {
-        let effective_repo = task_repo
-            .as_deref()
-            .or_else(|| board_repos.first().map(String::as_str));
+        let lease_repos = if task_repo.is_none() && board_repos.len() > 1 {
+            task_id
+                .parse::<TaskId>()
+                .ok()
+                .map(|tid| crate::ops::dispatch::load_single_task_lease_repos(cx, &tid))
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let effective_repo = board_proto::resolve_task_repo(
+            task_repo.as_deref(),
+            board_repos,
+            &task_title,
+            &task_body,
+            &task_acceptance,
+            &lease_repos,
+        );
         let Some(repo) = effective_repo else {
             continue;
         };

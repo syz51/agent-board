@@ -353,6 +353,12 @@ pub struct Worker {
     /// The branch of its worktree, when it runs in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Target repository key resolved for this worker, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Local repository root folder where this worker was launched, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<PathBuf>,
     /// Runner kind that owns this worker (`"t3"` when omitted in older state files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,

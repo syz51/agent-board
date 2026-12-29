@@ -113,14 +113,32 @@ pub(super) fn folder_gone_at(board: &Board, project: &Path, config_path: &Path) 
     )
 }
 
+pub(super) fn target_repo_for_task<'a>(
+    board: &'a Board,
+    task: Option<&'a Task>,
+    lease_repos: &[String],
+) -> Option<&'a str> {
+    let task = task?;
+    if let Some(repo) = task.repo.as_deref() {
+        return Some(repo);
+    }
+    board_proto::infer_task_repo(
+        &board.repos,
+        &task.title,
+        &task.body,
+        &task.acceptance,
+        lease_repos,
+    )
+}
+
 pub(super) fn no_project_for_run_at(
     board: &Board,
+    explicit_repo: Option<&str>,
     task: Option<&Task>,
+    lease_repos: &[String],
     config_path: &Path,
 ) -> String {
-    if let Some(repo) = task.and_then(|t| t.repo.as_deref())
-        && !board.repos.iter().any(|r| r == repo)
-    {
+    if let Some(repo) = explicit_repo.or_else(|| target_repo_for_task(board, task, lease_repos)) {
         return format!(
             "no T3 project for {repo} (board {}) on this device: add it under [projects] \
              (or the board under [board_projects]) in {}; board watch reads it within a minute",
@@ -825,16 +843,23 @@ pub(super) fn repo_keys_for_run(
     board: &Board,
     task: Option<&Task>,
 ) -> Vec<String> {
+    repo_keys_for_run_with_leases(repo_key, board, task, &[])
+}
+
+pub(super) fn repo_keys_for_run_with_leases(
+    repo_key: Option<&str>,
+    board: &Board,
+    task: Option<&Task>,
+    lease_repos: &[String],
+) -> Vec<String> {
     let mut out = BTreeSet::new();
     if let Some(key) = repo_key.and_then(normalize_repo) {
         out.insert(key);
         return out.into_iter().collect();
     }
-    if let Some(key) = task
-        .and_then(|t| t.repo.as_deref())
-        .and_then(normalize_repo)
-    {
+    if let Some(key) = target_repo_for_task(board, task, lease_repos).and_then(normalize_repo) {
         out.insert(key);
+        return out.into_iter().collect();
     }
     for repo in &board.repos {
         if let Some(key) = normalize_repo(repo) {
@@ -844,15 +869,34 @@ pub(super) fn repo_keys_for_run(
     out.into_iter().collect()
 }
 
-pub(super) fn project_for_task_config(
+pub(super) fn project_for_target_repo_config(
     config: &Config,
     board: &Board,
+    explicit_repo: Option<&str>,
     task: Option<&Task>,
+    lease_repos: &[String],
 ) -> Option<(Option<String>, PathBuf)> {
-    if let Some(task_repo) = task.and_then(|t| t.repo.as_deref())
-        && let Some(found) = lookup_project_repo(config, task_repo)
+    if let Some(target_repo) =
+        explicit_repo.or_else(|| target_repo_for_task(board, task, lease_repos))
     {
-        return Some(found);
+        if let Some(found) = lookup_project_repo(config, target_repo) {
+            return Some(found);
+        }
+        // Do not silently fall back to a different repository in `board.repos`: a task
+        // targeting a specific repository must not be dispatched into another repo's
+        // worktree. Only honor `[board_projects]` when this device has no per-repo
+        // `[projects]` mapping for any of this board's repositories.
+        let has_any_board_repo = board
+            .repos
+            .iter()
+            .any(|repo| lookup_project_repo(config, repo).is_some());
+        if !has_any_board_repo {
+            return config
+                .board_projects
+                .get(&board.slug)
+                .map(|path| (None, path.clone()));
+        }
+        return None;
     }
     for repo in &board.repos {
         if let Some(found) = lookup_project_repo(config, repo) {

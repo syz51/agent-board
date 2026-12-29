@@ -551,6 +551,7 @@ async fn execute_claimed_review_seeds_target_before_spawn_and_across_rereview_cl
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
 
     let fake_acp = Arc::new(FakeRunner::new("acp"));
@@ -943,6 +944,7 @@ async fn daemon_worker_build_cache_baseline_seeding_and_bun_deps_for_acp_and_t3(
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
 
     let fake_acp = Arc::new(FakeRunner::new("acp"));
@@ -1837,6 +1839,7 @@ async fn finalize_and_merged_and_done_resolve_multi_repo_and_uncached_board_base
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     daemon.boards.clear();
     let mut merge_deferred = BTreeMap::new();
@@ -2299,6 +2302,7 @@ async fn daemon_llm_spawn_skips_orca_setup_on_review_and_runs_only_trusted_check
         score_breakdown: board_proto::ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
 
     let fake_acp = Arc::new(FakeRunner::new("acp"));

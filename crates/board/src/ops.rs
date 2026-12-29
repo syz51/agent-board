@@ -1280,11 +1280,12 @@ pub struct NewTask {
 }
 
 pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
-    let board = match (&new.board, &new.repo, &new.parent) {
-        (Some(_), Some(_), _) => bail!("pass a board or a repo, not both"),
+    let normalized_repo = new.repo.as_deref().map(repo_key).transpose()?;
+    let board = match (&new.board, normalized_repo.as_deref(), &new.parent) {
+        (Some(board), _, _) => board.clone(),
         (None, Some(repo), _) => board_of_repo(ctx, repo).await?,
         (None, None, Some(parent)) => parent.board(),
-        _ => ctx.resolve_board(new.board.clone()).await?,
+        (None, None, None) => ctx.resolve_board(None).await?,
     };
     let task = ctx
         .client
@@ -1300,7 +1301,7 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
             auto: new.auto,
             not_before: new.not_before,
             claim: new.claim,
-            repo: None,
+            repo: normalized_repo,
             weight: None,
             resource_units: None,
             requires: new.requires,
@@ -1502,13 +1503,24 @@ async fn likely_duplicates(ctx: &Ctx, task: &Task) -> Result<String> {
 }
 
 /// The key of the repository an agent named, as boards list it.
-fn repo_key(raw: &str) -> Result<String> {
+pub(crate) fn repo_key(raw: &str) -> Result<String> {
     board_proto::normalize_repo(raw).ok_or_else(|| {
         anyhow!(
             "{raw} is not a repository: pass its URL or key, such as github.com/owner/name or \
              local://<name>"
         )
     })
+}
+
+/// Parses an optional `--repo` / `repo` update argument (`none` clears `task.repo`).
+pub(crate) fn parse_repo_change(value: Option<&str>) -> Result<Option<Option<String>>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if raw.trim().eq_ignore_ascii_case("none") {
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(repo_key(raw)?)))
 }
 
 /// The one active board that covers the repository `raw`.
@@ -1673,6 +1685,8 @@ pub struct TaskChanges {
     pub expedited: Option<bool>,
     /// `Some(None)` clears it.
     pub wait_for_device: Option<Option<DeviceName>>,
+    /// `Some(None)` clears it.
+    pub repo: Option<Option<String>>,
     pub proposal: Option<bool>,
 }
 
@@ -1758,7 +1772,7 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
                 rank: changes.rank,
                 owner: changes.owner,
                 reason: changes.reason,
-                repo: None,
+                repo: changes.repo,
                 weight: None,
                 resource_units: None,
                 requires: changes.requires,
