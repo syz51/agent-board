@@ -738,6 +738,17 @@ impl SecretBroker {
         self.with_swept_lock(now, |guard| std::mem::take(&mut guard.expired_parked))
     }
 
+    /// Returns `true` when `id` is currently tracked in memory (either `Pending` or within its
+    /// short terminal tombstone window while in-flight SQLite resolution completes).
+    ///
+    /// Used by [`crate::sweep_once`] to reconcile SQLite tasks parked on secret requests that
+    /// were lost across a `board-server` restart without racing against active prompts or
+    /// concurrent submit/decline/cancel/timeout handlers settling SQLite.
+    pub(crate) fn has_request(&self, id: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.prompts.contains_key(id)
+    }
+
     fn sweep_locked(guard: &mut BrokerInner, now: Timestamp, resolved: &mut Vec<SecretNotice>) {
         let mut newly_expired_parked = Vec::new();
         for entry in guard.prompts.values_mut() {
@@ -2190,5 +2201,34 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), Some(board_proto::ErrorCode::NotFound));
         assert_single_resolved(&mut notices, "sec-det-404");
+    }
+
+    #[test]
+    fn has_request_tracks_active_and_tombstone_prompts_until_eviction_or_restart() {
+        let broker = SecretBroker::new();
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+
+        assert!(!broker.has_request("sec-track-1"));
+        broker
+            .create(sample_create("sec-track-1", None), t0, None)
+            .unwrap();
+        assert!(broker.has_request("sec-track-1"));
+
+        // Remains tracked during the terminal tombstone window so sweep_once does not race
+        // against concurrent submit/decline/cancel/timeout SQLite resolution.
+        broker.sweep(t0 + TimeDelta::seconds(65));
+        assert!(broker.has_request("sec-track-1"));
+
+        // Once the tombstone expires past TOMBSTONE_KEEP_SECS, it is evicted.
+        broker.sweep(t0 + TimeDelta::seconds(65 + TOMBSTONE_KEEP_SECS));
+        assert!(!broker.has_request("sec-track-1"));
+
+        // A fresh broker (simulated server restart) knows none of the prior requests.
+        broker
+            .create(sample_create("sec-track-2", None), t0, None)
+            .unwrap();
+        assert!(broker.has_request("sec-track-2"));
+        let restarted = SecretBroker::new();
+        assert!(!restarted.has_request("sec-track-2"));
     }
 }
