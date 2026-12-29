@@ -754,6 +754,7 @@ async fn transcript_archival_retries_offline_failures_and_reconciles_orphans() {
             "{board}".into(),
         ]),
         uri_prefix: Some("s3://archive-bucket/runs/".into()),
+        timeout_secs: None,
     };
 
     let clock_ref = srv.clock.clone();
@@ -1099,6 +1100,7 @@ async fn archive_command_ignores_human_status_stdout_and_records_default_uri() {
             "{uri}".into(),
         ]),
         uri_prefix: Some("cloud:archive/agent-board/runs".into()),
+        timeout_secs: None,
     };
 
     let clock_ref = srv.clock.clone();

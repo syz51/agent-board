@@ -607,6 +607,11 @@ pub struct SchedulesConfig {
     pub categories: BTreeMap<String, board_proto::ScheduleCategory>,
 }
 
+/// Default per-invocation timeout for `[archive] command` (60 seconds), allowing multi-MB
+/// transcripts over high-latency links to upload while staying below `device_stale_secs` (90s)
+/// and `RUN_LEASE_TTL_SECS_DEFAULT` (180s).
+pub const DEFAULT_ARCHIVE_TIMEOUT_SECS: u64 = 60;
+
 /// Optional `[archive]` configuration in `config.toml` for uploading completed run
 /// transcripts to S3-compatible object storage (`docs/SCHEDULER_DESIGN.md`, Section 5.2).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -625,6 +630,26 @@ pub struct ArchiveConfig {
     /// to build `{uri}` as `<prefix>/<board>/<run_id>.jsonl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri_prefix: Option<String>,
+    /// Optional per-invocation timeout in seconds for `command` (must be greater than 0 when
+    /// set; defaults to [`DEFAULT_ARCHIVE_TIMEOUT_SECS`] = 60s when omitted).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_positive_u64"
+    )]
+    pub timeout_secs: Option<u64>,
+}
+
+impl ArchiveConfig {
+    /// Effective per-invocation timeout for `[archive] command`, defaulting to
+    /// [`DEFAULT_ARCHIVE_TIMEOUT_SECS`] when `timeout_secs` is unset or `0`.
+    pub fn timeout(&self) -> std::time::Duration {
+        let secs = self
+            .timeout_secs
+            .filter(|&s| s > 0)
+            .unwrap_or(DEFAULT_ARCHIVE_TIMEOUT_SECS);
+        std::time::Duration::from_secs(secs)
+    }
 }
 
 /// Dispatch mode for `board watch` (`docs/SCHEDULER_DESIGN.md`, Section 3).
@@ -909,6 +934,16 @@ fn opt_positive_u32<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u32>, D::Error> {
     let opt = Option::<u32>::deserialize(deserializer)?;
+    if opt == Some(0) {
+        return Err(serde::de::Error::custom("must be greater than 0"));
+    }
+    Ok(opt)
+}
+
+fn opt_positive_u64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    let opt = Option::<u64>::deserialize(deserializer)?;
     if opt == Some(0) {
         return Err(serde::de::Error::custom("must be greater than 0"));
     }
@@ -3303,9 +3338,59 @@ uri_prefix = "s3://archive-bucket/runs/"
             archive.uri_prefix.as_deref(),
             Some("s3://archive-bucket/runs/")
         );
+        assert_eq!(archive.timeout_secs, None);
+        assert_eq!(
+            archive.timeout(),
+            std::time::Duration::from_secs(DEFAULT_ARCHIVE_TIMEOUT_SECS)
+        );
+        const { assert!(DEFAULT_ARCHIVE_TIMEOUT_SECS >= 60) };
         let serialized = toml::to_string_pretty(&archive_cfg).unwrap();
+        assert!(!serialized.contains("timeout_secs"));
         let reparsed: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(reparsed.archive, archive_cfg.archive);
+
+        let custom_timeout_cfg: Config = toml::from_str(
+            r#"
+[archive]
+enabled = true
+command = ["archive-tool", "put", "{file}", "{uri}"]
+uri_prefix = "s3://archive-bucket/runs/"
+timeout_secs = 120
+"#,
+        )
+        .unwrap();
+        let custom_archive = custom_timeout_cfg.archive.as_ref().expect("archive parsed");
+        assert_eq!(custom_archive.timeout_secs, Some(120));
+        assert_eq!(
+            custom_archive.timeout(),
+            std::time::Duration::from_secs(120)
+        );
+        let custom_serialized = toml::to_string_pretty(&custom_timeout_cfg).unwrap();
+        let custom_reparsed: Config = toml::from_str(&custom_serialized).unwrap();
+        assert_eq!(custom_reparsed.archive, custom_timeout_cfg.archive);
+
+        let zero_timeout_err = toml::from_str::<Config>(
+            r#"
+[archive]
+enabled = true
+timeout_secs = 0
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            zero_timeout_err
+                .to_string()
+                .contains("must be greater than 0"),
+            "unexpected error for timeout_secs = 0: {zero_timeout_err}"
+        );
+        assert_eq!(
+            ArchiveConfig {
+                timeout_secs: Some(0),
+                ..ArchiveConfig::default()
+            }
+            .timeout(),
+            std::time::Duration::from_secs(DEFAULT_ARCHIVE_TIMEOUT_SECS)
+        );
     }
 
     #[test]
