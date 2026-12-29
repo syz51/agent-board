@@ -70,6 +70,7 @@ impl Daemon {
                 runner: Arc<dyn Runner>,
                 handle: RunHandle,
                 status: crate::runner::RunnerStatus,
+                paused_cancel_reason: Option<String>,
             },
         }
 
@@ -117,22 +118,31 @@ impl Daemon {
                             }
                         };
 
-                    let (keep_live, next_server_state) = match status.state {
+                    let (keep_live, next_server_state, paused_cancel_reason) = match status.state {
                         RunnerState::Starting | RunnerState::Running if status.runnable => {
                             let state_update = if run.waiting_external {
                                 Some(RunState::Running)
                             } else {
                                 None
                             };
-                            (true, state_update)
+                            (true, state_update, None)
                         }
                         RunnerState::WaitingExternal if status.runnable => {
-                            let state_update = if !run.waiting_external {
-                                Some(RunState::WaitingExternal)
+                            if run.kind == RunKind::Worker
+                                && let Some(tid) = run.task_id.as_ref()
+                                && let Some(aid) = run.agent_id.as_ref()
+                                && let WorkerBlockedWait::PausedNoOpenAsk { reason } =
+                                    worker_blocked_wait_with(&client, tid, aid).await
+                            {
+                                (false, None, Some(reason))
                             } else {
-                                None
-                            };
-                            (true, state_update)
+                                let state_update = if !run.waiting_external {
+                                    Some(RunState::WaitingExternal)
+                                } else {
+                                    None
+                                };
+                                (true, state_update, None)
+                            }
                         }
                         RunnerState::Idle if status.runnable => {
                             if status.busy {
@@ -141,27 +151,42 @@ impl Daemon {
                                 } else {
                                     None
                                 };
-                                (true, state_update)
+                                (true, state_update, None)
                             } else if run.kind == RunKind::Worker
                                 && let Some(tid) = run.task_id.as_ref()
                                 && let Some(aid) = run.agent_id.as_ref()
-                                && is_task_blocked_for_agent_with(&client, tid, aid).await
                             {
-                                let state_update = if !run.waiting_external {
-                                    Some(RunState::WaitingExternal)
-                                } else {
-                                    None
-                                };
-                                (true, state_update)
+                                match worker_blocked_wait_with(&client, tid, aid).await {
+                                    WorkerBlockedWait::Waiting => {
+                                        let state_update = if !run.waiting_external {
+                                            Some(RunState::WaitingExternal)
+                                        } else {
+                                            None
+                                        };
+                                        (true, state_update, None)
+                                    }
+                                    WorkerBlockedWait::PausedNoOpenAsk { reason } => {
+                                        (false, None, Some(reason))
+                                    }
+                                    WorkerBlockedWait::NotBlocked => {
+                                        if status.runs.unwrap_or(0) == 0
+                                            && now - run.started_at < RUN_START_GRACE
+                                        {
+                                            (true, None, None)
+                                        } else {
+                                            (false, None, None)
+                                        }
+                                    }
+                                }
                             } else if status.runs.unwrap_or(0) == 0
                                 && now - run.started_at < RUN_START_GRACE
                             {
-                                (true, None)
+                                (true, None, None)
                             } else {
-                                (false, None)
+                                (false, None, None)
                             }
                         }
-                        _ => (false, None),
+                        _ => (false, None, None),
                     };
 
                     if keep_live {
@@ -201,6 +226,7 @@ impl Daemon {
                             runner,
                             handle,
                             status,
+                            paused_cancel_reason,
                         }
                     }
                 }
@@ -308,6 +334,7 @@ impl Daemon {
                     runner,
                     handle,
                     status,
+                    paused_cancel_reason,
                 } => {
                     // Flush any trailing live events before closing the run.
                     let _ = self.flush_run_events_for(&run_id, now).await;
@@ -318,49 +345,60 @@ impl Daemon {
                         .filter(|r| !r.is_empty())
                         .map(clip_run_reason)
                         .filter(|r| !r.trim().is_empty());
-                    let (desired_server_state, local_state, reason) = match status.state {
-                        RunnerState::Succeeded => {
-                            (RunState::Succeeded, LocalRunState::Finished, None)
-                        }
-                        RunnerState::Failed => (
-                            RunState::Failed,
-                            LocalRunState::Failed,
-                            runner_reason
-                                .or_else(|| Some("runner reported failed state".to_owned())),
-                        ),
-                        RunnerState::Cancelled => (
+                    let is_paused_cancel = paused_cancel_reason.is_some();
+                    let (desired_server_state, local_state, reason) = if let Some(pause_reason) =
+                        paused_cancel_reason
+                    {
+                        (
                             RunState::Cancelled,
                             LocalRunState::Cancelled,
-                            runner_reason
-                                .or_else(|| Some("runner reported cancelled state".to_owned())),
-                        ),
-                        RunnerState::Gone
-                        | RunnerState::Starting
-                        | RunnerState::Running
-                        | RunnerState::WaitingExternal
-                        | RunnerState::Idle
-                        | RunnerState::Unknown => {
-                            if status.runs.unwrap_or(0) > 0 {
+                            Some(clip_run_reason(&pause_reason)),
+                        )
+                    } else {
+                        match status.state {
+                            RunnerState::Succeeded => {
                                 (RunState::Succeeded, LocalRunState::Finished, None)
-                            } else if run.runner == "acp" {
-                                (
-                                    RunState::Orphaned,
-                                    LocalRunState::Orphaned,
-                                    runner_reason.or_else(|| {
-                                        Some(format!(
-                                            "ACP run {run_id} interrupted before turn completed (runner state={:?}, runs={:?})",
-                                            status.state, status.runs
-                                        ))
-                                    }),
-                                )
-                            } else {
-                                (
-                                    RunState::Failed,
-                                    LocalRunState::Failed,
-                                    runner_reason.or_else(|| {
-                                        Some("runner session ended before running".to_owned())
-                                    }),
-                                )
+                            }
+                            RunnerState::Failed => (
+                                RunState::Failed,
+                                LocalRunState::Failed,
+                                runner_reason
+                                    .or_else(|| Some("runner reported failed state".to_owned())),
+                            ),
+                            RunnerState::Cancelled => (
+                                RunState::Cancelled,
+                                LocalRunState::Cancelled,
+                                runner_reason
+                                    .or_else(|| Some("runner reported cancelled state".to_owned())),
+                            ),
+                            RunnerState::Gone
+                            | RunnerState::Starting
+                            | RunnerState::Running
+                            | RunnerState::WaitingExternal
+                            | RunnerState::Idle
+                            | RunnerState::Unknown => {
+                                if status.runs.unwrap_or(0) > 0 {
+                                    (RunState::Succeeded, LocalRunState::Finished, None)
+                                } else if run.runner == "acp" {
+                                    (
+                                            RunState::Orphaned,
+                                            LocalRunState::Orphaned,
+                                            runner_reason.or_else(|| {
+                                                Some(format!(
+                                                    "ACP run {run_id} interrupted before turn completed (runner state={:?}, runs={:?})",
+                                                    status.state, status.runs
+                                                ))
+                                            }),
+                                        )
+                                } else {
+                                    (
+                                        RunState::Failed,
+                                        LocalRunState::Failed,
+                                        runner_reason.or_else(|| {
+                                            Some("runner session ended before running".to_owned())
+                                        }),
+                                    )
+                                }
                             }
                         }
                     };
@@ -390,7 +428,30 @@ impl Daemon {
                         }
                     };
                     let outcome_val = collected_usage.map(|usage| usage.to_outcome_json());
-                    if server_state == RunState::Orphaned {
+                    if is_paused_cancel {
+                        // Trail Rule: record cancellation before closing the idle runner or
+                        // releasing device capacity.
+                        self.record_drop(
+                            "managed_run_paused_task_cancelled",
+                            Some(&run.board),
+                            run.task_id.as_ref(),
+                            run.agent_id.as_ref(),
+                            reason
+                                .as_deref()
+                                .unwrap_or("task blocked with auto=false and no open ask"),
+                            serde_json::json!({
+                                "run_id": run_id,
+                                "kind": run.kind,
+                                "runner": run.runner,
+                                "native_id": run.native_id,
+                                "runner_state": status.state,
+                                "runs": status.runs,
+                                "target_state": server_state,
+                                "outcome": outcome_val,
+                            }),
+                            now,
+                        );
+                    } else if server_state == RunState::Orphaned {
                         // Trail Rule: record interruption before closing the runner or mutating state.
                         self.record_drop(
                             "managed_run_interrupted",
@@ -781,7 +842,24 @@ impl Daemon {
                             ))
                         } else if rec.runner == "acp" {
                             if acp_alive {
-                                None
+                                if srv_state == RunState::WaitingExternal
+                                    && rec.kind == "worker"
+                                    && let Some(tid) = rec.task_id.as_ref()
+                                    && let Some(aid) = srv_agent_id.as_ref()
+                                    && let WorkerBlockedWait::PausedNoOpenAsk { reason } =
+                                        self.worker_blocked_wait(tid, aid).await
+                                {
+                                    Some((
+                                        choose_valid_terminal(srv_state, RunState::Cancelled),
+                                        LocalRunState::Cancelled,
+                                        format!(
+                                            "untracked waiting_external ACP worker {run_id}: {reason}"
+                                        ),
+                                        true,
+                                    ))
+                                } else {
+                                    None
+                                }
                             } else {
                                 let mismatch_suffix = acp_mismatch_note.as_deref().unwrap_or("");
                                 Some((
@@ -808,57 +886,68 @@ impl Daemon {
                             .await
                             {
                                 Ok(Ok(status)) => {
-                                    let idle_waiting_external = srv_state
-                                        == RunState::WaitingExternal
-                                        || (rec.kind == "worker"
-                                            && status.runnable
-                                            && !status.busy
-                                            && rec.task_id.as_ref().is_some()
-                                            && srv_agent_id.is_some());
-                                    let blocked_worker = if idle_waiting_external
-                                        && srv_state != RunState::WaitingExternal
+                                    let wait = if rec.kind == "worker"
+                                        && !status.busy
                                         && let Some(tid) = rec.task_id.as_ref()
                                         && let Some(aid) = srv_agent_id.as_ref()
                                     {
-                                        self.is_task_blocked_for_agent(tid, aid).await
+                                        Some(self.worker_blocked_wait(tid, aid).await)
                                     } else {
-                                        srv_state == RunState::WaitingExternal
+                                        None
                                     };
-                                    let ended = !status.runnable
-                                        || (!status.busy
-                                            && status.runs.unwrap_or(0) > 0
-                                            && !blocked_worker);
-                                    if ended {
-                                        let (desired_srv, loc) = match status.state {
-                                            RunnerState::Cancelled => {
-                                                (RunState::Cancelled, LocalRunState::Cancelled)
-                                            }
-                                            RunnerState::Failed => {
-                                                (RunState::Failed, LocalRunState::Failed)
-                                            }
-                                            _ if status.runs.unwrap_or(0) > 0 => {
-                                                (RunState::Succeeded, LocalRunState::Finished)
-                                            }
-                                            _ => (RunState::Failed, LocalRunState::Orphaned),
-                                        };
-                                        let reason_suffix = status
-                                            .reason
-                                            .as_deref()
-                                            .map(str::trim)
-                                            .filter(|r| !r.is_empty())
-                                            .map(|r| format!(": {r}"))
-                                            .unwrap_or_default();
+                                    if let Some(WorkerBlockedWait::PausedNoOpenAsk { reason }) =
+                                        wait
+                                    {
                                         Some((
-                                            choose_valid_terminal(srv_state, desired_srv),
-                                            loc,
+                                            choose_valid_terminal(srv_state, RunState::Cancelled),
+                                            LocalRunState::Cancelled,
                                             format!(
-                                                "untracked {} session {session_id} for {run_id} ended (runner state={:?}, runs={:?}){reason_suffix}",
-                                                rec.runner, status.state, status.runs
+                                                "untracked {} worker {run_id} ({session_id}): {reason}",
+                                                rec.runner
                                             ),
                                             false,
                                         ))
                                     } else {
-                                        None
+                                        let blocked_worker =
+                                            matches!(wait, Some(WorkerBlockedWait::Waiting))
+                                                || (wait.is_none()
+                                                    && srv_state == RunState::WaitingExternal);
+                                        let ended = !status.runnable
+                                            || (!status.busy
+                                                && status.runs.unwrap_or(0) > 0
+                                                && !blocked_worker);
+                                        if ended {
+                                            let (desired_srv, loc) = match status.state {
+                                                RunnerState::Cancelled => {
+                                                    (RunState::Cancelled, LocalRunState::Cancelled)
+                                                }
+                                                RunnerState::Failed => {
+                                                    (RunState::Failed, LocalRunState::Failed)
+                                                }
+                                                _ if status.runs.unwrap_or(0) > 0 => {
+                                                    (RunState::Succeeded, LocalRunState::Finished)
+                                                }
+                                                _ => (RunState::Failed, LocalRunState::Orphaned),
+                                            };
+                                            let reason_suffix = status
+                                                .reason
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|r| !r.is_empty())
+                                                .map(|r| format!(": {r}"))
+                                                .unwrap_or_default();
+                                            Some((
+                                                choose_valid_terminal(srv_state, desired_srv),
+                                                loc,
+                                                format!(
+                                                    "untracked {} session {session_id} for {run_id} ended (runner state={:?}, runs={:?}){reason_suffix}",
+                                                    rec.runner, status.state, status.runs
+                                                ),
+                                                false,
+                                            ))
+                                        } else {
+                                            None
+                                        }
                                     }
                                 }
                                 _ => None,

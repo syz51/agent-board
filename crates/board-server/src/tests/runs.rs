@@ -2956,3 +2956,271 @@ async fn run_reason_persists_across_patch_cancel_waiting_merge_and_sweep_expired
     );
     assert_eq!(find_reason(&run_ok_id), None);
 }
+
+#[tokio::test]
+async fn sweep_cancels_waiting_external_worker_on_paused_auto_false_task_without_open_ask() {
+    let t = T::new();
+    t.board("vps", &[REPO]).await;
+    let worker_paused = "antigravity:worker-paused";
+    let worker_auto = "antigravity:worker-auto";
+    let worker_quota = "antigravity:worker-quota";
+    for a in [worker_paused, worker_auto, worker_quota] {
+        t.register_as(a, "antigravity", Some(REPO), None).await;
+    }
+
+    // 1. Worker on a task with an open ask -> blocked -> waiting_external.
+    let task_paused = t.task(worker_paused, "vps", "Paused VPS task").await;
+    assert_eq!(t.claim(worker_paused, &task_paused).await.0, 200);
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(worker_paused),
+            Some(json!({
+                "agent": worker_paused,
+                "board": "vps",
+                "task": task_paused,
+                "kind": "decision",
+                "question": "Continue or pause?",
+                "options": ["Pause vps task for later", "Continue"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        t.patch(
+            worker_paused,
+            &task_paused,
+            json!({
+                "status": "blocked",
+                "auto": false,
+                "blocked_reason": format!("waiting on ask #{ask_id}")
+            })
+        )
+        .await
+        .0,
+        200
+    );
+    let run_paused_id = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_paused,
+                "board": "vps",
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": worker_paused,
+                "state": "running",
+                "lease_ttl_secs": 3600,
+                "conflict_keys": [{ "key": "custom:vps-lock", "max": 1 }]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run_paused_id}"),
+        None,
+        Some(json!({ "state": "waiting_external", "lease_ttl_secs": 3600 })),
+    )
+    .await;
+
+    // 2. Control run A: blocked with `auto = true` (not paused) -> must stay waiting_external.
+    let task_auto = t
+        .task_with(
+            worker_auto,
+            json!({ "board": "vps", "title": "Auto blocked task", "auto": true }),
+        )
+        .await;
+    assert_eq!(t.claim(worker_auto, &task_auto).await.0, 200);
+    assert_eq!(
+        t.patch(
+            worker_auto,
+            &task_auto,
+            json!({ "status": "blocked", "blocked_reason": "waiting on external event" })
+        )
+        .await
+        .0,
+        200
+    );
+    let run_auto_id = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_auto,
+                "board": "vps",
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": worker_auto,
+                "state": "running",
+                "lease_ttl_secs": 3600
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run_auto_id}"),
+        None,
+        Some(json!({ "state": "waiting_external", "lease_ttl_secs": 3600 })),
+    )
+    .await;
+
+    // 3. Control run B: paused on quota reset (`paused_until > now`) -> must stay waiting_external.
+    let task_quota = t.task(worker_quota, "vps", "Quota paused task").await;
+    assert_eq!(t.claim(worker_quota, &task_quota).await.0, 200);
+    assert_eq!(
+        t.patch(
+            worker_quota,
+            &task_quota,
+            json!({
+                "status": "blocked",
+                "auto": false,
+                "blocked_reason": "waiting on quota reset"
+            })
+        )
+        .await
+        .0,
+        200
+    );
+    let run_quota_id = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_quota,
+                "board": "vps",
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": worker_quota,
+                "state": "running",
+                "lease_ttl_secs": 3600
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run_quota_id}"),
+        None,
+        Some(json!({ "state": "waiting_external", "lease_ttl_secs": 3600 })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{worker_quota}/state"),
+        Some(worker_quota),
+        Some(json!({
+            "state": "paused",
+            "paused_until": super::iso(t.state.now() + TimeDelta::hours(2))
+        })),
+    )
+    .await;
+
+    // While ask_id is still open, sweep_runs preserves run_paused_id.
+    let swept_before = t.sweep_runs();
+    let runs_before = t.ok("GET", "/v1/runs", None, None).await;
+    assert_eq!(
+        swept_before, 0,
+        "unexpected sweep before answer: {runs_before}"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{run_paused_id}"), None, None)
+            .await["state"],
+        "waiting_external"
+    );
+
+    // User answers ask_id (creating an undelivered `answered` sticky wake): sweep_runs STILL
+    // preserves run_paused_id until the worker receives/acks the wake.
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": "Pause vps task for later" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    assert_eq!(t.sweep_runs(), 0);
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{run_paused_id}"), None, None)
+            .await["state"],
+        "waiting_external"
+    );
+
+    // Once the sticky wake is delivered/acked, sweep_runs cancels run_paused_id cleanly with
+    // Trail Rule event, releases conflict locks, settles the ACP agent to ended, and leaves
+    // the auto=true and quota-paused controls untouched.
+    let wakes = t.ok("GET", "/v1/devices/mac/wakes", None, None).await;
+    let wake_id = wakes[0]["id"].as_i64().unwrap();
+    t.ok("POST", &format!("/v1/wakes/{wake_id}/ack"), None, None)
+        .await;
+
+    assert_eq!(t.sweep_runs(), 1);
+    let cancelled = t
+        .ok("GET", &format!("/v1/runs/{run_paused_id}"), None, None)
+        .await;
+    assert_eq!(cancelled["state"], "cancelled");
+    assert!(
+        cancelled["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(&task_paused) && r.contains("auto=false")),
+        "expected paused cancellation reason: {cancelled}"
+    );
+    assert!(
+        cancelled
+            .get("conflict_locks")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+        "conflict locks must be released on cancellation: {cancelled}"
+    );
+    assert_eq!(
+        t.state_of(worker_paused),
+        "ended",
+        "ACP agent must be settled to ended when paused worker run is cancelled"
+    );
+    // Trail Rule `run_cancelled` event recorded with cause.
+    let cancel_events: Vec<Value> = t
+        .strings(&format!(
+            "SELECT payload FROM events WHERE type = 'run_cancelled' \
+             AND task = '{task_paused}' ORDER BY seq"
+        ))
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert!(
+        cancel_events.iter().any(|p| {
+            p["run_id"] == run_paused_id
+                && p["cause"] == "task_paused_no_open_ask"
+                && p["to"] == "cancelled"
+        }),
+        "expected Trail Rule run_cancelled event: {cancel_events:?}"
+    );
+    // Control runs remain waiting_external.
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{run_auto_id}"), None, None)
+            .await["state"],
+        "waiting_external"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{run_quota_id}"), None, None)
+            .await["state"],
+        "waiting_external"
+    );
+}

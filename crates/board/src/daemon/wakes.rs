@@ -477,17 +477,39 @@ pub fn wake_marker(digest: &str) -> String {
     format!("(wake-up {digest})")
 }
 
-pub(super) async fn is_task_blocked_for_agent_with(
+/// Whether a managed worker's task is actively waiting on external input (`Waiting`),
+/// explicitly paused with `auto=false` and no open ask (`PausedNoOpenAsk`), or not blocked
+/// under that worker (`NotBlocked`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WorkerBlockedWait {
+    Waiting,
+    PausedNoOpenAsk { reason: String },
+    NotBlocked,
+}
+
+pub(super) async fn worker_blocked_wait_with(
     client: &Client,
     task_id: &TaskId,
     agent_id: &AgentId,
-) -> bool {
+) -> WorkerBlockedWait {
     match client.task(task_id).await {
-        Ok(detail) => {
-            detail.task.status == TaskStatus::Blocked
-                && detail.task.owner.as_ref() == Some(agent_id)
+        Ok(detail)
+            if detail.task.status == TaskStatus::Blocked
+                && detail.task.owner.as_ref() == Some(agent_id) =>
+        {
+            let has_open_ask = detail
+                .asks
+                .iter()
+                .any(|a| a.status == board_proto::AskStatus::Open);
+            if !detail.task.auto && !has_open_ask {
+                WorkerBlockedWait::PausedNoOpenAsk {
+                    reason: format!("task {task_id} is blocked with auto=false and no open ask"),
+                }
+            } else {
+                WorkerBlockedWait::Waiting
+            }
         }
-        Err(_) => false,
+        _ => WorkerBlockedWait::NotBlocked,
     }
 }
 
@@ -700,12 +722,12 @@ impl Daemon {
         Ok(delivered)
     }
 
-    pub(super) async fn is_task_blocked_for_agent(
+    pub(super) async fn worker_blocked_wait(
         &self,
         task_id: &TaskId,
         agent_id: &AgentId,
-    ) -> bool {
-        is_task_blocked_for_agent_with(self.client(), task_id, agent_id).await
+    ) -> WorkerBlockedWait {
+        worker_blocked_wait_with(self.client(), task_id, agent_id).await
     }
 
     pub(super) fn is_sticky_wake_unsure(&self, wake_id: i64) -> bool {
@@ -1518,19 +1540,20 @@ impl Daemon {
                 if check_gone_flag && !gone(&client, &asker_id).await? {
                     return Ok(Paid::Later);
                 }
-                let current = match client.task(&task).await {
-                    Ok(detail) => detail.task,
+                let detail = match client.task(&task).await {
+                    Ok(detail) => detail,
                     Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
                         return Ok(Paid::Nothing);
                     }
                     Err(err) => return Err(err),
                 };
+                let current = &detail.task;
                 if asker_id.source() == AgentSource::Dispatch {
                     let mut was_noted = already_noted;
                     let result = judges::handle_dispatch_ask_answer(
                         &client,
                         agent,
-                        &current,
+                        current,
                         ask_id,
                         &asker_id,
                         &answer,
@@ -1547,6 +1570,41 @@ impl Daemon {
                         | judges::DispatchAskOutcome::Noop(_) => Ok(Paid::Nothing),
                     };
                 }
+                if current.status == TaskStatus::Blocked {
+                    if (!current.auto && current.owner.is_some())
+                        || detail
+                            .asks
+                            .iter()
+                            .any(|a| a.status == board_proto::AskStatus::Open)
+                    {
+                        return Ok(Paid::Nothing);
+                    }
+                    if crate::deterministic_runner::blocked_from_review(&detail)
+                        && current.owner.as_ref() != Some(&asker_id)
+                    {
+                        let mut was_noted = already_noted;
+                        let result =
+                            crate::deterministic_runner::resume_review_after_gone_judge_ask(
+                                &client,
+                                agent,
+                                &detail,
+                                ask_id,
+                                &asker_id,
+                                &answer,
+                                &mut was_noted,
+                            )
+                            .await;
+                        if was_noted && !already_noted {
+                            *noted = true;
+                            self.persist_owed_step(step, now);
+                        }
+                        return match result? {
+                            judges::DispatchAskOutcome::Reopened => Ok(Paid::Opened(task)),
+                            judges::DispatchAskOutcome::ResumedReview
+                            | judges::DispatchAskOutcome::Noop(_) => Ok(Paid::Nothing),
+                        };
+                    }
+                }
                 if !already_noted {
                     let text = clip_note(format!(
                         "decision: the user answered ask #{ask_id} from {asker_id}, which cannot be woken: {answer}"
@@ -1562,7 +1620,7 @@ impl Daemon {
                 if !held {
                     return Ok(Paid::Nothing);
                 }
-                reopen_held_task(&client, agent, &current)
+                reopen_held_task(&client, agent, current)
                     .await
                     .with_context(|| format!("setting {task} open after ask #{ask_id}"))?;
                 tracing::info!("{task}: ask #{ask_id} answered for gone {asker_id}; set open");

@@ -25850,3 +25850,318 @@ async fn multi_claim_grants_disjoint_verdict_and_triage_batches_while_rejecting_
         "concurrent external verdict event before commit_claim entry must still invalidate stale prepared Verdict candidate for {pe1}: {res_ext:?}"
     );
 }
+
+#[tokio::test]
+async fn housekeeping_answers_gone_review_judge_ask_on_blocked_task_and_skips_paused_auto_false() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-hk").await;
+    let (s, _) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-hk/heartbeat",
+        None,
+        Some(json!({ "runners": ["acp", "deterministic"], "repos": [REPO] })),
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    let owner = "antigravity:worker-owner";
+    let pre_reviewer = "antigravity:pre-reviewer";
+    let am_judge = "antigravity:am-judge";
+    let bystander = "antigravity:bystander";
+    let paused_worker = "antigravity:paused-worker";
+    for a in [owner, pre_reviewer, am_judge, bystander, paused_worker] {
+        t.register_as(a, "antigravity", Some(REPO), None).await;
+    }
+    autopilot_board(&t, "dotfiles", &[REPO], 2).await;
+
+    // 1. Task owned by ended worker, passed pre-merge with after-merge checks, merged,
+    //    then blocked by an after-merge review judge via ask_user before that judge ended.
+    let task_am = t
+        .task(owner, "dotfiles", "Apply dotfiles on roy-macbook-pro")
+        .await;
+    assert_eq!(t.claim(owner, &task_am).await.0, 200);
+    assert_eq!(
+        t.patch(owner, &task_am, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    let (s, pre_run) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "dotfiles",
+            "task_id": task_am,
+            "kind": "review",
+            "origin": "managed",
+            "device": "mac-hk",
+            "runner": "acp",
+            "agent_id": pre_reviewer,
+            "state": "running"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{pre_run}");
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task_am}/notes"),
+        Some(pre_reviewer),
+        Some(json!({
+            "agent": pre_reviewer,
+            "kind": "decision",
+            "text": "review: pass. PR looks good.\npr: https://github.com/org/repo/pull/572\nafter merge: apply dotfiles on roy-macbook-pro"
+        })),
+    )
+    .await;
+    let (s, _) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{}", pre_run["id"].as_str().unwrap()),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    // Dispatcher marks merged; after-merge judge runs, files an ask, sets blocked, and ends.
+    let (s, reg_v) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/agents",
+        Some("dispatch:mac-hk"),
+        Some(json!({
+            "id": "dispatch:mac-hk",
+            "runtime": "antigravity",
+            "device": "mac-hk",
+            "role": "coordinator"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{reg_v}");
+    let (s, note_v) = send_as(
+        &t,
+        &tok,
+        "POST",
+        &format!("/v1/tasks/{task_am}/notes"),
+        Some("dispatch:mac-hk"),
+        Some(json!({
+            "agent": "dispatch:mac-hk",
+            "kind": "note",
+            "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/org/repo/pull/572\ncommit: deadbeef\nbase: main\nleft: apply dotfiles on roy-macbook-pro"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{note_v}");
+    let (s, am_run) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "dotfiles",
+            "task_id": task_am,
+            "kind": "review",
+            "origin": "managed",
+            "device": "mac-hk",
+            "runner": "acp",
+            "agent_id": am_judge,
+            "state": "running"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{am_run}");
+    let ask_am = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(am_judge),
+            Some(json!({
+                "agent": am_judge,
+                "board": "dotfiles",
+                "task": task_am,
+                "kind": "decision",
+                "question": "Reason: only-me — roy-macbook-pro is offline; bring it online?",
+                "options": ["Bring roy-macbook-pro online and apply", "Skip for now"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        t.patch(
+            am_judge,
+            &task_am,
+            json!({
+                "status": "blocked",
+                "blocked_reason": format!("waiting on ask #{ask_am}: roy-macbook-pro offline")
+            })
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, _) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{}", am_run["id"].as_str().unwrap()),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(s, 200);
+    // Worker owner is also ended (matching dotfiles-1172).
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{owner}/state"),
+        Some(owner),
+        Some(json!({ "state": "ended" })),
+    )
+    .await;
+    // User answers ask_am.
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_am}/answer"),
+            Some(json!({ "answer": "Bring roy-macbook-pro online and apply" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    // 2. A second task explicitly paused (`status = blocked`, `auto = false`) after its ask
+    //    was answered must NOT schedule AnswerGoneAsker once its worker ends!
+    let task_paused = t.task(paused_worker, "dotfiles", "Paused task").await;
+    assert_eq!(t.claim(paused_worker, &task_paused).await.0, 200);
+    let ask_paused = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(paused_worker),
+            Some(json!({
+                "agent": paused_worker,
+                "board": "dotfiles",
+                "task": task_paused,
+                "kind": "decision",
+                "question": "Continue or pause?",
+                "options": ["Pause for later", "Continue"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        t.patch(
+            paused_worker,
+            &task_paused,
+            json!({
+                "status": "blocked",
+                "auto": false,
+                "blocked_reason": "paused by user for later"
+            })
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_paused}/answer"),
+            Some(json!({ "answer": "Pause for later" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{paused_worker}/state"),
+        Some(paused_worker),
+        Some(json!({ "state": "ended" })),
+    )
+    .await;
+
+    // 3. A random non-reviewer bystander ask on another blocked task must NOT schedule
+    //    AnswerGoneAsker.
+    let task_other = t.task(owner, "dotfiles", "Blocked by owner").await;
+    t.register_as(owner, "antigravity", Some(REPO), None).await;
+    assert_eq!(t.claim(owner, &task_other).await.0, 200);
+    assert_eq!(
+        t.patch(
+            owner,
+            &task_other,
+            json!({ "status": "blocked", "blocked_reason": "waiting on external thing" })
+        )
+        .await
+        .0,
+        200
+    );
+    let ask_bystander = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(bystander),
+            Some(json!({
+                "agent": bystander,
+                "board": "dotfiles",
+                "task": task_other,
+                "kind": "decision",
+                "question": "Unrelated question?",
+                "options": ["Yes", "No"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_bystander}/answer"),
+            Some(json!({ "answer": "Yes" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{bystander}/state"),
+        Some(bystander),
+        Some(json!({ "state": "ended" })),
+    )
+    .await;
+
+    // Claim housekeeping: ONLY `task_am` (answered ask from ended after-merge review judge)
+    // is claimed; `task_paused` (`auto=false`) and `task_other` (non-reviewer bystander) are skipped!
+    let (s, resp) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-hk",
+            "free_units": 8,
+            "runners": ["deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["housekeeping"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    let claimed = resp["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "expected exactly one housekeeping claim (for after-merge judge ask): {resp}"
+    );
+    assert_eq!(claimed[0]["run"]["task_id"], task_am);
+    assert_eq!(
+        claimed[0]["housekeeping_action"]["action"],
+        "answer_gone_asker"
+    );
+    assert_eq!(claimed[0]["housekeeping_action"]["ask_id"], ask_am);
+    assert_eq!(claimed[0]["housekeeping_action"]["asker"], am_judge);
+}
