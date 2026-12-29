@@ -3338,7 +3338,19 @@ fn revalidate_candidate_db(
                     )?
                 } else {
                     cx.exists(
-                        "SELECT 1 FROM tasks WHERE id = ?1 AND status IN ('doing', 'blocked', 'review')",
+                        "SELECT 1 FROM tasks t \
+                         WHERE t.id = ?1 \
+                           AND ( \
+                               t.status IN ('doing', 'review') \
+                               OR ( \
+                                   t.status = 'blocked' \
+                                   AND (t.auto = 1 OR t.owner IS NULL) \
+                                   AND NOT EXISTS ( \
+                                       SELECT 1 FROM asks oa \
+                                       WHERE oa.task = t.id AND oa.status = 'open' \
+                                   ) \
+                               ) \
+                           )",
                         [task_id.as_str()],
                     )?
                 };
@@ -6490,11 +6502,18 @@ fn enumerate_housekeeping(
 
     // (a) Answered asks on active autopilot boards whose asking agent is gone/unreachable
     //     while the task is still held (`doing | blocked | review`) and no live managed run
-    //     or pending sticky wake is actively handling wake-up for that agent.
+    //     or pending sticky wake is actively handling wake-up for that agent. Covers:
+    //     - owner / ownerless asks (ignoring `blocked` tasks explicitly paused with `auto = 0`
+    //       or still holding another open ask);
+    //     - non-owner review/after-merge judge asks on `blocked` (`auto = 1`) tasks with no
+    //       remaining open ask (verified below via `is_registered_reviewer` or latest
+    //       `review -> blocked` event actor);
+    //     - `dispatch:*` asks on `blocked` tasks whose `blocked_reason` names `ask #<id>:`.
     struct GoneAskRow {
         ask_id: i64,
         board: BoardSlug,
         task_id: TaskId,
+        task_owner: Option<AgentId>,
         asker: AgentId,
         priority: Priority,
         answered_at: i64,
@@ -6506,8 +6525,9 @@ fn enumerate_housekeeping(
     let gone_asks: Vec<GoneAskRow> = cx
         .db
         .prepare_cached(&format!(
-            "SELECT a.id, a.board, a.task, a.agent, t.priority, COALESCE(a.answered_at, a.created_at), \
-                    t.expedited, ag.state, ag.last_seen, ag.paused_until \
+            "SELECT a.id, a.board, a.task, t.owner, a.agent, t.priority, \
+                    COALESCE(a.answered_at, a.created_at), t.expedited, \
+                    ag.state, ag.last_seen, ag.paused_until \
              FROM asks a \
              JOIN boards b ON b.slug = a.board \
              JOIN tasks t ON t.id = a.task \
@@ -6517,8 +6537,22 @@ fn enumerate_housekeeping(
                AND b.status = 'active' AND b.autopilot = 1 \
                AND ( \
                    ( \
-                       t.status IN ('doing', 'blocked', 'review') \
-                       AND (t.owner IS NULL OR t.owner = a.agent) \
+                       ( \
+                           t.status IN ('doing', 'review') \
+                           OR ( \
+                               t.status = 'blocked' \
+                               AND (t.auto = 1 OR t.owner IS NULL) \
+                               AND NOT EXISTS ( \
+                                   SELECT 1 FROM asks oa \
+                                   WHERE oa.task = t.id AND oa.status = 'open' \
+                               ) \
+                           ) \
+                       ) \
+                       AND ( \
+                           t.owner IS NULL \
+                           OR t.owner = a.agent \
+                           OR (t.status = 'blocked' AND substr(a.agent, 1, 9) != 'dispatch:') \
+                       ) \
                        AND ( \
                            (ag.state = 'ended' AND (ag.paused_until IS NULL OR ag.paused_until <= :now)) \
                            OR NOT {live} \
@@ -6545,8 +6579,12 @@ fn enumerate_housekeeping(
                AND NOT EXISTS ( \
                    SELECT 1 FROM sticky_wakes sw \
                    WHERE sw.agent_id = a.agent \
-                     AND sw.delivered_at IS NULL \
-                     AND (sw.expires_at IS NULL OR sw.expires_at > :now) \
+                     AND ( \
+                         (sw.delivered_at IS NULL AND (sw.expires_at IS NULL OR sw.expires_at > :now)) \
+                         OR (sw.delivered_at IS NOT NULL \
+                             AND sw.kind = 'answered' \
+                             AND json_extract(sw.payload_json, '$.ask_id') = a.id) \
+                     ) \
                ) \
              ORDER BY a.answered_at, a.id",
             live = live_sql("a.agent"),
@@ -6556,13 +6594,17 @@ fn enumerate_housekeeping(
                 ask_id: r.get(0)?,
                 board: parse_id(&r.get::<_, String>(1)?)?,
                 task_id: parse_id(&r.get::<_, String>(2)?)?,
-                asker: parse_id(&r.get::<_, String>(3)?)?,
-                priority: parse_enum(&r.get::<_, String>(4)?)?,
-                answered_at: r.get(5)?,
-                expedited: r.get::<_, i64>(6)? != 0,
-                agent_state: r.get(7)?,
-                agent_last_seen: r.get(8)?,
-                agent_paused_until: r.get(9)?,
+                task_owner: r
+                    .get::<_, Option<String>>(3)?
+                    .map(|s| parse_id(&s))
+                    .transpose()?,
+                asker: parse_id(&r.get::<_, String>(4)?)?,
+                priority: parse_enum(&r.get::<_, String>(5)?)?,
+                answered_at: r.get(6)?,
+                expedited: r.get::<_, i64>(7)? != 0,
+                agent_state: r.get(8)?,
+                agent_last_seen: r.get(9)?,
+                agent_paused_until: r.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -6572,6 +6614,7 @@ fn enumerate_housekeeping(
             ask_id,
             board,
             task_id,
+            task_owner,
             asker,
             priority,
             answered_at,
@@ -6585,6 +6628,37 @@ fn enumerate_housekeeping(
             || active_task_kinds.contains(&(task_id.clone(), RunKind::Housekeeping))
         {
             continue;
+        }
+        // When a non-owner, non-dispatch agent asked on a `blocked` task, only schedule
+        // housekeeping if that agent was a registered reviewer for the task (pre-merge or
+        // after-merge) or was the actor that last moved the task from `review` to `blocked`
+        // (covering batched after-merge review runs whose primary `runs.task_id` is a sibling).
+        if asker.source() != board_proto::AgentSource::Dispatch
+            && task_owner.as_ref().is_some_and(|o| o != &asker)
+        {
+            let is_reviewer =
+                crate::ops::runs::is_registered_reviewer(cx, &board, &task_id, &asker)?;
+            let blocked_from_review_by_asker = if is_reviewer {
+                true
+            } else {
+                cx.db
+                    .prepare_cached(
+                        "SELECT actor, json_extract(payload, '$.from') FROM events \
+                         WHERE task = ?1 AND type = 'task_updated' \
+                           AND json_extract(payload, '$.to') = 'blocked' \
+                         ORDER BY seq DESC LIMIT 1",
+                    )?
+                    .query_row([task_id.as_str()], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    })
+                    .optional()?
+                    .is_some_and(|(actor, from)| {
+                        actor == asker.as_str() && from.as_deref() == Some("review")
+                    })
+            };
+            if !blocked_from_review_by_asker {
+                continue;
+            }
         }
         // Skip non-dispatch asks if a decision note already recorded this ask's answer after
         // it was answered. Dispatch asks stay gated on `t.status = 'blocked'` matching

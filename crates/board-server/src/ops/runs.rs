@@ -48,6 +48,10 @@ const ATTACH_HINT_CHARS_MAX: usize = 500;
 const RUN_EVENTS_RETENTION_MS: i64 = 7 * 86_400_000;
 /// Grace window for `run_events` after a terminal run records `transcript_uri` (1 hour).
 const RUN_EVENTS_ARCHIVED_GRACE_MS: i64 = 3_600_000;
+/// Age threshold (3 days / 72h) after which an `origin = 'interactive'` run stuck in
+/// `waiting_external` without run or agent activity is reconciled to `orphaned` (and its
+/// abandoned `idle`/`paused` agent transitioned to `ended`) with Trail Rule records.
+pub(crate) const INTERACTIVE_WAITING_STALE_MS: i64 = 3 * 86_400_000;
 
 /// SQL predicate over alias `r` for a live managed run that grants its `agent_id`
 /// coordinator rights on its board without requiring a per-board coordinator lease.
@@ -1505,6 +1509,11 @@ pub(crate) fn sweep_expired(cx: &mut Ctx<'_>) -> Result<usize> {
     //    `orphaned`.
     let obsolete_waiting_merges = sweep_obsolete_waiting_merge_runs(cx)?;
 
+    // 0b. Reconcile managed `worker` runs parked in `waiting_external` whose task was
+    //     explicitly paused (`status = 'blocked'`, `auto = false`) with no open ask and no
+    //     pending wake, so idle ACP/worker runs release device capacity cleanly.
+    let paused_waiting_workers = sweep_paused_waiting_worker_runs(cx)?;
+
     // 1. Managed live runs whose renewable lease expired (`lease_expires_at <= now`).
     let expired: Vec<Run> = cx
         .db
@@ -1804,12 +1813,19 @@ pub(crate) fn sweep_expired(cx: &mut Ctx<'_>) -> Result<usize> {
     //    ACP agents to `ended` and non-ACP (e.g. `t3`) agents to `idle` while releasing leases.
     let settled_managed_agents = sweep_finished_managed_agents(cx)?;
 
+    // 6. Reconcile stale `origin = 'interactive'` runs whose backing agent ended/vanished,
+    //    whose hosting device was revoked/removed, or that have sat in `waiting_external`
+    //    without activity past `INTERACTIVE_WAITING_STALE_MS`.
+    let stale_interactive_runs = sweep_stale_interactive_runs(cx)?;
+
     Ok(obsolete_waiting_merges
+        + paused_waiting_workers
         + expired.len()
         + stale_waiting.len()
         + fallback_wakes.len()
         + released_waiting
-        + settled_managed_agents)
+        + settled_managed_agents
+        + stale_interactive_runs)
 }
 
 /// Cancels any other managed `merge` runs parked in `waiting_external` for `tasks` when a
@@ -2064,6 +2080,368 @@ fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
         }
     }
     Ok(cancelled)
+}
+
+/// Cancels managed `worker` runs parked in `waiting_external` whose task is paused
+/// (`status = 'blocked'`, `auto = false`) with no open ask, no pending non-cancel sticky
+/// wake, and whose agent is not waiting on a future usage-limit reset. Releases held
+/// conflict locks, expires wakes, records `run_outcomes`, settles the managed agent, and
+/// emits a Trail Rule `run_cancelled` event (`cause: "task_paused_no_open_ask"`).
+fn sweep_paused_waiting_worker_runs(cx: &mut Ctx<'_>) -> Result<usize> {
+    let now = cx.now_ms();
+    let paused: Vec<(Run, Option<String>)> = cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {RUN_COLUMNS}, t.blocked_reason \
+             FROM runs r \
+             JOIN tasks t ON t.id = r.task_id \
+             LEFT JOIN agents ag ON ag.id = r.agent_id \
+             WHERE r.origin = 'managed' \
+               AND r.kind = 'worker' \
+               AND r.state = 'waiting_external' \
+               AND t.status = 'blocked' \
+               AND t.auto = 0 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM asks oa \
+                   WHERE oa.task = t.id AND oa.status = 'open' \
+               ) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM sticky_wakes sw \
+                   WHERE (sw.run_id = r.id OR (r.agent_id IS NOT NULL AND sw.agent_id = r.agent_id)) \
+                     AND sw.delivered_at IS NULL \
+                     AND (sw.expires_at IS NULL OR sw.expires_at > ?1) \
+                     AND sw.kind != 'cancel' \
+               ) \
+               AND NOT ( \
+                   ag.id IS NOT NULL \
+                   AND ag.state IN ('paused', 'ended') \
+                   AND ag.paused_until IS NOT NULL \
+                   AND ag.paused_until > ?1 \
+               ) \
+             ORDER BY r.updated_at, r.id"
+        ))?
+        .query_map([now], |r| Ok((run_row(r)?, r.get(24)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut cancelled = 0usize;
+    for (run, blocked_reason) in &paused {
+        let task_id = run.task_id.as_ref().expect("joined on t.id = r.task_id");
+        let released = release_conflict_locks(cx, &run.id)?;
+        let expired_wakes = expire_run_wakes(cx, &run.id, now)?;
+        let reason = format!(
+            "task {task_id} is blocked with auto=false and no open ask; cancelling idle waiting_external worker"
+        );
+        cx.db.execute(
+            "UPDATE runs SET state = 'cancelled', lease_expires_at = NULL, reason = ?3, \
+             ended_at = COALESCE(ended_at, ?2), updated_at = ?2 WHERE id = ?1",
+            params![run.id.as_str(), now, &reason],
+        )?;
+        record_run_outcome(cx, &run.id)?;
+        if run.started_at.is_some()
+            && let Some(ref agent) = run.agent_id
+        {
+            settle_finished_managed_agent(
+                cx,
+                agent,
+                &run.id,
+                RunState::Cancelled,
+                &run.runner,
+                run.device.as_str(),
+            )?;
+        }
+        let mut payload = serde_json::json!({
+            "run_id": run.id,
+            "kind": run.kind,
+            "device": run.device,
+            "runner": run.runner,
+            "from": run.state,
+            "to": RunState::Cancelled,
+            "cause": "task_paused_no_open_ask",
+            "reason": reason,
+            "task_status": "blocked",
+            "task_auto": false,
+        });
+        if let Some(br) = blocked_reason {
+            payload["blocked_reason"] = serde_json::json!(br);
+        }
+        if let Some(ref agent) = run.agent_id {
+            payload["agent_id"] = serde_json::json!(agent);
+        }
+        if let Some(ref branch) = run.worktree_branch {
+            payload["worktree_branch"] = serde_json::json!(branch);
+        }
+        if !released.is_empty() {
+            payload["released_locks"] = serde_json::json!(released);
+        }
+        if !expired_wakes.is_empty() {
+            payload["expired_wakes"] = serde_json::json!(expired_wakes);
+        }
+        cx.emit(
+            run.board.as_ref(),
+            "server",
+            EventType::RunCancelled,
+            run.task_id.as_ref(),
+            payload,
+        )?;
+        cancelled += 1;
+    }
+    Ok(cancelled)
+}
+
+/// Reconciles active `origin = 'interactive'` runs whose backing session is gone:
+/// 1. Backing agent already `ended` (closes run as `succeeded`) or missing (`orphaned`).
+/// 2. Hosting device revoked or missing (`orphaned`).
+/// 3. Run stuck in `waiting_external` for at least [`INTERACTIVE_WAITING_STALE_MS`] (72h)
+///    without run or agent activity while the agent is `idle`/`paused` with no future
+///    `paused_until`, no live coordinator/judge/managed run, and no active delegated child
+///    (`orphaned`, and transitions the abandoned agent to `ended` releasing its leases).
+///
+/// Every transition writes a Trail Rule event (`run_orphaned` / `run_updated`, plus
+/// `agent_state_changed` when ending an abandoned agent).
+fn sweep_stale_interactive_runs(cx: &mut Ctx<'_>) -> Result<usize> {
+    struct InteractiveCandidate {
+        run: Run,
+        agent_state: Option<String>,
+        agent_last_seen: Option<i64>,
+        agent_paused_until: Option<i64>,
+        device_name: Option<String>,
+        device_revoked_at: Option<i64>,
+    }
+
+    let now = cx.now_ms();
+    let rows: Vec<InteractiveCandidate> = cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {RUN_COLUMNS}, ag.state, ag.last_seen, ag.paused_until, \
+                    d.name, d.revoked_at \
+             FROM runs r \
+             LEFT JOIN agents ag ON ag.id = r.agent_id \
+             LEFT JOIN devices d ON d.name = r.device \
+             WHERE r.origin = 'interactive' \
+               AND r.state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
+             ORDER BY r.updated_at, r.id"
+        ))?
+        .query_map([], |r| {
+            Ok(InteractiveCandidate {
+                run: run_row(r)?,
+                agent_state: r.get(24)?,
+                agent_last_seen: r.get(25)?,
+                agent_paused_until: r.get(26)?,
+                device_name: r.get(27)?,
+                device_revoked_at: r.get(28)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut reconciled = 0usize;
+    let live_judge_sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM judges j WHERE j.agent = :agent AND {})",
+        crate::ops::judges::LIVE
+    );
+    let live_managed_sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM runs r WHERE r.agent_id = :agent AND {})",
+        LIVE_MANAGED_RUN
+    );
+
+    for cand in rows {
+        let InteractiveCandidate {
+            run,
+            agent_state,
+            agent_last_seen,
+            agent_paused_until,
+            device_name,
+            device_revoked_at,
+        } = cand;
+        let updated_at_ms = run.updated_at.timestamp_millis();
+        let last_activity_ms = agent_last_seen.map_or(updated_at_ms, |ls| ls.max(updated_at_ms));
+        let stale_by_ms = now.saturating_sub(last_activity_ms);
+
+        let (target_state, cause, reason, maybe_end_agent) = match agent_state.as_deref() {
+            Some("ended") => (
+                RunState::Succeeded,
+                "interactive_agent_ended",
+                "interactive agent already ended".to_owned(),
+                false,
+            ),
+            None if run.agent_id.is_some() => (
+                RunState::Orphaned,
+                "interactive_agent_missing",
+                "interactive agent no longer exists".to_owned(),
+                false,
+            ),
+            _ if device_revoked_at.is_some() => (
+                RunState::Orphaned,
+                "interactive_device_revoked",
+                format!(
+                    "hosting device {} was revoked while interactive run was {}",
+                    run.device,
+                    state_str(run.state)
+                ),
+                true,
+            ),
+            _ if device_name.is_none() => (
+                RunState::Orphaned,
+                "interactive_device_missing",
+                format!(
+                    "hosting device {} no longer exists while interactive run was {}",
+                    run.device,
+                    state_str(run.state)
+                ),
+                true,
+            ),
+            Some("idle" | "paused") | None
+                if run.state == RunState::WaitingExternal
+                    && stale_by_ms >= INTERACTIVE_WAITING_STALE_MS =>
+            {
+                if agent_paused_until.is_some_and(|p| p > now) {
+                    continue;
+                }
+                if let Some(ref agent_id) = run.agent_id {
+                    let is_coord: bool = cx
+                        .db
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM boards \
+                         WHERE coordinator = ?1 AND coordinator_expires_at > ?2)",
+                        )?
+                        .query_row(params![agent_id.as_str(), now], |r| r.get(0))?;
+                    if is_coord {
+                        continue;
+                    }
+                    let is_judge: bool = cx.db.prepare_cached(&live_judge_sql)?.query_row(
+                        rusqlite::named_params! { ":agent": agent_id.as_str(), ":now": now },
+                        |r| r.get(0),
+                    )?;
+                    if is_judge {
+                        continue;
+                    }
+                    let has_managed: bool = cx.db.prepare_cached(&live_managed_sql)?.query_row(
+                        rusqlite::named_params! { ":agent": agent_id.as_str(), ":now": now },
+                        |r| r.get(0),
+                    )?;
+                    if has_managed {
+                        continue;
+                    }
+                    if crate::ops::tasks::delegate_at_work(cx, agent_id)? {
+                        continue;
+                    }
+                }
+                let stale_hours = stale_by_ms / 3_600_000;
+                (
+                    RunState::Orphaned,
+                    "interactive_waiting_stale",
+                    format!(
+                        "interactive session stale in waiting_external for {stale_hours}h without activity"
+                    ),
+                    true,
+                )
+            }
+            _ => continue,
+        };
+
+        let released = release_conflict_locks(cx, &run.id)?;
+        let expired_wakes = expire_run_wakes(cx, &run.id, now)?;
+        cx.db.execute(
+            "UPDATE runs SET state = ?2, lease_expires_at = NULL, reason = ?3, \
+             ended_at = COALESCE(ended_at, ?4), updated_at = ?4 WHERE id = ?1",
+            params![run.id.as_str(), enum_str(&target_state), &reason, now],
+        )?;
+        record_run_outcome(cx, &run.id)?;
+
+        let event_type = if target_state == RunState::Orphaned {
+            EventType::RunOrphaned
+        } else {
+            EventType::RunUpdated
+        };
+        let mut payload = serde_json::json!({
+            "run_id": run.id,
+            "kind": run.kind,
+            "origin": run.origin,
+            "from": run.state,
+            "to": target_state,
+            "device": run.device,
+            "runner": run.runner,
+            "cause": cause,
+            "reason": reason,
+            "stale_by_ms": stale_by_ms,
+            "updated_at": run.updated_at,
+        });
+        if let Some(ref agent) = run.agent_id {
+            payload["agent_id"] = serde_json::json!(agent);
+        }
+        if let Some(ls) = agent_last_seen {
+            payload["last_seen"] = serde_json::json!(ts(ls));
+        }
+        if let Some(rev) = device_revoked_at {
+            payload["revoked_at"] = serde_json::json!(ts(rev));
+        }
+        if !released.is_empty() {
+            payload["released_locks"] = serde_json::json!(released);
+        }
+        if !expired_wakes.is_empty() {
+            payload["expired_wakes"] = serde_json::json!(expired_wakes);
+        }
+        cx.emit(
+            run.board.as_ref(),
+            "server",
+            event_type,
+            run.task_id.as_ref(),
+            payload,
+        )?;
+
+        if maybe_end_agent
+            && let Some(ref agent_id) = run.agent_id
+            && let Some(prev_str) = agent_state.as_deref()
+            && prev_str != "ended"
+            && !agent_paused_until.is_some_and(|p| p > now)
+        {
+            let still_active_run: bool = cx
+                .db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM runs \
+                     WHERE agent_id = ?1 \
+                       AND state IN ('queued', 'leased', 'starting', 'running', 'waiting_external'))",
+                )?
+                .query_row([agent_id.as_str()], |r| r.get(0))?;
+            let is_coord: bool = cx
+                .db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM boards \
+                     WHERE coordinator = ?1 AND coordinator_expires_at > ?2)",
+                )?
+                .query_row(params![agent_id.as_str(), now], |r| r.get(0))?;
+            let is_judge: bool = cx.db.prepare_cached(&live_judge_sql)?.query_row(
+                rusqlite::named_params! { ":agent": agent_id.as_str(), ":now": now },
+                |r| r.get(0),
+            )?;
+            if !still_active_run
+                && !is_coord
+                && !is_judge
+                && !crate::ops::tasks::delegate_at_work(cx, agent_id)?
+            {
+                let prev_state: AgentState = parse_enum(prev_str)?;
+                cx.db.execute(
+                    "UPDATE agents SET state = 'ended', paused_until = NULL WHERE id = ?1",
+                    [agent_id.as_str()],
+                )?;
+                crate::ops::agents::release_leases(cx, agent_id)?;
+                cx.emit(
+                    None,
+                    agent_id.as_str(),
+                    EventType::AgentStateChanged,
+                    None,
+                    serde_json::json!({
+                        "from": prev_state,
+                        "to": AgentState::Ended,
+                        "paused_until": null,
+                        "unseen_since": ts(agent_last_seen.unwrap_or(updated_at_ms)),
+                        "cause": cause,
+                        "run_id": run.id,
+                    }),
+                )?;
+            }
+        }
+        reconciled += 1;
+    }
+    Ok(reconciled)
 }
 
 /// Target terminal [`AgentState`] when a managed run finishes without a `Stop` hook:
@@ -2879,7 +3257,7 @@ pub(crate) fn after_merge_ready_at(
 
 /// Whether `agent` was registered as a managed review runner or legacy review judge for
 /// `task_id` on `board` (on any device).
-fn is_registered_reviewer(
+pub(crate) fn is_registered_reviewer(
     cx: &Ctx<'_>,
     board: &BoardSlug,
     task_id: &TaskId,

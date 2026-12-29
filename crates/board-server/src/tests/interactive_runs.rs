@@ -1084,3 +1084,215 @@ async fn script_agents_operate_without_interactive_runs_or_telemetry() {
         "script agent must not gain dispatch:<device> claim privileges: {v}"
     );
 }
+
+#[tokio::test]
+async fn sweep_reconciles_stale_interactive_waiting_external_runs_with_trail_rule() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+
+    let stale_t3 = "t3:stale-waiting-1";
+    let ended_orphan = "t3:already-ended-orphan";
+    let quota_t3 = "t3:quota-paused-keep";
+    let coord_t3 = "t3:coord-keep";
+    let revoked_t3 = "t3:revoked-device-agent";
+
+    for a in [stale_t3, ended_orphan, quota_t3, coord_t3] {
+        t.register_as(a, "claude", Some(REPO), Some("main")).await;
+    }
+    // Register a second device that we will revoke.
+    let (s, dev) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "old-laptop" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{dev}");
+    let old_bearer = format!("Bearer {}", dev["token"].as_str().unwrap());
+    let (s, _, reg) = t
+        .send_raw(
+            "POST",
+            "/v1/agents",
+            &[
+                ("authorization", old_bearer.as_str()),
+                ("x-board-agent", revoked_t3),
+            ],
+            Some(json!({
+                "id": revoked_t3,
+                "runtime": "claude",
+                "device": "old-laptop",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{reg}");
+
+    // Hold a file lease on stale_t3 to verify lease cleanup when reconciled.
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(stale_t3),
+        Some(json!({ "agent": stale_t3, "repo": REPO, "globs": ["src/stale.rs"] })),
+    )
+    .await;
+
+    // Move all sessions to idle (transitions their interactive runs to `waiting_external`).
+    for a in [stale_t3, ended_orphan, coord_t3] {
+        t.ok(
+            "POST",
+            &format!("/v1/agents/{}/state", a.replace(':', "%3A")),
+            Some(a),
+            Some(json!({ "state": "idle" })),
+        )
+        .await;
+    }
+    let (s, _, idle_v) = t
+        .send_raw(
+            "POST",
+            &format!("/v1/agents/{}/state", revoked_t3.replace(':', "%3A")),
+            &[
+                ("authorization", old_bearer.as_str()),
+                ("x-board-agent", revoked_t3),
+            ],
+            Some(json!({ "state": "idle" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{idle_v}");
+    // Quota-paused interactive session with a 5-day future reset.
+    let reset = t.state.now() + chrono::TimeDelta::days(5);
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{}/state", quota_t3.replace(':', "%3A")),
+        Some(quota_t3),
+        Some(json!({ "state": "paused", "paused_until": reset.to_rfc3339() })),
+    )
+    .await;
+    // Live coordinator lease on coord_t3 extending past 4 days.
+    let coord_until = (t.state.now() + chrono::TimeDelta::days(5)).timestamp_millis();
+    t.exec(&format!(
+        "UPDATE boards SET coordinator = '{coord_t3}', coordinator_device = 'mac', \
+         coordinator_expires_at = {coord_until} WHERE slug = 'factory'"
+    ));
+
+    // Simulate a pre-existing orphaned row where `ended_orphan` agent is already `ended`
+    // while its interactive run remained in `waiting_external`.
+    t.exec(&format!(
+        "UPDATE agents SET state = 'ended' WHERE id = '{ended_orphan}'"
+    ));
+    // Revoke `old-laptop`.
+    let revoked_at = t.state.now().timestamp_millis();
+    t.exec(&format!(
+        "UPDATE devices SET revoked_at = {revoked_at} WHERE name = 'old-laptop'"
+    ));
+
+    let stale_run_id = expected_interactive_id(stale_t3);
+    let ended_run_id = expected_interactive_id(ended_orphan);
+    let quota_run_id = expected_interactive_id(quota_t3);
+    let coord_run_id = expected_interactive_id(coord_t3);
+    let revoked_run_id = expected_interactive_id(revoked_t3);
+
+    // At t=0: `ended_orphan` and `revoked_t3` reconcile immediately; `stale_t3`, `quota_t3`,
+    // and `coord_t3` stay `waiting_external`.
+    assert_eq!(t.sweep_runs(), 2);
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{ended_run_id}"), None, None)
+            .await["state"],
+        "succeeded"
+    );
+    let revoked_run = t
+        .ok("GET", &format!("/v1/runs/{revoked_run_id}"), None, None)
+        .await;
+    assert_eq!(revoked_run["state"], "orphaned");
+    assert!(
+        revoked_run["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("revoked")),
+        "expected revoked device reason: {revoked_run}"
+    );
+    assert_eq!(t.state_of(revoked_t3), "ended");
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{stale_run_id}"), None, None)
+            .await["state"],
+        "waiting_external"
+    );
+
+    // At 71h (< 72h INTERACTIVE_WAITING_STALE_MS): stale_t3 is STILL preserved!
+    t.advance(chrono::TimeDelta::hours(71));
+    assert_eq!(t.sweep_runs(), 0);
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{stale_run_id}"), None, None)
+            .await["state"],
+        "waiting_external"
+    );
+    assert_eq!(t.state_of(stale_t3), "idle");
+
+    // At 72h+ (>= INTERACTIVE_WAITING_STALE_MS): stale_t3 is reconciled to `orphaned` with
+    // Trail Rule events, its agent transitions to `ended`, and its lease is released;
+    // quota_t3 and coord_t3 remain protected in `waiting_external`.
+    t.advance(chrono::TimeDelta::hours(2));
+    assert_eq!(t.sweep_runs(), 1);
+    let reconciled = t
+        .ok("GET", &format!("/v1/runs/{stale_run_id}"), None, None)
+        .await;
+    assert_eq!(reconciled["state"], "orphaned");
+    assert!(reconciled["ended_at"].is_string());
+    assert!(
+        reconciled["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("waiting_external")),
+        "expected stale waiting_external reason: {reconciled}"
+    );
+    assert_eq!(t.state_of(stale_t3), "ended");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM leases WHERE agent = '{stale_t3}'"
+        )),
+        0,
+        "file leases held by reconciled stale interactive agent must be released"
+    );
+    let orphan_events: Vec<Value> = t
+        .strings("SELECT payload FROM events WHERE type = 'run_orphaned' ORDER BY seq")
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert!(
+        orphan_events.iter().any(|p| {
+            p["run_id"] == stale_run_id
+                && p["cause"] == "interactive_waiting_stale"
+                && p["from"] == "waiting_external"
+                && p["to"] == "orphaned"
+        }),
+        "expected Trail Rule run_orphaned event for stale interactive run: {orphan_events:?}"
+    );
+    // Guarded sessions stay waiting_external.
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{quota_run_id}"), None, None)
+            .await["state"],
+        "waiting_external"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{coord_run_id}"), None, None)
+            .await["state"],
+        "waiting_external"
+    );
+
+    // Reviving the ended interactive session opens a fresh `-2` run cleanly.
+    t.advance(chrono::TimeDelta::minutes(1));
+    t.register_as(stale_t3, "claude", Some(REPO), Some("main"))
+        .await;
+    let active = t
+        .ok(
+            "GET",
+            &format!(
+                "/v1/runs?agent={}&active=true",
+                stale_t3.replace(':', "%3A")
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(active.as_array().unwrap().len(), 1, "{active}");
+    assert_eq!(active[0]["id"], format!("{stale_run_id}-2"));
+    assert_eq!(active[0]["state"], "running");
+}

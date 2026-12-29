@@ -1676,6 +1676,31 @@ pub struct TaskChanges {
     pub proposal: Option<bool>,
 }
 
+/// Returns a warning when a `task_update` leaves a blocked task with both non-empty
+/// `blockers` and a `blocked_reason`, after touching `status`, `blockers`, or `blocked_reason`.
+pub(crate) fn blocked_reason_with_blockers_warning(
+    task: &Task,
+    touches_blocked_state: bool,
+) -> Option<String> {
+    if !touches_blocked_state
+        || task.status != TaskStatus::Blocked
+        || task.blockers.is_empty()
+        || !task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+    {
+        return None;
+    }
+    let id = &task.id;
+    Some(format!(
+        "warning: {id} is blocked with both blockers and blocked_reason; blocked_reason keeps \
+         other agents from claiming it even after its blockers finish. If {id} waits only on \
+         those blockers, use status=open with blockers (clearing blocked_reason): \
+         task_update {id} status=open (board update {id} --status open)"
+    ))
+}
+
 /// Reads the task's version, then applies the changes.
 pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result<Output> {
     let before = ctx.client.task(id).await?.task;
@@ -1712,6 +1737,8 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
             || changes.before.is_some()
             || changes.after.is_some()
             || changes.blockers.is_some());
+    let touches_blocked_state =
+        changes.status.is_some() || changes.blockers.is_some() || changes.blocked_reason.is_some();
     let task = ctx
         .client
         .update_task(
@@ -1763,6 +1790,10 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
              work is still wanted, reopen it: task_update {id} status=open (board update {id} --status open)",
             render::enum_str(&task.status)
         ));
+    }
+    if let Some(warning) = blocked_reason_with_blockers_warning(&task, touches_blocked_state) {
+        text.push('\n');
+        text.push_str(&warning);
     }
     if released(ctx, Some(&before), &task) {
         text.push('\n');
@@ -5261,6 +5292,238 @@ mod tests {
             .unwrap()
             .expect("existing agent returned as-is");
         assert_eq!(known.runtime, Runtime::Antigravity);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn task_update_warns_when_blocked_task_has_both_blockers_and_blocked_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_db = dir.path().join("board.sqlite");
+        let db = board_server::Db::open(&server_db).unwrap();
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let token = board_server::create_device(&server_db, &device, true).unwrap();
+        let srv_cfg = board_server::ServerConfig::new(&server_db);
+        let clock = std::sync::Arc::new(board_server::ManualClock::new(
+            "2026-12-29T12:00:00Z".parse().unwrap(),
+        ));
+        let state = board_server::AppState::new(db, &srv_cfg, clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        let server_url = format!("http://{addr}");
+
+        let agent: AgentId = "antigravity:test-1".parse().unwrap();
+        let client = Client::new(&server_url, token, Some(agent.clone()), None).unwrap();
+        let config = Config {
+            server: Some(server_url),
+            device: Some(device.clone()),
+            ..Config::default()
+        };
+        let ctx = Ctx {
+            home: Home::at(dir.path().join("home")),
+            config,
+            device,
+            client,
+            repo: RepoInfo {
+                cwd: dir.path().to_path_buf(),
+                ..RepoInfo::default()
+            },
+            known: None,
+        };
+        ctx.ensure_registered(None).await.unwrap();
+
+        let slug: BoardSlug = "demo".parse().unwrap();
+        ctx.client
+            .create_board(&CreateBoard {
+                slug: slug.clone(),
+                title: "Demo".to_owned(),
+                goal: String::new(),
+                repos: Vec::new(),
+                autopilot: true,
+                home_devices: Vec::new(),
+                temporary: false,
+            })
+            .await
+            .unwrap();
+        let make_task = |title: &str| CreateTask {
+            board: slug.clone(),
+            agent: agent.clone(),
+            title: title.to_owned(),
+            body: String::new(),
+            acceptance: String::new(),
+            parent: None,
+            blockers: Vec::new(),
+            priority: Priority::P2,
+            auto: Some(true),
+            not_before: None,
+            claim: false,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            conflict_keys: Vec::new(),
+            affinity: None,
+            preferred_runner: None,
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            origin: None,
+            size: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        };
+        let blocker = ctx
+            .client
+            .create_task(&make_task("Blocker task"))
+            .await
+            .unwrap();
+        let target = ctx
+            .client
+            .create_task(&make_task("Target task"))
+            .await
+            .unwrap();
+
+        // 1. status=blocked with ONLY blocked_reason (no blockers) -> no warning.
+        let out = task_update(
+            &ctx,
+            &target.id,
+            TaskChanges {
+                status: Some(TaskStatus::Blocked),
+                blocked_reason: Some("Waiting for external review".to_owned()),
+                ..TaskChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !out.text.contains("both blockers and blocked_reason"),
+            "unexpected warning when blockers is empty: {}",
+            out.text
+        );
+
+        // 2. Adding blockers to an already-blocked task that still has blocked_reason -> warning.
+        let out = task_update(
+            &ctx,
+            &target.id,
+            TaskChanges {
+                blockers: Some(vec![blocker.id.clone()]),
+                ..TaskChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.text.contains("both blockers and blocked_reason")
+                && out.text.contains("status=open")
+                && out
+                    .text
+                    .contains(&format!("task_update {} status=open", target.id)),
+            "expected warning when adding blockers alongside blocked_reason: {}",
+            out.text
+        );
+
+        // 3. Updating an unrelated field (priority) on that task -> no warning.
+        let out = task_update(
+            &ctx,
+            &target.id,
+            TaskChanges {
+                priority: Some(Priority::P1),
+                ..TaskChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !out.text.contains("both blockers and blocked_reason"),
+            "unexpected warning when status/blockers/blocked_reason were untouched: {}",
+            out.text
+        );
+
+        // 4. Moving to status=open (clears blocked_reason, keeps blockers) -> no warning.
+        let out = task_update(
+            &ctx,
+            &target.id,
+            TaskChanges {
+                status: Some(TaskStatus::Open),
+                ..TaskChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !out.text.contains("both blockers and blocked_reason"),
+            "unexpected warning when status is open: {}",
+            out.text
+        );
+
+        // 5. status=blocked with ONLY blockers (no blocked_reason) -> no warning.
+        let out = task_update(
+            &ctx,
+            &target.id,
+            TaskChanges {
+                status: Some(TaskStatus::Blocked),
+                blockers: Some(vec![blocker.id.clone()]),
+                ..TaskChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !out.text.contains("both blockers and blocked_reason"),
+            "unexpected warning when blocked_reason is absent: {}",
+            out.text
+        );
+
+        // 6. Setting blocked_reason on a task blocked by blockers -> warning.
+        let out = task_update(
+            &ctx,
+            &target.id,
+            TaskChanges {
+                blocked_reason: Some("Still waiting on blocker".to_owned()),
+                ..TaskChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.text.contains("both blockers and blocked_reason")
+                && out
+                    .text
+                    .contains("claiming it even after its blockers finish"),
+            "expected warning when adding blocked_reason alongside blockers: {}",
+            out.text
+        );
+
+        // 7. Setting status=blocked + blockers + blocked_reason in one call -> warning.
+        let target2 = ctx
+            .client
+            .create_task(&make_task("Second target"))
+            .await
+            .unwrap();
+        let out = task_update(
+            &ctx,
+            &target2.id,
+            TaskChanges {
+                status: Some(TaskStatus::Blocked),
+                blockers: Some(vec![blocker.id.clone()]),
+                blocked_reason: Some("Blocked on demo-1".to_owned()),
+                ..TaskChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.text.contains("both blockers and blocked_reason")
+                && out.text.contains("status=open"),
+            "expected warning when setting status=blocked with blockers and blocked_reason: {}",
+            out.text
+        );
 
         server_task.abort();
     }
