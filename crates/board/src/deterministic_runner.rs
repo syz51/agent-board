@@ -1900,6 +1900,38 @@ impl DeterministicRunner {
     where
         F: Fn(&Task) -> std::path::PathBuf,
     {
+        self.execute_deploy_train_with_detail_deployer(
+            board,
+            task_ids,
+            agent,
+            client,
+            gh,
+            deployer,
+            |detail| resolve_project(&detail.task),
+            merges,
+            now,
+        )
+        .await
+    }
+
+    /// Like [`Self::execute_deploy_train_with_deployer`], passing the full [`TaskDetail`]
+    /// (including lease history) to `resolve_project`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_deploy_train_with_detail_deployer<F>(
+        &self,
+        board: &Board,
+        task_ids: &[TaskId],
+        agent: &AgentId,
+        client: &Client,
+        gh: &dyn Gh,
+        deployer: &dyn UpgradeDeployer,
+        resolve_project: F,
+        merges: &mut BTreeMap<TaskId, Merge>,
+        now: Timestamp,
+    ) -> Result<MergeOutcome>
+    where
+        F: Fn(&TaskDetail) -> std::path::PathBuf,
+    {
         let Some(first_id) = task_ids.first() else {
             return Ok(MergeOutcome::Noop {
                 reason: "empty deploy train".to_owned(),
@@ -1907,7 +1939,7 @@ impl DeterministicRunner {
         };
         if task_ids.len() == 1 {
             return self
-                .execute_merge_with_deployer(
+                .execute_merge_with_detail_deployer(
                     board,
                     first_id,
                     agent,
@@ -1926,7 +1958,7 @@ impl DeterministicRunner {
             };
             for tid in task_ids {
                 last_outcome = self
-                    .execute_merge_with_deployer(
+                    .execute_merge_with_detail_deployer(
                         board,
                         tid,
                         agent,
@@ -2010,7 +2042,7 @@ impl DeterministicRunner {
             {
                 continue;
             }
-            project.get_or_insert_with(|| resolve_project(&detail.task));
+            project.get_or_insert_with(|| resolve_project(&detail));
             let info = after_merge_ready_info(&detail, pass.id);
             let pr_url = info.as_ref().and_then(|i| i.pr_url.clone()).or_else(|| {
                 match passed_pr(&detail, &pass, &board.repos) {
@@ -2637,6 +2669,38 @@ impl DeterministicRunner {
     where
         F: Fn(&Task) -> std::path::PathBuf,
     {
+        self.execute_merge_with_detail_deployer(
+            board,
+            task_id,
+            agent,
+            client,
+            gh,
+            deployer,
+            |detail| resolve_project(&detail.task),
+            merges,
+            now,
+        )
+        .await
+    }
+
+    /// Like [`Self::execute_merge_with_deployer`], passing the full [`TaskDetail`] (including
+    /// lease history) to `resolve_project`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_merge_with_detail_deployer<F>(
+        &self,
+        board: &Board,
+        task_id: &TaskId,
+        agent: &AgentId,
+        client: &Client,
+        gh: &dyn Gh,
+        deployer: &dyn UpgradeDeployer,
+        resolve_project: F,
+        merges: &mut BTreeMap<TaskId, Merge>,
+        now: Timestamp,
+    ) -> Result<MergeOutcome>
+    where
+        F: Fn(&TaskDetail) -> std::path::PathBuf,
+    {
         let runs_filter = RunFilter {
             task: Some(task_id.clone()),
             kind: Some(RunKind::Review),
@@ -2656,7 +2720,7 @@ impl DeterministicRunner {
             }
             Err(err) => return Err(err.context(format!("reading {task_id} for merge"))),
         };
-        let project = resolve_project(&detail.task);
+        let project = resolve_project(&detail);
         if detail.task.status != TaskStatus::Review {
             merges.remove(task_id);
             return Ok(MergeOutcome::Noop {

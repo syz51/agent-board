@@ -5885,6 +5885,7 @@ fn enumerate_candidates(
         candidate_proposals.push(p);
     }
     let latest_verdict_runs = load_latest_succeeded_verdict_runs(cx, &candidate_proposals)?;
+    let verdict_lease_repos_map = load_task_lease_repos(cx, &candidate_proposals, boards_map)?;
     let mut by_board_parent: BTreeMap<(BoardSlug, Option<TaskId>), Vec<Task>> = BTreeMap::new();
     for p in candidate_proposals {
         if let Some(latest) = latest_verdict_runs.get(&p.id)
@@ -5969,7 +5970,11 @@ fn enumerate_candidates(
             {
                 continue;
             }
-            let repo = effective_task_repo(first, board, &[]);
+            let lease_repos = verdict_lease_repos_map
+                .get(&first.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let repo = effective_task_repo(first, board, lease_repos);
             let key = if is_expedited {
                 format!("{lock_key}:expedited")
             } else {
@@ -6096,6 +6101,7 @@ fn enumerate_candidates(
                     .then_with(|| a.id.cmp(&b.id))
             });
         };
+        let triage_lease_repos_map = load_task_lease_repos(cx, &fb_items, boards_map)?;
         let (mut exp_items, mut norm_items): (Vec<Task>, Vec<Task>) =
             fb_items.into_iter().partition(|t| t.expedited);
         sort_fb(&mut exp_items);
@@ -6104,7 +6110,11 @@ fn enumerate_candidates(
         // Expedited feedback items always run as singletons and skip batch debounce.
         for item in exp_items {
             let priority = item.effective_priority.unwrap_or(item.priority);
-            let repo = effective_task_repo(&item, fb_board, &[]);
+            let lease_repos = triage_lease_repos_map
+                .get(&item.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let repo = effective_task_repo(&item, fb_board, lease_repos);
             let lock_key = format!("triage:{}", item.id);
             let ready_at = crate::ops::runs::last_ready_ms_for_run(
                 cx,
@@ -6188,7 +6198,11 @@ fn enumerate_candidates(
             {
                 continue;
             }
-            let repo = effective_task_repo(first, fb_board, &[]);
+            let lease_repos = triage_lease_repos_map
+                .get(&first.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let repo = effective_task_repo(first, fb_board, lease_repos);
             let conflict_keys = chunk
                 .iter()
                 .map(|t| ConflictKeySpec {
@@ -6554,10 +6568,18 @@ fn enumerate_candidates(
             Some(tid) => crate::store::find_task(cx, tid)?,
             None => None,
         };
-        let repo = linked_task
-            .as_ref()
-            .and_then(|t| effective_task_repo(t, board, &[]))
-            .or_else(|| board.repos.first().cloned());
+        let repo = match linked_task.as_ref() {
+            Some(t) => {
+                let lease_repos = if t.repo.is_none() && board.repos.len() > 1 {
+                    load_single_task_lease_repos(cx, &t.id)?
+                } else {
+                    Vec::new()
+                };
+                effective_task_repo(t, board, &lease_repos)
+            }
+            None => None,
+        }
+        .or_else(|| board.repos.first().cloned());
         let zero_llm = run.runner == "deterministic";
         let weight_tier = if run.cost_units >= 4 {
             ResourceWeight::Heavy
@@ -10452,6 +10474,7 @@ fn grant_candidate(
             score_breakdown: breakdown,
             conflict_keys: cand.conflict_keys.clone(),
             housekeeping_action: cand.housekeeping_action.clone(),
+            repo: cand.repo.clone(),
         },
         event_seq,
     ))

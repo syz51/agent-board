@@ -133,11 +133,12 @@ pub(super) fn target_repo_for_task<'a>(
 
 pub(super) fn no_project_for_run_at(
     board: &Board,
+    explicit_repo: Option<&str>,
     task: Option<&Task>,
     lease_repos: &[String],
     config_path: &Path,
 ) -> String {
-    if let Some(repo) = target_repo_for_task(board, task, lease_repos) {
+    if let Some(repo) = explicit_repo.or_else(|| target_repo_for_task(board, task, lease_repos)) {
         return format!(
             "no T3 project for {repo} (board {}) on this device: add it under [projects] \
              (or the board under [board_projects]) in {}; board watch reads it within a minute",
@@ -868,21 +869,16 @@ pub(super) fn repo_keys_for_run_with_leases(
     out.into_iter().collect()
 }
 
-pub(super) fn project_for_task_config(
+pub(super) fn project_for_target_repo_config(
     config: &Config,
     board: &Board,
-    task: Option<&Task>,
-) -> Option<(Option<String>, PathBuf)> {
-    project_for_task_config_with_leases(config, board, task, &[])
-}
-
-pub(super) fn project_for_task_config_with_leases(
-    config: &Config,
-    board: &Board,
+    explicit_repo: Option<&str>,
     task: Option<&Task>,
     lease_repos: &[String],
 ) -> Option<(Option<String>, PathBuf)> {
-    if let Some(target_repo) = target_repo_for_task(board, task, lease_repos) {
+    if let Some(target_repo) =
+        explicit_repo.or_else(|| target_repo_for_task(board, task, lease_repos))
+    {
         if let Some(found) = lookup_project_repo(config, target_repo) {
             return Some(found);
         }

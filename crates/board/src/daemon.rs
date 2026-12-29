@@ -1989,7 +1989,17 @@ impl Daemon {
         task: Option<&Task>,
         lease_repos: &[String],
     ) -> Option<(Option<String>, PathBuf)> {
-        project_for_task_config_with_leases(&self.ctx.config, board, task, lease_repos)
+        self.project_for_run_target(board, None, task, lease_repos)
+    }
+
+    fn project_for_run_target(
+        &self,
+        board: &Board,
+        explicit_repo: Option<&str>,
+        task: Option<&Task>,
+        lease_repos: &[String],
+    ) -> Option<(Option<String>, PathBuf)> {
+        project_for_target_repo_config(&self.ctx.config, board, explicit_repo, task, lease_repos)
     }
 
     /// Resolves the [`Runner`] and [`RunHandle`] responsible for `agent`, checking active
@@ -2034,25 +2044,34 @@ impl Daemon {
         check_host_project_config(&self.ctx.config, &self.ctx.home, board)
     }
 
-    fn host_project_for_run(
-        &self,
-        board: &Board,
-        task: Option<&Task>,
-    ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
-        self.host_project_for_run_with_leases(board, task, &[])
-    }
-
     fn host_project_for_run_with_leases(
         &self,
         board: &Board,
         task: Option<&Task>,
         lease_repos: &[String],
     ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
+        self.host_project_for_run_target(board, None, task, lease_repos)
+    }
+
+    fn host_project_for_run_target(
+        &self,
+        board: &Board,
+        explicit_repo: Option<&str>,
+        task: Option<&Task>,
+        lease_repos: &[String],
+    ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
         let config_path = self.ctx.home.config_path();
-        let Some((repo, project)) = self.project_for_run_with_leases(board, task, lease_repos)
+        let Some((repo, project)) =
+            self.project_for_run_target(board, explicit_repo, task, lease_repos)
         else {
             return Err(MissingLocalProject::Unconfigured {
-                detail: no_project_for_run_at(board, task, lease_repos, &config_path),
+                detail: no_project_for_run_at(
+                    board,
+                    explicit_repo,
+                    task,
+                    lease_repos,
+                    &config_path,
+                ),
             });
         };
         if folder_gone(&project) {

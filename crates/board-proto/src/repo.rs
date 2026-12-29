@@ -136,23 +136,51 @@ pub fn normalize_repo(raw: &str) -> Option<String> {
     normalize_remote_repo(raw)
 }
 
-/// Extracts unique normalized repository keys from `lease_created` events in a task's history,
-/// preserving first-seen order.
+/// Extracts unique normalized repository keys from lease events in a task's chronological
+/// history (oldest first), preferring currently active leases (created with `ids` and not
+/// subsequently released or expired) and falling back to all historical `lease_created`
+/// repos when no active leases remain, preserving first-seen order.
 pub fn lease_repos_from_history(history: &[crate::Event]) -> Vec<String> {
-    let mut repos = Vec::new();
+    let mut active: Vec<(i64, String)> = Vec::new();
+    let mut historical: Vec<String> = Vec::new();
     for event in history {
-        if event.event_type != crate::EventType::LeaseCreated {
-            continue;
-        }
-        let Some(raw) = event.payload.get("repo").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let key = normalize_repo(raw).unwrap_or_else(|| raw.to_ascii_lowercase());
-        if !repos.contains(&key) {
-            repos.push(key);
+        match event.event_type {
+            crate::EventType::LeaseCreated => {
+                let Some(raw) = event.payload.get("repo").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let key = normalize_repo(raw).unwrap_or_else(|| raw.to_ascii_lowercase());
+                if !historical.contains(&key) {
+                    historical.push(key.clone());
+                }
+                if let Some(ids) = event.payload.get("ids").and_then(|v| v.as_array()) {
+                    for id in ids.iter().filter_map(|v| v.as_i64()) {
+                        if let Some(existing) = active.iter_mut().find(|(eid, _)| *eid == id) {
+                            existing.1 = key.clone();
+                        } else {
+                            active.push((id, key.clone()));
+                        }
+                    }
+                }
+            }
+            crate::EventType::LeaseReleased | crate::EventType::LeaseExpired => {
+                if let Some(id) = event.payload.get("id").and_then(|v| v.as_i64()) {
+                    active.retain(|(eid, _)| *eid != id);
+                }
+            }
+            _ => {}
         }
     }
-    repos
+    if !active.is_empty() {
+        let mut active_repos = Vec::new();
+        for (_, key) in active {
+            if !active_repos.contains(&key) {
+                active_repos.push(key);
+            }
+        }
+        return active_repos;
+    }
+    historical
 }
 
 /// Resolves the effective target repository for a task on a board:
@@ -1044,6 +1072,65 @@ mod tests {
         assert_eq!(
             lease_repos_from_history(&history),
             vec!["github.com/acme/profiler".to_owned()]
+        );
+    }
+
+    #[test]
+    fn lease_repos_from_history_prefers_active_leases_over_released_or_expired() {
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let ev =
+            |seq: i64, event_type: crate::EventType, payload: serde_json::Value| crate::Event {
+                seq,
+                at: now,
+                board: None,
+                actor: "t3:a".to_owned(),
+                event_type,
+                task: None,
+                payload,
+            };
+        // Lease 1 in repo A released, lease 2 in repo A expired, lease 3 in repo B active:
+        // must return only [repo B] (matching server `load_lease_repos_for_ids`).
+        let active_secondary = vec![
+            ev(
+                1,
+                crate::EventType::LeaseCreated,
+                serde_json::json!({"repo": "github.com/acme/research-lab", "ids": [1, 2]}),
+            ),
+            ev(
+                2,
+                crate::EventType::LeaseReleased,
+                serde_json::json!({"id": 1, "repo": "github.com/acme/research-lab"}),
+            ),
+            ev(
+                3,
+                crate::EventType::LeaseExpired,
+                serde_json::json!({"id": 2, "repo": "github.com/acme/research-lab"}),
+            ),
+            ev(
+                4,
+                crate::EventType::LeaseCreated,
+                serde_json::json!({"repo": "github.com/acme/profiler", "ids": [3]}),
+            ),
+        ];
+        assert_eq!(
+            lease_repos_from_history(&active_secondary),
+            vec!["github.com/acme/profiler".to_owned()]
+        );
+
+        // Once lease 3 is also released, no active leases remain -> fall back to all historical
+        // `lease_created` repos in first-seen order.
+        let mut all_released = active_secondary;
+        all_released.push(ev(
+            5,
+            crate::EventType::LeaseReleased,
+            serde_json::json!({"id": 3, "repo": "github.com/acme/profiler"}),
+        ));
+        assert_eq!(
+            lease_repos_from_history(&all_released),
+            vec![
+                "github.com/acme/research-lab".to_owned(),
+                "github.com/acme/profiler".to_owned(),
+            ]
         );
     }
 }

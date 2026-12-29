@@ -1153,6 +1153,7 @@ impl Daemon {
             let gh = Arc::clone(&self.gh);
             let deployer = TrackingDeployer::new(Arc::clone(&self.upgrade_deployer));
             let board_owned = board.clone();
+            let claimed_repo = claimed.repo.clone();
             let prev_outcome = claimed.run.outcome.clone();
             let had_conflict_keys = !claimed.conflict_keys.is_empty();
             let handle = tokio::spawn(async move {
@@ -1160,17 +1161,24 @@ impl Daemon {
                 let mut local_merges = BTreeMap::new();
                 let mut renew_interval = tokio::time::interval(Duration::from_secs(60));
                 renew_interval.tick().await;
-                let deploy_fut = runner.execute_deploy_train_with_deployer(
+                let deploy_fut = runner.execute_deploy_train_with_detail_deployer(
                     &board_owned,
                     &train_tasks,
                     &agent_owned,
                     &agent_client,
                     &*gh,
                     &deployer,
-                    |task| {
-                        project_for_task_config(&config_snapshot, &board_owned, Some(task))
-                            .map(|(_, p)| p)
-                            .unwrap_or_else(|| home_root.clone())
+                    |detail| {
+                        let lease_repos = board_proto::lease_repos_from_history(&detail.history);
+                        project_for_target_repo_config(
+                            &config_snapshot,
+                            &board_owned,
+                            claimed_repo.as_deref(),
+                            Some(&detail.task),
+                            &lease_repos,
+                        )
+                        .map(|(_, p)| p)
+                        .unwrap_or_else(|| home_root.clone())
                     },
                     &mut local_merges,
                     now,
@@ -1268,15 +1276,22 @@ impl Daemon {
             std::sync::Mutex::new(None);
         let result = self
             .deterministic
-            .execute_merge_with_deployer(
+            .execute_merge_with_detail_deployer(
                 &board,
                 task_id,
                 &agent,
                 &agent_client,
                 &*self.gh,
                 &deployer,
-                |task| {
-                    let resolved = project_for_task_config(&config_snapshot, &board, Some(task));
+                |detail| {
+                    let lease_repos = board_proto::lease_repos_from_history(&detail.history);
+                    let resolved = project_for_target_repo_config(
+                        &config_snapshot,
+                        &board,
+                        claimed.repo.as_deref(),
+                        Some(&detail.task),
+                        &lease_repos,
+                    );
                     if let Some((ref rk, ref p)) = resolved
                         && let Ok(mut guard) = resolved_merge_project.lock()
                     {
@@ -1324,7 +1339,15 @@ impl Daemon {
                         .lock()
                         .ok()
                         .and_then(|mut guard| guard.take())
-                        .or_else(|| project_for_task_config(&config_snapshot, &board, None));
+                        .or_else(|| {
+                            project_for_target_repo_config(
+                                &config_snapshot,
+                                &board,
+                                claimed.repo.as_deref(),
+                                None,
+                                &[],
+                            )
+                        });
                     let slug = resolved
                         .map(|(rk, p)| crate::worktree::repo_slug(rk.as_deref(), &p))
                         .unwrap_or_else(|| crate::worktree::repo_slug(None, &home_root));

@@ -10463,6 +10463,7 @@ async fn pull_dispatch_cancels_claimed_worker_when_task_is_no_longer_ready() {
         score_breakdown: ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     stub.once(
         "POST /v1/dispatch/claim",
@@ -10552,6 +10553,7 @@ async fn pull_dispatch_cancels_claimed_worker_when_task_is_no_longer_ready() {
         score_breakdown: ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     stub.once(
         "POST /v1/dispatch/claim",
@@ -11760,6 +11762,7 @@ async fn run_pull_worker_dispatch(
         score_breakdown: ScoreBreakdown::default(),
         conflict_keys: vec![],
         housekeeping_action: None,
+        repo: None,
     };
     stub.once(
         "POST /v1/dispatch/claim",

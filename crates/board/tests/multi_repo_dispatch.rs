@@ -6,20 +6,25 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use board::client::Client;
 use board::config::{Config, DispatchMode, Home};
 use board::daemon::Daemon;
-use board::gh::{Gh, MergeSubmit, PullRequest, Updated};
+use board::deterministic_runner::DeterministicRunner;
+use board::gh::{
+    Checks, Gh, MergeState, MergeSubmit, PrState, PullRequest, ReviewDecision, Updated,
+};
 use board::identity::RepoInfo;
 use board::ops::Ctx;
 use board::runner::{FakeRunner, Runner, RunnerRegistry};
 use board::t3::{ListedThread, NewWorktree, RecentMessages, T3, ThreadInfo};
 use board_proto::{
-    AgentId, AgentRole, CreateBoard, CreateLeases, CreateTask, DeviceName, Priority, RegisterAgent,
-    Runtime, TaskSize, Timestamp, UpdateBoard,
+    AddNote, AgentId, AgentRole, AgentState, AgentStateUpdate, CreateBoard, CreateLeases,
+    CreateRun, CreateTask, DeviceName, DoneTask, EvidenceKind, NewEvidence, NoteKind, Priority,
+    RegisterAgent, RunKind, RunOrigin, RunState, Runtime, TaskSize, TaskStatus, Timestamp,
+    UpdateBoard, UpdateTask,
 };
 use board_server::{AppState, Db, ManualClock, ServerConfig};
 use futures_util::future::BoxFuture;
@@ -197,10 +202,10 @@ async fn pull_dispatch_creates_worker_worktree_in_matching_secondary_repo() {
 
     let db_path = dir.path().join("board.db");
     let db = Db::open(&db_path).unwrap();
-    let clock = ManualClock::new(now);
+    let clock = Arc::new(ManualClock::new(now));
     let mut cfg = ServerConfig::new(db_path);
     cfg.defaults.sweeper_initial_delay_secs = 0;
-    let state = AppState::new(db, &cfg, Arc::new(clock));
+    let state = AppState::new(db, &cfg, Arc::clone(&clock) as Arc<dyn board_server::Clock>);
 
     let user_dev: DeviceName = "admin-user".parse().unwrap();
     let user_token = state.create_device(&user_dev, true).unwrap();
@@ -467,10 +472,10 @@ async fn push_dispatch_creates_worker_worktree_in_matching_secondary_repo() {
 
     let db_path = dir.path().join("board.db");
     let db = Db::open(&db_path).unwrap();
-    let clock = ManualClock::new(now);
+    let clock = Arc::new(ManualClock::new(now));
     let mut cfg = ServerConfig::new(db_path);
     cfg.defaults.sweeper_initial_delay_secs = 0;
-    let state = AppState::new(db, &cfg, Arc::new(clock));
+    let state = AppState::new(db, &cfg, Arc::clone(&clock) as Arc<dyn board_server::Clock>);
 
     let user_dev: DeviceName = "admin-user".parse().unwrap();
     let user_token = state.create_device(&user_dev, true).unwrap();
@@ -584,6 +589,988 @@ async fn push_dispatch_creates_worker_worktree_in_matching_secondary_repo() {
     assert!(
         !spawns[0].workdir.join("PRIMARY.txt").exists(),
         "push-dispatched worker must NOT run in primary repo worktree"
+    );
+
+    server_task.abort();
+}
+
+#[derive(Clone, Default)]
+struct RecordingMergedGh {
+    view_dirs: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl RecordingMergedGh {
+    fn view_dirs(&self) -> Vec<PathBuf> {
+        self.view_dirs.lock().unwrap().clone()
+    }
+}
+
+impl Gh for RecordingMergedGh {
+    fn view<'a>(&'a self, project: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
+        let view_dirs = Arc::clone(&self.view_dirs);
+        let project = project.to_path_buf();
+        let pr = pr.to_owned();
+        Box::pin(async move {
+            view_dirs.lock().unwrap().push(project);
+            Ok(PullRequest {
+                url: pr,
+                state: PrState::Merged,
+                draft: false,
+                base_ref: "main".to_owned(),
+                head_ref: "task/research-1".to_owned(),
+                head_oid: "1111111111111111111111111111111111111111".to_owned(),
+                cross_repository: false,
+                merge_commit: Some("2222222222222222222222222222222222222222".to_owned()),
+                merge_state: MergeState::Clean,
+                draft_mergeable: false,
+                review_decision: ReviewDecision::None,
+                checks: Checks::Passed,
+                passed_checks: vec!["rust".to_owned()],
+                billing_refused_checks: Vec::new(),
+            })
+        })
+    }
+
+    fn ready<'a>(&'a self, _: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { bail!("unexpected gh ready {pr}") })
+    }
+
+    fn merge<'a>(
+        &'a self,
+        _: &'a Path,
+        pr: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<MergeSubmit>> {
+        Box::pin(async move { bail!("unexpected gh merge {pr}") })
+    }
+
+    fn update_branch<'a>(&'a self, _: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<Updated>> {
+        Box::pin(async move { bail!("unexpected gh update_branch {pr}") })
+    }
+}
+
+fn review_status_update(agent: &AgentId, version: i64) -> UpdateTask {
+    UpdateTask {
+        agent: Some(agent.clone().into()),
+        version,
+        status: Some(TaskStatus::Review),
+        title: None,
+        body: None,
+        acceptance: None,
+        priority: None,
+        blockers: None,
+        blocked_reason: None,
+        auto: None,
+        not_before: None,
+        rank: None,
+        owner: None,
+        reason: None,
+        repo: None,
+        weight: None,
+        resource_units: None,
+        requires: None,
+        tolerations: None,
+        conflict_keys: None,
+        affinity: None,
+        preferred_runner: None,
+        size: None,
+        cooled: None,
+        before: None,
+        after: None,
+        expedited: None,
+        wait_for_device: None,
+        proposal: None,
+    }
+}
+
+#[tokio::test]
+async fn pull_dispatch_goal_review_uses_primary_repo_when_last_done_targeted_secondary() {
+    let dir = TempDir::new().unwrap();
+    let primary_repo = repo_with_origin(dir.path(), "research-lab", "PRIMARY.txt");
+    let secondary_repo = repo_with_origin(dir.path(), "profiler", "SECONDARY.txt");
+    let now = t0();
+
+    let db_path = dir.path().join("board.db");
+    let db = Db::open(&db_path).unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let mut cfg = ServerConfig::new(db_path);
+    cfg.defaults.sweeper_initial_delay_secs = 0;
+    let state = AppState::new(db, &cfg, Arc::clone(&clock) as Arc<dyn board_server::Clock>);
+
+    let user_dev: DeviceName = "admin-user".parse().unwrap();
+    let user_token = state.create_device(&user_dev, true).unwrap();
+    let primary_only_dev: DeviceName = "mac-primary-only".parse().unwrap();
+    let primary_only_token = state.create_device(&primary_only_dev, false).unwrap();
+    let both_dev: DeviceName = "mac-both".parse().unwrap();
+    let both_token = state.create_device(&both_dev, false).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = board_server::app(state.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let admin_agent: AgentId = "t3:admin".parse().unwrap();
+    let user_client = Client::new(&base_url, user_token, Some(admin_agent.clone()), None).unwrap();
+    user_client
+        .register(&RegisterAgent {
+            id: admin_agent.clone(),
+            runtime: Runtime::Antigravity,
+            device: user_dev,
+            role: AgentRole::Coordinator,
+            title: Some("admin".to_owned()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+
+    user_client
+        .create_board(&CreateBoard {
+            slug: "research".parse().unwrap(),
+            title: "Research".to_owned(),
+            goal: "Ship multi-repo research milestones".to_owned(),
+            repos: vec![PRIMARY_REPO.to_owned(), SECONDARY_REPO.to_owned()],
+            autopilot: true,
+            home_devices: vec![primary_only_dev.clone(), both_dev.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    // Complete a task that explicitly targeted SECONDARY_REPO so `last_done_task` belongs to
+    // SECONDARY_REPO while the board's primary repo is PRIMARY_REPO.
+    let done_secondary = add_task(
+        &user_client,
+        &admin_agent,
+        "research",
+        "profiler: fix crash",
+        "Fixed secondary repo crash.",
+        Some(SECONDARY_REPO),
+    )
+    .await;
+    let claimed = user_client
+        .claim_task(&done_secondary, false, None, false)
+        .await
+        .unwrap();
+    user_client
+        .done(
+            &done_secondary,
+            &DoneTask {
+                agent: admin_agent.clone(),
+                version: claimed.version,
+                evidence: vec![NewEvidence {
+                    kind: EvidenceKind::Check,
+                    value: "cargo test".to_owned(),
+                    exit_code: Some(0),
+                }],
+                summary: Some("done".to_owned()),
+                take: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Primary-only daemon (has PRIMARY_REPO, missing SECONDARY_REPO) claims and runs Goal
+    //    inside PRIMARY_REPO without cancelling or recording missing_local_project backoff.
+    let fake_primary_only = Arc::new(FakeRunner::new("acp"));
+    let primary_home = dir.path().join("home-primary-only");
+    let mut primary_cfg = Config {
+        server: Some(base_url.clone()),
+        device: Some(primary_only_dev.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+        ..Config::default()
+    };
+    primary_cfg
+        .projects
+        .insert(PRIMARY_REPO.to_owned(), primary_repo.clone());
+    let mut primary_daemon = Daemon::new(
+        Ctx {
+            home: Home::at(primary_home.clone()),
+            config: primary_cfg,
+            client: Client::new(&base_url, primary_only_token, None, None).unwrap(),
+            device: primary_only_dev.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_gh(NoopGh)
+    .with_runner_registry(
+        RunnerRegistry::new().with_runner(Arc::clone(&fake_primary_only) as Arc<dyn Runner>),
+    );
+    primary_daemon.send_heartbeat(now).await.unwrap();
+    primary_daemon.reconcile(now).await.unwrap();
+
+    let primary_spawns = fake_primary_only.spawns();
+    assert_eq!(
+        primary_spawns.len(),
+        1,
+        "primary-only host must spawn Goal run on primary repo"
+    );
+    assert!(
+        primary_spawns[0].workdir.join("PRIMARY.txt").exists(),
+        "Goal run must run in PRIMARY_REPO, got {}",
+        primary_spawns[0].workdir.display()
+    );
+    assert!(
+        !primary_home.join("state/daemon-drops.jsonl").exists(),
+        "primary-only host must not record a missing-project drop for Goal run"
+    );
+
+    // 2. Finish a second secondary-repo task and verify a host with BOTH repos also runs the
+    //    board-level Goal review inside PRIMARY_REPO (not SECONDARY_REPO).
+    let goal_runs = user_client
+        .list_runs(&board_proto::RunFilter {
+            board: Some("research".parse().unwrap()),
+            kind: Some(RunKind::Goal),
+            ..board_proto::RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(goal_runs.len(), 1);
+    user_client
+        .update_run(
+            &goal_runs[0].id,
+            &board_proto::UpdateRun {
+                state: Some(RunState::Succeeded),
+                ..board_proto::UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    let later = now + chrono::TimeDelta::hours(25);
+    clock.set(later);
+    let done_secondary_2 = add_task(
+        &user_client,
+        &admin_agent,
+        "research",
+        "profiler: follow-up fix",
+        "Another secondary repo task.",
+        Some(SECONDARY_REPO),
+    )
+    .await;
+    let claimed_2 = user_client
+        .claim_task(&done_secondary_2, false, None, false)
+        .await
+        .unwrap();
+    user_client
+        .done(
+            &done_secondary_2,
+            &DoneTask {
+                agent: admin_agent.clone(),
+                version: claimed_2.version,
+                evidence: vec![NewEvidence {
+                    kind: EvidenceKind::Check,
+                    value: "cargo test".to_owned(),
+                    exit_code: Some(0),
+                }],
+                summary: Some("done".to_owned()),
+                take: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let fake_both = Arc::new(FakeRunner::new("acp"));
+    let mut both_cfg = Config {
+        server: Some(base_url.clone()),
+        device: Some(both_dev.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+        ..Config::default()
+    };
+    both_cfg
+        .projects
+        .insert(PRIMARY_REPO.to_owned(), primary_repo.clone());
+    both_cfg
+        .projects
+        .insert(SECONDARY_REPO.to_owned(), secondary_repo.clone());
+    let mut both_daemon = Daemon::new(
+        Ctx {
+            home: Home::at(dir.path().join("home-both")),
+            config: both_cfg,
+            client: Client::new(&base_url, both_token, None, None).unwrap(),
+            device: both_dev.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_gh(NoopGh)
+    .with_runner_registry(
+        RunnerRegistry::new().with_runner(Arc::clone(&fake_both) as Arc<dyn Runner>),
+    );
+    both_daemon.send_heartbeat(later).await.unwrap();
+    both_daemon.reconcile(later).await.unwrap();
+
+    let both_spawns = fake_both.spawns();
+    assert_eq!(
+        both_spawns.len(),
+        1,
+        "both-repos host must spawn Goal run on primary repo"
+    );
+    assert!(
+        both_spawns[0].workdir.join("PRIMARY.txt").exists(),
+        "Goal run on both-repos host must run in PRIMARY_REPO, got {}",
+        both_spawns[0].workdir.display()
+    );
+    assert!(
+        !both_spawns[0].workdir.join("SECONDARY.txt").exists(),
+        "Goal run must NOT run in SECONDARY_REPO"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn pull_dispatch_active_lease_overrides_released_lease_and_merge_honors_lease_repo() {
+    let dir = TempDir::new().unwrap();
+    let primary_repo = repo_with_origin(dir.path(), "research-lab", "PRIMARY.txt");
+    let secondary_repo = repo_with_origin(dir.path(), "profiler", "SECONDARY.txt");
+    let now = t0();
+
+    let db_path = dir.path().join("board.db");
+    let db = Db::open(&db_path).unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let mut cfg = ServerConfig::new(db_path);
+    cfg.defaults.sweeper_initial_delay_secs = 0;
+    let state = AppState::new(db, &cfg, Arc::clone(&clock) as Arc<dyn board_server::Clock>);
+
+    let user_dev: DeviceName = "admin-user".parse().unwrap();
+    let user_token = state.create_device(&user_dev, true).unwrap();
+    let both_dev: DeviceName = "mac-both".parse().unwrap();
+    let both_token = state.create_device(&both_dev, false).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = board_server::app(state.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let admin_agent: AgentId = "t3:admin".parse().unwrap();
+    let reviewer_agent: AgentId = "antigravity:reviewer".parse().unwrap();
+    let user_client = Client::new(
+        &base_url,
+        user_token.clone(),
+        Some(admin_agent.clone()),
+        None,
+    )
+    .unwrap();
+    let reviewer_client =
+        Client::new(&base_url, user_token, Some(reviewer_agent.clone()), None).unwrap();
+    for (client, aid) in [
+        (&user_client, &admin_agent),
+        (&reviewer_client, &reviewer_agent),
+    ] {
+        client
+            .register(&RegisterAgent {
+                id: aid.clone(),
+                runtime: Runtime::Antigravity,
+                device: user_dev.clone(),
+                role: AgentRole::Coordinator,
+                title: Some("test".to_owned()),
+                repo: None,
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+                parent_agent: None,
+                wakeable: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    user_client
+        .create_board(&CreateBoard {
+            slug: "research".parse().unwrap(),
+            title: "Research".to_owned(),
+            goal: "Lease alignment and merge repo selection".to_owned(),
+            repos: vec![PRIMARY_REPO.to_owned(), SECONDARY_REPO.to_owned()],
+            autopilot: true,
+            home_devices: vec![both_dev.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+    user_client
+        .update_board(
+            &"research".parse().unwrap(),
+            &UpdateBoard {
+                autopilot: Some(true),
+                parallel_tasks: Some(4),
+                ..UpdateBoard::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Task with released lease in PRIMARY_REPO and active lease in SECONDARY_REPO:
+    //    both server and daemon must agree on SECONDARY_REPO (never Ambiguous -> PRIMARY_REPO).
+    let t_active = add_task(
+        &user_client,
+        &admin_agent,
+        "research",
+        "Guard reader edge case",
+        "Fix panic in src/lib.rs.",
+        None,
+    )
+    .await;
+    let old_lease = user_client
+        .lease(&CreateLeases {
+            agent: admin_agent.clone(),
+            repo: PRIMARY_REPO.to_owned(),
+            globs: vec!["src/old.rs".to_owned()],
+            task: Some(t_active.clone()),
+            ttl_secs: Some(300),
+        })
+        .await
+        .unwrap();
+    user_client
+        .release_lease(old_lease.leases[0].id)
+        .await
+        .unwrap();
+    let _active_lease = user_client
+        .lease(&CreateLeases {
+            agent: admin_agent.clone(),
+            repo: SECONDARY_REPO.to_owned(),
+            globs: vec!["src/active.rs".to_owned()],
+            task: Some(t_active.clone()),
+            ttl_secs: Some(3600),
+        })
+        .await
+        .unwrap();
+
+    // 2. Task in `review` with standing `review: pass`, generic title/body, targeting
+    //    SECONDARY_REPO only via lease history, to verify `execute_claimed_merge` resolves
+    //    SECONDARY_REPO (and `execute_merge_with_detail_deployer` resolves via lease history).
+    let t_merge = add_task(
+        &user_client,
+        &admin_agent,
+        "research",
+        "Finish generic trace tweak",
+        "Updates src/lib.rs.",
+        None,
+    )
+    .await;
+    let m_lease = user_client
+        .lease(&CreateLeases {
+            agent: admin_agent.clone(),
+            repo: SECONDARY_REPO.to_owned(),
+            globs: vec!["src/merge.rs".to_owned()],
+            task: Some(t_merge.clone()),
+            ttl_secs: Some(300),
+        })
+        .await
+        .unwrap();
+    user_client
+        .release_lease(m_lease.leases[0].id)
+        .await
+        .unwrap();
+    let claimed_m = user_client
+        .claim_task(&t_merge, false, None, false)
+        .await
+        .unwrap();
+    user_client
+        .add_note(
+            &t_merge,
+            &AddNote {
+                agent: admin_agent.clone(),
+                kind: NoteKind::Note,
+                text: "PR: https://github.com/acme/profiler/pull/42".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    user_client
+        .update_task(
+            &t_merge,
+            &review_status_update(&admin_agent, claimed_m.version),
+        )
+        .await
+        .unwrap();
+    let review_run = user_client
+        .create_run(&CreateRun {
+            board: Some("research".parse().unwrap()),
+            task_id: Some(t_merge.clone()),
+            agent_id: Some(reviewer_agent.clone()),
+            device: user_dev.clone(),
+            kind: RunKind::Review,
+            origin: RunOrigin::Managed,
+            runner: "acp".to_owned(),
+            state: Some(RunState::Running),
+            cost_units: 1,
+            policy_version: None,
+            title: Some(format!("review {t_merge}")),
+            worktree_branch: None,
+            cwd: None,
+            attach_hint: None,
+            conflict_keys: Vec::new(),
+            lease_ttl_secs: None,
+            lease_expires_at: None,
+        })
+        .await
+        .unwrap();
+    user_client
+        .update_run(
+            &review_run.id,
+            &board_proto::UpdateRun {
+                state: Some(RunState::Succeeded),
+                ..board_proto::UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    reviewer_client
+        .add_note(
+            &t_merge,
+            &AddNote {
+                agent: reviewer_agent.clone(),
+                kind: NoteKind::Decision,
+                text: "review: pass — https://github.com/acme/profiler/pull/42 checks green"
+                    .to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // First verify `execute_merge_with_detail_deployer` resolves SECONDARY_REPO purely from
+    // `detail.history` (simulating an older server without `ClaimedRun.repo`).
+    let detail_m = user_client.task(&t_merge).await.unwrap();
+    let hist_repos = board_proto::lease_repos_from_history(&detail_m.history);
+    assert_eq!(hist_repos, vec![SECONDARY_REPO.to_owned()]);
+
+    let fake_both = Arc::new(FakeRunner::new("acp"));
+    let recording_gh = RecordingMergedGh::default();
+    let mut both_cfg = Config {
+        server: Some(base_url.clone()),
+        device: Some(both_dev.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        runs_at_once: std::num::NonZeroU32::new(4),
+        runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+        ..Config::default()
+    };
+    both_cfg
+        .projects
+        .insert(PRIMARY_REPO.to_owned(), primary_repo.clone());
+    both_cfg
+        .projects
+        .insert(SECONDARY_REPO.to_owned(), secondary_repo.clone());
+    let mut both_daemon = Daemon::new(
+        Ctx {
+            home: Home::at(dir.path().join("home-both")),
+            config: both_cfg,
+            client: Client::new(&base_url, both_token, None, None).unwrap(),
+            device: both_dev.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_gh(recording_gh.clone())
+    .with_runner_registry(
+        RunnerRegistry::new().with_runner(Arc::clone(&fake_both) as Arc<dyn Runner>),
+    );
+    // Mark `admin_agent` idle so `execute_merge` does not defer on an active task owner.
+    user_client
+        .set_state(
+            &admin_agent,
+            &AgentStateUpdate {
+                state: AgentState::Idle,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    both_daemon.send_heartbeat(now).await.unwrap();
+    both_daemon.reconcile(now).await.unwrap();
+
+    let spawns = fake_both.spawns();
+    assert_eq!(spawns.len(), 1, "expected 1 worker spawn for {t_active}");
+    assert_eq!(
+        spawns[0].spec.metadata.get("task").map(String::as_str),
+        Some(t_active.as_str())
+    );
+    assert!(
+        spawns[0].workdir.join("SECONDARY.txt").exists(),
+        "active secondary lease must override released primary lease, got {}",
+        spawns[0].workdir.display()
+    );
+    assert!(
+        !spawns[0].workdir.join("PRIMARY.txt").exists(),
+        "worker must NOT run in PRIMARY_REPO"
+    );
+
+    let gh_dirs = recording_gh.view_dirs();
+    let merge_runs = user_client
+        .list_runs(&board_proto::RunFilter {
+            task: Some(t_merge.clone()),
+            ..board_proto::RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !gh_dirs.is_empty(),
+        "expected pull-dispatch merge to invoke gh.view for {t_merge}; runs={merge_runs:?}"
+    );
+    assert!(
+        gh_dirs.iter().all(|p| p == &secondary_repo),
+        "merge must run gh in secondary repo ({}), got {:?}",
+        secondary_repo.display(),
+        gh_dirs
+    );
+    let merged_detail = user_client.task(&t_merge).await.unwrap();
+    assert_eq!(merged_detail.task.status, TaskStatus::Done);
+
+    // 3. Also verify `execute_merge_with_detail_deployer` resolves SECONDARY_REPO directly from
+    //    `TaskDetail.history` (covering older-server `ClaimedRun.repo == None` fallback).
+    let t_merge_fallback = add_task(
+        &user_client,
+        &admin_agent,
+        "research",
+        "Finish generic trace tweak 2",
+        "Updates src/other.rs.",
+        None,
+    )
+    .await;
+    let fb_lease = user_client
+        .lease(&CreateLeases {
+            agent: admin_agent.clone(),
+            repo: SECONDARY_REPO.to_owned(),
+            globs: vec!["src/other.rs".to_owned()],
+            task: Some(t_merge_fallback.clone()),
+            ttl_secs: Some(300),
+        })
+        .await
+        .unwrap();
+    user_client
+        .release_lease(fb_lease.leases[0].id)
+        .await
+        .unwrap();
+    let claimed_fb = user_client
+        .claim_task(&t_merge_fallback, false, None, false)
+        .await
+        .unwrap();
+    user_client
+        .add_note(
+            &t_merge_fallback,
+            &AddNote {
+                agent: admin_agent.clone(),
+                kind: NoteKind::Note,
+                text: "PR: https://github.com/acme/profiler/pull/43".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    user_client
+        .update_task(
+            &t_merge_fallback,
+            &review_status_update(&admin_agent, claimed_fb.version),
+        )
+        .await
+        .unwrap();
+    let fb_review_run = user_client
+        .create_run(&CreateRun {
+            board: Some("research".parse().unwrap()),
+            task_id: Some(t_merge_fallback.clone()),
+            agent_id: Some(reviewer_agent.clone()),
+            device: user_dev.clone(),
+            kind: RunKind::Review,
+            origin: RunOrigin::Managed,
+            runner: "acp".to_owned(),
+            state: Some(RunState::Running),
+            cost_units: 1,
+            policy_version: None,
+            title: Some(format!("review {t_merge_fallback}")),
+            worktree_branch: None,
+            cwd: None,
+            attach_hint: None,
+            conflict_keys: Vec::new(),
+            lease_ttl_secs: None,
+            lease_expires_at: None,
+        })
+        .await
+        .unwrap();
+    user_client
+        .update_run(
+            &fb_review_run.id,
+            &board_proto::UpdateRun {
+                state: Some(RunState::Succeeded),
+                ..board_proto::UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    reviewer_client
+        .add_note(
+            &t_merge_fallback,
+            &AddNote {
+                agent: reviewer_agent.clone(),
+                kind: NoteKind::Decision,
+                text: "review: pass — https://github.com/acme/profiler/pull/43 checks green"
+                    .to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let board_info = user_client
+        .board(&"research".parse().unwrap())
+        .await
+        .unwrap();
+    let fallback_gh = RecordingMergedGh::default();
+    let mut local_merges = BTreeMap::new();
+    let mut projects_map = BTreeMap::new();
+    projects_map.insert(PRIMARY_REPO.to_owned(), primary_repo.clone());
+    projects_map.insert(SECONDARY_REPO.to_owned(), secondary_repo.clone());
+    let outcome = DeterministicRunner::new()
+        .execute_merge_with_detail_deployer(
+            &board_info,
+            &t_merge_fallback,
+            &admin_agent,
+            &user_client,
+            &fallback_gh,
+            &board::deterministic_runner::RealUpgradeDeployer,
+            |detail| {
+                let leases = board_proto::lease_repos_from_history(&detail.history);
+                let target = board_proto::resolve_task_repo(
+                    detail.task.repo.as_deref(),
+                    &board_info.repos,
+                    &detail.task.title,
+                    &detail.task.body,
+                    &detail.task.acceptance,
+                    &leases,
+                )
+                .unwrap();
+                projects_map.get(target).cloned().unwrap()
+            },
+            &mut local_merges,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            board::deterministic_runner::MergeOutcome::MergedAndDone { .. }
+        ),
+        "expected fallback merge to finish, got {outcome:?}"
+    );
+    let fb_dirs = fallback_gh.view_dirs();
+    assert!(
+        !fb_dirs.is_empty() && fb_dirs.iter().all(|p| p == &secondary_repo),
+        "detail-based fallback merge must invoke gh in secondary repo, got {fb_dirs:?}"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn push_dispatch_review_judge_honors_lease_repo_and_refuses_wrong_repo_fallback() {
+    let dir = TempDir::new().unwrap();
+    let primary_repo = repo_with_origin(dir.path(), "research-lab", "PRIMARY.txt");
+    let secondary_repo = repo_with_origin(dir.path(), "profiler", "SECONDARY.txt");
+    let now = t0();
+
+    let db_path = dir.path().join("board.db");
+    let db = Db::open(&db_path).unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let mut cfg = ServerConfig::new(db_path);
+    cfg.defaults.sweeper_initial_delay_secs = 0;
+    let state = AppState::new(db, &cfg, Arc::clone(&clock) as Arc<dyn board_server::Clock>);
+
+    let user_dev: DeviceName = "admin-user".parse().unwrap();
+    let user_token = state.create_device(&user_dev, true).unwrap();
+    let primary_dev: DeviceName = "mac-push-primary".parse().unwrap();
+    let primary_token = state.create_device(&primary_dev, false).unwrap();
+    let both_dev: DeviceName = "mac-push-both".parse().unwrap();
+    let both_token = state.create_device(&both_dev, false).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = board_server::app(state.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let admin_agent: AgentId = "t3:admin".parse().unwrap();
+    let user_client = Client::new(&base_url, user_token, Some(admin_agent.clone()), None).unwrap();
+    user_client
+        .register(&RegisterAgent {
+            id: admin_agent.clone(),
+            runtime: Runtime::Antigravity,
+            device: user_dev,
+            role: AgentRole::Coordinator,
+            title: Some("admin".to_owned()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+
+    user_client
+        .create_board(&CreateBoard {
+            slug: "research".parse().unwrap(),
+            title: "Research".to_owned(),
+            goal: "Push review judge multi-repo".to_owned(),
+            repos: vec![PRIMARY_REPO.to_owned(), SECONDARY_REPO.to_owned()],
+            autopilot: true,
+            home_devices: vec![primary_dev.clone(), both_dev.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    // Task in `review` with generic text targeting SECONDARY_REPO solely via lease history,
+    // marked `PR: none` so review judge can start immediately without fetching a remote PR.
+    let t_rev = add_task(
+        &user_client,
+        &admin_agent,
+        "research",
+        "Check generic invariant",
+        "Verify src/lib.rs.",
+        None,
+    )
+    .await;
+    let lease_res = user_client
+        .lease(&CreateLeases {
+            agent: admin_agent.clone(),
+            repo: SECONDARY_REPO.to_owned(),
+            globs: vec!["src/lib.rs".to_owned()],
+            task: Some(t_rev.clone()),
+            ttl_secs: Some(300),
+        })
+        .await
+        .unwrap();
+    user_client
+        .release_lease(lease_res.leases[0].id)
+        .await
+        .unwrap();
+    let claimed = user_client
+        .claim_task(&t_rev, false, None, false)
+        .await
+        .unwrap();
+    user_client
+        .add_note(
+            &t_rev,
+            &AddNote {
+                agent: admin_agent.clone(),
+                kind: NoteKind::Note,
+                text: "PR: none (no-code check)".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    user_client
+        .update_task(&t_rev, &review_status_update(&admin_agent, claimed.version))
+        .await
+        .unwrap();
+
+    // 1. Primary-only push daemon (missing SECONDARY_REPO) must NOT fall back to PRIMARY_REPO
+    //    and must record a Trail Rule drop (`judge_missing_project`).
+    let fake_primary = Arc::new(FakeRunner::new("acp"));
+    let primary_home = dir.path().join("home-push-primary");
+    let mut primary_cfg = Config {
+        server: Some(base_url.clone()),
+        device: Some(primary_dev.clone()),
+        dispatch_mode: DispatchMode::Legacy,
+        runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+        ..Config::default()
+    };
+    primary_cfg
+        .projects
+        .insert(PRIMARY_REPO.to_owned(), primary_repo.clone());
+    let mut primary_daemon = Daemon::new(
+        Ctx {
+            home: Home::at(primary_home.clone()),
+            config: primary_cfg,
+            client: Client::new(&base_url, primary_token, None, None).unwrap(),
+            device: primary_dev.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_gh(NoopGh)
+    .with_runner_registry(
+        RunnerRegistry::new().with_runner(Arc::clone(&fake_primary) as Arc<dyn Runner>),
+    );
+    primary_daemon.reconcile(now).await.unwrap();
+    assert!(
+        fake_primary.spawns().is_empty(),
+        "primary-only push daemon must NOT spawn secondary-repo review judge in PRIMARY_REPO"
+    );
+    let drops_text = std::fs::read_to_string(primary_home.join("state/daemon-drops.jsonl"))
+        .expect("expected Trail Rule drop file for missing secondary review project");
+    assert!(
+        drops_text.contains("judge_missing_project") && drops_text.contains(SECONDARY_REPO),
+        "expected judge_missing_project drop naming {SECONDARY_REPO}, got:\n{drops_text}"
+    );
+
+    // 2. Push daemon with both repos configured spawns the review judge in SECONDARY_REPO.
+    let fake_both = Arc::new(FakeRunner::new("acp"));
+    let mut both_cfg = Config {
+        server: Some(base_url.clone()),
+        device: Some(both_dev.clone()),
+        dispatch_mode: DispatchMode::Legacy,
+        runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+        ..Config::default()
+    };
+    both_cfg
+        .projects
+        .insert(PRIMARY_REPO.to_owned(), primary_repo.clone());
+    both_cfg
+        .projects
+        .insert(SECONDARY_REPO.to_owned(), secondary_repo.clone());
+    let mut both_daemon = Daemon::new(
+        Ctx {
+            home: Home::at(dir.path().join("home-push-both")),
+            config: both_cfg,
+            client: Client::new(&base_url, both_token, None, None).unwrap(),
+            device: both_dev.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_gh(NoopGh)
+    .with_runner_registry(
+        RunnerRegistry::new().with_runner(Arc::clone(&fake_both) as Arc<dyn Runner>),
+    );
+    // Advance clock past primary_daemon's board dispatch lease so both_daemon acquires it.
+    let later = now + chrono::TimeDelta::hours(1);
+    clock.set(later);
+    both_daemon.reconcile(later).await.unwrap();
+    let both_spawns = fake_both.spawns();
+    assert_eq!(
+        both_spawns.len(),
+        1,
+        "expected 1 push-mode review judge spawn on both-repos daemon"
+    );
+    assert!(
+        both_spawns[0].workdir.join("SECONDARY.txt").exists(),
+        "push-mode review judge must run in SECONDARY_REPO, got {}",
+        both_spawns[0].workdir.display()
+    );
+    assert!(
+        !both_spawns[0].workdir.join("PRIMARY.txt").exists(),
+        "push-mode review judge must NOT run in PRIMARY_REPO"
     );
 
     server_task.abort();
