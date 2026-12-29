@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils.ts";
 import { fetching, invalidateTags, queries } from "@/live/query.ts";
 import { tags } from "@/live/refresh.ts";
 import { useNow } from "@/live/runtime.ts";
+import { PlainText } from "@/text/markdown.tsx";
 import {
   AgentStateBadge,
   agentIndex,
@@ -326,7 +327,7 @@ function BoardName({ board }: { board: Board }) {
             params={{ slug: board.slug }}
             title={board.title}
           >
-            {board.title}
+            <PlainText className="whitespace-normal" text={board.title} />
           </Link>
         </h3>
         <span className="ident min-w-0 text-meta [overflow-wrap:anywhere] text-muted-foreground">
