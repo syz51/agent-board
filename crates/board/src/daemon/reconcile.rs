@@ -30,7 +30,21 @@ impl Daemon {
                         reason: Some("background after-merge-deploy task panicked".to_owned()),
                         outcome: None,
                     }),
+                    gh_auth_error: None,
                 });
+                if let Some(detail) = bg.gh_auth_error.as_deref() {
+                    let board = task_id.board();
+                    let _ = self.record_runner_auth_backoff(
+                        &board,
+                        Some(&task_id),
+                        Some(&run_id),
+                        GH_AUTH_BACKOFF_KEY,
+                        detail,
+                        now,
+                    );
+                } else if bg.local_state == LocalRunState::Finished {
+                    self.clear_runner_auth_backoff(GH_AUTH_BACKOFF_KEY);
+                }
                 if let Some(pending) = bg.pending_sync {
                     self.defer_local_run_terminal_sync(&run_id, &pending, true, None, now);
                 } else {

@@ -1143,6 +1143,7 @@ async fn sync_resource_ledger_preserves_bg_merges_capacity_until_finished() {
             local_state: LocalRunState::Finished,
             check_self_restart: false,
             pending_sync: None,
+            gh_auth_error: None,
         }
     });
     daemon.bg_merges.insert(
@@ -1163,6 +1164,7 @@ async fn sync_resource_ledger_preserves_bg_merges_capacity_until_finished() {
             local_state: LocalRunState::Finished,
             check_self_restart: false,
             pending_sync: None,
+            gh_auth_error: None,
         }
     });
     daemon.bg_merges.insert(

@@ -2627,3 +2627,627 @@ async fn pull_dispatch_missing_project_writes_trail_hold_and_warning_then_clears
         "warning must clear once [board_projects] is configured: {warnings_after:?}"
     );
 }
+
+#[test]
+fn is_gh_auth_error_classifies_auth_failures_and_excludes_non_auth_errors() {
+    // Positive: device-wide GitHub CLI auth errors.
+    for msg in [
+        "gh pr view failed: HTTP 401: Bad Credentials (https://api.github.com/graphql)",
+        "gh pr view failed: HTTP 401: Bad Credentials",
+        "gh pr merge --merge failed: HTTP 401: Unauthorized",
+        "gh pr view failed: 401 Unauthorized",
+        "gh pr view failed: You are not logged into any GitHub hosts. To log in, run: gh auth login",
+        "To get started with GitHub CLI, please run:  gh auth login",
+        "gh api repos/org/repo/commits/abc/check-runs failed: The token in default is invalid.",
+        "gh api failed: The token in GITHUB_TOKEN has expired",
+        "gh pr view failed: invalid token",
+        "gh pr view failed: token is invalid",
+        "gh pr view failed: token has expired",
+        "gh api graphql failed: Requires authentication",
+        "gh pr ready failed: Authentication failed",
+        "gh pr view failed: failed to authenticate with github.com",
+        "gh pr view failed: no oauth token found",
+        "GH PR VIEW FAILED: BAD CREDENTIALS",
+    ] {
+        assert!(
+            is_gh_auth_error(msg),
+            "expected gh auth error to match: {msg}"
+        );
+    }
+
+    // Negative: repo-scoped 403/404, rate limits, mergeability, or transient network errors.
+    for msg in [
+        "gh pr view failed: HTTP 403: API rate limit exceeded for user ID 123",
+        "gh pr view failed: HTTP 403: Resource not accessible by integration",
+        "gh pr merge --merge failed: HTTP 403: To grant this token access to the organization, run gh auth refresh",
+        "gh pr merge --merge failed: HTTP 403: Must have push access to repository",
+        "gh api failed: You have exceeded a secondary rate limit",
+        "gh pr view failed: HTTP 404: Not Found",
+        "gh pr view failed: GraphQL: Could not resolve to a PullRequest with the number of 999",
+        "gh pr merge --merge failed: Pull request is not mergeable",
+        "gh pr view failed: dial tcp: lookup api.github.com: no such host",
+        "gh api failed: HTTP 502: Bad Gateway",
+        "gh pr view failed: HTTP 403: Bad Credentials",
+    ] {
+        assert!(
+            !is_gh_auth_error(msg),
+            "expected non-auth/repo-scoped error to be excluded: {msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gh_auth_backoff_records_trail_withholds_merge_expires_and_clears_on_success() {
+    use crate::gh::{Checks, MergeState, MergeSubmit, PullRequest, ReviewDecision, Updated};
+    use crate::runner::FakeRunner;
+    use std::sync::Mutex;
+
+    enum GhMode {
+        Fail(String),
+        Merged,
+    }
+
+    struct ToggleGh(Arc<Mutex<GhMode>>);
+
+    impl Gh for ToggleGh {
+        fn view<'a>(
+            &'a self,
+            _project: &'a Path,
+            pr: &'a str,
+        ) -> BoxFuture<'a, Result<PullRequest>> {
+            let mode = Arc::clone(&self.0);
+            let pr = pr.to_owned();
+            Box::pin(async move {
+                match &*mode.lock().unwrap() {
+                    GhMode::Fail(msg) => anyhow::bail!("{msg}"),
+                    GhMode::Merged => Ok(PullRequest {
+                        url: pr,
+                        state: PrState::Merged,
+                        draft: false,
+                        base_ref: "main".to_owned(),
+                        head_ref: "task/factory-1".to_owned(),
+                        head_oid: "1111111111111111111111111111111111111111".to_owned(),
+                        cross_repository: false,
+                        merge_commit: Some("2222222222222222222222222222222222222222".to_owned()),
+                        merge_state: MergeState::Clean,
+                        draft_mergeable: false,
+                        review_decision: ReviewDecision::Approved,
+                        checks: Checks::Passed,
+                        passed_checks: vec!["ci".to_owned()],
+                        billing_refused_checks: Vec::new(),
+                    }),
+                }
+            })
+        }
+
+        fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn update_branch<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr: &'a str,
+        ) -> BoxFuture<'a, Result<Updated>> {
+            Box::pin(async { Ok(Updated::Done) })
+        }
+
+        fn merge<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr: &'a str,
+            _head: &'a str,
+        ) -> BoxFuture<'a, Result<MergeSubmit>> {
+            Box::pin(async { Ok(MergeSubmit::Submitted) })
+        }
+    }
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let t0: Timestamp = "2026-12-29T14:00:00Z".parse().unwrap();
+
+    let board_slug: BoardSlug = "factory".parse().unwrap();
+    let task_id: TaskId = "factory-1".parse().unwrap();
+    let repo_key = "github.com/org/factory".to_owned();
+    let pr_url = "https://github.com/org/factory/pull/42";
+
+    let board_json = serde_json::json!({
+        "slug": board_slug,
+        "title": "Factory",
+        "goal": "",
+        "repos": [repo_key],
+        "status": "active",
+        "autopilot": true,
+        "coordinator": null,
+        "home_devices": ["test-mac"],
+        "counts": {
+            "open": 0, "doing": 0, "blocked": 0, "review": 1,
+            "done": 0, "dropped": 0, "ready": 0, "ready_auto": 0,
+        },
+        "open_asks": 0,
+        "created_at": t0.to_rfc3339(),
+        "updated_at": t0.to_rfc3339(),
+    });
+    let task_json = serde_json::json!({
+        "id": task_id,
+        "board": board_slug,
+        "parent": null,
+        "title": "Merge PR",
+        "body": "",
+        "acceptance": "tests pass",
+        "priority": "p2",
+        "status": "review",
+        "blocked_reason": null,
+        "owner": null,
+        "owner_stale": false,
+        "blockers": [],
+        "ready": false,
+        "auto": true,
+        "repo": repo_key,
+        "version": 2,
+        "created_by": "t3:user",
+        "created_at": t0.to_rfc3339(),
+        "updated_at": t0.to_rfc3339(),
+    });
+    let mut done_task_json = task_json.clone();
+    done_task_json["status"] = serde_json::json!("done");
+    let task_detail_json = serde_json::json!({
+        "task": task_json,
+        "notes": [{
+            "id": 10,
+            "task": task_id,
+            "agent": "antigravity:rev1",
+            "kind": "decision",
+            "text": format!("review: pass\npr: {pr_url}\nhead: 1111111111111111111111111111111111111111\nall checks passed"),
+            "at": t0.to_rfc3339(),
+        }],
+        "evidence": [],
+        "blocks": [],
+        "children": [],
+        "history": [],
+    });
+
+    {
+        let mut responses = srv.responses.lock().unwrap();
+        responses.insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([board_json])),
+        );
+        responses.insert(
+            ("GET".to_owned(), format!("/v1/tasks/{task_id}")),
+            (StatusCode::OK, task_detail_json),
+        );
+        responses.insert(
+            ("PATCH".to_owned(), format!("/v1/tasks/{task_id}")),
+            (StatusCode::OK, task_json),
+        );
+        responses.insert(
+            ("POST".to_owned(), format!("/v1/tasks/{task_id}/notes")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": 11,
+                    "task": task_id,
+                    "agent": "dispatch:test-mac",
+                    "kind": "note",
+                    "text": "merged",
+                    "at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        responses.insert(
+            ("POST".to_owned(), format!("/v1/tasks/{task_id}/done")),
+            (StatusCode::OK, done_task_json),
+        );
+        responses.insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!([{
+                    "id": "run-review-1",
+                    "board": board_slug,
+                    "task_id": task_id,
+                    "agent_id": "antigravity:rev1",
+                    "device": "test-mac",
+                    "kind": "review",
+                    "origin": "managed",
+                    "runner": "acp",
+                    "state": "succeeded",
+                    "cost_units": 1,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }]),
+            ),
+        );
+        responses.insert(
+            ("POST".to_owned(), "/v1/agents".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": "dispatch:test-mac",
+                    "handle": "dispatch:test-mac",
+                    "device": "test-mac",
+                    "runtime": "claude",
+                    "role": "coordinator",
+                    "native_ids": {},
+                    "state": "running",
+                    "boards": [],
+                    "last_seen": t0.to_rfc3339(),
+                    "created_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        responses.insert(
+            ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({ "claimed": [], "holds_summary": [] }),
+            ),
+        );
+        responses.insert(
+            ("GET".to_owned(), "/v1/devices/test-mac/wakes".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        responses.insert(
+            (
+                "PUT".to_owned(),
+                "/v1/devices/test-mac/heartbeat".to_owned(),
+            ),
+            (StatusCode::OK, serde_json::json!({})),
+        );
+        for id in [
+            "run-gh-403",
+            "run-gh-auth-1",
+            "run-gh-auth-2",
+            "run-gh-ok-3",
+        ] {
+            responses.insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{id}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": id,
+                        "board": board_slug,
+                        "task_id": task_id,
+                        "device": "test-mac",
+                        "kind": "merge",
+                        "origin": "managed",
+                        "runner": "deterministic",
+                        "state": "running",
+                        "cost_units": 1,
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+        }
+    }
+
+    let make_merge_claimed = |id: &str, at: Timestamp| -> ClaimedRun {
+        ClaimedRun {
+            run: board_proto::Run {
+                id: id.parse().unwrap(),
+                board: Some(board_slug.clone()),
+                task_id: Some(task_id.clone()),
+                agent_id: None,
+                device: "test-mac".parse().unwrap(),
+                kind: RunKind::Merge,
+                origin: board_proto::RunOrigin::Managed,
+                runner: DETERMINISTIC_RUNNER_KIND.to_owned(),
+                state: RunState::Leased,
+                cost_units: 1,
+                policy_version: None,
+                title: Some("merge factory-1".to_owned()),
+                worktree_branch: None,
+                cwd: None,
+                attach_hint: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                reason: None,
+                conflict_locks: vec![],
+                outcome: None,
+                lease_expires_at: Some(at + TimeDelta::minutes(3)),
+                started_at: None,
+                ended_at: None,
+                created_at: at,
+                updated_at: at,
+            },
+            board: board_slug.clone(),
+            task_id: Some(task_id.clone()),
+            tasks: vec![task_id.clone()],
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: vec![],
+            housekeeping_action: None,
+        }
+    };
+
+    let last_claim = || -> serde_json::Value {
+        let claims: Vec<serde_json::Value> = srv
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/v1/dispatch/claim")
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(claims.len(), 1, "expected 1 dispatch/claim: {claims:?}");
+        claims.into_iter().next().unwrap()
+    };
+
+    let gh_mode = Arc::new(Mutex::new(GhMode::Fail(
+        "gh pr view failed: HTTP 403: API rate limit exceeded".to_owned(),
+    )));
+    let mut cfg = Config {
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    cfg.projects.insert(repo_key.clone(), repo_dir.clone());
+
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let fake_t3 = Arc::new(FakeRunner::new("t3"));
+    let mut daemon = srv
+        .make_daemon_with_t3(&home, cfg, UsageSource::Server, NoopT3)
+        .with_gh(ToggleGh(Arc::clone(&gh_mode)));
+    daemon.runners = RunnerRegistry::new()
+        .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
+        .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+    daemon.set_dispatch_claim_supported(true);
+    daemon.boards.insert(
+        board_slug.clone(),
+        serde_json::from_value(board_json.clone()).unwrap(),
+    );
+
+    let all_kinds = serde_json::json!([
+        "worker",
+        "review",
+        "verdict",
+        "triage",
+        "goal",
+        "curate",
+        "command",
+        "merge",
+        "housekeeping",
+    ]);
+    let without_merge_kinds = serde_json::json!([
+        "worker",
+        "review",
+        "verdict",
+        "triage",
+        "goal",
+        "curate",
+        "command",
+        "housekeeping",
+    ]);
+
+    // 1. Baseline: RunKind::Merge is included in dispatch/claim.
+    srv.bodies.lock().unwrap().clear();
+    daemon.reconcile(t0).await.unwrap();
+    assert_eq!(last_claim()["supported_kinds"], all_kinds);
+
+    // 2. Non-auth 403/rate-limit failure must NOT enter device-wide gh auth backoff.
+    let mut merge_deferred = BTreeMap::new();
+    let exec_403 = daemon
+        .execute_claimed_run(
+            make_merge_claimed("run-gh-403", t0),
+            t0,
+            &mut merge_deferred,
+        )
+        .await;
+    assert!(!exec_403.deferred_merge);
+    assert!(!daemon.is_gh_auth_backed_off(t0));
+    let fail_403_patch = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, p, b)| m == "PATCH" && p == "/v1/runs/run-gh-403" && b["state"] == "failed")
+        .map(|(_, _, b)| b.clone())
+        .expect("failed PATCH for run-gh-403");
+    let fail_403_reason = fail_403_patch["reason"].as_str().unwrap_or_default();
+    assert!(
+        fail_403_reason.contains("HTTP 403") && !fail_403_reason.contains("gh auth backed off"),
+        "403 error should fail without gh auth backoff: {fail_403_reason}"
+    );
+    let trail_path = home.state_dir().join("daemon-drops.jsonl");
+    let gh_trails_after_403: Vec<serde_json::Value> = std::fs::read_to_string(&trail_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["kind"] == "runner_auth_backoff" && v["subject"]["runner"] == "gh")
+        .collect();
+    assert!(
+        gh_trails_after_403.is_empty(),
+        "403 rate-limit error must not write gh auth backoff trail record: {gh_trails_after_403:?}"
+    );
+    srv.bodies.lock().unwrap().clear();
+    daemon.reconcile(t0 + TimeDelta::seconds(1)).await.unwrap();
+    assert_eq!(last_claim()["supported_kinds"], all_kinds);
+
+    // 3. HTTP 401 Bad Credentials enters 60s device-wide backoff and writes Trail Rule record.
+    *gh_mode.lock().unwrap() = GhMode::Fail(
+        "gh pr view failed: HTTP 401: Bad Credentials (https://api.github.com/graphql)".to_owned(),
+    );
+    merge_deferred.clear();
+    let exec_401 = daemon
+        .execute_claimed_run(
+            make_merge_claimed("run-gh-auth-1", t0),
+            t0,
+            &mut merge_deferred,
+        )
+        .await;
+    assert!(exec_401.deferred_merge);
+    assert!(daemon.is_gh_auth_backed_off(t0 + TimeDelta::seconds(30)));
+    assert!(!daemon.is_gh_auth_backed_off(t0 + TimeDelta::seconds(60)));
+
+    let trail_lines: Vec<serde_json::Value> = std::fs::read_to_string(&trail_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        trail_lines
+            .iter()
+            .any(|v| v["kind"] == "runner_auth_backoff"
+                && v["board"] == "factory"
+                && v["task"] == "factory-1"
+                && v["subject"]["runner"] == "gh"
+                && v["subject"]["run_id"] == "run-gh-auth-1"
+                && v["subject"]["backoff_secs"] == 60
+                && v["subject"]["attempts"] == 1),
+        "expected gh runner_auth_backoff trail record: {trail_lines:?}"
+    );
+    let fail_patch = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, p, b)| m == "PATCH" && p == "/v1/runs/run-gh-auth-1" && b["state"] == "failed")
+        .map(|(_, _, b)| b.clone())
+        .expect("failed PATCH for run-gh-auth-1");
+    let fail_reason = fail_patch["reason"].as_str().unwrap_or_default();
+    assert!(
+        fail_reason.contains("gh auth backed off")
+            && fail_reason.contains("trail: state/daemon-drops.jsonl"),
+        "unexpected fail reason: {fail_reason}"
+    );
+
+    // 4. While backed off, pull_dispatch omits RunKind::Merge while keeping LLM + housekeeping.
+    srv.bodies.lock().unwrap().clear();
+    daemon.reconcile(t0 + TimeDelta::seconds(30)).await.unwrap();
+    let during_backoff = last_claim();
+    assert_eq!(during_backoff["supported_kinds"], without_merge_kinds);
+    let runners: Vec<&str> = during_backoff["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(runners.contains(&"acp"));
+    assert!(runners.contains(&"t3"));
+    assert!(runners.contains(&"deterministic"));
+
+    // 5. After expiry (t0 + 60s), RunKind::Merge resumes; another 401 escalates to 120s.
+    let t1 = t0 + TimeDelta::seconds(60);
+    srv.bodies.lock().unwrap().clear();
+    daemon.reconcile(t1).await.unwrap();
+    assert_eq!(last_claim()["supported_kinds"], all_kinds);
+
+    merge_deferred.clear();
+    let exec_401_2 = daemon
+        .execute_claimed_run(
+            make_merge_claimed("run-gh-auth-2", t1),
+            t1,
+            &mut merge_deferred,
+        )
+        .await;
+    assert!(exec_401_2.deferred_merge);
+    assert!(daemon.is_gh_auth_backed_off(t1 + TimeDelta::seconds(119)));
+    assert!(!daemon.is_gh_auth_backed_off(t1 + TimeDelta::seconds(120)));
+
+    let trail_lines_2: Vec<serde_json::Value> = std::fs::read_to_string(&trail_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        trail_lines_2
+            .iter()
+            .any(|v| v["kind"] == "runner_auth_backoff"
+                && v["subject"]["runner"] == "gh"
+                && v["subject"]["run_id"] == "run-gh-auth-2"
+                && v["subject"]["backoff_secs"] == 120
+                && v["subject"]["attempts"] == 2),
+        "expected attempt-2 120s gh backoff trail record: {trail_lines_2:?}"
+    );
+
+    // 6. After expiry and re-authentication, an Ok(_) merge clears the backoff streak.
+    let t2 = t1 + TimeDelta::seconds(120);
+    *gh_mode.lock().unwrap() = GhMode::Merged;
+    merge_deferred.clear();
+    let exec_ok = daemon
+        .execute_claimed_run(
+            make_merge_claimed("run-gh-ok-3", t2),
+            t2,
+            &mut merge_deferred,
+        )
+        .await;
+    assert!(!exec_ok.deferred_merge);
+    assert!(
+        srv.bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p, b)| m == "PATCH"
+                && p == "/v1/runs/run-gh-ok-3"
+                && b["state"] == "succeeded"),
+        "run-gh-ok-3 should succeed"
+    );
+    assert!(!daemon.is_gh_auth_backed_off(t2));
+    let (next_delay, _, next_attempts) = daemon
+        .runner_auth_backoffs
+        .next_schedule(GH_AUTH_BACKOFF_KEY, t2 + TimeDelta::seconds(5));
+    assert_eq!((next_delay, next_attempts), (RUNNER_AUTH_BACKOFF_FIRST, 1));
+    srv.bodies.lock().unwrap().clear();
+    daemon.reconcile(t2 + TimeDelta::seconds(5)).await.unwrap();
+    assert_eq!(last_claim()["supported_kinds"], all_kinds);
+
+    // 7. Background bg_merges completion in renew_runs also records gh auth backoff and clears
+    //    on subsequent success.
+    let t3 = t2 + TimeDelta::seconds(10);
+    let bg_fail_id: RunId = "run-bg-gh-401".parse().unwrap();
+    let handle_fail = tokio::spawn(async {
+        BgMergeResult {
+            local_state: LocalRunState::Failed,
+            check_self_restart: false,
+            pending_sync: None,
+            gh_auth_error: Some("gh api failed: HTTP 401: Bad Credentials".to_owned()),
+        }
+    });
+    tokio::task::yield_now().await;
+    while !handle_fail.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    daemon.bg_merges.insert(
+        bg_fail_id.clone(),
+        BgMergeEntry {
+            task_id: task_id.clone(),
+            cost_units: 1,
+            handle: handle_fail,
+        },
+    );
+    daemon.renew_runs(t3).await.unwrap();
+    assert!(daemon.is_gh_auth_backed_off(t3 + TimeDelta::seconds(30)));
+
+    let bg_ok_id: RunId = "run-bg-gh-ok".parse().unwrap();
+    let handle_ok = tokio::spawn(async {
+        BgMergeResult {
+            local_state: LocalRunState::Finished,
+            check_self_restart: false,
+            pending_sync: None,
+            gh_auth_error: None,
+        }
+    });
+    tokio::task::yield_now().await;
+    while !handle_ok.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    daemon.bg_merges.insert(
+        bg_ok_id,
+        BgMergeEntry {
+            task_id,
+            cost_units: 1,
+            handle: handle_ok,
+        },
+    );
+    daemon
+        .renew_runs(t3 + TimeDelta::seconds(35))
+        .await
+        .unwrap();
+    assert!(!daemon.is_gh_auth_backed_off(t3 + TimeDelta::seconds(35)));
+}
