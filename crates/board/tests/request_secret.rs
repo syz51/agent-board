@@ -24,9 +24,10 @@ use board::daemon::{Shutdown, device_rpc};
 use board::interactive_host::{InteractiveHost, RecentMessages, SessionInfo};
 use board::secret::{
     LocalPromptState, PENDING_DETACH_NOTE, RequestSecretParams, SecretRuntime, SecretToolOutcome,
-    SecretVault, execute_request_secret, format_detached_managed_unparked_note,
-    format_detached_parked_note, resolve_desktop_agent_id, resolve_desktop_socket_path,
+    SecretVault, execute_request_secret, format_detached_parked_note, resolve_desktop_agent_id,
 };
+#[cfg(all(unix, not(target_os = "macos")))]
+use board::secret::{format_detached_managed_unparked_note, resolve_desktop_socket_path};
 use board::t3::SendMode;
 use board_proto::{
     AgentId, AgentRole, AgentSource, BoardSlug, CreateBoard, CreateLeases, CreateRun,
@@ -3773,4 +3774,370 @@ async fn e2e_managed_acp_mcp_request_secret_parks_task_and_reuses_after_answer()
     drop(stdin);
     let _ = tokio::time::timeout(Duration::from_secs(2), mcp.wait()).await;
     let _ = mcp.kill().await;
+}
+
+fn reopen_task_patch(version: i64) -> board_proto::UpdateTask {
+    board_proto::UpdateTask {
+        agent: None,
+        version,
+        status: Some(TaskStatus::Open),
+        title: None,
+        body: None,
+        acceptance: None,
+        priority: None,
+        blockers: None,
+        blocked_reason: None,
+        auto: None,
+        not_before: None,
+        rank: None,
+        owner: None,
+        reason: None,
+        repo: None,
+        weight: None,
+        resource_units: None,
+        requires: None,
+        tolerations: None,
+        conflict_keys: None,
+        affinity: None,
+        preferred_runner: None,
+        size: None,
+        cooled: None,
+        before: None,
+        after: None,
+        expedited: None,
+        wait_for_device: None,
+        proposal: None,
+    }
+}
+
+#[tokio::test]
+async fn manually_reopened_doing_task_reparks_when_followup_worker_deduplicates_and_detaches() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "worker-reopen-1".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent1: AgentId = "antigravity:run-reopen-1".parse().unwrap();
+    let (user_client, agent1_client, task) = setup_board_and_doing_task(
+        &base_url,
+        &dev_name,
+        &dev_token,
+        &user_token,
+        &agent1,
+        "reopen",
+    )
+    .await;
+
+    // 1. Worker 1 creates and detaches a pending secret card -> parks task blocked and sets
+    //    `parked_task = Some(task.id)` on the broker entry.
+    let created = agent1_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-reopen-1".to_owned()),
+            device: dev_name.clone(),
+            agent: Some(agent1.clone()),
+            session: format!("task_{}", task.id),
+            label: "Sudo password".to_owned(),
+            reason: "Restart systemd unit".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: Some("alice@worker-reopen-1".to_owned()),
+            idempotency_key: None,
+            ttl_secs: Some(600),
+            prompt_ttl_secs: Some(900),
+            notify_telegram_after_secs: Some(0),
+            task_id: Some(task.id.clone()),
+            park_task_on_detach: true,
+        })
+        .await
+        .unwrap();
+    let detached1 = agent1_client
+        .detach_secret(&created.request_id)
+        .await
+        .unwrap();
+    assert_eq!(detached1.status, SecretPromptStatus::Pending);
+    assert_eq!(detached1.parked_task.as_ref(), Some(&task.id));
+
+    let blocked1 = user_client.task(&task.id).await.unwrap();
+    assert_eq!(blocked1.task.status, TaskStatus::Blocked);
+
+    // 2. User manually reopens the task during the 15m prompt TTL while `sec-reopen-1` stays
+    //    pending on the server (with `parked_task = Some(task.id)` retained from worker 1).
+    let reopened = user_client
+        .update_task(&task.id, &reopen_task_patch(blocked1.task.version))
+        .await
+        .unwrap();
+    assert_eq!(reopened.status, TaskStatus::Open);
+    assert_eq!(reopened.owner, None);
+    assert_eq!(reopened.blocked_reason, None);
+
+    // Detaching while the task is `open` (not doing and not blocked on `sec-reopen-1`) must
+    // not report a stale `parked_task = Some(task.id)`.
+    let unparked_detach = agent1_client
+        .detach_secret(&created.request_id)
+        .await
+        .unwrap();
+    assert_eq!(unparked_detach.status, SecretPromptStatus::Pending);
+    assert_eq!(unparked_detach.parked_task, None);
+
+    // 3. Follow-up managed ACP worker 2 on the same device claims the reopened task, acquires
+    //    a lease, deduplicates onto `sec-reopen-1`, and detaches.
+    let agent2: AgentId = "antigravity:run-reopen-2".parse().unwrap();
+    let agent2_client =
+        Client::new(&base_url, dev_token.clone(), Some(agent2.clone()), None).unwrap();
+    agent2_client
+        .register(&RegisterAgent {
+            id: agent2.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev_name.clone(),
+            role: AgentRole::Worker,
+            title: Some("ACP worker 2".to_owned()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+    let claimed2 = agent2_client
+        .claim_task(&task.id, false, None, false)
+        .await
+        .unwrap();
+    assert_eq!(claimed2.status, TaskStatus::Doing);
+    assert_eq!(claimed2.owner.as_ref(), Some(&agent2));
+
+    agent2_client
+        .lease(&CreateLeases {
+            agent: agent2.clone(),
+            repo: "github.com/acme/service".to_owned(),
+            globs: vec!["deploy/reopen.conf".to_owned()],
+            task: Some(task.id.clone()),
+            ttl_secs: Some(600),
+        })
+        .await
+        .unwrap();
+
+    let dedup = agent2_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-reopen-2".to_owned()),
+            device: dev_name.clone(),
+            agent: Some(agent2.clone()),
+            session: format!("task_{}", task.id),
+            label: "Sudo password".to_owned(),
+            reason: "Restart systemd unit".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: Some("alice@worker-reopen-1".to_owned()),
+            idempotency_key: None,
+            ttl_secs: Some(600),
+            prompt_ttl_secs: Some(900),
+            notify_telegram_after_secs: Some(0),
+            task_id: Some(task.id.clone()),
+            park_task_on_detach: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dedup.request_id, "sec-reopen-1");
+    assert_eq!(user_client.list_secrets().await.unwrap().len(), 1);
+
+    let detached2 = agent2_client
+        .detach_secret(&dedup.request_id)
+        .await
+        .unwrap();
+    assert_eq!(detached2.status, SecretPromptStatus::Pending);
+    assert_eq!(detached2.parked_task.as_ref(), Some(&task.id));
+
+    // Task is re-parked as `blocked`, worker 2's lease is released, and a Trail Rule park note
+    // from worker 2 is recorded.
+    let blocked2 = user_client.task(&task.id).await.unwrap();
+    assert_eq!(blocked2.task.status, TaskStatus::Blocked);
+    assert!(
+        blocked2
+            .task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("sec-reopen-1")),
+        "blocked_reason must reference sec-reopen-1, got {:?}",
+        blocked2.task.blocked_reason
+    );
+    assert!(
+        user_client
+            .leases(&board::client::LeaseQuery::default())
+            .await
+            .unwrap()
+            .is_empty(),
+        "re-parking doing task on deduplicated secret detach must release worker 2's leases"
+    );
+    let park_notes_after_w2 = blocked2
+        .notes
+        .iter()
+        .filter(|n| n.text.contains("sec-reopen-1") && n.text.contains("parked blocked"))
+        .count();
+    assert_eq!(park_notes_after_w2, 2);
+    assert!(
+        blocked2
+            .notes
+            .iter()
+            .any(|n| n.agent == agent2 && n.text.contains("parked blocked")),
+        "expected durable park note attributed to worker 2, got {:?}",
+        blocked2.notes
+    );
+
+    // Repeating detach while already blocked on `sec-reopen-1` stays idempotent (no extra notes).
+    let detached2_repeat = agent2_client
+        .detach_secret(&dedup.request_id)
+        .await
+        .unwrap();
+    assert_eq!(detached2_repeat.status, SecretPromptStatus::Pending);
+    assert_eq!(detached2_repeat.parked_task.as_ref(), Some(&task.id));
+    let blocked2_repeat = user_client.task(&task.id).await.unwrap();
+    assert_eq!(blocked2_repeat.task.status, TaskStatus::Blocked);
+    assert_eq!(
+        blocked2_repeat
+            .notes
+            .iter()
+            .filter(|n| n.text.contains("sec-reopen-1") && n.text.contains("parked blocked"))
+            .count(),
+        2
+    );
+
+    // Answering the secret while a waiter is attached unblocks the re-parked task back to `open`.
+    let waiter = tokio::spawn({
+        let client = agent2_client.clone();
+        let req_id = dedup.request_id.clone();
+        async move { client.wait_secret(&req_id, 5).await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let submitted = user_client
+        .submit_secret(
+            &dedup.request_id,
+            &SubmitSecretPrompt {
+                values: BTreeMap::from([("value".to_owned(), "reopen-secret-value".to_owned())]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted.status, SecretPromptStatus::Saved);
+    let waited = waiter.await.unwrap().unwrap();
+    assert_eq!(waited.status, SecretPromptStatus::Saved);
+    let after_submit = user_client.task(&task.id).await.unwrap();
+    assert_eq!(after_submit.task.status, TaskStatus::Open);
+    assert_eq!(after_submit.task.owner, None);
+    assert_eq!(after_submit.task.blocked_reason, None);
+}
+
+#[tokio::test]
+async fn manually_reopened_doing_task_with_idempotency_key_deduplicates_and_reparks() {
+    let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
+    let dev_name: DeviceName = "worker-reopen-idem".parse().unwrap();
+    let user_name: DeviceName = "operator".parse().unwrap();
+    let dev_token = state.create_device(&dev_name, false).unwrap();
+    let user_token = state.create_device(&user_name, true).unwrap();
+
+    let agent1: AgentId = "antigravity:run-reopen-idem-1".parse().unwrap();
+    let (user_client, agent1_client, task) = setup_board_and_doing_task(
+        &base_url,
+        &dev_name,
+        &dev_token,
+        &user_token,
+        &agent1,
+        "reopen-idem",
+    )
+    .await;
+
+    let created = agent1_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-reopen-idem-1".to_owned()),
+            device: dev_name.clone(),
+            agent: Some(agent1.clone()),
+            session: format!("task_{}", task.id),
+            label: "Deploy token".to_owned(),
+            reason: "Push image".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: Some("deploy-token-reopen".to_owned()),
+            ttl_secs: Some(600),
+            prompt_ttl_secs: Some(900),
+            notify_telegram_after_secs: Some(0),
+            task_id: Some(task.id.clone()),
+            park_task_on_detach: true,
+        })
+        .await
+        .unwrap();
+    let detached1 = agent1_client
+        .detach_secret(&created.request_id)
+        .await
+        .unwrap();
+    assert_eq!(detached1.parked_task.as_ref(), Some(&task.id));
+
+    let blocked1 = user_client.task(&task.id).await.unwrap();
+    assert_eq!(blocked1.task.status, TaskStatus::Blocked);
+    let reopened = user_client
+        .update_task(&task.id, &reopen_task_patch(blocked1.task.version))
+        .await
+        .unwrap();
+    assert_eq!(reopened.status, TaskStatus::Open);
+
+    let agent2: AgentId = "antigravity:run-reopen-idem-2".parse().unwrap();
+    let agent2_client = Client::new(&base_url, dev_token, Some(agent2.clone()), None).unwrap();
+    agent2_client
+        .register(&RegisterAgent {
+            id: agent2.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev_name.clone(),
+            role: AgentRole::Worker,
+            title: Some("ACP worker 2".to_owned()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: Some(false),
+        })
+        .await
+        .unwrap();
+    agent2_client
+        .claim_task(&task.id, false, None, false)
+        .await
+        .unwrap();
+
+    // Worker 2 uses the same task-scoped session and idempotency_key: server must rebind
+    // ownership from agent1 to agent2 so wait/detach succeed and re-park the task.
+    let dedup = agent2_client
+        .create_secret(&CreateSecretPrompt {
+            request_id: Some("sec-reopen-idem-2".to_owned()),
+            device: dev_name,
+            agent: Some(agent2),
+            session: format!("task_{}", task.id),
+            label: "Deploy token".to_owned(),
+            reason: "Push image".to_owned(),
+            fields: vec![],
+            url: None,
+            sudo_scope: None,
+            idempotency_key: Some("deploy-token-reopen".to_owned()),
+            ttl_secs: Some(600),
+            prompt_ttl_secs: Some(900),
+            notify_telegram_after_secs: Some(0),
+            task_id: Some(task.id.clone()),
+            park_task_on_detach: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dedup.request_id, "sec-reopen-idem-1");
+
+    let detached2 = agent2_client
+        .detach_secret(&dedup.request_id)
+        .await
+        .unwrap();
+    assert_eq!(detached2.status, SecretPromptStatus::Pending);
+    assert_eq!(detached2.parked_task.as_ref(), Some(&task.id));
+    assert_eq!(
+        user_client.task(&task.id).await.unwrap().task.status,
+        TaskStatus::Blocked
+    );
 }

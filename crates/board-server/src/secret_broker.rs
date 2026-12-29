@@ -795,6 +795,7 @@ impl SecretBroker {
                     e.status == SecretPromptStatus::Pending
                         && e.device == req.device
                         && e.session == req.session
+                        && e.agent == req.agent
                         && e.idempotency_key.as_deref() == Some(idem)
                 })
             {

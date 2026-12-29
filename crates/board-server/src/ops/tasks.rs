@@ -6489,6 +6489,10 @@ pub(crate) fn resolve_parked_secret_task(
                 SecretTaskResolution::Saved { .. } => unreachable!(),
             };
 
+            if task.blocked_reason.as_deref() == Some(new_reason.as_str()) {
+                return Ok(false);
+            }
+
             let updated = cx.db.execute(
                 "UPDATE tasks \
                  SET blocked_reason = ?2, \
