@@ -490,6 +490,7 @@ fn legacy_minimal_v1_payloads_deserialize_without_new_additive_fields() {
     .expect("legacy Board JSON must deserialize");
     assert_eq!(board.kind, BoardKind::Project);
     assert_eq!(board.deploy_mode, DeployMode::Auto);
+    assert!(board.requires.is_empty());
     assert!(!board.temporary);
     assert!(!board.reserve_exempt);
 

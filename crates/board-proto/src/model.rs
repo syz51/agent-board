@@ -156,6 +156,11 @@ pub struct Board {
     /// from older servers, defaulting to [`DeployMode::Auto`].
     #[serde(default)]
     pub deploy_mode: DeployMode,
+    /// Hard capability predicates a runner device must advertise to execute work for this
+    /// board, enforced alongside any task-level [`Task::requires`] (e.g. `os:macos`).
+    /// Absent when empty or from older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
     /// The agent that holds the board's coordinator lease, if any: the dispatch agent of the
     /// device whose daemon runs the board.
     pub coordinator: Option<AgentId>,

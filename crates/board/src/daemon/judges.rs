@@ -3526,7 +3526,7 @@ impl Daemon {
                                 }
                             }
                         }
-                        for req in &detail.task.requires {
+                        for req in board.requires.iter().chain(detail.task.requires.iter()) {
                             if let Some(target_name) =
                                 req.strip_prefix(board_proto::DEVICE_CAPABILITY_PREFIX)
                                 && let Some(dev) = device_names

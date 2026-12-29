@@ -700,7 +700,7 @@ const BOARD_COLUMNS: &str = "slug, title, goal, status, repos, autopilot, home_d
      coordinator, coordinator_expires_at, created_at, updated_at, temporary, parallel_tasks, \
      dispatch, usage_stop_at, verdict_judges, goal_review_every_secs, parallel_tasks_prev, \
      parallel_tasks_until, usage_stop_at_prev, usage_stop_at_until, kind, curate_every_secs, \
-     reserve_exempt, paused_at, deploy_mode";
+     reserve_exempt, paused_at, deploy_mode, requires_json";
 
 /// A board's stored columns and its live coordinator, with nothing counted yet.
 fn board_row(r: &Row<'_>, now_ms: i64) -> rusqlite::Result<Board> {
@@ -734,6 +734,12 @@ fn board_row(r: &Row<'_>, now_ms: i64) -> rusqlite::Result<Board> {
             .get::<_, Option<i64>>(22)?
             .and_then(|v| u64::try_from(v).ok()),
         deploy_mode: parse_enum::<DeployMode>(&r.get::<_, String>(25)?)?,
+        requires: r
+            .get::<_, Option<String>>(26)?
+            .as_deref()
+            .map(parse_json)
+            .transpose()?
+            .unwrap_or_default(),
         coordinator: match (coordinator, expires) {
             (Some(c), Some(e)) if e > now_ms => Some(parse_id(&c)?),
             _ => None,

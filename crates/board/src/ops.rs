@@ -3130,6 +3130,31 @@ pub async fn board_update(ctx: &Ctx, slug: &BoardSlug, body: UpdateBoard) -> Res
              --deploy-mode {flag}"
         );
     }
+    if let Some(ref wanted) = body.requires {
+        let mut expected: Vec<String> = Vec::new();
+        for item in wanted {
+            let clean = item.trim().to_owned();
+            if !expected.contains(&clean) {
+                expected.push(clean);
+            }
+        }
+        if board.requires != expected {
+            let flag = if expected.is_empty() {
+                "--clear-requires".to_owned()
+            } else {
+                expected
+                    .iter()
+                    .map(|cap| format!("--requires {cap}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            bail!(
+                "updated board {slug}, but the server ignored requires: it predates \
+                 per-board capability requirements. Upgrade the server, then run board \
+                 board update {slug} {flag}"
+            );
+        }
+    }
     let mut text = format!("updated {}", render::board_line(&board));
     if body.status == Some(BoardStatus::Paused) && board.status != BoardStatus::Paused {
         text.push_str(&format!(

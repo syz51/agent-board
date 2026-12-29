@@ -590,6 +590,7 @@ pub fn board_fixture(slug: &str, repos: &[&str]) -> Board {
         kind: board_proto::BoardKind::Project,
         curate_every_secs: None,
         deploy_mode: board_proto::DeployMode::Auto,
+        requires: Vec::new(),
         coordinator: None,
         dispatch: Default::default(),
         home_devices: Vec::new(),

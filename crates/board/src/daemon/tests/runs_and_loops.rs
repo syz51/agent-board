@@ -2481,6 +2481,7 @@ async fn worker_redispatch_resumes_orphaned_branch_and_unnoted_draft_pr_while_cl
         kind: board_proto::BoardKind::Project,
         curate_every_secs: None,
         deploy_mode: board_proto::DeployMode::Auto,
+        requires: Vec::new(),
         dispatch: board_proto::Dispatch::Daemon,
         counts: board_proto::StatusCounts::default(),
         open_asks: 0,

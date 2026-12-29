@@ -20,6 +20,26 @@ use board_proto::{
 /// Default cadence in seconds for periodic backlog curation (`RunKind::Curate`): 24 hours.
 pub(crate) const CURATE_EVERY_SECS_DEFAULT: u64 = 86_400;
 
+/// Maximum capability requirement tokens on one board (matches task-level `TASK_REQUIRES_MAX`).
+const BOARD_REQUIRES_MAX: usize = 20;
+
+fn check_requires(items: Vec<String>) -> Result<Vec<String>> {
+    if items.len() > BOARD_REQUIRES_MAX {
+        return Err(invalid(
+            format!("a board has at most {BOARD_REQUIRES_MAX} capability requirements"),
+            format!("send at most {BOARD_REQUIRES_MAX} entries in requires"),
+        ));
+    }
+    let mut out = Vec::new();
+    for item in items {
+        let clean = crate::ops::devices::check_token("requires", &item, 64)?;
+        if !out.contains(&clean) {
+            out.push(clean);
+        }
+    }
+    Ok(out)
+}
+
 /// Whether goal reviews (`RunKind::Goal`) are disabled on `board`: true for `inbox` boards
 /// and when the effective interval (`board.goal_review_every_secs.or(default_secs)`) is `0`.
 pub(crate) fn goal_review_disabled(board: &Board, default_secs: Option<u64>) -> bool {
@@ -164,6 +184,7 @@ pub(crate) fn validate_update(mut req: UpdateBoard, s: &Settings) -> Result<Upda
             "send deploy_mode as auto or manual",
         ));
     }
+    req.requires = req.requires.map(check_requires).transpose()?;
     if let Some(Some(secs)) = req.curate_every_secs
         && secs != 0
         && !(CURATE_EVERY_SECS_MIN..=CURATE_EVERY_SECS_MAX).contains(&secs)
@@ -552,6 +573,10 @@ fn apply(
         "deploy_mode",
         req.deploy_mode.is_some_and(|v| v != before.deploy_mode),
     );
+    set(
+        "requires",
+        req.requires.as_ref().is_some_and(|v| *v != before.requires),
+    );
     if fields.is_empty() && approval.is_none() {
         return Ok(before);
     }
@@ -582,6 +607,11 @@ fn apply(
     }
     if let Some(mode) = req.deploy_mode.filter(|&v| v != before.deploy_mode) {
         payload["deploy_mode"] = serde_json::Value::from(enum_str(&mode));
+    }
+    if let Some(ref requires) = req.requires
+        && *requires != before.requires
+    {
+        payload["requires"] = serde_json::json!(requires);
     }
     if let Some(approval) = approval {
         // The values and who approved them, so the event alone shows what was granted.
@@ -648,6 +678,9 @@ fn apply(
             .unwrap_or(before.curate_every_secs)
             .map(|v| i64::try_from(v).expect("validated curate_every_secs fits i64"));
         let next_deploy_mode = req.deploy_mode.unwrap_or(before.deploy_mode);
+        let next_requires = req.requires.unwrap_or(before.requires);
+        let next_requires_json = (!next_requires.is_empty())
+            .then(|| serde_json::to_string(&next_requires).expect("serializes"));
         // `paused_at` keeps the time of the pause while the board stays paused; the hooks halt
         // only turns that began before it.
         cx.db.execute(
@@ -658,6 +691,7 @@ fn apply(
          parallel_tasks_prev = ?15, parallel_tasks_until = ?16, \
          usage_stop_at_prev = ?17, usage_stop_at_until = ?18, \
          kind = ?19, curate_every_secs = ?20, reserve_exempt = ?21, deploy_mode = ?22, \
+         requires_json = ?23, \
          paused_at = CASE WHEN ?4 != 'paused' THEN NULL \
                           WHEN status = 'paused' THEN paused_at ELSE ?8 END \
          WHERE slug = ?1",
@@ -685,6 +719,7 @@ fn apply(
                 next_curate_every,
                 req.reserve_exempt.unwrap_or(before.reserve_exempt),
                 enum_str(&next_deploy_mode),
+                next_requires_json,
             ],
         )?;
         if new_parallel != before.parallel_tasks {

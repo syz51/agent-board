@@ -82,6 +82,18 @@ pub fn device_has_capability(device: &DeviceName, capabilities: &[String], requi
     capabilities.iter().any(|c| c == required)
 }
 
+/// Combines board-level and task-level capability requirements into a deduplicated list,
+/// preserving board requirements first followed by any additional task requirements.
+pub fn merge_requires(board_requires: &[String], task_requires: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(board_requires.len() + task_requires.len());
+    for cap in board_requires.iter().chain(task_requires.iter()) {
+        if !out.contains(cap) {
+            out.push(cap.clone());
+        }
+    }
+    out
+}
+
 /// Non-LLM deterministic runner identifier used for merge, housekeeping, and default command
 /// runs.
 pub const DETERMINISTIC_RUNNER: &str = "deterministic";
@@ -686,6 +698,30 @@ mod tests {
         assert_eq!(
             targeted_devices_in_checks(&["verify on laptop-pro"], &ambiguous_fleet),
             vec![other_pro]
+        );
+    }
+
+    #[test]
+    fn merge_requires_deduplicates_preserving_board_then_task_order() {
+        assert!(merge_requires(&[], &[]).is_empty());
+        assert_eq!(
+            merge_requires(&["os:macos".into()], &[]),
+            vec!["os:macos".to_owned()]
+        );
+        assert_eq!(
+            merge_requires(&[], &["tool:xcode".into()]),
+            vec!["tool:xcode".to_owned()]
+        );
+        assert_eq!(
+            merge_requires(
+                &["os:macos".into(), "arch:arm64".into()],
+                &["os:macos".into(), "tool:xcode".into(), "arch:arm64".into()],
+            ),
+            vec![
+                "os:macos".to_owned(),
+                "arch:arm64".to_owned(),
+                "tool:xcode".to_owned()
+            ]
         );
     }
 }

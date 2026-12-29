@@ -530,6 +530,15 @@ export function BoardScreen() {
             manual deploy
           </Badge>
         )}
+        {board && board.requires.length > 0 && (
+          <Badge
+            variant="secondary"
+            shape="tag"
+            title={`Runner capabilities required for all tasks on this board: ${board.requires.join(", ")}`}
+          >
+            requires {board.requires.join(", ")}
+          </Badge>
+        )}
         {board?.curate_every_secs !== null &&
           board?.curate_every_secs !== undefined &&
           board.curate_every_secs > 0 && (

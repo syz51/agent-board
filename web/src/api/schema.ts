@@ -79,6 +79,7 @@ export const board = object({
   autopilot: boolean,
   kind: nullable(boardKind),
   deploy_mode: withDefault(oneOfOrUnknown(...DEPLOY_MODES), "auto"),
+  requires: withDefault(array(string), []),
   goal_review_every_secs: nullable(integer),
   curate_every_secs: nullable(integer),
   coordinator: nullable(string),

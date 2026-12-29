@@ -2972,6 +2972,7 @@ channel = "board"
             kind: board_proto::BoardKind::Project,
             curate_every_secs: None,
             deploy_mode: board_proto::DeployMode::Auto,
+            requires: Vec::new(),
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts {
                 open: 2,
@@ -3214,6 +3215,7 @@ channel = "board"
             kind: board_proto::BoardKind::Project,
             curate_every_secs: Some(86_400),
             deploy_mode: board_proto::DeployMode::Auto,
+            requires: Vec::new(),
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts {
                 open: 6,
@@ -3377,6 +3379,7 @@ channel = "board"
             kind: board_proto::BoardKind::Project,
             curate_every_secs: Some(86_400),
             deploy_mode: board_proto::DeployMode::Auto,
+            requires: Vec::new(),
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts::default(),
             open_asks: 0,
@@ -3659,6 +3662,7 @@ channel = "board"
             kind: board_proto::BoardKind::Project,
             curate_every_secs: Some(86_400),
             deploy_mode: board_proto::DeployMode::Auto,
+            requires: Vec::new(),
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts::default(),
             open_asks: 0,
@@ -3858,6 +3862,7 @@ channel = "board"
             kind: board_proto::BoardKind::Project,
             curate_every_secs: None,
             deploy_mode: board_proto::DeployMode::Auto,
+            requires: Vec::new(),
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts {
                 open: 0,
