@@ -400,14 +400,15 @@ impl fmt::Display for RequestTimeout {
 
 impl std::error::Error for RequestTimeout {}
 
-/// Whether `err` is the server not answering at all (no connection, or no answer in
-/// time), rather than an answer that was an error.
+/// Whether `err` is the server not answering with a complete response (no connection, no
+/// answer in time, or a connection/body drop mid-stream), rather than a complete HTTP error
+/// answer or JSON decode error.
 pub fn is_unreachable(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.is::<RequestTimeout>()
-            || cause
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request())
+            || cause.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
+            })
     })
 }
 
@@ -489,6 +490,22 @@ fn is_transient_send_error(err: &anyhow::Error) -> bool {
         cause
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_request() && !e.is_timeout() && !e.is_connect())
+    })
+}
+
+/// Whether `err` is a transient response body/decode transport error from `reqwest` (e.g. a
+/// truncated chunked/HTTP2 or compressed body when the server restarts or a proxy drops a
+/// stream mid-body), excluding timeouts.
+///
+/// Safe to retry only on safe reads (`Retry::Unanswered`) and idempotent writes
+/// (`Retry::Idempotent`), never on non-idempotent writes (`Retry::Never`) or
+/// cursor-advancing reads (`Retry::Unreached`), because response headers were already
+/// received from the server.
+fn is_transient_body_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| (e.is_body() || e.is_decode()) && !e.is_timeout())
     })
 }
 
@@ -775,12 +792,12 @@ enum Retry {
     /// None: a non-idempotent write, which a lost answer may have applied.
     Never,
     /// An idempotent write (such as `POST /v1/leases`): safe to retry on transient
-    /// `SendRequest` connection resets and on proxy 502/503/504 answers.
+    /// `SendRequest` connection resets, mid-body transport drops, and proxy 502/503/504 answers.
     Idempotent,
     /// 502 and 503, where the proxy did not reach the server: a read that moves a cursor
-    /// (the snapshot's alerts), which a 504's lost answer may have moved.
+    /// (the snapshot's alerts), which a 504's lost answer or mid-body drop may have moved.
     Unreached,
-    /// 502, 503 and 504: a read that changes nothing.
+    /// 502, 503, 504 and mid-body transport drops: a read that changes nothing.
     Unanswered,
 }
 
@@ -805,6 +822,10 @@ impl Retry {
 
     fn allows_send_retry(self) -> bool {
         !matches!(self, Self::Never)
+    }
+
+    fn allows_body_retry(self) -> bool {
+        matches!(self, Self::Unanswered | Self::Idempotent)
     }
 }
 
@@ -943,8 +964,9 @@ impl Client {
         }
     }
 
-    /// The same client repeating a read the proxy failed after each of `delays` in turn
-    /// ([`READ_RETRY_DELAYS`]); empty sends each read once. Writes are always sent once.
+    /// The same client repeating a read (or idempotent write) the proxy failed or dropped
+    /// mid-body after each of `delays` in turn ([`READ_RETRY_DELAYS`]); empty sends each
+    /// once. Non-idempotent writes are always sent once.
     pub fn with_read_retries(self, delays: &'static [Duration]) -> Self {
         Self {
             read_retries: delays,
@@ -991,8 +1013,8 @@ impl Client {
 
     /// Sends `req`, repeating on transient fast connect errors (`connect_retries`, safe for
     /// all methods), transient `SendRequest` stale-connection errors (`send_retries` on
-    /// safe/idempotent requests), and proxy read/idempotent errors (`read_retries` while
-    /// `retry` covers the status).
+    /// safe/idempotent requests), and proxy status or mid-body transport errors (`read_retries`
+    /// while `retry` allows them).
     async fn send<T: DeserializeOwned>(&self, req: RequestBuilder, retry: Retry) -> Result<T> {
         let mut read_delays = if retry == Retry::Never {
             &[]
@@ -1046,6 +1068,19 @@ impl Client {
                                 tokio::time::sleep(*delay).await;
                             }
                             send_delays = rest;
+                            continue;
+                        }
+                        if retry.allows_body_retry()
+                            && is_transient_body_error(&err)
+                            && let Some((delay, rest)) = read_delays.split_first()
+                        {
+                            tracing::debug!(
+                                "response body read failed ({err:#}); repeating in {delay:?}"
+                            );
+                            if !delay.is_zero() {
+                                tokio::time::sleep(*delay).await;
+                            }
+                            read_delays = rest;
                             continue;
                         }
                         return Err(err);
@@ -3025,5 +3060,303 @@ mod tests {
         assert!(!is_transient_unavailable(&decode_err));
 
         srv.abort();
+    }
+
+    #[derive(Clone, Copy)]
+    enum TruncationMode {
+        ContentLength,
+        Chunked,
+    }
+
+    /// Starts a tiny HTTP/1.1 server that writes `200 OK` headers and truncates the body
+    /// mid-stream on the first `truncate_first` requests, then serves a complete `200 OK`
+    /// response with `ok_body` on subsequent requests.
+    async fn start_truncated_body_server(
+        truncate_first: usize,
+        mode: TruncationMode,
+        ok_body: String,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = Arc::clone(&attempts);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempts_bg = Arc::clone(&attempts_bg);
+                let ok_body = ok_body.clone();
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if socket.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if read_http_request(&mut socket, first[0]).await.is_err() {
+                        return;
+                    }
+                    let attempt = attempts_bg.fetch_add(1, Ordering::SeqCst);
+                    if attempt < truncate_first {
+                        let truncated = match mode {
+                            TruncationMode::ContentLength => {
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 128\r\nconnection: close\r\n\r\n[{\"slug\":\"partial"
+                            }
+                            TruncationMode::Chunked => {
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n20\r\n[{\"slug\":\"part"
+                            }
+                        };
+                        let _ = socket.write_all(truncated.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        ok_body.len(),
+                        ok_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (url, attempts, handle)
+    }
+
+    #[tokio::test]
+    async fn body_retries_recover_truncated_responses_on_safe_and_idempotent_calls_only() {
+        use std::sync::atomic::Ordering;
+
+        static BODY_RETRIES: &[Duration] = &[Duration::ZERO, Duration::ZERO];
+
+        let agent: AgentId = "antigravity:test-body-retry".parse().unwrap();
+        let lease_req = CreateLeases {
+            agent: agent.clone(),
+            repo: "github.com/acme/app".into(),
+            globs: vec!["src/lib.rs".into()],
+            task: Some("acme-1".parse().unwrap()),
+            ttl_secs: None,
+        };
+        let lease_json = serde_json::to_string(&LeaseResult {
+            leases: vec![Lease {
+                id: 77,
+                agent: agent.clone(),
+                task: Some("acme-1".parse().unwrap()),
+                repo: "github.com/acme/app".into(),
+                glob: "src/lib.rs".into(),
+                expires_at: "2026-12-25T12:00:00Z".parse().unwrap(),
+                created_at: None,
+            }],
+            conflicts: vec![],
+            later_conflicts: vec![],
+            warning: None,
+        })
+        .unwrap();
+
+        // 1. Without read_retries, truncated bodies (both Content-Length and chunked) are
+        //    sent once and classify as transient body error, unreachable, and transient
+        //    unavailable (even when wrapped with caller context).
+        for mode in [TruncationMode::ContentLength, TruncationMode::Chunked] {
+            let (url, attempts, srv) = start_truncated_body_server(1, mode, "[]".into()).await;
+            let plain = Client::new(&url, "tok".into(), Some(agent.clone()), None).unwrap();
+            let err = plain.boards().await.unwrap_err();
+            assert!(
+                is_transient_body_error(&err),
+                "truncated body must classify as transient body error: {err:#}"
+            );
+            assert!(
+                is_unreachable(&err),
+                "truncated body must classify as is_unreachable: {err:#}"
+            );
+            assert!(
+                is_transient_unavailable(&err),
+                "truncated body must classify as is_transient_unavailable: {err:#}"
+            );
+            assert!(
+                !is_fast_connect_error(&err) && !is_transient_send_error(&err),
+                "truncated body must not classify as connect or send error: {err:#}"
+            );
+            let wrapped = err.context("outer caller context");
+            assert!(is_unreachable(&wrapped));
+            assert!(is_transient_unavailable(&wrapped));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            srv.abort();
+        }
+
+        // 2. Safe read GET (`Retry::Unanswered`) with read_retries recovers from truncated
+        //    bodies (both Content-Length and chunked).
+        for mode in [TruncationMode::ContentLength, TruncationMode::Chunked] {
+            let (url, attempts, srv) = start_truncated_body_server(1, mode, "[]".into()).await;
+            let client = Client::new(&url, "tok".into(), Some(agent.clone()), None)
+                .unwrap()
+                .with_read_retries(BODY_RETRIES);
+            assert!(client.boards().await.unwrap().is_empty());
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            srv.abort();
+        }
+
+        // 3. Idempotent write POST /v1/leases (`Retry::Idempotent`) with read_retries
+        //    recovers from truncated body.
+        let (url, attempts, srv) =
+            start_truncated_body_server(1, TruncationMode::Chunked, lease_json.clone()).await;
+        let client = Client::new(&url, "tok".into(), Some(agent.clone()), None)
+            .unwrap()
+            .with_read_retries(BODY_RETRIES);
+        let result = client.lease(&lease_req).await.unwrap();
+        assert_eq!(result.leases.len(), 1);
+        assert_eq!(result.leases[0].id, 77);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        srv.abort();
+
+        // 4. Persistent truncated drops are strictly bounded to `1 + read_retries.len()` on
+        //    both GET (`Retry::Unanswered`) and POST /v1/leases (`Retry::Idempotent`).
+        let (url, attempts, srv) =
+            start_truncated_body_server(10, TruncationMode::ContentLength, "[]".into()).await;
+        let client = Client::new(&url, "tok".into(), Some(agent.clone()), None)
+            .unwrap()
+            .with_read_retries(BODY_RETRIES);
+        let err = client.boards().await.unwrap_err();
+        assert!(is_transient_body_error(&err), "{err:#}");
+        assert!(is_transient_unavailable(&err), "{err:#}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1 + BODY_RETRIES.len());
+        srv.abort();
+
+        let (url, attempts, srv) =
+            start_truncated_body_server(10, TruncationMode::Chunked, lease_json).await;
+        let client = Client::new(&url, "tok".into(), Some(agent.clone()), None)
+            .unwrap()
+            .with_read_retries(BODY_RETRIES);
+        let err = client.lease(&lease_req).await.unwrap_err();
+        assert!(is_transient_body_error(&err), "{err:#}");
+        assert!(is_transient_unavailable(&err), "{err:#}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1 + BODY_RETRIES.len());
+        srv.abort();
+
+        // 5. Non-idempotent POST (`Retry::Never`) is NEVER retried on truncated body.
+        let (url, attempts, srv) =
+            start_truncated_body_server(1, TruncationMode::ContentLength, "{}".into()).await;
+        let client = Client::new(&url, "tok".into(), Some(agent.clone()), None)
+            .unwrap()
+            .with_read_retries(BODY_RETRIES);
+        let task_id: TaskId = "acme-1".parse().unwrap();
+        let err = client.task_action(&task_id, "claim").await.unwrap_err();
+        assert!(is_transient_body_error(&err), "{err:#}");
+        assert!(is_transient_unavailable(&err), "{err:#}");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "Retry::Never POST must not retry truncated body"
+        );
+        srv.abort();
+
+        // 6. Snapshot (`Retry::Unreached`) is NEVER retried on truncated body because
+        //    response headers mean the server may already have moved the alert cursor.
+        let (url, attempts, srv) =
+            start_truncated_body_server(1, TruncationMode::Chunked, "{}".into()).await;
+        let client = Client::new(&url, "tok".into(), Some(agent.clone()), None)
+            .unwrap()
+            .with_read_retries(BODY_RETRIES);
+        let snap_q = SnapshotQuery {
+            agent: agent.clone(),
+            kind: SnapshotKind::Delta,
+            since: None,
+            format: SnapshotFormat::Lines,
+        };
+        let err = client.snapshot(&snap_q).await.unwrap_err();
+        assert!(is_transient_body_error(&err), "{err:#}");
+        assert!(is_transient_unavailable(&err), "{err:#}");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "Retry::Unreached snapshot must not retry truncated body"
+        );
+        srv.abort();
+
+        // 7. Complete HTTP 200 response with malformed JSON is NOT retried and NOT
+        //    classified as transient unavailable or unreachable.
+        let (url, attempts, srv) =
+            start_truncated_body_server(0, TruncationMode::ContentLength, "{not valid json".into())
+                .await;
+        let client = Client::new(&url, "tok".into(), Some(agent.clone()), None)
+            .unwrap()
+            .with_read_retries(BODY_RETRIES);
+        let err = client.boards().await.unwrap_err();
+        assert!(
+            !is_transient_body_error(&err),
+            "malformed JSON must not classify as transient body error: {err:#}"
+        );
+        assert!(
+            !is_unreachable(&err),
+            "malformed JSON must not classify as is_unreachable: {err:#}"
+        );
+        assert!(
+            !is_transient_unavailable(&err),
+            "malformed JSON must not classify as is_transient_unavailable: {err:#}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "malformed JSON must never be retried"
+        );
+        srv.abort();
+
+        // 8. Body-read timeout (headers arrive, then stream stalls until client timeout)
+        //    is NOT retried by body retries (avoiding blowing caller timeout budgets), while
+        //    still classifying as unreachable / transient unavailable.
+        let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_url = format!("http://{}", stall_listener.local_addr().unwrap());
+        let stall_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stall_bg = std::sync::Arc::clone(&stall_attempts);
+        let stall_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            loop {
+                let Ok((mut socket, _)) = stall_listener.accept().await else {
+                    break;
+                };
+                let stall_bg = std::sync::Arc::clone(&stall_bg);
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if socket.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if read_http_request(&mut socket, first[0]).await.is_err() {
+                        return;
+                    }
+                    stall_bg.fetch_add(1, Ordering::SeqCst);
+                    let partial = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 128\r\nconnection: close\r\n\r\n[";
+                    let _ = socket.write_all(partial.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        let timeout_client = Client::new(
+            &stall_url,
+            "tok".into(),
+            Some(agent),
+            Some(Duration::from_millis(80)),
+        )
+        .unwrap()
+        .with_read_retries(BODY_RETRIES);
+        let err = timeout_client.boards().await.unwrap_err();
+        assert!(
+            !is_transient_body_error(&err),
+            "body-read timeout must not classify as transient body error: {err:#}"
+        );
+        assert!(
+            is_unreachable(&err) && is_transient_unavailable(&err),
+            "body-read timeout must still classify as unreachable/transient unavailable: {err:#}"
+        );
+        assert_eq!(
+            stall_attempts.load(Ordering::SeqCst),
+            1,
+            "body-read timeout must not be retried"
+        );
+        stall_srv.abort();
     }
 }
