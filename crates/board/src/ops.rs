@@ -1604,8 +1604,17 @@ async fn format_claim_or_take(
     };
     text.push('\n');
     text.push_str(&notes);
-    text.push('\n');
-    text.push_str(CLAIM_HANDOFF_REMINDER);
+    match task.status {
+        TaskStatus::Blocked => {
+            text.push('\n');
+            text.push_str(&blocked_take_hint(id));
+        }
+        TaskStatus::Doing => {
+            text.push('\n');
+            text.push_str(CLAIM_HANDOFF_REMINDER);
+        }
+        _ => {}
+    }
     Ok(Output::new(text, task))
 }
 
@@ -1913,6 +1922,17 @@ const DONE_REMINDER: &str = "File now what remains, unless it is on the board: a
 /// `doing`, so it writes or updates its handoff while working instead of learning only at a
 /// later heartbeat or turn end that it has no handoff or that its handoff predates the claim.
 const CLAIM_HANDOFF_REMINDER: &str = "Handoff due before the turn ends while this task stays in doing: call handoff_set (now, next, blockers) so a later session can resume.";
+
+/// The last line of a blocked take's text: taking a blocked task transfers ownership without
+/// leaving `blocked`, so [`CLAIM_HANDOFF_REMINDER`] does not apply and calling `task_claim`
+/// will not clear another actor's `blocked_reason`.
+fn blocked_take_hint(id: &TaskId) -> String {
+    format!(
+        "{id} stayed blocked (task_claim will not clear another actor's blocked_reason): once \
+         the hold no longer applies, resume with task_update {id} status=doing (board update \
+         {id} --status doing) or close directly with task_done {id}."
+    )
+}
 
 /// The last line of a release's text ([`released`]): as [`DONE_REMINDER`], but what remains
 /// of a released task's own steps stays in it, so it asks for a note of the steps done and
@@ -5503,6 +5523,191 @@ mod tests {
                 && out.text.contains("status=open"),
             "expected warning when setting status=blocked with blockers and blocked_reason: {}",
             out.text
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn claim_and_take_format_handoff_reminder_for_doing_and_resume_hint_for_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_db = dir.path().join("board.sqlite");
+        let db = board_server::Db::open(&server_db).unwrap();
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let token = board_server::create_device(&server_db, &device, false).unwrap();
+        let srv_cfg = board_server::ServerConfig::new(&server_db);
+        let clock = std::sync::Arc::new(board_server::ManualClock::new(
+            "2026-12-29T10:00:00Z".parse().unwrap(),
+        ));
+        let state = board_server::AppState::new(db, &srv_cfg, clock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        let server_url = format!("http://{addr}");
+
+        let make_ctx = |agent: &str| {
+            let config = Config {
+                server: Some(server_url.clone()),
+                device: Some(device.clone()),
+                ..Default::default()
+            };
+            let id: AgentId = agent.parse().unwrap();
+            let client = Client::new(&server_url, token.clone(), Some(id), None).unwrap();
+            Ctx {
+                home: Home::at(dir.path().join("home")),
+                config,
+                device: device.clone(),
+                client,
+                repo: RepoInfo {
+                    cwd: dir.path().to_path_buf(),
+                    ..RepoInfo::default()
+                },
+                known: None,
+            }
+        };
+
+        let ctx_a = make_ctx("antigravity:owner-a");
+        let ctx_b = make_ctx("antigravity:owner-b");
+        ctx_a.ensure_registered(None).await.unwrap();
+        ctx_b.ensure_registered(None).await.unwrap();
+
+        let slug: BoardSlug = "factory".parse().unwrap();
+        ctx_a
+            .client
+            .create_board(&CreateBoard {
+                slug: slug.clone(),
+                title: "Factory".into(),
+                goal: String::new(),
+                repos: Vec::new(),
+                autopilot: false,
+                home_devices: Vec::new(),
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        let blocked_out = task_add(
+            &ctx_a,
+            NewTask {
+                board: Some(slug.clone()),
+                title: "Blocked task to take".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let blocked_id: TaskId = blocked_out.json["id"].as_str().unwrap().parse().unwrap();
+        let doing_out = task_add(
+            &ctx_a,
+            NewTask {
+                board: Some(slug),
+                title: "Doing task to take".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let doing_id: TaskId = doing_out.json["id"].as_str().unwrap().parse().unwrap();
+
+        // 1. Claiming into `doing` keeps CLAIM_HANDOFF_REMINDER.
+        let claimed = task_claim(&ctx_a, &blocked_id, false, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            claimed.text.trim_end().lines().last(),
+            Some(CLAIM_HANDOFF_REMINDER),
+            "{}",
+            claimed.text
+        );
+        assert!(!claimed.text.contains("stayed blocked"), "{}", claimed.text);
+
+        // Park the first task in `blocked` with a reason set by owner A before claiming the
+        // second task (one task in `doing` per agent).
+        task_update(
+            &ctx_a,
+            &blocked_id,
+            TaskChanges {
+                status: Some(TaskStatus::Blocked),
+                blocked_reason: Some("waiting on external review".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let claimed_doing = task_claim(&ctx_a, &doing_id, false, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            claimed_doing.text.trim_end().lines().last(),
+            Some(CLAIM_HANDOFF_REMINDER),
+            "{}",
+            claimed_doing.text
+        );
+
+        // Advance the server clock past owner staleness so owner B can take both tasks.
+        clock.advance(chrono::TimeDelta::seconds(
+            (srv_cfg.defaults.owner_stale_after_secs + 60) as i64,
+        ));
+
+        // 2. Taking a `blocked` task keeps status=blocked, omits CLAIM_HANDOFF_REMINDER, and
+        //    prints the blocked resume/close hint instead.
+        let taken_blocked = task_action(&ctx_b, &blocked_id, "take").await.unwrap();
+        assert_eq!(
+            taken_blocked.json["status"],
+            json!("blocked"),
+            "{}",
+            taken_blocked.json
+        );
+        assert!(
+            !taken_blocked.text.contains(CLAIM_HANDOFF_REMINDER)
+                && !taken_blocked.text.contains("stays in doing")
+                && !taken_blocked.text.contains("handoff_set"),
+            "{}",
+            taken_blocked.text
+        );
+        let expected_hint = blocked_take_hint(&blocked_id);
+        assert_eq!(
+            taken_blocked.text.trim_end().lines().last(),
+            Some(expected_hint.as_str()),
+            "{}",
+            taken_blocked.text
+        );
+        assert!(
+            taken_blocked
+                .text
+                .contains(&format!("task_update {blocked_id} status=doing"))
+                && taken_blocked
+                    .text
+                    .contains(&format!("board update {blocked_id} --status doing"))
+                && taken_blocked
+                    .text
+                    .contains(&format!("task_done {blocked_id}"))
+                && taken_blocked.text.contains("task_claim"),
+            "{}",
+            taken_blocked.text
+        );
+
+        // 3. Taking a stale `doing` task stays in `doing` and keeps CLAIM_HANDOFF_REMINDER.
+        let taken_doing = task_action(&ctx_b, &doing_id, "take").await.unwrap();
+        assert_eq!(
+            taken_doing.json["status"],
+            json!("doing"),
+            "{}",
+            taken_doing.json
+        );
+        assert_eq!(
+            taken_doing.text.trim_end().lines().last(),
+            Some(CLAIM_HANDOFF_REMINDER),
+            "{}",
+            taken_doing.text
+        );
+        assert!(
+            !taken_doing.text.contains("stayed blocked"),
+            "{}",
+            taken_doing.text
         );
 
         server_task.abort();
