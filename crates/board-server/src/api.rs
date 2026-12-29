@@ -2704,7 +2704,6 @@ async fn detach_secret(
         .await?;
 
     if resp.status == board_proto::SecretPromptStatus::Pending
-        && resp.parked_task.is_none()
         && let Some(meta) = state
             .secret_broker()
             .detach_task_meta(&id, state.public_url())
@@ -2791,9 +2790,12 @@ async fn detach_secret(
                             "resolving concurrently settled parked secret task failed: {err:#}"
                         );
                     }
+                    resp.parked_task = None;
                 } else {
                     resp.parked_task = Some(task_id);
                 }
+            } else {
+                resp.parked_task = None;
             }
         }
     }
