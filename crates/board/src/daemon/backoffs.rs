@@ -676,6 +676,42 @@ impl std::fmt::Display for RunnerSpawnAuthError {
 
 impl std::error::Error for RunnerSpawnAuthError {}
 
+/// Key in [`RunnerAuthBackoff`] for device-wide GitHub CLI (`gh`) authentication failures
+/// (`agent-board-1147`). Because `"gh"` is not an advertised runner, backing it off withholds
+/// only `RunKind::Merge` while leaving LLM and `housekeeping` work unaffected.
+pub(super) const GH_AUTH_BACKOFF_KEY: &str = "gh";
+
+/// Returns `true` when an error returned during deterministic merge indicates a device-wide
+/// GitHub CLI (`gh`) authentication failure (such as HTTP 401, Bad Credentials, not logged
+/// into any GitHub hosts, `gh auth login`, or invalid/expired token) rather than a
+/// repo-scoped permission, 403/rate-limit, or 404 error (`agent-board-1147`).
+pub(super) fn is_gh_auth_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("http 403")
+        || lower.contains("http 404")
+        || lower.contains("rate limit")
+        || lower.contains("resource not accessible")
+        || lower.contains("must have push access")
+    {
+        return false;
+    }
+    lower.contains("http 401")
+        || lower.contains("401 unauthorized")
+        || lower.contains("bad credentials")
+        || lower.contains("not logged into any github hosts")
+        || lower.contains("gh auth login")
+        || lower.contains("invalid token")
+        || lower.contains("token is invalid")
+        || lower.contains("token has expired")
+        || lower.contains("expired token")
+        || lower.contains("requires authentication")
+        || lower.contains("authentication failed")
+        || lower.contains("failed to authenticate")
+        || lower.contains("no oauth token")
+        || (lower.contains("the token in ")
+            && (lower.contains("invalid") || lower.contains("expired")))
+}
+
 /// Returns `true` when an error returned by [`Runner::spawn`] indicates a runner-wide
 /// authentication failure on this device (e.g. ACP `-32000: Authentication required` or
 /// `auth_required`) rather than a per-task defect.
@@ -1533,5 +1569,12 @@ impl Daemon {
             .iter()
             .any(|r| r == "acp");
         acp_configured.then(|| active.clone())
+    }
+
+    /// Whether device-wide GitHub CLI (`gh`) authentication backoff is active at `now`
+    /// (`agent-board-1147`).
+    pub(super) fn is_gh_auth_backed_off(&self, now: Timestamp) -> bool {
+        self.runner_auth_backoffs
+            .is_backed_off(GH_AUTH_BACKOFF_KEY, now)
     }
 }

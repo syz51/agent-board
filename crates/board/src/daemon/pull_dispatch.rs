@@ -8,6 +8,7 @@ pub(super) struct BgMergeResult {
     pub(super) local_state: LocalRunState,
     pub(super) check_self_restart: bool,
     pub(super) pending_sync: Option<PendingTerminalSync>,
+    pub(super) gh_auth_error: Option<String>,
 }
 
 /// One active background deterministic `after-merge-deploy` run tracked in memory until
@@ -536,7 +537,7 @@ impl Daemon {
                 }
                 supported_kinds.push(RunKind::Command);
             }
-            if !deferred_merge && !all_repos_backed_off {
+            if !deferred_merge && !all_repos_backed_off && !self.is_gh_auth_backed_off(now) {
                 supported_kinds.push(RunKind::Merge);
             }
             if !deferred_housekeeping {
@@ -1207,13 +1208,20 @@ impl Daemon {
                             local_state: LocalRunState::Finished,
                             check_self_restart,
                             pending_sync,
+                            gh_auth_error: None,
                         }
                     }
                     Err(err) => {
                         tracing::warn!(
                             "background after-merge-deploy run {run_id_owned} failed: {err:#}"
                         );
-                        let reason = clip_run_reason(&format!("{err:#}"));
+                        let detail = format!("{err:#}");
+                        let gh_auth_error = (err
+                            .chain()
+                            .all(|c| c.downcast_ref::<ServerError>().is_none())
+                            && is_gh_auth_error(&detail))
+                        .then_some(detail.clone());
+                        let reason = clip_run_reason(&detail);
                         let update = UpdateRun {
                             state: Some(RunState::Failed),
                             reason: Some(reason.clone()),
@@ -1239,6 +1247,7 @@ impl Daemon {
                             local_state: LocalRunState::Failed,
                             check_self_restart,
                             pending_sync,
+                            gh_auth_error,
                         }
                     }
                 }
@@ -1282,9 +1291,10 @@ impl Daemon {
             )
             .await;
 
-        let exec = ClaimedExecution::default();
+        let mut exec = ClaimedExecution::default();
         match result {
             Ok(outcome) => {
+                self.clear_runner_auth_backoff(GH_AUTH_BACKOFF_KEY);
                 // Record `MergeOutcome::Unclear` as `RunState::Succeeded` with structured
                 // `{"status": "unclear", ...}` outcome (never `Failed`) so task-data errors
                 // never trip `signal:runner:spawn_fail` alerts (`agent-board-699`).
@@ -1375,8 +1385,35 @@ impl Daemon {
                     )
                 });
                 merge_deferred_this_tick.insert(task_id.clone(), stamp);
-                self.fail_claimed_run(claimed, &format!("{err:#}"), now)
-                    .await;
+                let detail = format!("{err:#}");
+                let reason = if err
+                    .chain()
+                    .all(|c| c.downcast_ref::<ServerError>().is_none())
+                    && is_gh_auth_error(&detail)
+                {
+                    let (until, trail_path) = self.record_runner_auth_backoff(
+                        &board.slug,
+                        Some(task_id),
+                        Some(run_id),
+                        GH_AUTH_BACKOFF_KEY,
+                        &detail,
+                        now,
+                    );
+                    exec.deferred_merge = true;
+                    let trail_note = if trail_path.is_some() {
+                        "; trail: state/daemon-drops.jsonl"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{detail} (gh auth backed off on {} until {}{trail_note})",
+                        self.ctx.device,
+                        until.to_rfc3339()
+                    )
+                } else {
+                    detail
+                };
+                self.fail_claimed_run(claimed, &reason, now).await;
             }
         }
         if deployer.was_invoked() {
