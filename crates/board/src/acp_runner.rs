@@ -2392,7 +2392,17 @@ impl Runner for AcpRunner {
                 return;
             };
             let close_grace = self.inner.cancel_grace.min(CLOSE_TEARDOWN_GRACE);
-            let _ = slot.cancel_tx.send(Some("closed".to_owned()));
+            // Store `"closed"` even when no `watch::Receiver` is currently subscribed (unlike
+            // `watch::Sender::send`, which is a no-op with zero receivers), while preserving any
+            // prior cancel reason (e.g. from `cancel()` or a racing `stopReason="cancelled"`).
+            slot.cancel_tx.send_if_modified(|current| {
+                if current.is_none() {
+                    *current = Some("closed".to_owned());
+                    true
+                } else {
+                    false
+                }
+            });
             let mut control = slot.control.lock().await;
             control.cmd_tx = None;
             if let Some(task) = control.supervisor.as_mut() {
@@ -7236,5 +7246,218 @@ done
                 .expect("local_run exists");
             assert_eq!(rec.state, LocalRunState::Cancelled);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_stores_signal_with_zero_receivers_and_rejects_racing_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let script_path = dir.path().join("canary-acp.sh");
+        let respawn_marker = dir.path().join("respawned");
+        let script = format!(
+            r#"#!/bin/sh
+printf 'respawned' > "{marker}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            marker = respawn_marker.display(),
+        );
+        crate::test_script::write_script(&script_path, &script);
+
+        let runner = AcpRunner::new(
+            AcpRunnerConfig {
+                bin: Some(script_path),
+                ..AcpRunnerConfig::default()
+            },
+            home,
+            db,
+        );
+        let slot = Arc::new(SessionSlot {
+            shared: Mutex::new(SessionShared {
+                run_id: "run-close-race".to_owned(),
+                handle_native_id: "sess-close-race".to_owned(),
+                active_session_id: "sess-close-race".to_owned(),
+                board_agent: None,
+                workdir: dir.path().to_path_buf(),
+                model: None,
+                state: RunnerState::Idle,
+                runnable: true,
+                busy: false,
+                runs: 1,
+                reason: None,
+                pid: None,
+                pgid: None,
+                process_identity: None,
+                detached_from_db: false,
+                next_seq: 1,
+                events: VecDeque::new(),
+                prompt_usage: RunTokenUsage::default(),
+                update_usage: RunTokenUsage::default(),
+            }),
+            control: AsyncMutex::new(SessionControl::default()),
+            respawn_lock: AsyncMutex::new(()),
+            cancel_tx: watch::channel(None).0,
+        });
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SupervisorCommand>();
+        {
+            let mut control = slot.control.lock().await;
+            control.cmd_tx = Some(cmd_tx);
+        }
+        runner.insert_slot("sess-close-race".to_owned(), Arc::clone(&slot));
+
+        let handle = RunHandle::new("acp", "sess-close-race").with_workdir(dir.path());
+        let runner_for_send = runner.clone();
+        let handle_for_send = handle.clone();
+        let send_task = tokio::spawn(async move {
+            runner_for_send
+                .send(&handle_for_send, &SteerMessage::new("racing follow-up"))
+                .await
+        });
+
+        // Wait until `send()` has cloned `Arc<SessionSlot>` and entered the fast-path `ack_rx`
+        // wait, before it reaches `slot.cancel_tx.subscribe()`.
+        let ack = match cmd_rx.recv().await {
+            Some(SupervisorCommand::SendPrompt { ack, .. }) => ack,
+            other => panic!("expected SendPrompt command, got {:?}", other.is_some()),
+        };
+        assert_eq!(
+            slot.cancel_tx.receiver_count(),
+            0,
+            "racing send() must not have subscribed to cancel_tx yet"
+        );
+
+        // `close()` runs to completion with zero active watch subscribers.
+        runner.close(&handle).await;
+        assert_eq!(
+            slot.cancel_tx.borrow().as_deref(),
+            Some("closed"),
+            "close() must persist \"closed\" in cancel_tx even with zero watch receivers"
+        );
+        assert!(runner.lookup_slot(&handle.native_id).is_none());
+
+        // Release `send()` with `ProcessGone` so it falls through to the respawn path.
+        let _ = ack.send(SendAttempt::ProcessGone);
+        drop(cmd_rx);
+
+        let err = send_task
+            .await
+            .unwrap()
+            .expect_err("concurrent send() racing with close() must be rejected");
+        assert!(
+            format!("{err:#}").contains("cancelled"),
+            "expected cancellation rejection after close(), got: {err:#}"
+        );
+        assert!(
+            !respawn_marker.exists(),
+            "send() must not attempt a respawn after close()"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_preserves_existing_cancel_reason_and_notifies_active_waiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let runner = AcpRunner::new(AcpRunnerConfig::default(), home, db);
+
+        // Scenario A: existing cancel reason is preserved when close() runs with zero receivers.
+        let slot_a = Arc::new(SessionSlot {
+            shared: Mutex::new(SessionShared {
+                run_id: "run-close-preserve".to_owned(),
+                handle_native_id: "sess-close-preserve".to_owned(),
+                active_session_id: "sess-close-preserve".to_owned(),
+                board_agent: None,
+                workdir: dir.path().to_path_buf(),
+                model: None,
+                state: RunnerState::Cancelled,
+                runnable: false,
+                busy: false,
+                runs: 1,
+                reason: Some("upstream operator cancel".to_owned()),
+                pid: None,
+                pgid: None,
+                process_identity: None,
+                detached_from_db: false,
+                next_seq: 1,
+                events: VecDeque::new(),
+                prompt_usage: RunTokenUsage::default(),
+                update_usage: RunTokenUsage::default(),
+            }),
+            control: AsyncMutex::new(SessionControl::default()),
+            respawn_lock: AsyncMutex::new(()),
+            cancel_tx: watch::channel(None).0,
+        });
+        slot_a
+            .cancel_tx
+            .send_replace(Some("upstream operator cancel".to_owned()));
+        assert_eq!(slot_a.cancel_tx.receiver_count(), 0);
+        runner.insert_slot("sess-close-preserve".to_owned(), Arc::clone(&slot_a));
+
+        let handle_a = RunHandle::new("acp", "sess-close-preserve").with_workdir(dir.path());
+        runner.close(&handle_a).await;
+        assert_eq!(
+            slot_a.cancel_tx.borrow().as_deref(),
+            Some("upstream operator cancel"),
+            "close() must not overwrite an existing cancel reason"
+        );
+        assert!(runner.lookup_slot(&handle_a.native_id).is_none());
+
+        // Scenario B: active watch subscriber waiting on None -> Some("closed") is notified.
+        let slot_b = Arc::new(SessionSlot {
+            shared: Mutex::new(SessionShared {
+                run_id: "run-close-notify".to_owned(),
+                handle_native_id: "sess-close-notify".to_owned(),
+                active_session_id: "sess-close-notify".to_owned(),
+                board_agent: None,
+                workdir: dir.path().to_path_buf(),
+                model: None,
+                state: RunnerState::Idle,
+                runnable: true,
+                busy: false,
+                runs: 1,
+                reason: None,
+                pid: None,
+                pgid: None,
+                process_identity: None,
+                detached_from_db: false,
+                next_seq: 1,
+                events: VecDeque::new(),
+                prompt_usage: RunTokenUsage::default(),
+                update_usage: RunTokenUsage::default(),
+            }),
+            control: AsyncMutex::new(SessionControl::default()),
+            respawn_lock: AsyncMutex::new(()),
+            cancel_tx: watch::channel(None).0,
+        });
+        let mut cancel_rx = slot_b.cancel_tx.subscribe();
+        runner.insert_slot("sess-close-notify".to_owned(), Arc::clone(&slot_b));
+
+        let waiter =
+            tokio::spawn(async move { cancel_rx.wait_for(|r| r.is_some()).await.unwrap().clone() });
+        tokio::task::yield_now().await;
+
+        let handle_b = RunHandle::new("acp", "sess-close-notify").with_workdir(dir.path());
+        runner.close(&handle_b).await;
+
+        let observed = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("close() must notify active cancel_tx waiters")
+            .unwrap();
+        assert_eq!(observed.as_deref(), Some("closed"));
     }
 }
