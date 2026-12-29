@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button.tsx";
 import { cn } from "@/lib/utils.ts";
 import { queries } from "@/live/query.ts";
 import { useConnection, useNow } from "@/live/runtime.ts";
-import { safeHref } from "@/text/markdown.tsx";
+import { PlainText, safeHref } from "@/text/markdown.tsx";
 import { Avatar, Icon, type IconName, PriorityMark, StatusPill, statusKey } from "./icons.tsx";
 
 export function useTitle(title: string): void {
@@ -613,7 +613,7 @@ export function ExpandableLine({
       title={open ? undefined : text}
       onClick={() => setOpen(!open)}
     >
-      {text}
+      <PlainText className="[white-space:inherit]" text={text} />
     </button>
   );
 }

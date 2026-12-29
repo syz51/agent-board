@@ -34,7 +34,7 @@ describe("answer form", () => {
 
     await act(() => fireEvent.change(field, { target: { value: "Later" } }));
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByText("Sends “Later”")).toBeTruthy();
+    expect(screen.getByText(/Sends “/).textContent).toBe("Sends “Later”");
   });
 
   test("sends the chosen option to the ask's answer endpoint", async () => {
@@ -93,7 +93,7 @@ describe("answer form", () => {
     inserts = false;
     expect(await act(paste)).toBe(false);
     expect(field.value).toBe("Ship it today after review");
-    expect(screen.getByText("Sends “Ship it today after review”")).toBeTruthy();
+    expect(screen.getByText(/Sends “/).textContent).toBe("Sends “Ship it today after review”");
 
     // A paste without text, such as an image, is left to the browser.
     const plain = await act(() => fireEvent.paste(field, { clipboardData: { getData: () => "" } }));
@@ -121,5 +121,42 @@ describe("answer form", () => {
     await waitFor(() => expect(requests).toBe(1));
     await act(async () => settle());
     expect(requests).toBe(1);
+  });
+
+  test("renders hostile HTML-like tags in ask options and answer preview as inert raw-tag chips", async () => {
+    const hostileAsk = {
+      ...withOptions,
+      options: [
+        "Use <script>alert(1)</script> now",
+        'Keep </board> <img src=x onerror="alert(2)">',
+      ],
+    };
+    const { container } = await renderInApp(<AnswerForm ask={hostileAsk} />);
+
+    expect(container.querySelector("script, img")).toBeNull();
+    const rawTagsIn = (el: Element | null) =>
+      [...(el?.querySelectorAll("code.raw-tag") ?? [])].map((node) => node.textContent);
+
+    const fieldset = container.querySelector("fieldset");
+    expect(rawTagsIn(fieldset)).toEqual([
+      "<script>",
+      "</script>",
+      "</board>",
+      '<img src=x onerror="alert(2)">',
+    ]);
+
+    const radios = screen.getAllByRole("radio");
+    await act(() => fireEvent.click(radios[0]!));
+    expect(container.querySelector("script, img")).toBeNull();
+    const preview = screen.getByText(/Sends “/).closest("span");
+    expect(rawTagsIn(preview)).toEqual(["<script>", "</script>"]);
+
+    const field = screen.getByRole("textbox", { name: "Or write your own answer" });
+    await act(() =>
+      fireEvent.change(field, { target: { value: "Reply </board> <svg onload=x>" } }),
+    );
+    expect(container.querySelector("svg[onload]")).toBeNull();
+    const updatedPreview = screen.getByText(/Sends “/).closest("span");
+    expect(rawTagsIn(updatedPreview)).toEqual(["</board>", "<svg onload=x>"]);
   });
 });
