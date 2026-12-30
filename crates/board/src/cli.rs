@@ -80,7 +80,7 @@ const JSON_SHAPES: &[(&str, &str)] = &[
     ),
     (
         "lease",
-        "{leases: [...], conflicts: [...], warning?}, or {released: [...]} with --release",
+        "{leases: [...], conflicts: [...], warning?}, or {released: [...]} with `--release` or `lease release`",
     ),
     (
         "leases",
@@ -774,7 +774,7 @@ pub enum Command {
         of: Option<board_proto::AgentId>,
     },
     /// Lease files (globs relative to the repo root) to warn peers, or release your own
-    /// leases with `--release`.
+    /// leases with `board lease release <id|glob>...` or `--release` (same as `board unlease`).
     #[command(visible_alias = "lease-paths")]
     Lease {
         #[arg(required_unless_present = "release")]
@@ -783,16 +783,19 @@ pub enum Command {
         /// when outside a git checkout.
         #[arg(long, conflicts_with = "release")]
         board: Option<BoardSlug>,
-        /// The task the work is for; the leases end when it moves to done, dropped or open.
+        /// The task the work is for; infers the target repo from the task (or its sole board
+        /// repo) when not in that checkout, and ends the leases when the task moves to done,
+        /// dropped or open.
         #[arg(long, conflicts_with = "release")]
         task: Option<TaskId>,
-        /// Directory in the git checkout to lease in (or disambiguate a glob on `--release`);
-        /// defaults to the current checkout.
+        /// Directory in the git checkout to lease in (overrides `--task` repo inference, or
+        /// disambiguates a glob on `release` / `--release`); defaults to the current checkout.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
         #[arg(long, conflicts_with = "release")]
         ttl_secs: Option<u32>,
-        /// Release your own active lease(s) by id (e.g. 42 or #42) or glob.
+        /// Release your own active lease(s) by id (e.g. 42 or #42) or glob (also
+        /// `board lease release <id|glob>...` or `board unlease <id|glob>...`).
         #[arg(
             long,
             num_args = 1..,
@@ -879,10 +882,26 @@ pub enum Command {
     /// Withdraw an open ask you made, such as a duplicate or one you no longer need.
     Withdraw { id: i64 },
     /// Answer an ask (user tokens only).
+    #[command(group(clap::ArgGroup::new("answer_value").required(true)))]
     Answer {
         id: i64,
-        #[arg(help = at_most("The answer", limits().question_chars))]
-        answer: String,
+        #[arg(
+            value_name = "ANSWER",
+            group = "answer_value",
+            help = at_most("The answer (same as --answer)", limits().question_chars)
+        )]
+        answer_pos: Option<String>,
+        #[arg(
+            long = "answer",
+            value_name = "ANSWER",
+            group = "answer_value",
+            allow_hyphen_values = true,
+            help = at_most(
+                "The answer (same as positional <ANSWER>)",
+                limits().question_chars,
+            )
+        )]
+        answer: Option<String>,
     },
     /// Apply a change the user approved in their own words, with the user's login on this
     /// device. Use it only after the user approved this exact change; otherwise ask them
@@ -1080,7 +1099,7 @@ pub enum Command {
         ))]
         about: Option<String>,
         /// What you were doing.
-        #[arg(long, value_parser = enum_arg::<FeedbackActivity>())]
+        #[arg(long, value_parser = enum_arg_excluding::<FeedbackActivity>(&["unknown"]))]
         activity: Option<FeedbackActivity>,
         /// Default agent; signal is the server's own.
         #[arg(long, value_parser = enum_arg_hiding::<FeedbackSource>(&["signal"]))]
@@ -1483,6 +1502,9 @@ impl From<RuntimeArg> for board_proto::Runtime {
 
 #[derive(Debug, Args)]
 pub struct LsArgs {
+    /// Board slug (same as `--board`).
+    #[arg(value_name = "BOARD", conflicts_with = "board")]
+    board_pos: Option<BoardSlug>,
     /// Only tasks you own.
     #[arg(long)]
     mine: bool,
@@ -1492,7 +1514,8 @@ pub struct LsArgs {
     /// Only pending proposals, which wait for another agent's verdict.
     #[arg(long)]
     proposals: bool,
-    #[arg(long)]
+    /// Only tasks on this board (same as positional `[BOARD]`).
+    #[arg(long, value_name = "BOARD", conflicts_with = "board_pos")]
     board: Option<BoardSlug>,
     /// Only tasks with one of these statuses. Accepts comma-separated lists or repeated
     /// flags (`--status open,doing,blocked`); use `--open` to list all non-closed statuses
@@ -1754,6 +1777,12 @@ pub struct UpdateArgs {
     /// cases.
     #[arg(long)]
     skip_git_check: bool,
+}
+
+impl LsArgs {
+    fn resolved_board(&self) -> Option<BoardSlug> {
+        self.board.clone().or_else(|| self.board_pos.clone())
+    }
 }
 
 impl AddArgs {
@@ -2022,9 +2051,20 @@ pub enum ApprovedCommand {
         said: String,
     },
     /// Answer an open ask on the user's behalf, quoting the user's words.
+    #[command(group(clap::ArgGroup::new("answer_value").required(true)))]
     Answer {
         id: i64,
-        answer: String,
+        /// The answer (same as `--answer`).
+        #[arg(value_name = "ANSWER", group = "answer_value")]
+        answer_pos: Option<String>,
+        /// The answer (same as positional `<ANSWER>`).
+        #[arg(
+            long = "answer",
+            value_name = "ANSWER",
+            group = "answer_value",
+            allow_hyphen_values = true
+        )]
+        answer: Option<String>,
         #[arg(long, allow_hyphen_values = true, help = at_most(
             "The user's words that approve this answer, quoted",
             board_proto::APPROVAL_SAID_CHARS_MAX,
@@ -2516,6 +2556,31 @@ impl Command {
             } => {
                 parse_handoff_args(args, now.is_some() && next.is_some())?;
             }
+            Self::Lease {
+                globs,
+                board,
+                task,
+                ttl_secs,
+                release,
+                force,
+                ..
+            } if release.is_empty()
+                && !force
+                && globs
+                    .first()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("release"))
+                && globs.len() > 1
+                && (board.is_some() || task.is_some() || ttl_secs.is_some()) =>
+            {
+                bail!(
+                    "`board lease release` releases your own leases by id or glob and \
+                     cannot be combined with --board, --task, or --ttl-secs: run \
+                     `board lease release <id|glob>...` (or `board unlease <id|glob>...`, \
+                     or `board leases --mine` to see your active leases). If you really \
+                     want to lease a path named {:?}, pass --force",
+                    globs[0]
+                );
+            }
             _ => {}
         }
         Ok(())
@@ -2768,13 +2833,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ops::status(&ctx()?, board, detailed, chrono::Utc::now()).await?
         }
         Command::Ls(a) => {
+            let board = a.resolved_board();
             let statuses = if a.done {
                 vec![TaskStatus::Done]
             } else {
                 a.status
             };
             let query = TaskQuery {
-                board: a.board,
+                board,
                 status: None,
                 statuses,
                 owner: a.owner,
@@ -2999,6 +3065,39 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .map(|raw| ops::LeaseReleaseTarget::parse_cli(raw))
                     .collect();
                 ops::release_leases(&ctx()?, targets, dir).await?
+            } else if !force
+                && globs
+                    .first()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("release"))
+            {
+                let release_targets = &globs[1..];
+                if !release_targets.is_empty() {
+                    let targets = release_targets
+                        .iter()
+                        .map(|raw| ops::LeaseReleaseTarget::parse_cli(raw))
+                        .collect();
+                    ops::release_leases(&ctx()?, targets, dir).await?
+                } else if board.is_none() && task.is_none() && ttl_secs.is_none() && dir.is_none() {
+                    let ctx = ctx()?;
+                    if ctx
+                        .repo
+                        .root
+                        .as_deref()
+                        .is_some_and(|root| root.join(&globs[0]).exists())
+                    {
+                        ops::lease_paths(&ctx, globs, board, task, dir, ttl_secs, force).await?
+                    } else {
+                        bail!(
+                            "`board lease release` requires at least one lease id or glob: run \
+                             `board lease release <id|glob>...` (or `board unlease <id|glob>...`, \
+                             or `board leases --mine` to see your active leases). If you really \
+                             want to lease a path named {:?}, pass --force",
+                            globs[0]
+                        );
+                    }
+                } else {
+                    ops::lease_paths(&ctx()?, globs, board, task, dir, ttl_secs, force).await?
+                }
             } else {
                 ops::lease_paths(&ctx()?, globs, board, task, dir, ttl_secs, force).await?
             }
@@ -3054,7 +3153,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Secrets => ops::pending_prompts(&ctx()?).await?,
         Command::Withdraw { id } => ops::ask_withdraw(&ctx()?, id).await?,
-        Command::Answer { id, answer } => ops::answer(&ctx()?, id, &answer).await?,
+        Command::Answer {
+            id,
+            answer_pos,
+            answer,
+        } => {
+            let answer = answer
+                .or(answer_pos)
+                .expect("clap requires <ANSWER> or --answer");
+            ops::answer(&ctx()?, id, &answer).await?
+        }
         Command::Join { board } => ops::join(&ctx()?, board).await?,
         Command::Boards { repo } => ops::boards(&ctx()?, repo.as_deref()).await?,
         Command::Pause { boards } => {
@@ -3217,7 +3325,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
             .await?;
             ops::usage_approved(&user_ctx, &bucket, reserve.0, until, said).await?
         }
-        Command::Approved(ApprovedCommand::Answer { id, answer, said }) => {
+        Command::Approved(ApprovedCommand::Answer {
+            id,
+            answer_pos,
+            answer,
+            said,
+        }) => {
+            let answer = answer
+                .or(answer_pos)
+                .expect("clap requires <ANSWER> or --answer");
             // The user's login, not the session's device token; the agent is recorded.
             let ctx = Ctx::load_user_login(agent()?)?;
             ops::ask_approved(&ctx, id, answer, said).await?
@@ -4370,7 +4486,7 @@ mod tests {
             ),
             (
                 "lease-paths",
-                "{leases: [...], conflicts: [...], warning?}, or {released: [...]} with --release",
+                "{leases: [...], conflicts: [...], warning?}, or {released: [...]} with `--release` or `lease release`",
             ),
         ] {
             let err = cmd
@@ -6473,5 +6589,141 @@ mod tests {
             .to_string();
         assert!(help.contains("--check <cmd> <code>"), "{help}");
         assert!(help.contains("[alias: --exit-code]"), "{help}");
+    }
+
+    #[test]
+    fn ls_positional_board_approved_answer_flag_feedback_verify_and_lease_release_parse() {
+        // `board ls <board>` and `board list <board>` accept positional board slug.
+        for argv in [
+            &["board", "ls", "agent-board"][..],
+            &["board", "list", "agent-board", "--open"],
+            &["board", "ls", "--open", "agent-board"],
+            &["board", "ls", "--board", "agent-board"],
+        ] {
+            let cli = try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Command::Ls(ls) = cli.command else {
+                panic!("expected Ls for {argv:?}");
+            };
+            assert_eq!(
+                ls.resolved_board().as_ref().map(BoardSlug::as_str),
+                Some("agent-board"),
+                "{argv:?}"
+            );
+        }
+        // Passing both positional `<BOARD>` and `--board` conflicts cleanly.
+        let conflict =
+            try_parse_from(["board", "ls", "agent-board", "--board", "agent-board"]).unwrap_err();
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        // `board approved answer` and `board answer` accept both positional and `--answer`.
+        for argv in [
+            &["board", "approved", "answer", "42", "Yes", "--said", "ok"][..],
+            &[
+                "board", "approved", "answer", "42", "--answer", "Yes", "--said", "ok",
+            ],
+            &[
+                "board",
+                "approved",
+                "answer",
+                "42",
+                "--said",
+                "ok",
+                "--answer=- hyphen",
+            ],
+        ] {
+            let cli = try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Command::Approved(ApprovedCommand::Answer {
+                id,
+                answer_pos,
+                answer,
+                said,
+            }) = cli.command
+            else {
+                panic!("expected Approved Answer for {argv:?}");
+            };
+            assert_eq!(id, 42);
+            assert_eq!(said, "ok");
+            assert!(answer.or(answer_pos).is_some(), "{argv:?}");
+        }
+        assert_eq!(
+            try_parse_from(["board", "approved", "answer", "42", "--said", "ok"])
+                .unwrap_err()
+                .kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            try_parse_from([
+                "board", "approved", "answer", "42", "Pos", "--answer", "Flag", "--said", "ok"
+            ])
+            .unwrap_err()
+            .kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+        for argv in [
+            &["board", "answer", "42", "Yes"][..],
+            &["board", "answer", "42", "--answer", "Yes"],
+        ] {
+            let cli = try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Command::Answer {
+                id,
+                answer_pos,
+                answer,
+            } = cli.command
+            else {
+                panic!("expected Answer for {argv:?}");
+            };
+            assert_eq!(id, 42);
+            assert_eq!(answer.or(answer_pos).as_deref(), Some("Yes"));
+        }
+        assert_eq!(
+            try_parse_from(["board", "answer", "42", "Pos", "--answer", "Flag"])
+                .unwrap_err()
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+
+        // `board feedback --activity verify` is accepted; `unknown` is rejected.
+        let cli =
+            try_parse_from(["board", "feedback", "--activity", "verify", "checked it"]).unwrap();
+        let Command::Feedback { activity, .. } = cli.command else {
+            panic!("expected Feedback");
+        };
+        assert_eq!(activity, Some(FeedbackActivity::Verify));
+        assert!(
+            try_parse_from(["board", "feedback", "--activity", "unknown", "checked it"]).is_err()
+        );
+        let mut cmd = command();
+        let fb_help = cmd
+            .try_get_matches_from_mut(["board", "feedback", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(fb_help.contains("verify"), "{fb_help}");
+        assert!(!fb_help.contains("unknown"), "{fb_help}");
+
+        // `board lease release <targets...>` rejects conflicting creation flags in CLI guard.
+        for bad in [
+            &["board", "lease", "release", "42", "--task", "factory-1"][..],
+            &["board", "lease", "release", "42", "--board", "factory"],
+            &["board", "lease", "release", "42", "--ttl-secs", "120"],
+        ] {
+            let cli = try_parse_from(bad).unwrap();
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
+            assert!(
+                err.contains("board lease release") && err.contains("--force"),
+                "{bad:?}: {err}"
+            );
+        }
+        // `--force` bypasses the `lease release` conflict guard.
+        let forced = try_parse_from([
+            "board",
+            "lease",
+            "--force",
+            "release",
+            "42",
+            "--task",
+            "factory-1",
+        ])
+        .unwrap();
+        assert!(forced.command.check_cli_guards().is_ok());
     }
 }

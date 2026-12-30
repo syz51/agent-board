@@ -161,7 +161,7 @@ const PRIORITIES: &[&str] = &["p1", "p2", "p3"];
 const SIZES: &[&str] = &["xs", "s", "m", "l"];
 const SIZES_OR_NONE: &[&str] = &["xs", "s", "m", "l", "none"];
 const ACTIVITIES: &[&str] = &[
-    "explore", "research", "design", "plan", "build", "review", "operate", "other",
+    "explore", "research", "design", "plan", "build", "verify", "review", "operate", "other",
 ];
 
 const TOOLS: &[ToolSpec] = &[
@@ -712,12 +712,12 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "task",
-                    task_arg("Task; leases end on done, dropped or open."),
+                    task_arg("Task; infers repo, ends on done/dropped/open."),
                     false,
                 ),
                 (
                     "dir",
-                    s("Checkout dir to lease in. Default: cwd.", DIR_MAX),
+                    s("Checkout dir (overrides task/cwd).", DIR_MAX),
                     false,
                 ),
                 (

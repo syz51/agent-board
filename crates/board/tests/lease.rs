@@ -53,6 +53,24 @@ fn overlaps_name_the_task_its_status_and_the_holders_handle() {
             handles: Default::default(),
         },
     );
+    stub.on(
+        "GET /v1/boards/acme",
+        board_fixture("acme", &["github.com/acme/web"]),
+    );
+    stub.on(
+        "GET /v1/tasks/acme-8",
+        TaskDetail {
+            task: task_fixture("acme-8", "Edit web"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
     // acme-9 and the other holder have no stub: their lookups fail, and the lease call
     // still succeeds, printing the bare ids.
     stub.on(
@@ -127,6 +145,24 @@ fn renewing_an_earlier_lease_says_earlier_lease_holds_over_a_later_peer() {
         "GET /v1/tasks/acme-54",
         TaskDetail {
             task,
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
+    stub.on(
+        "GET /v1/boards/acme",
+        board_fixture("acme", &["github.com/acme/web"]),
+    );
+    stub.on(
+        "GET /v1/tasks/acme-43",
+        TaskDetail {
+            task: task_fixture("acme-43", "Earlier lease task"),
             notes: vec![],
             evidence: vec![],
             blocks: vec![],
@@ -349,6 +385,24 @@ fn lease_dir_leases_in_that_repo_and_errors_with_next_step() {
 
     // Running from cwd inside the origin-less repo leases under `local://local-only`.
     stub.clear();
+    stub.on(
+        "GET /v1/boards/acme",
+        board_fixture("acme", &["local://local-only"]),
+    );
+    stub.on(
+        "GET /v1/tasks/acme-8",
+        TaskDetail {
+            task: task_fixture("acme-8", "Local lease task"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
     let out = board(
         &home,
         &no_origin,
@@ -472,6 +526,20 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
     stub.on(
         "GET /v1/boards/acme",
         board_fixture("acme", &["github.com/acme/web"]),
+    );
+    stub.on(
+        "GET /v1/tasks/acme-8",
+        TaskDetail {
+            task: task_fixture("acme-8", "Web task"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
     );
     stub.on(
         "GET /v1/tasks/acme-8",
@@ -854,6 +922,70 @@ fn unlease_and_lease_release_drop_by_id_or_glob() {
             && err.contains("#43"),
         "{err}"
     );
+    // `board lease release 42`, `board lease release #43 --json`, and `board lease release main-merge`
+    // work as ergonomic aliases for `board unlease` / `board lease --release`.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "release", "42"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "released lease #42");
+    assert_eq!(stub.requests_to("DELETE /v1/leases/42").len(), 1);
+    assert!(stub.requests_to("GET /v1/leases").is_empty());
+
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "release", "#43", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout(&out)).unwrap(),
+        serde_json::json!({ "released": [43] })
+    );
+    assert_eq!(stub.requests_to("DELETE /v1/leases/43").len(), 1);
+
+    stub.clear();
+    stub.on("GET /v1/leases", vec![lease(42, ME, None, "main-merge")]);
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "release", "main-merge"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "released lease #42 github.com/acme/web \"main-merge\""
+    );
+    assert_eq!(stub.requests_to("DELETE /v1/leases/42").len(), 1);
+
+    // `board lease release` without targets reports clear usage guidance (no lease created).
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "release"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("board lease release <id|glob>")
+            && err.contains("board unlease")
+            && err.contains("--force"),
+        "{err}"
+    );
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
 }
 
 #[test]
@@ -878,7 +1010,7 @@ fn lease_refuses_subcommand_word_when_no_path_exists_and_allows_existing_or_forc
     );
 
     // Mistyped subcommands like `board lease list agent-board` refuse without creating leases.
-    for word in ["list", "ls", "release", "show", "rm"] {
+    for word in ["list", "ls", "show", "rm"] {
         stub.clear();
         let out = board(
             &home,
@@ -902,17 +1034,19 @@ fn lease_refuses_subcommand_word_when_no_path_exists_and_allows_existing_or_forc
         );
     }
 
-    // `--force` overrides the guard when genuinely leasing a non-existent path.
-    stub.clear();
-    let out = board(
-        &home,
-        &repo,
-        &[("T3CODE_THREAD_ID", "thread-1")],
-        &["lease", "--force", "list"],
-        "",
-    );
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stub.requests_to("POST /v1/leases").len(), 1);
+    // `--force` overrides the guard when genuinely leasing a non-existent path (including `release`).
+    for word in ["list", "release"] {
+        stub.clear();
+        let out = board(
+            &home,
+            &repo,
+            &[("T3CODE_THREAD_ID", "thread-1")],
+            &["lease", "--force", word],
+            "",
+        );
+        assert!(out.status.success(), "{word}: {}", stderr(&out));
+        assert_eq!(stub.requests_to("POST /v1/leases").len(), 1);
+    }
 
     // A non-subcommand sentinel like `main-merge` works without `--force`.
     stub.clear();
@@ -957,6 +1091,20 @@ fn lease_board_validates_checkout_and_task_and_resolves_single_repo_board() {
     stub.on(
         "GET /v1/boards/acme",
         board_fixture("acme", &["github.com/acme/web"]),
+    );
+    stub.on(
+        "GET /v1/tasks/acme-8",
+        TaskDetail {
+            task: task_fixture("acme-8", "Web task"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
     );
     stub.on(
         "GET /v1/boards/multi",
@@ -1189,4 +1337,256 @@ fn lease_board_validates_checkout_and_task_and_resolves_single_repo_board() {
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(err.contains("--release"), "{err}");
+}
+
+#[test]
+fn lease_task_infers_repo_from_another_checkout_or_errors_on_ambiguous_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let home = home_for(dir.path(), &stub.url);
+    let repo_web = git_repo(dir.path(), "git@github.com:acme/web.git");
+    let ops_dir = tempfile::tempdir().unwrap();
+    let repo_ops = git_repo(ops_dir.path(), "git@github.com:acme/ops.git");
+
+    stub.on(
+        &format!("GET /v1/agents/{}", enc(ME)),
+        agent_fixture(ME, DEVICE, AgentState::Running),
+    );
+    stub.on(
+        "GET /v1/boards/dotfiles",
+        board_fixture("dotfiles", &["github.com/acme/dotfiles"]),
+    );
+    stub.on(
+        "GET /v1/tasks/dotfiles-1207",
+        TaskDetail {
+            task: task_fixture("dotfiles-1207", "Update zsh config"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
+    stub.on(
+        "GET /v1/boards/multi",
+        board_fixture("multi", &["github.com/acme/web", "github.com/acme/skills"]),
+    );
+    let mut routed = task_fixture("multi-2", "Edit skills");
+    routed.repo = Some("github.com/acme/skills".into());
+    stub.on(
+        "GET /v1/tasks/multi-2",
+        TaskDetail {
+            task: routed,
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
+    stub.on(
+        "GET /v1/tasks/multi-3",
+        TaskDetail {
+            task: task_fixture("multi-3", "Ambiguous multi"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
+    stub.on("GET /v1/boards/empty", board_fixture("empty", &[]));
+    stub.on(
+        "GET /v1/tasks/empty-1",
+        TaskDetail {
+            task: task_fixture("empty-1", "Repo-less board task"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
+    let mut dotfiles_lease = lease(96, ME, Some("dotfiles-1207"), "zshrc");
+    dotfiles_lease.repo = "github.com/acme/dotfiles".into();
+    stub.on(
+        "POST /v1/leases",
+        LeaseResult {
+            leases: vec![dotfiles_lease],
+            conflicts: vec![],
+            later_conflicts: vec![],
+            warning: None,
+        },
+    );
+
+    // 1. Running `board lease --task dotfiles-1207 zshrc` from another repo (`web`) infers
+    //    `github.com/acme/dotfiles` from the task's single-repo board instead of leasing `web`.
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--task", "dotfiles-1207", "zshrc"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/dotfiles"
+    );
+
+    // 2. Same works when `--board dotfiles` is also passed from another repo.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &[
+            "lease",
+            "--board",
+            "dotfiles",
+            "--task",
+            "dotfiles-1207",
+            "zshrc",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/dotfiles"
+    );
+
+    // 3. Explicit `task.repo` overrides cwd even when cwd is another repo on the same board.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--task", "multi-2", "scripts/**"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/skills"
+    );
+
+    // 4. Multi-repo board with `task.repo = None` uses cwd when cwd is one of the board's repos.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--task", "multi-3", "src/**"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/web"
+    );
+
+    // 5. Multi-repo board with `task.repo = None` errors clearly when cwd is an unrelated repo.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_ops,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--task", "multi-3", "src/**"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("github.com/acme/ops")
+            && err.contains("multi-3")
+            && err.contains("board multi")
+            && err.contains("github.com/acme/web")
+            && err.contains("github.com/acme/skills")
+            && err.contains("--dir"),
+        "{err}"
+    );
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
+
+    // 6. Explicit `--dir` still overrides `--task` repo inference.
+    stub.clear();
+    let repo_ops_str = repo_ops.to_string_lossy().into_owned();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &[
+            "lease",
+            "--task",
+            "dotfiles-1207",
+            "--dir",
+            &repo_ops_str,
+            "deploy/**",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/ops"
+    );
+
+    // 7. Repo-less board (`empty`) falls back to cwd when `--board` is omitted, and still
+    //    errors when `--board empty` is passed explicitly.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--task", "empty-1", "src/**"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/web"
+    );
+
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "empty", "--task", "empty-1", "src/**"],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("lists no repos"), "{}", stderr(&out));
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
+
+    // 8. A file named `list` in cwd does not exempt `board lease --task dotfiles-1207 list`
+    //    because the lease targets `dotfiles`, not cwd (`web`).
+    std::fs::write(repo_web.join("list"), "web local file\n").unwrap();
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--task", "dotfiles-1207", "list"],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("looks like a subcommand"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
 }

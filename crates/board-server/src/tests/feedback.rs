@@ -1063,12 +1063,42 @@ async fn reports_are_validated() {
         json!({ "about": "board", "text": "x", "signature": "s".repeat(121) }),
         json!({ "about": "board", "text": "x".repeat(32001) }),
         json!({ "about": "board", "text": "x", "activity": "napping" }),
+        json!({ "about": "board", "text": "x", "activity": "unknown" }),
     ] {
         let (code, _, v) = t
             .fail("POST", "/v1/feedback", Some(A), Some(body.clone()))
             .await;
         assert_eq!(code, 400, "{body}: {v}");
     }
+    // Invalid / unknown activity returns an actionable hint naming `verify`.
+    let (code, _, v) = t
+        .fail(
+            "POST",
+            "/v1/feedback",
+            Some(A),
+            Some(json!({ "about": "board", "text": "x", "activity": "napping" })),
+        )
+        .await;
+    assert_eq!(code, 400);
+    assert_eq!(v["code"], "invalid");
+    assert!(
+        v["next"].as_str().unwrap_or("").contains("verify"),
+        "next hint should list verify: {v}"
+    );
+    // `activity: "verify"` is accepted and round-trips on the filed feedback item.
+    let filed = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(A),
+            Some(json!({
+                "about": "board",
+                "text": "Verify activity check",
+                "activity": "verify"
+            })),
+        )
+        .await;
+    assert_eq!(filed["task"]["feedback"]["activity"], "verify");
     let (code, _, _) = t
         .fail(
             "POST",
