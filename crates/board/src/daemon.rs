@@ -310,6 +310,158 @@ impl Default for Timing {
     }
 }
 
+use tracing::instrument::WithSubscriber as _;
+
+/// Snapshot shared between `Daemon::send_heartbeat` and the background heartbeat keepalive
+/// task spawned by `Daemon::follow` so long reconcile/flush steps cannot let `heartbeat_at`
+/// age past the server's 90s stale threshold (`agent-board-1170`).
+struct HeartbeatKeepaliveState {
+    last_sent: tokio::time::Instant,
+    payload: Option<DeviceHeartbeat>,
+    weight_units: u32,
+    reserve_units: u32,
+    unsupported: bool,
+}
+
+impl Default for HeartbeatKeepaliveState {
+    fn default() -> Self {
+        Self {
+            last_sent: tokio::time::Instant::now(),
+            payload: None,
+            weight_units: 0,
+            reserve_units: 0,
+            unsupported: false,
+        }
+    }
+}
+
+/// RAII guard that stops background `Daemon::follow` tasks on any exit or drop.
+struct StopOnDrop(Stopper);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Spawns a lightweight background heartbeat keepalive task while `Daemon::follow` is active.
+/// In normal operation `Step::Heartbeat` runs every `heartbeat_every` (30s) and resets
+/// `last_sent`, so this task stays completely idle. Only when the main loop is occupied for
+/// `>= 1.5 * heartbeat_every` (45s, half the 90s server stale window) does it emit a keepalive
+/// heartbeat with fresh `free_units` from `daemon.db`, preventing false `asleep`/`stale` flaps.
+#[allow(clippy::too_many_arguments)]
+fn spawn_heartbeat_keepalive(
+    state: Arc<std::sync::Mutex<HeartbeatKeepaliveState>>,
+    client: Client,
+    device: DeviceName,
+    db: LocalDb,
+    reachability: Arc<ServerReachability>,
+    clock: Clock,
+    heartbeat_every: Duration,
+    mut shutdown: Shutdown,
+) -> tokio::task::JoinHandle<()> {
+    let keepalive_after = heartbeat_every
+        .saturating_add(heartbeat_every / 2)
+        .max(Duration::from_millis(20));
+    tokio::spawn(
+        async move {
+            loop {
+                let wait = {
+                    let guard = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.unsupported {
+                        break;
+                    }
+                    keepalive_after.saturating_sub(guard.last_sent.elapsed())
+                };
+                if !wait.is_zero() {
+                    tokio::select! {
+                        () = shutdown.wait() => break,
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
+                let maybe_body = {
+                    let guard = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.unsupported {
+                        break;
+                    }
+                    if guard.last_sent.elapsed() < keepalive_after {
+                        continue;
+                    }
+                    guard.payload.as_ref().map(|p| {
+                        let mut body = p.clone();
+                        if guard.weight_units > 0
+                            && let Ok(free) = db.free_units(guard.weight_units, guard.reserve_units)
+                        {
+                            body.free_units = Some(free);
+                        }
+                        body
+                    })
+                };
+                let Some(body) = maybe_body else {
+                    tokio::select! {
+                        () = shutdown.wait() => break,
+                        () = tokio::time::sleep(keepalive_after) => {}
+                    }
+                    continue;
+                };
+                let now = (clock)();
+                if !reachability.should_attempt(ReachabilityLoop::Heartbeat, now) {
+                    tokio::select! {
+                        () = shutdown.wait() => break,
+                        () = tokio::time::sleep(keepalive_after) => {}
+                    }
+                    continue;
+                }
+                let res = tokio::select! {
+                    res = client.device_heartbeat(&device, &body) => res,
+                    () = shutdown.wait() => break,
+                };
+                match res {
+                    Ok(_) => {
+                        reachability.record_reachable(ReachabilityLoop::Heartbeat, (clock)());
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.last_sent = tokio::time::Instant::now();
+                    }
+                    Err(err) if is_heartbeat_unsupported(&err) => {
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.unsupported = true;
+                        break;
+                    }
+                    Err(err) if is_transient_unavailable(&err) => {
+                        reachability.record_unreachable_and_log(
+                            ReachabilityLoop::Heartbeat,
+                            &err,
+                            (clock)(),
+                            heartbeat_every.saturating_mul(2),
+                        );
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.last_sent = tokio::time::Instant::now();
+                    }
+                    Err(err) => {
+                        reachability.clear_loop_backoff(ReachabilityLoop::Heartbeat);
+                        tracing::warn!("background device heartbeat keepalive: {err:#}");
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.last_sent = tokio::time::Instant::now();
+                    }
+                }
+            }
+        }
+        .with_current_subscriber(),
+    )
+}
+
 pub struct Daemon {
     ctx: Ctx,
     /// Optional primary interactive agent host plugin (such as T3 Code, Orca, Herder, Pi, or
@@ -380,7 +532,18 @@ pub struct Daemon {
     /// True once startup/reconnect reconciliation of orphaned local transcript files has run.
     orphaned_transcripts_checked: bool,
     /// Run ids already archived (or confirmed not needing archival) in this daemon process.
-    archived_transcripts: BTreeSet<String>,
+    archived_transcripts: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Run ids whose transcript archive retries have been exhausted (persisted in `daemon.db`
+    /// `kv_state[exhausted_transcript_archives]`) so reconnects/restarts do not re-enqueue them.
+    exhausted_transcripts: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Rate-limits archive failure `WARN` logs so prolonged storage slowness cannot storm `watch.log`.
+    archive_warn_limiter: Arc<std::sync::Mutex<telemetry::ArchiveWarnLimiter>>,
+    /// Wakeup signal for the background transcript archive worker spawned by `Daemon::follow`.
+    archive_notify: Arc<tokio::sync::Notify>,
+    /// Live `[archive]` config channel read by the background transcript archive worker.
+    archive_config_tx: tokio::sync::watch::Sender<Option<ArchiveConfig>>,
+    /// Shared heartbeat keepalive state updated by `send_heartbeat` and watched during `follow`.
+    heartbeat_keepalive: Arc<std::sync::Mutex<HeartbeatKeepaliveState>>,
     /// Local directories holding Antigravity conversation `.db` files for read-only token
     /// backfill on standalone Antigravity interactive runs. Overridable in tests.
     antigravity_conversation_dirs: Vec<PathBuf>,
@@ -604,6 +767,12 @@ impl Daemon {
                 (placeholder, RunnerRegistry::new(), true)
             }
         };
+        let exhausted_transcripts: BTreeSet<String> = db
+            .load_kv_json(KV_EXHAUSTED_TRANSCRIPT_ARCHIVES)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let (archive_config_tx, _) = tokio::sync::watch::channel(ctx.config.archive.clone());
         let worktrees = WorktreeManager::with_store(
             ctx.home.clone(),
             Arc::new(SqliteWorktreeStore::new(db.clone())),
@@ -636,7 +805,16 @@ impl Daemon {
             usage_buckets_unsupported: false,
             usage_from_fallback: false,
             orphaned_transcripts_checked: false,
-            archived_transcripts: BTreeSet::new(),
+            archived_transcripts: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            exhausted_transcripts: Arc::new(std::sync::Mutex::new(exhausted_transcripts)),
+            archive_warn_limiter: Arc::new(std::sync::Mutex::new(
+                telemetry::ArchiveWarnLimiter::default(),
+            )),
+            archive_notify: Arc::new(tokio::sync::Notify::new()),
+            archive_config_tx,
+            heartbeat_keepalive: Arc::new(
+                std::sync::Mutex::new(HeartbeatKeepaliveState::default()),
+            ),
             antigravity_conversation_dirs: crate::runner::default_antigravity_conversation_dirs(),
             token_backfill_checked: BTreeSet::new(),
             last_token_backfill: None,
@@ -785,7 +963,9 @@ impl Daemon {
     /// Overrides the configured `[archive]` transcript archival settings.
     #[must_use]
     pub fn with_archive_config(mut self, archive: Option<ArchiveConfig>) -> Self {
-        self.ctx.config.archive = archive;
+        self.ctx.config.archive = archive.clone();
+        self.archive_config_tx.send_replace(archive);
+        self.archive_notify.notify_one();
         self
     }
 
@@ -1340,6 +1520,22 @@ impl Daemon {
         if new.archive != current.archive {
             current.archive = new.archive;
             self.orphaned_transcripts_checked = false;
+            {
+                let mut exhausted = self
+                    .exhausted_transcripts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !exhausted.is_empty() {
+                    exhausted.clear();
+                    let _ = self.db.save_kv_json(
+                        KV_EXHAUSTED_TRANSCRIPT_ARCHIVES,
+                        &*exhausted,
+                        (self.clock)(),
+                    );
+                }
+            }
+            self.archive_config_tx.send_replace(current.archive.clone());
+            self.archive_notify.notify_one();
             tracing::info!("re-read {}: archive settings updated", path.display());
         }
         if new.build_cache != current.build_cache {
@@ -1657,6 +1853,8 @@ impl Daemon {
         }
         self.sync_resource_ledger(now);
         let body = self.build_heartbeat_at(now);
+        let weight_units = body.capacity.as_ref().map_or(0, |c| c.weight_units);
+        let reserve_units = device::reserve_units(&self.ctx.config);
         match self
             .client()
             .device_heartbeat(&self.ctx.device, &body)
@@ -1664,13 +1862,28 @@ impl Daemon {
         {
             Ok(entry) => {
                 self.set_server_device_draining(entry.drain);
-                if let Some(holds) = body.t3_list_holds {
+                if let Some(holds) = body.t3_list_holds.clone() {
                     self.last_reported_t3_holds = Some(holds);
+                }
+                {
+                    let mut keepalive = self
+                        .heartbeat_keepalive
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    keepalive.last_sent = tokio::time::Instant::now();
+                    keepalive.payload = Some(body);
+                    keepalive.weight_units = weight_units;
+                    keepalive.reserve_units = reserve_units;
+                    keepalive.unsupported = false;
                 }
                 Ok(true)
             }
             Err(err) if is_heartbeat_unsupported(&err) => {
                 self.heartbeat_unsupported = true;
+                self.heartbeat_keepalive
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unsupported = true;
                 tracing::warn!(
                     "device heartbeat endpoint unsupported by server ({err:#}); disabling periodic heartbeats until restart"
                 );
@@ -2891,6 +3104,9 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
                 daemon.reconcile(Utc::now()).await?;
             }
             daemon.flush(Utc::now()).await;
+            if let Err(err) = daemon.flush_telemetry_outbox(Utc::now()).await {
+                tracing::warn!("flushing telemetry outbox: {err:#}");
+            }
             if let Err(err) = daemon.send_heartbeat(Utc::now()).await {
                 tracing::warn!("device heartbeat: {err:#}");
             }
@@ -3032,16 +3248,49 @@ impl Daemon {
     /// to stop. Each step races the request to stop, so a step that waits on a server or
     /// `t3` never delays the exit; every step is safe to cut short.
     pub async fn follow(&mut self, shutdown: &mut Shutdown) -> Result<()> {
+        let (bg_stopper, bg_shutdown) = Shutdown::manual();
+        let bg_guard = StopOnDrop(bg_stopper);
+        let archive_task = telemetry::spawn_archive_worker(
+            self.telemetry_archive_context(),
+            self.clock.clone(),
+            self.archive_config_tx.subscribe(),
+            Arc::clone(&self.archive_notify),
+            bg_shutdown.clone(),
+        );
+        let keepalive_task = spawn_heartbeat_keepalive(
+            Arc::clone(&self.heartbeat_keepalive),
+            self.client().clone(),
+            self.ctx.device.clone(),
+            self.db.clone(),
+            Arc::clone(&self.reachability),
+            self.clock.clone(),
+            self.timing.heartbeat_every,
+            bg_shutdown,
+        );
+        let res = self.follow_loop(shutdown).await;
+        drop(bg_guard);
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = archive_task.await;
+            let _ = keepalive_task.await;
+        })
+        .await;
+        res
+    }
+
+    async fn follow_loop(&mut self, shutdown: &mut Shutdown) -> Result<()> {
         let _drain_guard = DrainAttachedGuard::attach(Arc::clone(&self.drain));
         let drain_notify = self.drain.notify_handle();
         let first = self.timing.reconnect_first;
         let mut delay = first;
         let mut reconcile_tick = tokio::time::interval(self.timing.reconcile_every);
+        reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut local_interactive_sync_tick =
             tokio::time::interval(self.timing.local_interactive_sync_every);
         local_interactive_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut flush_tick = tokio::time::interval(self.timing.flush_every);
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut heartbeat_tick = tokio::time::interval(self.timing.heartbeat_every);
+        heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut drain_poll_tick = tokio::time::interval(self.timing.drain_poll_every);
         drain_poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut was_draining = false;

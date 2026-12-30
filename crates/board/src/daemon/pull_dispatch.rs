@@ -731,9 +731,7 @@ impl Daemon {
                 self.last_token_backfill = Some(now);
             }
         }
-        if let Err(err) = self.flush_telemetry_outbox(now).await {
-            tracing::warn!("flushing telemetry outbox: {err:#}");
-        }
+        self.notify_archive_worker();
         self.cleanup_ended_worktrees(now).await;
         self.reconcile_local_interactive_agents_budgeted(now, reconcile_deadline, true)
             .await;
@@ -1900,8 +1898,6 @@ impl Daemon {
         }
         let _ = self.db.remove_resource(&format!("run:{run_id}"));
         self.state.managed_runs.remove(run_id);
-        if self.enqueue_transcript_archive(run_id, Some(claimed.board.clone()), now) {
-            let _ = self.flush_telemetry_outbox(now).await;
-        }
+        let _ = self.enqueue_transcript_archive(run_id, Some(claimed.board.clone()), now);
     }
 }

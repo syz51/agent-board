@@ -574,7 +574,7 @@ impl Daemon {
                 tracing::debug!("zeroized and unlinked {purged} expired local secret file(s)");
             }
         }
-        let _ = self.flush_telemetry_outbox(now).await;
+        self.notify_archive_worker();
         self.maybe_prune_local_state(now);
         let _ = self.save_at(now);
         Ok(())
@@ -634,6 +634,7 @@ impl Daemon {
             }
         }
 
+        let mut existing_stems = BTreeSet::new();
         let mut removed = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -643,6 +644,7 @@ impl Daemon {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
+            existing_stems.insert(stem.to_owned());
             if protected.contains(stem) {
                 continue;
             }
@@ -653,15 +655,45 @@ impl Daemon {
                 continue;
             };
             let mtime: Timestamp = chrono::DateTime::<chrono::Utc>::from(modified);
-            let max_age = if self.archived_transcripts.contains(stem) {
+            let is_archived = self
+                .archived_transcripts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(stem);
+            let max_age = if is_archived {
                 ARCHIVED_TRANSCRIPT_LOCAL_GRACE
             } else {
                 UNARCHIVED_TRANSCRIPT_LOCAL_RETENTION
             };
             if now - mtime >= max_age && std::fs::remove_file(&path).is_ok() {
-                self.archived_transcripts.remove(stem);
+                self.archived_transcripts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(stem);
+                existing_stems.remove(stem);
                 removed += 1;
             }
+        }
+        // Drop exhausted-archive markers once their local transcript file is gone so the
+        // persisted KV set stays bounded over long daemon lifetimes.
+        let exhausted_changed = {
+            let mut exhausted = self
+                .exhausted_transcripts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = exhausted.len();
+            exhausted.retain(|stem| existing_stems.contains(stem));
+            exhausted.len() != before
+        };
+        if exhausted_changed {
+            let snapshot = self
+                .exhausted_transcripts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let _ = self
+                .db
+                .save_kv_json(KV_EXHAUSTED_TRANSCRIPT_ARCHIVES, &snapshot, now);
         }
         removed
     }

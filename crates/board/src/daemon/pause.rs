@@ -396,7 +396,7 @@ impl Daemon {
             let _ = self
                 .db
                 .save_kv_json("managed_runs", &self.state.managed_runs, now);
-            let _ = self.flush_telemetry_outbox(now).await;
+            self.notify_archive_worker();
         }
 
         // 2. Interrupt held running interactive sessions for `board` on this device via
