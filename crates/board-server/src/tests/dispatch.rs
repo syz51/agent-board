@@ -27765,4 +27765,133 @@ async fn release_away_owner_fast_releases_terminal_non_resumable_managed_workers
         vec![t_orphan_dead],
         "orphaned dead ACP worker must fast-release while revived orphan stays protected: {resp2}"
     );
+
+    // 4. Late `set_state(ended)` after run `ended_at` (which advances `last_seen > ended_at`)
+    //    must NOT suppress fast-release, and a quota-paused non-resumable worker (`paused`
+    //    whose `paused_until` later expires) must also fast-release once `now >= paused_until`.
+    let late_end_owner = "antigravity:run-late-ended";
+    let (t_late_end, _) = setup_worker(
+        &t,
+        "fast-hk-4",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        late_end_owner,
+        "Late exit hook ended ACP worker",
+        Some("preempted"),
+    )
+    .await;
+    t.advance(TimeDelta::seconds(5));
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{late_end_owner}/state"),
+        Some(late_end_owner),
+        Some(json!({ "state": "ended", "paused_until": null })),
+    )
+    .await;
+    let (s, resp3) = claim_as(&t, &hk_tok, claim_hk()).await;
+    assert_eq!(s, 200, "{resp3}");
+    let claimed3: Vec<String> = resp3["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            c["housekeeping_action"]["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        claimed3,
+        vec![t_late_end],
+        "late set_state(ended) advancing last_seen must not suppress fast-release: {resp3}"
+    );
+
+    // 5. Orphaned non-resumable ACP worker that filed an ask and had its task parked `blocked`
+    //    (with `owner` cleared) must be picked up immediately by `AnswerGoneAsker` once the
+    //    user answers the ask, without waiting `stale_secs` (30m) while `agents.state == 'running'`.
+    let orphan_asker = "antigravity:run-orphan-asker";
+    let (t_orphan_ask, _) = setup_worker(
+        &t,
+        "fast-hk-4",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        orphan_asker,
+        "Orphaned ACP worker with ask",
+        None,
+    )
+    .await;
+    let ask_resp = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(orphan_asker),
+            Some(json!({
+                "agent": orphan_asker,
+                "board": "fast-hk-4",
+                "task": t_orphan_ask,
+                "kind": "decision",
+                "question": "Proceed with option A? Reason: design",
+                "options": ["A", "B"]
+            })),
+        )
+        .await;
+    let orphan_ask_id = ask_resp["id"].as_i64().unwrap();
+    t.advance(TimeDelta::seconds(31));
+    assert!(t.sweep_runs() >= 1);
+    // Simulate ReleaseAwayOwner releasing the away owner and parking `blocked` on the open ask.
+    let (s, rel) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{t_orphan_ask}"),
+            Some(json!({ "version": 2, "status": "open" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{rel}");
+    let rel_ver = rel["version"].as_i64().unwrap();
+    let (s, blk) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{t_orphan_ask}"),
+            Some(json!({
+                "version": rel_ver,
+                "status": "blocked",
+                "blocked_reason": format!("waiting on open ask #{orphan_ask_id}: owner {orphan_asker} away/ended")
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{blk}");
+    // User answers the ask 1 minute later (well before stale_secs); `orphan_asker` is still
+    // `running` with a recent `last_seen`, yet `AnswerGoneAsker` must claim it immediately!
+    t.advance(TimeDelta::seconds(60));
+    let (s, ans) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{orphan_ask_id}/answer"),
+            Some(json!({ "answer": "A" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ans}");
+
+    let (s, resp4) = claim_as(&t, &hk_tok, claim_hk()).await;
+    assert_eq!(s, 200, "{resp4}");
+    let answer_claims: Vec<String> = resp4["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["housekeeping_action"]["action"] == "answer_gone_asker")
+        .map(|c| {
+            c["housekeeping_action"]["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        answer_claims,
+        vec![t_orphan_ask],
+        "answered ask from orphaned non-resumable ACP worker must trigger AnswerGoneAsker immediately: {resp4}"
+    );
 }

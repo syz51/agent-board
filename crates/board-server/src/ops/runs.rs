@@ -2846,13 +2846,20 @@ pub(crate) fn terminal_non_resumable_worker_run(
     if finished.run_state != RunState::Orphaned && owner_state == "running" {
         return Ok(None);
     }
-    if resumed_after_terminal_run(
-        cx,
-        owner,
-        &finished.run_id,
-        owner_last_seen,
-        finished.ended_at,
-    )? {
+    // Only check `resumed_after_terminal_run` when the agent is `running` or `idle`: a real
+    // revive from `ended` via `touch_agent` flips `state` back to `running`, whereas a late
+    // exit hook (`set_state(ended)`) or an expired quota pause (`set_state(paused)` whose
+    // `paused_until <= now`) advances `last_seen` without reviving the worker and must not
+    // suppress fast-release.
+    if matches!(owner_state, "running" | "idle")
+        && resumed_after_terminal_run(
+            cx,
+            owner,
+            &finished.run_id,
+            owner_last_seen,
+            finished.ended_at,
+        )?
+    {
         return Ok(None);
     }
     Ok(Some((

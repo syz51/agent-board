@@ -3191,12 +3191,25 @@ impl DeterministicRunner {
                         open_ask.id
                     ));
                     add_note(client, task_id, agent, NoteKind::Note, text).await?;
+                    // Clear the away owner and release task leases before parking as `blocked`
+                    // so `AnswerGoneAsker` can reopen the task regardless of whether the open
+                    // ask was filed by `owner`, an earlier agent, or `dispatch:*` (the open ask
+                    // prevents any worker from claiming the task during the brief transition).
+                    let released = client
+                        .task_action(task_id, "release")
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "releasing away {owner} on {task_id} before parking blocked on ask #{}",
+                                open_ask.id
+                            )
+                        })?;
                     client
                         .update_task(
                             task_id,
                             &UpdateTask {
                                 agent: Some(agent.clone().into()),
-                                version: detail.task.version,
+                                version: released.version,
                                 status: Some(TaskStatus::Blocked),
                                 title: None,
                                 body: None,
@@ -3204,7 +3217,7 @@ impl DeterministicRunner {
                                 priority: None,
                                 blockers: None,
                                 blocked_reason: Some(format!(
-                                    "waiting on open ask #{} (owner {owner} away/ended)",
+                                    "waiting on open ask #{}: owner {owner} away/ended",
                                     open_ask.id
                                 )),
                                 auto: None,
@@ -7878,12 +7891,17 @@ mod tests {
         let detail_blocked = dispatch_client.task(&t_ask).await.unwrap();
         assert_eq!(detail_blocked.task.status, TaskStatus::Blocked);
         assert!(
+            detail_blocked.task.owner.is_none(),
+            "parking blocked on open ask must clear away owner so AnswerGoneAsker can reopen regardless of asker: {:?}",
+            detail_blocked.task.owner
+        );
+        assert!(
             detail_blocked
                 .task
                 .blocked_reason
                 .as_deref()
-                .is_some_and(|r| r.contains(&format!("#{}", ask.ask.id))),
-            "expected blocked_reason citing ask #{}: {:?}",
+                .is_some_and(|r| r.contains(&format!("ask #{}:", ask.ask.id))),
+            "expected blocked_reason citing `ask #{}:` marker: {:?}",
             ask.ask.id,
             detail_blocked.task.blocked_reason
         );

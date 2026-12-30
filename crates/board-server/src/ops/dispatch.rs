@@ -6743,13 +6743,16 @@ fn enumerate_housekeeping(
         agent_state: Option<String>,
         agent_last_seen: Option<i64>,
         agent_paused_until: Option<i64>,
+        standard_gone: bool,
     }
     let gone_asks: Vec<GoneAskRow> = cx
         .db
         .prepare_cached(&format!(
             "SELECT a.id, a.board, a.task, t.owner, a.agent, t.priority, \
                     COALESCE(a.answered_at, a.created_at), t.expedited, \
-                    ag.state, ag.last_seen, ag.paused_until \
+                    ag.state, ag.last_seen, ag.paused_until, \
+                    ((ag.state = 'ended' AND (ag.paused_until IS NULL OR ag.paused_until <= :now)) \
+                     OR NOT {live}) \
              FROM asks a \
              JOIN boards b ON b.slug = a.board \
              JOIN tasks t ON t.id = a.task \
@@ -6778,6 +6781,16 @@ fn enumerate_housekeeping(
                        AND ( \
                            (ag.state = 'ended' AND (ag.paused_until IS NULL OR ag.paused_until <= :now)) \
                            OR NOT {live} \
+                           OR ( \
+                               (ag.paused_until IS NULL OR ag.paused_until <= :now) \
+                               AND EXISTS ( \
+                                   SELECT 1 FROM runs orp \
+                                   WHERE orp.agent_id = a.agent \
+                                     AND orp.origin = 'managed' \
+                                     AND orp.state = 'orphaned' \
+                                     AND orp.task_id = t.id \
+                               ) \
+                           ) \
                        ) \
                        AND NOT EXISTS ( \
                            SELECT 1 FROM runs r \
@@ -6827,6 +6840,7 @@ fn enumerate_housekeeping(
                 agent_state: r.get(8)?,
                 agent_last_seen: r.get(9)?,
                 agent_paused_until: r.get(10)?,
+                standard_gone: r.get::<_, i64>(11)? != 0,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -6844,6 +6858,7 @@ fn enumerate_housekeeping(
             agent_state,
             agent_last_seen,
             agent_paused_until,
+            standard_gone,
         } = row;
         let lock_key = format!("housekeeping:ask:{ask_id}");
         if conflict_locks.contains_key(&lock_key)
@@ -6851,6 +6866,24 @@ fn enumerate_housekeeping(
         {
             continue;
         }
+        // When a non-dispatch asker only matched via an `orphaned` managed run (still marked
+        // `running` with a recent `last_seen` for `end_unseen`), confirm it is genuinely a
+        // non-resumable managed worker that has not resumed since the orphan event.
+        let orphan_gone_at = if asker.source() != board_proto::AgentSource::Dispatch
+            && !standard_gone
+        {
+            let (Some(st), Some(ls)) = (agent_state.as_deref(), agent_last_seen) else {
+                continue;
+            };
+            let Some((_, _, ended_at)) =
+                crate::ops::runs::terminal_non_resumable_worker_run(cx, &asker, &task_id, st, ls)?
+            else {
+                continue;
+            };
+            Some(ended_at)
+        } else {
+            None
+        };
         // When a non-owner, non-dispatch agent asked on a `blocked` task, only schedule
         // housekeeping if that agent was a registered reviewer for the task (pre-merge or
         // after-merge) or was the actor that last moved the task from `review` to `blocked`
@@ -6903,6 +6936,8 @@ fn enumerate_housekeeping(
         }
         let agent_gone_at = if asker.source() == board_proto::AgentSource::Dispatch {
             None
+        } else if let Some(ended_at) = orphan_gone_at {
+            Some(ended_at)
         } else if agent_state.as_deref() == Some("ended") {
             agent_last_seen.map(|ls| {
                 agent_paused_until
