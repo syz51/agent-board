@@ -3566,3 +3566,89 @@ fn task_show_detailed_allows_up_to_five_ids_and_refuses_more_or_since() {
         );
     }
 }
+
+#[test]
+fn task_add_and_update_forward_bare_and_explicit_single_label_repos() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        "GET /v1/boards",
+        [
+            board_fixture("gl", &["gitlab.com/acme/widget"]),
+            board_fixture("local-host", &["local/masters"]),
+            board_fixture("gh", &["github.com/acme/gh"]),
+        ],
+    );
+    stub.on("GET /v1/tasks", json!([]));
+    stub.on("POST /v1/tasks", task_fixture("gl-1", "Fix widget"));
+    stub.on(
+        "GET /v1/tasks/gl-1",
+        json!({
+            "task": task_fixture("gl-1", "Fix widget"),
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+        }),
+    );
+    stub.on("PATCH /v1/tasks/gl-1", task_fixture("gl-1", "Fix widget"));
+
+    let home = home_for(dir.path(), &stub.url);
+    let mut mcp = Mcp::start(&home, dir.path());
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // task_add with explicit board forwards bare owner/repo unprefixed and preserves
+    // explicit single-label host markers for server-side board.repos canonicalization.
+    for (id, args) in [
+        (
+            2,
+            json!({"board": "gl", "title": "Fix widget", "repo": "acme/widget"}),
+        ),
+        (
+            3,
+            json!({"board": "local-host", "title": "Fix local", "repo": "local/masters"}),
+        ),
+        (
+            4,
+            json!({"board": "gh", "title": "Explicit https", "repo": "https://local/masters"}),
+        ),
+        (
+            5,
+            json!({"board": "gh", "title": "Explicit scp", "repo": "git@local:masters"}),
+        ),
+    ] {
+        let resp = mcp.call(id, "task_add", args);
+        assert_ne!(resp["isError"], true, "{resp}");
+    }
+    let posts = stub.requests_to("POST /v1/tasks");
+    assert_eq!(posts[0].body["repo"], "acme/widget");
+    assert_eq!(posts[1].body["repo"], "local/masters");
+    assert_eq!(posts[2].body["repo"], "local:masters");
+    assert_eq!(posts[3].body["repo"], "local:masters");
+
+    // task_update forwards bare owner/repo unprefixed and preserves explicit single-label hosts.
+    for (id, repo) in [
+        (6, "acme/widget"),
+        (7, "local/masters"),
+        (8, "https://local/masters"),
+        (9, "git@local:masters"),
+    ] {
+        let resp = mcp.call(id, "task_update", json!({"id": "gl-1", "repo": repo}));
+        assert_ne!(resp["isError"], true, "{resp}");
+    }
+    let patches = stub.requests_to("PATCH /v1/tasks/gl-1");
+    assert_eq!(patches[0].body["repo"], "acme/widget");
+    assert_eq!(patches[1].body["repo"], "local/masters");
+    assert_eq!(patches[2].body["repo"], "local:masters");
+    assert_eq!(patches[3].body["repo"], "local:masters");
+}

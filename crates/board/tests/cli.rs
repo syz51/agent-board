@@ -4153,6 +4153,244 @@ fn a_repository_names_its_board_and_add_names_likely_duplicates() {
 }
 
 #[test]
+fn bare_owner_repo_canonicalizes_in_boards_add_and_update() {
+    let e = env();
+    e.stub.on(
+        "GET /v1/boards",
+        [
+            board_fixture("tool", &["github.com/acme/tool"]),
+            board_fixture("gl", &["gitlab.com/acme/widget"]),
+            board_fixture("local-host", &["local/masters"]),
+            board_fixture("gh-local", &["github.com/local/masters"]),
+        ],
+    );
+    e.stub.on("GET /v1/tasks", json!([]));
+    e.stub
+        .on("POST /v1/tasks", task_fixture("tool-1", "Fix bug"));
+
+    // `board boards --repo owner/repo` matches canonical GitHub and non-GitHub board repos,
+    // and explicit scheme/scp URLs match only the single-label host board, not github.com/...
+    let out = e.run(&["boards", "--repo", "Acme/Tool"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("tool"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("gl"), "{}", stdout(&out));
+
+    let out = e.run(&["boards", "--repo", "acme/widget"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("gl"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("tool"), "{}", stdout(&out));
+
+    let out = e.run(&["boards", "--repo", "https://local/masters"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("local-host"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("gh-local"), "{}", stdout(&out));
+
+    // `board add --repo owner/repo` without `--board` resolves the board and canonical key.
+    let out = e.run(&["add", "Fix bug", "--repo", "acme/tool"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = e.run(&["add", "Fix widget", "--repo", "acme/widget"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // With `--board`, bare owner/repo is forwarded unprefixed so the server resolves it
+    // against board.repos (non-GitHub boards, 2-segment board repos, or github.com/ default).
+    let out = e.run(&[
+        "add",
+        "Fix gitlab",
+        "--board",
+        "gl",
+        "--repo",
+        "acme/widget",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = e.run(&[
+        "add",
+        "Fix two-segment",
+        "--board",
+        "local-host",
+        "--repo",
+        "local/masters",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Explicit scheme/scp single-label hosts keep an scp host marker on the wire so the
+    // server preserves `local/masters` instead of rewriting to `github.com/local/masters`.
+    let out = e.run(&[
+        "add",
+        "Fix explicit https",
+        "--board",
+        "tool",
+        "--repo",
+        "https://local/masters",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = e.run(&[
+        "add",
+        "Fix explicit scp",
+        "--board",
+        "tool",
+        "--repo",
+        "git@local:masters",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let posts = e.stub.requests_to("POST /v1/tasks");
+    assert_eq!(posts[0].body["board"], "tool");
+    assert_eq!(posts[0].body["repo"], "github.com/acme/tool");
+    assert_eq!(posts[1].body["board"], "gl");
+    assert_eq!(posts[1].body["repo"], "gitlab.com/acme/widget");
+    assert_eq!(posts[2].body["board"], "gl");
+    assert_eq!(posts[2].body["repo"], "acme/widget");
+    assert_eq!(posts[3].body["board"], "local-host");
+    assert_eq!(posts[3].body["repo"], "local/masters");
+    assert_eq!(posts[4].body["board"], "tool");
+    assert_eq!(posts[4].body["repo"], "local:masters");
+    assert_eq!(posts[5].body["board"], "tool");
+    assert_eq!(posts[5].body["repo"], "local:masters");
+
+    // `board update --repo` forwards bare owner/repo unprefixed and preserves explicit single-label hosts.
+    e.stub.on(
+        "GET /v1/tasks/gl-1",
+        json!({
+            "task": task_fixture("gl-1", "Fix widget"),
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+        }),
+    );
+    e.stub
+        .on("PATCH /v1/tasks/gl-1", task_fixture("gl-1", "Fix widget"));
+    let out = e.run(&["update", "gl-1", "--repo", "Acme/Widget.git"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = e.run(&["update", "gl-1", "--repo", "https://local/masters"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let patches = e.stub.requests_to("PATCH /v1/tasks/gl-1");
+    assert_eq!(patches[0].body["repo"], "acme/widget");
+    assert_eq!(patches[1].body["repo"], "local:masters");
+}
+
+#[test]
+fn cli_add_and_update_resolve_bare_and_explicit_single_label_repos_on_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let user_token =
+        board_server::create_device(&db_path, &"admin".parse().unwrap(), true).unwrap();
+    let dev_token = board_server::create_device(&db_path, &"mac".parse().unwrap(), false).unwrap();
+
+    let cfg = board_server::ServerConfig::new(&db_path);
+    let clock = std::sync::Arc::new(board_server::SystemClock);
+    let state = board_server::AppState::new(db, &cfg, clock);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (server_url, _server) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (format!("http://{addr}"), handle)
+    });
+
+    rt.block_on(async {
+        let http = reqwest::Client::new();
+        for (slug, repos) in [
+            ("gl", vec!["gitlab.com/acme/widget"]),
+            ("local-host", vec!["local/masters"]),
+            ("gh", vec!["github.com/acme/gh"]),
+        ] {
+            let r = http
+                .post(format!("{server_url}/v1/boards"))
+                .bearer_auth(&user_token)
+                .json(&json!({ "slug": slug, "title": slug, "repos": repos }))
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success(), "{slug}: {}", r.status());
+        }
+        let r = http
+            .post(format!("{server_url}/v1/agents"))
+            .bearer_auth(&dev_token)
+            .header("X-Board-Agent", ME)
+            .json(&json!({ "id": ME, "runtime": "claude", "device": "mac" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+    });
+
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!("server = \"{server_url}\"\ndevice = \"mac\"\n"),
+    )
+    .unwrap();
+    let env_vars = [
+        ("T3CODE_THREAD_ID", "thread-1"),
+        ("BOARD_TOKEN", dev_token.as_str()),
+    ];
+
+    let run_json = |argv: &[&str]| -> serde_json::Value {
+        let mut full: Vec<&str> = argv.to_vec();
+        full.push("--json");
+        let out = board(&home, dir.path(), &env_vars, &full, "");
+        assert!(out.status.success(), "{argv:?}: {}", stderr(&out));
+        serde_json::from_str(&stdout(&out)).unwrap()
+    };
+
+    // 1. Non-GitHub board: `--board gl --repo acme/widget` and `board update gl-1 --repo acme/widget`.
+    let gl1 = run_json(&[
+        "add",
+        "Fix gitlab",
+        "--board",
+        "gl",
+        "--repo",
+        "acme/widget",
+    ]);
+    assert_eq!(gl1["repo"], "gitlab.com/acme/widget");
+    let gl1_upd = run_json(&["update", "gl-1", "--repo", "Acme/Widget.git"]);
+    assert_eq!(gl1_upd["repo"], "gitlab.com/acme/widget");
+
+    // 2. Explicit 2-segment board repo: `local/masters` stays `local/masters`.
+    let lh1 = run_json(&[
+        "add",
+        "Fix local",
+        "--board",
+        "local-host",
+        "--repo",
+        "local/masters",
+    ]);
+    assert_eq!(lh1["repo"], "local/masters");
+    let lh1_upd = run_json(&["update", "local-host-1", "--repo", "local/masters"]);
+    assert_eq!(lh1_upd["repo"], "local/masters");
+
+    // 3. Explicit scheme/scp single-label hosts on a GitHub board stay `local/masters`,
+    //    while bare `owner/repo` defaults to `github.com/<owner>/<repo>`.
+    let gh1 = run_json(&[
+        "add",
+        "Explicit https",
+        "--board",
+        "gh",
+        "--repo",
+        "https://local/masters",
+    ]);
+    assert_eq!(gh1["repo"], "local/masters");
+    let gh2 = run_json(&[
+        "add",
+        "Explicit scp",
+        "--board",
+        "gh",
+        "--repo",
+        "git@local:masters",
+    ]);
+    assert_eq!(gh2["repo"], "local/masters");
+    let gh1_upd = run_json(&["update", "gh-1", "--repo", "https://local/masters"]);
+    assert_eq!(gh1_upd["repo"], "local/masters");
+    let gh3 = run_json(&["add", "Bare github", "--board", "gh", "--repo", "acme/tool"]);
+    assert_eq!(gh3["repo"], "github.com/acme/tool");
+}
+
+#[test]
 fn local_repo_key_resolves_board_for_add_and_lists_in_boards() {
     let e = env();
     e.stub.on(

@@ -117,10 +117,17 @@ pub(super) fn target_repo_for_task<'a>(
     board: &'a Board,
     task: Option<&'a Task>,
     lease_repos: &[String],
-) -> Option<&'a str> {
+) -> Option<std::borrow::Cow<'a, str>> {
     let task = task?;
     if let Some(repo) = task.repo.as_deref() {
-        return Some(repo);
+        if let Some(canon) = board_proto::canonicalize_task_repo(repo, &board.repos) {
+            return Some(if canon == repo {
+                std::borrow::Cow::Borrowed(repo)
+            } else {
+                std::borrow::Cow::Owned(canon)
+            });
+        }
+        return Some(std::borrow::Cow::Borrowed(repo));
     }
     board_proto::infer_task_repo(
         &board.repos,
@@ -129,6 +136,7 @@ pub(super) fn target_repo_for_task<'a>(
         &task.acceptance,
         lease_repos,
     )
+    .map(std::borrow::Cow::Borrowed)
 }
 
 pub(super) fn no_project_for_run_at(
@@ -138,7 +146,10 @@ pub(super) fn no_project_for_run_at(
     lease_repos: &[String],
     config_path: &Path,
 ) -> String {
-    if let Some(repo) = explicit_repo.or_else(|| target_repo_for_task(board, task, lease_repos)) {
+    let target = explicit_repo
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| target_repo_for_task(board, task, lease_repos));
+    if let Some(repo) = target {
         return format!(
             "no T3 project for {repo} (board {}) on this device: add it under [projects] \
              (or the board under [board_projects]) in {}; board watch reads it within a minute",
@@ -853,11 +864,14 @@ pub(super) fn repo_keys_for_run_with_leases(
     lease_repos: &[String],
 ) -> Vec<String> {
     let mut out = BTreeSet::new();
-    if let Some(key) = repo_key.and_then(normalize_repo) {
+    if let Some(key) = repo_key.and_then(|r| board_proto::canonicalize_task_repo(r, &board.repos)) {
         out.insert(key);
         return out.into_iter().collect();
     }
-    if let Some(key) = target_repo_for_task(board, task, lease_repos).and_then(normalize_repo) {
+    if let Some(key) = target_repo_for_task(board, task, lease_repos)
+        .as_deref()
+        .and_then(normalize_repo)
+    {
         out.insert(key);
         return out.into_iter().collect();
     }
@@ -876,10 +890,14 @@ pub(super) fn project_for_target_repo_config(
     task: Option<&Task>,
     lease_repos: &[String],
 ) -> Option<(Option<String>, PathBuf)> {
-    if let Some(target_repo) =
-        explicit_repo.or_else(|| target_repo_for_task(board, task, lease_repos))
-    {
-        if let Some(found) = lookup_project_repo(config, target_repo) {
+    let target_repo = explicit_repo
+        .map(|r| {
+            board_proto::canonicalize_task_repo(r, &board.repos)
+                .map_or(std::borrow::Cow::Borrowed(r), std::borrow::Cow::Owned)
+        })
+        .or_else(|| target_repo_for_task(board, task, lease_repos));
+    if let Some(target_repo) = target_repo {
+        if let Some(found) = lookup_project_repo(config, &target_repo) {
             return Some(found);
         }
         // Do not silently fall back to a different repository in `board.repos`: a task

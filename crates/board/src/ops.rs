@@ -1280,12 +1280,14 @@ pub struct NewTask {
 }
 
 pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
-    let normalized_repo = new.repo.as_deref().map(repo_key).transpose()?;
-    let board = match (&new.board, normalized_repo.as_deref(), &new.parent) {
-        (Some(board), _, _) => board.clone(),
-        (None, Some(repo), _) => board_of_repo(ctx, repo).await?,
-        (None, None, Some(parent)) => parent.board(),
-        (None, None, None) => ctx.resolve_board(None).await?,
+    let (board, normalized_repo) = match (&new.board, new.repo.as_deref(), &new.parent) {
+        (Some(board), repo, _) => (board.clone(), repo.map(task_repo_input).transpose()?),
+        (None, Some(raw), _) => {
+            let (board, canonical) = board_of_repo(ctx, raw).await?;
+            (board, Some(canonical))
+        }
+        (None, None, Some(parent)) => (parent.board(), None),
+        (None, None, None) => (ctx.resolve_board(None).await?, None),
     };
     let task = ctx
         .client
@@ -1502,9 +1504,21 @@ async fn likely_duplicates(ctx: &Ctx, task: &Task) -> Result<String> {
     ))
 }
 
-/// The key of the repository an agent named, as boards list it.
+/// The key of the repository an agent named, validated via [`board_proto::normalize_repo`].
 pub(crate) fn repo_key(raw: &str) -> Result<String> {
     board_proto::normalize_repo(raw).ok_or_else(|| {
+        anyhow!(
+            "{raw} is not a repository: pass its URL or key, such as github.com/owner/name or \
+             local://<name>"
+        )
+    })
+}
+
+/// Validates and prepares a task repository string for `POST /v1/tasks` and
+/// `PATCH /v1/tasks/{id}`, leaving bare `owner/repo` shorthands for server-side
+/// `board.repos` resolution and preserving explicit single-label host markers.
+pub(crate) fn task_repo_input(raw: &str) -> Result<String> {
+    board_proto::normalize_task_repo_input(raw).ok_or_else(|| {
         anyhow!(
             "{raw} is not a repository: pass its URL or key, such as github.com/owner/name or \
              local://<name>"
@@ -1520,24 +1534,31 @@ pub(crate) fn parse_repo_change(value: Option<&str>) -> Result<Option<Option<Str
     if raw.trim().eq_ignore_ascii_case("none") {
         return Ok(Some(None));
     }
-    Ok(Some(Some(repo_key(raw)?)))
+    Ok(Some(Some(task_repo_input(raw)?)))
 }
 
-/// The one active board that covers the repository `raw`.
-async fn board_of_repo(ctx: &Ctx, raw: &str) -> Result<BoardSlug> {
-    let key = repo_key(raw)?;
+fn board_matching_repo(board: &Board, raw: &str) -> Option<String> {
+    let key = board_proto::canonicalize_task_repo(raw, &board.repos)?;
+    board.repos.contains(&key).then_some(key)
+}
+
+/// The one active board that covers the repository `raw`, together with the canonical
+/// repository key matched on that board.
+async fn board_of_repo(ctx: &Ctx, raw: &str) -> Result<(BoardSlug, String)> {
+    let fallback_key = repo_key(raw)?;
     let boards = ctx.client.boards().await?;
-    let covering: Vec<&Board> = boards
+    let covering: Vec<(&Board, String)> = boards
         .iter()
-        .filter(|b| b.status == BoardStatus::Active && b.repos.contains(&key))
+        .filter(|b| b.status == BoardStatus::Active)
+        .filter_map(|b| board_matching_repo(b, raw).map(|key| (b, key)))
         .collect();
     match covering.as_slice() {
-        [only] => Ok(only.slug.clone()),
-        [] => bail!("no active board covers {key}: pass a board (see `board boards`)"),
+        [(only, key)] => Ok((only.slug.clone(), key.clone())),
+        [] => bail!("no active board covers {fallback_key}: pass a board (see `board boards`)"),
         many => {
-            let names: Vec<&str> = many.iter().map(|b| b.slug.as_str()).collect();
+            let names: Vec<&str> = many.iter().map(|(b, _)| b.slug.as_str()).collect();
             bail!(
-                "{} boards cover {key}: pass one as the board ({})",
+                "{} boards cover {fallback_key}: pass one as the board ({})",
                 many.len(),
                 names.join(", ")
             )
@@ -2631,7 +2652,7 @@ pub async fn boards(ctx: &Ctx, repo: Option<&str>) -> Result<Output> {
         return Ok(Output::new(render::board_list(&boards), &boards));
     };
     let key = repo_key(repo)?;
-    boards.retain(|b| b.repos.contains(&key));
+    boards.retain(|b| board_matching_repo(b, repo).is_some());
     let text = if boards.is_empty() {
         format!("no board covers {key}; `board boards` lists every board")
     } else {

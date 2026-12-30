@@ -23,7 +23,7 @@ use crate::store::{
     NamedParams, SEARCH_RANK, SEARCH_RANK_ANY, find_agent, get_board_uncounted, get_task,
     handle_of, is_live, load_tasks_found, load_tasks_up_to, seen,
 };
-use crate::text::{ago, check_line, check_text, normalize_repo};
+use crate::text::{ago, canonicalize_task_repo, check_line, check_text, normalize_repo};
 
 /// Status changes allowed through `PATCH` (`docs/API.md`). A parked task moves between
 /// `review` and `blocked` directly as what it waits on changes.
@@ -284,7 +284,9 @@ pub(crate) fn validate_create(mut req: CreateTask, s: &Settings) -> Result<Creat
             "split the task, or depend on a parent task instead",
         ));
     }
-    req.repo = req.repo.as_deref().map(normalize_repo).transpose()?;
+    if let Some(repo) = req.repo.as_deref() {
+        normalize_repo(repo)?;
+    }
     check_weight(req.weight)?;
     check_origin(req.origin)?;
     check_size(req.size)?;
@@ -344,8 +346,8 @@ pub(crate) fn validate_update(mut req: UpdateTask, s: &Settings) -> Result<Updat
             "split the task, or depend on a parent task instead",
         ));
     }
-    if let Some(repo) = req.repo.take() {
-        req.repo = Some(repo.as_deref().map(normalize_repo).transpose()?);
+    if let Some(Some(repo)) = &req.repo {
+        normalize_repo(repo)?;
     }
     if let Some(weight) = req.weight {
         check_weight(weight)?;
@@ -786,8 +788,13 @@ fn resolve_create_rank(
     Ok(None)
 }
 
-pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result<Task> {
+pub(crate) fn create(cx: &mut Ctx<'_>, mut req: CreateTask, by_user: bool) -> Result<Task> {
     let board = get_board_uncounted(cx, &req.board)?;
+    req.repo = req
+        .repo
+        .as_deref()
+        .map(|raw| canonicalize_task_repo(raw, &board.repos))
+        .transpose()?;
     if by_user {
         note_agent_seen(cx, &req.agent)?;
     } else {
@@ -4070,7 +4077,7 @@ fn update_inner(
     cx: &mut Ctx<'_>,
     id: &TaskId,
     actor_agent: Option<&AgentId>,
-    req: UpdateTask,
+    mut req: UpdateTask,
     by_user: bool,
     override_limit: bool,
 ) -> Result<Task> {
@@ -4084,6 +4091,10 @@ fn update_inner(
     let task = get_task(cx, id)?;
     if req.version != task.version {
         return Err(version_conflict(&task, req.version));
+    }
+    if let Some(Some(raw)) = &req.repo {
+        let board = get_board_uncounted(cx, &task.board)?;
+        req.repo = Some(Some(canonicalize_task_repo(raw, &board.repos)?));
     }
     if req.expedited.is_some() && !by_user {
         return Err(forbidden(

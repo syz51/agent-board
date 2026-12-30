@@ -121,6 +121,12 @@ pub(crate) fn normalize_repo(raw: &str) -> Result<String> {
     board_proto::normalize_repo(raw).ok_or_else(|| bad_repo(raw))
 }
 
+/// Normalizes a task repo key with [`board_proto::canonicalize_task_repo`], resolving bare
+/// `owner/repo` shorthands against `board_repos` or `github.com/<owner>/<repo>`.
+pub(crate) fn canonicalize_task_repo(raw: &str, board_repos: &[String]) -> Result<String> {
+    board_proto::canonicalize_task_repo(raw, board_repos).ok_or_else(|| bad_repo(raw))
+}
+
 fn bad_repo(raw: &str) -> crate::Error {
     invalid(
         format!("repo {raw:?} is not a repository URL or local repo key"),

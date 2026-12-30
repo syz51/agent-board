@@ -14042,3 +14042,148 @@ async fn cancel_secret_bounds_and_validates_optional_json_body() {
         "expected size-limit error message, got {body}"
     );
 }
+
+#[tokio::test]
+async fn task_create_and_update_canonicalize_bare_owner_repo() {
+    let t = setup().await;
+    t.board("gh", &["github.com/acme/app"]).await;
+    t.board("gl", &["gitlab.com/acme/app"]).await;
+    t.board("local-host", &["local/masters"]).await;
+
+    // 1. Bare owner/repo on a GitHub board normalizes to github.com/<owner>/<repo>.
+    let created = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "gh",
+                "agent": A,
+                "title": "Bare owner/repo on GitHub board",
+                "repo": "Acme/App.git",
+            })),
+        )
+        .await;
+    assert_eq!(created["repo"], "github.com/acme/app");
+
+    // 2. Bare owner/repo not listed on the board defaults to github.com/<owner>/<repo>.
+    let external = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "gh",
+                "agent": A,
+                "title": "Bare external owner/repo",
+                "repo": "other-org/other-repo",
+            })),
+        )
+        .await;
+    let ext_id = external["id"].as_str().unwrap().to_owned();
+    assert_eq!(external["repo"], "github.com/other-org/other-repo");
+
+    // 3. PATCH /v1/tasks/{id} canonicalizes bare owner/repo against board.repos.
+    let updated = t
+        .ok(
+            "PATCH",
+            &format!("/v1/tasks/{ext_id}"),
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "version": external["version"],
+                "repo": "acme/app",
+            })),
+        )
+        .await;
+    assert_eq!(updated["repo"], "github.com/acme/app");
+
+    // 4. Explicit scheme URLs keep their explicit host instead of prepending github.com/.
+    let explicit_scheme = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "gh",
+                "agent": A,
+                "title": "Explicit single-label host URL",
+                "repo": "https://local/masters",
+            })),
+        )
+        .await;
+    assert_eq!(explicit_scheme["repo"], "local/masters");
+
+    // 5. Bare owner/repo on a non-GitHub board resolves to that board's host.
+    let gl_created = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "gl",
+                "agent": A,
+                "title": "Bare owner/repo on GitLab board",
+                "repo": "acme/app",
+            })),
+        )
+        .await;
+    let gl_id = gl_created["id"].as_str().unwrap().to_owned();
+    assert_eq!(gl_created["repo"], "gitlab.com/acme/app");
+
+    let gl_cleared = t
+        .ok(
+            "PATCH",
+            &format!("/v1/tasks/{gl_id}"),
+            Some(A),
+            Some(json!({ "agent": A, "version": gl_created["version"], "repo": null })),
+        )
+        .await;
+    assert!(gl_cleared["repo"].is_null());
+
+    let gl_updated = t
+        .ok(
+            "PATCH",
+            &format!("/v1/tasks/{gl_id}"),
+            Some(A),
+            Some(json!({ "agent": A, "version": gl_cleared["version"], "repo": "Acme/App" })),
+        )
+        .await;
+    assert_eq!(gl_updated["repo"], "gitlab.com/acme/app");
+
+    // 6. Exact board 2-segment key (local/masters) stays untouched.
+    let local_host_task = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "local-host",
+                "agent": A,
+                "title": "Exact 2-segment board repo",
+                "repo": "local/masters",
+            })),
+        )
+        .await;
+    assert_eq!(local_host_task["repo"], "local/masters");
+
+    // 7. Bare owner/repo whose canonical form exceeds REPO_KEY_MAX is rejected with 400 invalid.
+    let too_long = format!(
+        "acme/{}",
+        "a".repeat(board_proto::REPO_KEY_MAX - "acme/".len() - 2)
+    );
+    let (code, err_code, _) = t
+        .fail(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "gh",
+                "agent": A,
+                "title": "Oversized bare repo",
+                "repo": too_long,
+            })),
+        )
+        .await;
+    assert_eq!((code, err_code.as_str()), (400, "invalid"));
+}
