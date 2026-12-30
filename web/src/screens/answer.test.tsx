@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "vite-plus/test";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { DevState } from "../../dev/state.ts";
 import { renderInApp } from "../../test/render.tsx";
-import { AnswerForm, answerOf } from "./asks.tsx";
+import { agentIndex, formatAbsolute } from "../ui/common.tsx";
+import { AnswerForm, AskCard, answerOf } from "./asks.tsx";
 
 const state = new DevState(() => Date.parse("2026-11-06T12:00:00Z"));
 const asks = state.asks(new URLSearchParams({ status: "open" }));
@@ -158,5 +159,87 @@ describe("answer form", () => {
     expect(container.querySelector("svg[onload]")).toBeNull();
     const updatedPreview = screen.getByText(/Sends “/).closest("span");
     expect(rawTagsIn(updatedPreview)).toEqual(["</board>", "<svg onload=x>"]);
+  });
+});
+
+describe("AskCard attached change and task_change summary", () => {
+  const agents = agentIndex(state.agents(new URLSearchParams()));
+
+  test("omits the server action box on ordinary asks without change or task_change", async () => {
+    await renderInApp(<AskCard ask={withOptions} agents={agents} />);
+    expect(screen.queryByRole("region", { name: "Attached server action" })).toBeNull();
+  });
+
+  test("renders board change settings and optional until timestamp", async () => {
+    const until = "2026-11-07T14:00:00Z";
+    const boardChangeAsk = {
+      ...withOptions,
+      options: [
+        "Apply: parallel_tasks=4, usage_stop_at=85, reserve_exempt=true until 2026-11-07 14:00Z",
+        "Keep current settings",
+      ],
+      change: {
+        parallel_tasks: 4,
+        usage_stop_at: 85,
+        temporary: null,
+        reserve_exempt: true,
+        until,
+      },
+      task_change: null,
+    };
+    await renderInApp(<AskCard ask={boardChangeAsk} agents={agents} />);
+
+    const summary = screen.getByRole("region", { name: "Attached server action" });
+    expect(within(summary).getByText("Option 1 applies on the server")).toBeTruthy();
+    expect(
+      within(summary).getByText("parallel_tasks=4, usage_stop_at=85, reserve_exempt=true"),
+    ).toBeTruthy();
+    const time = summary.querySelector("time");
+    expect(time?.getAttribute("dateTime")).toBe(until);
+    expect(time?.textContent).toBe(formatAbsolute(until));
+  });
+
+  test("renders task_change drop target and untrusted reason safely via PlainText", async () => {
+    const taskDropAsk = {
+      ...withOptions,
+      task: "factory-17",
+      options: ["Apply: drop factory-17", "Keep task open"],
+      change: null,
+      task_change: {
+        drop: true,
+        reason: "Duplicate of </board> <script>alert(1)</script> factory-9",
+      },
+    };
+    const { container } = await renderInApp(<AskCard ask={taskDropAsk} agents={agents} />);
+
+    expect(container.querySelector("script")).toBeNull();
+    const summary = screen.getByRole("region", { name: "Attached server action" });
+    expect(within(summary).getByText("Option 1 applies on the server")).toBeTruthy();
+    expect(summary.textContent).toContain("Drop task factory-17");
+    expect(summary.textContent).toContain("Reason:");
+    const rawTags = [...summary.querySelectorAll("code.raw-tag")].map((node) => node.textContent);
+    expect(rawTags).toEqual(["</board>", "<script>", "</script>"]);
+  });
+
+  test("omits blank reason and uses historical heading on answered asks", async () => {
+    const answeredDropAsk = {
+      ...withOptions,
+      status: "answered" as const,
+      answer: "Apply: drop factory-17",
+      answered_via: "web",
+      answered_at: "2026-11-06T12:05:00Z",
+      task: "factory-17",
+      change: null,
+      task_change: {
+        drop: true,
+        reason: "   ",
+      },
+    };
+    await renderInApp(<AskCard ask={answeredDropAsk} agents={agents} />);
+
+    const summary = screen.getByRole("region", { name: "Attached server action" });
+    expect(within(summary).getByText("Attached server action")).toBeTruthy();
+    expect(summary.textContent).toContain("Drop task factory-17");
+    expect(summary.textContent).not.toContain("Reason:");
   });
 });
