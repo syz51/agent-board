@@ -474,6 +474,8 @@ struct Want {
     title: String,
     /// Since when it has waited: the oldest goes first.
     since: Timestamp,
+    /// Effective target repository for multi-repo Verdict batches.
+    target_repo: Option<String>,
     /// Present for [`JudgeKind::Review`].
     review: Option<ReviewWant>,
 }
@@ -2572,6 +2574,7 @@ impl Daemon {
                                     tasks: vec![task.id.clone()],
                                     title: format!("after-merge {} {}", task.id, task.title),
                                     since: task.updated_at,
+                                    target_repo: None,
                                     review: Some(ReviewWant {
                                         mode: ReviewMode::AfterMerge {
                                             pr: handoff.pr,
@@ -2652,6 +2655,7 @@ impl Daemon {
                         tasks: vec![task.id.clone()],
                         title: format!("after-merge {} {}", task.id, task.title),
                         since: task.updated_at,
+                        target_repo: None,
                         review: Some(ReviewWant {
                             mode: ReviewMode::AfterMerge {
                                 pr,
@@ -2693,6 +2697,7 @@ impl Daemon {
                         tasks: vec![task.id.clone()],
                         title: format!("review {} {}", task.id, task.title),
                         since: task.updated_at,
+                        target_repo: None,
                         review: Some(ReviewWant {
                             mode: ReviewMode::PreMerge {
                                 pr_candidates,
@@ -2737,15 +2742,56 @@ impl Daemon {
         let proposals = proposals.context("listing the pending proposals")?;
         let ready = ready.context("listing the ready tasks")?;
         self.refresh_verdict_holds(slug, &proposals, &client).await;
-        let mut by_parent: BTreeMap<Option<TaskId>, Vec<&Task>> = BTreeMap::new();
-        for proposal in proposals.iter().filter(|t| is_proposal(t)) {
-            by_parent
-                .entry(proposal.parent.clone())
+        let pending_proposals: Vec<&Task> = proposals.iter().filter(|t| is_proposal(t)).collect();
+        let mut verdict_lease_repos: BTreeMap<TaskId, Vec<String>> = BTreeMap::new();
+        if board.repos.len() > 1 {
+            let need_leases: Vec<&TaskId> = pending_proposals
+                .iter()
+                .filter(|p| p.repo.is_none())
+                .map(|p| &p.id)
+                .collect();
+            let details = join_all(need_leases.iter().map(|tid| client.task(tid))).await;
+            for (tid, res) in need_leases.into_iter().zip(details) {
+                match res {
+                    Ok(detail) => {
+                        let repos = board_proto::lease_repos_from_history(&detail.history);
+                        if !repos.is_empty() {
+                            verdict_lease_repos.insert(tid.clone(), repos);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("reading proposal {tid} lease history: {err:#}");
+                    }
+                }
+            }
+        }
+        let mut by_parent_repo: BTreeMap<(Option<TaskId>, Option<String>), Vec<&Task>> =
+            BTreeMap::new();
+        for proposal in pending_proposals {
+            let repo_bucket = if board.repos.len() > 1 {
+                let lease_repos = verdict_lease_repos
+                    .get(&proposal.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                board_proto::resolve_task_repo(
+                    proposal.repo.as_deref(),
+                    &board.repos,
+                    &proposal.title,
+                    &proposal.body,
+                    &proposal.acceptance,
+                    lease_repos,
+                )
+                .map(ToOwned::to_owned)
+            } else {
+                None
+            };
+            by_parent_repo
+                .entry((proposal.parent.clone(), repo_bucket))
                 .or_default()
                 .push(proposal);
         }
-        for (parent, group) in by_parent {
-            // One judge per parent task at a time.
+        for ((parent, repo_bucket), group) in by_parent_repo {
+            // One judge per (parent task, effective target repo) at a time.
             if group
                 .iter()
                 .any(|t| at_work.judges(JudgeKind::Verdict, &t.id))
@@ -2772,6 +2818,7 @@ impl Daemon {
                     title: format!("verdict {} ({under})", first.id),
                     since: first.created_at,
                     tasks: batch.iter().map(|t| t.id.clone()).collect(),
+                    target_repo: repo_bucket.clone(),
                     review: None,
                 });
                 break;
@@ -2795,6 +2842,7 @@ impl Daemon {
                     title: format!("triage {}", item.id),
                     since: item.created_at,
                     tasks: vec![item.id.clone()],
+                    target_repo: None,
                     review: None,
                 });
             }
@@ -2805,6 +2853,7 @@ impl Daemon {
                     title: format!("triage {}", batch[0].id),
                     since: batch[0].created_at,
                     tasks: batch.iter().map(|t| t.id.clone()).collect(),
+                    target_repo: None,
                     review: None,
                 });
             }
@@ -2830,6 +2879,7 @@ impl Daemon {
                 tasks: last_done.iter().cloned().collect(),
                 title: format!("goal review {slug}"),
                 since: now,
+                target_repo: None,
                 review: None,
             });
         }
@@ -2956,39 +3006,61 @@ impl Daemon {
                 break;
             }
             let names = want.title.clone();
-            let (judge_repo_key, judge_project) = if want.kind == JudgeKind::Review
-                && let Some(tid) = want.tasks.first()
-            {
-                let review_task = in_review.iter().find(|t| t.id == *tid);
-                let lease_repos = review_lease_repos
-                    .get(tid)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                match self.host_project_for_run_with_leases(board, review_task, lease_repos) {
-                    Ok(found) => found,
-                    Err(missing) => {
-                        let detail_msg = missing.detail().to_owned();
-                        self.record_drop(
-                            "judge_missing_project",
-                            Some(slug),
-                            Some(tid),
-                            Some(agent),
-                            &detail_msg,
-                            serde_json::json!({
-                                "kind": "review",
-                                "task": tid,
-                                "title": names,
-                                "error": detail_msg,
-                            }),
-                            now,
-                        );
-                        tracing::warn!("{slug}: skipping review judge `{names}`: {detail_msg}");
-                        continue;
+            let (judge_repo_key, judge_project) =
+                if matches!(want.kind, JudgeKind::Review | JudgeKind::Verdict)
+                    && let Some(tid) = want.tasks.first()
+                {
+                    let (target_task, lease_repos, kind_name) = match want.kind {
+                        JudgeKind::Review => (
+                            in_review.iter().find(|t| t.id == *tid),
+                            review_lease_repos
+                                .get(tid)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                            "review",
+                        ),
+                        JudgeKind::Verdict => (
+                            proposals.iter().find(|t| t.id == *tid),
+                            verdict_lease_repos
+                                .get(tid)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                            "verdict",
+                        ),
+                        _ => unreachable!(),
+                    };
+                    match self.host_project_for_run_target(
+                        board,
+                        want.target_repo.as_deref(),
+                        target_task,
+                        lease_repos,
+                    ) {
+                        Ok(found) => found,
+                        Err(missing) => {
+                            let detail_msg = missing.detail().to_owned();
+                            self.record_drop(
+                                "judge_missing_project",
+                                Some(slug),
+                                Some(tid),
+                                Some(agent),
+                                &detail_msg,
+                                serde_json::json!({
+                                    "kind": kind_name,
+                                    "task": tid,
+                                    "title": names,
+                                    "error": detail_msg,
+                                }),
+                                now,
+                            );
+                            tracing::warn!(
+                                "{slug}: skipping {kind_name} judge `{names}`: {detail_msg}"
+                            );
+                            continue;
+                        }
                     }
-                }
-            } else {
-                (repo_key.clone(), project.clone())
-            };
+                } else {
+                    (repo_key.clone(), project.clone())
+                };
             match self
                 .start_judge(
                     board,
