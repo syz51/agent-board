@@ -1651,7 +1651,7 @@ impl FleetMcp {
                     prefer_warm_repo: false,
                     preferred_devices: Vec::new(),
                 });
-                let repo = a.repo.as_deref().map(ops::repo_key).transpose()?;
+                let repo = a.repo.as_deref().map(ops::task_repo_key).transpose()?;
                 let body = CreateTask {
                     board: a.board,
                     agent: self.agent_id.clone(),

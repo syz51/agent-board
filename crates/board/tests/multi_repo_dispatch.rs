@@ -1353,7 +1353,7 @@ async fn pull_dispatch_active_lease_overrides_released_lease_and_merge_honors_le
                     &leases,
                 )
                 .unwrap();
-                projects_map.get(target).cloned().unwrap()
+                projects_map.get(target.as_ref()).cloned().unwrap()
             },
             &mut local_merges,
             now,

@@ -4153,6 +4153,75 @@ fn a_repository_names_its_board_and_add_names_likely_duplicates() {
 }
 
 #[test]
+fn bare_owner_repo_canonicalizes_in_boards_add_and_update() {
+    let e = env();
+    e.stub.on(
+        "GET /v1/boards",
+        [
+            board_fixture("tool", &["github.com/acme/tool"]),
+            board_fixture("gl", &["gitlab.com/acme/widget"]),
+        ],
+    );
+    e.stub.on("GET /v1/tasks", json!([]));
+    e.stub
+        .on("POST /v1/tasks", task_fixture("tool-1", "Fix bug"));
+
+    // `board boards --repo owner/repo` matches canonical GitHub and non-GitHub board repos.
+    let out = e.run(&["boards", "--repo", "Acme/Tool"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("tool"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("gl"), "{}", stdout(&out));
+
+    let out = e.run(&["boards", "--repo", "acme/widget"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("gl"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("tool"), "{}", stdout(&out));
+
+    // `board add --repo owner/repo` without `--board` resolves the board and canonical key.
+    let out = e.run(&["add", "Fix bug", "--repo", "acme/tool"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = e.run(&["add", "Fix widget", "--repo", "acme/widget"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // `board add --board <slug> --repo owner/repo` canonicalizes bare owner/repo to github.com/...
+    let out = e.run(&[
+        "add",
+        "Fix explicit",
+        "--board",
+        "tool",
+        "--repo",
+        "acme/tool",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let posts = e.stub.requests_to("POST /v1/tasks");
+    assert_eq!(posts[0].body["board"], "tool");
+    assert_eq!(posts[0].body["repo"], "github.com/acme/tool");
+    assert_eq!(posts[1].body["board"], "gl");
+    assert_eq!(posts[1].body["repo"], "gitlab.com/acme/widget");
+    assert_eq!(posts[2].body["board"], "tool");
+    assert_eq!(posts[2].body["repo"], "github.com/acme/tool");
+
+    // `board update --repo owner/repo` canonicalizes bare owner/repo to github.com/...
+    e.stub.on(
+        "GET /v1/tasks/tool-1",
+        json!({
+            "task": task_fixture("tool-1", "Fix bug"),
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+        }),
+    );
+    e.stub
+        .on("PATCH /v1/tasks/tool-1", task_fixture("tool-1", "Fix bug"));
+    let out = e.run(&["update", "tool-1", "--repo", "Acme/Tool.git"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let patches = e.stub.requests_to("PATCH /v1/tasks/tool-1");
+    assert_eq!(patches[0].body["repo"], "github.com/acme/tool");
+}
+
+#[test]
 fn local_repo_key_resolves_board_for_add_and_lists_in_boards() {
     let e = env();
     e.stub.on(

@@ -2567,7 +2567,7 @@ fn load_active_merge_heads_by_repo(
             &acceptance,
             &lease_repos,
         )
-        .map(ToOwned::to_owned) else {
+        .map(std::borrow::Cow::into_owned) else {
             continue;
         };
         let prio: Priority = parse_enum(&prio_raw)?;
@@ -3058,7 +3058,7 @@ fn revalidate_candidate_db(
                     &row.acceptance,
                     &lease_repos,
                 )
-                .map(ToOwned::to_owned);
+                .map(std::borrow::Cow::into_owned);
                 let task_requires: Vec<String> = row
                     .requires_json
                     .as_deref()
@@ -3964,7 +3964,7 @@ pub(crate) fn effective_task_repo(
         &task.acceptance,
         lease_repos,
     )
-    .map(ToOwned::to_owned)
+    .map(std::borrow::Cow::into_owned)
 }
 
 /// Batch-loads prior `lease_created` globs recorded for `tasks` (for retry overlap avoidance),

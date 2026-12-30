@@ -27895,3 +27895,141 @@ async fn release_away_owner_fast_releases_terminal_non_resumable_managed_workers
         "answered ask from orphaned non-resumable ACP worker must trigger AnswerGoneAsker immediately: {resp4}"
     );
 }
+
+#[tokio::test]
+async fn scheduler_and_pathology_match_bare_owner_repo_against_canonical_device_repo() {
+    let t = T::new();
+    const CANON_REPO: &str = "github.com/acme/kb-rag";
+    const BARE_REPO: &str = "acme/kb-rag";
+
+    let runner_tok = create_device(&t, "runner-1").await;
+    t.register(WORKER, Some(CANON_REPO), None).await;
+    autopilot_board(&t, "kb-rag", &[CANON_REPO], 2).await;
+
+    let hb_body = || {
+        json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": 8, "mem_gib": 32, "cpu_cores": 8 },
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [CANON_REPO],
+        })
+    };
+    assert_eq!(
+        send_as(
+            &t,
+            &runner_tok,
+            "PUT",
+            "/v1/devices/runner-1/heartbeat",
+            None,
+            Some(hb_body()),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 1. Pre-existing stored task with unnormalized bare `owner/repo` in SQLite.
+    let legacy = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "kb-rag",
+                "agent": WORKER,
+                "title": "Legacy stored bare owner/repo task",
+                "auto": true,
+            })),
+        )
+        .await;
+    let legacy_id = legacy["id"].as_str().unwrap().to_owned();
+    t.state
+        .db()
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| {
+                cx.db.execute(
+                    "UPDATE tasks SET repo = ?1 WHERE id = ?2",
+                    rusqlite::params![BARE_REPO, &legacy_id],
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    // 2. Newly created task passing bare `owner/repo` via API stores canonical `github.com/...`.
+    let created = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "kb-rag",
+                "agent": WORKER,
+                "title": "API bare owner/repo task",
+                "repo": BARE_REPO,
+                "auto": true,
+            })),
+        )
+        .await;
+    let created_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["repo"], CANON_REPO);
+
+    // 3. Pathology sweep must recognize `runner-1` as matching both tasks (0 unschedulable).
+    let summary1 = t.sweep_pathologies();
+    assert!(summary1.filed.is_empty(), "{summary1:?}");
+    t.advance(TimeDelta::minutes(65));
+    assert_eq!(
+        send_as(
+            &t,
+            &runner_tok,
+            "PUT",
+            "/v1/devices/runner-1/heartbeat",
+            None,
+            Some(hb_body()),
+        )
+        .await
+        .0,
+        200
+    );
+    let summary2 = t.sweep_pathologies();
+    assert!(summary2.filed.is_empty(), "{summary2:?}");
+
+    // 4. Pull dispatch claims BOTH tasks on `runner-1` with canonical `repo`.
+    let (s, resp) = claim_as(
+        &t,
+        &runner_tok,
+        json!({
+            "device": "runner-1",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [CANON_REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    let claimed = resp["claimed"].as_array().unwrap();
+    let mut claimed_pairs: Vec<(&str, &str)> = claimed
+        .iter()
+        .map(|c| {
+            (
+                c["run"]["task_id"].as_str().unwrap(),
+                c["repo"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    claimed_pairs.sort();
+    let mut expected = vec![
+        (legacy_id.as_str(), CANON_REPO),
+        (created_id.as_str(), CANON_REPO),
+    ];
+    expected.sort();
+    assert_eq!(claimed_pairs, expected, "{resp}");
+}

@@ -2781,7 +2781,7 @@ impl Daemon {
                     &proposal.acceptance,
                     lease_repos,
                 )
-                .map(ToOwned::to_owned)
+                .map(std::borrow::Cow::into_owned)
             } else {
                 None
             };

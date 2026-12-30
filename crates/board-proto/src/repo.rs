@@ -1,6 +1,8 @@
 //! Repo keys: the normalized form of a git origin URL, or a local-only repository key
 //! (`local://<name>`), that boards, agents, leases and touches are matched by.
 
+use std::borrow::Cow;
+
 /// The longest repo key accepted.
 pub const REPO_KEY_MAX: usize = 200;
 
@@ -183,8 +185,79 @@ pub fn lease_repos_from_history(history: &[crate::Event]) -> Vec<String> {
     historical
 }
 
+/// Returns `true` when a normalized remote key looks like a bare `owner/repo` shorthand
+/// missing its host prefix: not a `local://` key, exactly two `/`-separated segments, and
+/// the first segment contains no `.` (distinguishing `owner/repo` from `example.com/repo`).
+fn is_bare_owner_repo(norm: &str) -> bool {
+    if is_local_repo_key(norm) {
+        return false;
+    }
+    let Some((owner, repo)) = norm.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty() && !owner.contains('.') && !repo.is_empty() && !repo.contains('/')
+}
+
+/// Normalizes a task repository string and canonicalizes bare `owner/repo` shorthands
+/// (no scheme `://`, no scp `:`, two slash-separated segments whose first segment has no
+/// `.`, such as `"acme/app"` or `"Acme/App.git"`):
+///
+/// 1. Validates and normalizes `raw` via [`normalize_repo`] (returning `None` if invalid).
+/// 2. If `raw` carried an explicit scheme (`://`) or scp host (`:`), or does not have the
+///    bare `owner/repo` shape (e.g. `github.com/o/r`, `gitea/o/r`, `example.com/repo`,
+///    `local://name`), returns the normalized key unchanged.
+/// 3. If any normalized entry in `board_repos` equals the 2-segment key verbatim (e.g. a
+///    board explicitly configured with `local/masters`), keeps that exact key.
+/// 4. If a unique normalized entry in `board_repos` has `<host>/<owner>/<repo>` matching
+///    this `owner/repo` (e.g. `gitlab.com/org/repo` or `github.com/org/repo`), returns
+///    that canonical board repo key.
+/// 5. Otherwise, unless `owner` is `"localhost"`, prepends `github.com/` (returning
+///    `github.com/<owner>/<repo>`, or `None` if that exceeds [`REPO_KEY_MAX`]).
+pub fn canonicalize_task_repo(raw: &str, board_repos: &[String]) -> Option<String> {
+    let trimmed = raw.trim();
+    let norm = normalize_repo(trimmed)?;
+    if trimmed.contains("://") || trimmed.contains(':') || !is_bare_owner_repo(&norm) {
+        return Some(norm);
+    }
+    let norm_board_repos: Vec<String> = board_repos
+        .iter()
+        .map(|r| normalize_repo(r).unwrap_or_else(|| r.to_ascii_lowercase()))
+        .collect();
+    if norm_board_repos.iter().any(|r| r == &norm) {
+        return Some(norm);
+    }
+    let mut matched: Option<&str> = None;
+    let mut ambiguous = false;
+    for r in &norm_board_repos {
+        if !is_local_repo_key(r)
+            && r.split_once('/')
+                .is_some_and(|(_, path)| path == norm.as_str())
+        {
+            match matched {
+                None => matched = Some(r.as_str()),
+                Some(prev) if prev == r.as_str() => {}
+                Some(_) => {
+                    ambiguous = true;
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(m) = matched
+        && !ambiguous
+    {
+        return Some(m.to_owned());
+    }
+    if norm.starts_with("localhost/") {
+        return Some(norm);
+    }
+    let canonical = format!("github.com/{norm}");
+    (canonical.len() <= REPO_KEY_MAX).then_some(canonical)
+}
+
 /// Resolves the effective target repository for a task on a board:
-/// 1. Explicit `task_repo` when set.
+/// 1. Explicit `task_repo` when set, canonicalizing bare `owner/repo` values against
+///    `board_repos` or `github.com/<owner>/<repo>` via [`canonicalize_task_repo`].
 /// 2. Unambiguous inference from `board_repos` via [`infer_task_repo`] when `board_repos` has
 ///    multiple repositories.
 /// 3. Fallback to `board_repos.first()`.
@@ -195,14 +268,21 @@ pub fn resolve_task_repo<'a>(
     body: &str,
     acceptance: &str,
     lease_repos: &[String],
-) -> Option<&'a str> {
+) -> Option<Cow<'a, str>> {
     if let Some(repo) = task_repo {
-        return Some(repo);
+        if let Some(canon) = canonicalize_task_repo(repo, board_repos) {
+            return Some(if canon == repo {
+                Cow::Borrowed(repo)
+            } else {
+                Cow::Owned(canon)
+            });
+        }
+        return Some(Cow::Borrowed(repo));
     }
     if let Some(inferred) = infer_task_repo(board_repos, title, body, acceptance, lease_repos) {
-        return Some(inferred);
+        return Some(Cow::Borrowed(inferred));
     }
-    board_repos.first().map(String::as_str)
+    board_repos.first().map(|r| Cow::Borrowed(r.as_str()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -882,19 +962,106 @@ mod tests {
                 "in github.com/acme/profiler",
                 "",
                 &["github.com/acme/profiler".to_owned()],
-            ),
+            )
+            .as_deref(),
             Some("github.com/acme/claimcheck")
         );
         assert_eq!(
-            resolve_task_repo(None, &[], "profiler: fix", "", "", &[]),
+            resolve_task_repo(None, &[], "profiler: fix", "", "", &[]).as_deref(),
             None
         );
         let single = vec!["github.com/acme/only".to_owned()];
         assert_eq!(
-            resolve_task_repo(None, &single, "anything", "", "", &[]),
+            resolve_task_repo(None, &single, "anything", "", "", &[]).as_deref(),
             Some("github.com/acme/only")
         );
         assert_eq!(infer_task_repo(&single, "only", "", "", &[]), None);
+    }
+
+    #[test]
+    fn canonicalize_task_repo_normalizes_bare_owner_repo() {
+        let gh_board = vec!["github.com/acme/app".to_owned()];
+        assert_eq!(
+            canonicalize_task_repo("acme/app", &gh_board).as_deref(),
+            Some("github.com/acme/app")
+        );
+        assert_eq!(
+            canonicalize_task_repo("Acme/App.git", &gh_board).as_deref(),
+            Some("github.com/acme/app")
+        );
+        assert_eq!(
+            canonicalize_task_repo("  acme/app/  ", &[]).as_deref(),
+            Some("github.com/acme/app")
+        );
+        // Resolves against a non-GitHub board host when unique.
+        let gl_board = vec!["gitlab.com/acme/app".to_owned()];
+        assert_eq!(
+            canonicalize_task_repo("acme/app", &gl_board).as_deref(),
+            Some("gitlab.com/acme/app")
+        );
+        // Falls back to github.com when multiple hosts share owner/repo.
+        let dual_board = vec![
+            "github.com/acme/app".to_owned(),
+            "gitlab.com/acme/app".to_owned(),
+        ];
+        assert_eq!(
+            canonicalize_task_repo("acme/app", &dual_board).as_deref(),
+            Some("github.com/acme/app")
+        );
+        // Preserves explicit board 2-segment keys, explicit schemes/scp, dotted hosts,
+        // 3-segment single-label hosts, localhost, and local:// keys.
+        assert_eq!(
+            canonicalize_task_repo("local/masters", &["local/masters".to_owned()]).as_deref(),
+            Some("local/masters")
+        );
+        assert_eq!(
+            canonicalize_task_repo("https://local/masters", &[]).as_deref(),
+            Some("local/masters")
+        );
+        assert_eq!(
+            canonicalize_task_repo("git@local:masters", &[]).as_deref(),
+            Some("local/masters")
+        );
+        assert_eq!(
+            canonicalize_task_repo("example.com/repo", &[]).as_deref(),
+            Some("example.com/repo")
+        );
+        assert_eq!(
+            canonicalize_task_repo("gitea/org/repo", &[]).as_deref(),
+            Some("gitea/org/repo")
+        );
+        assert_eq!(
+            canonicalize_task_repo("localhost/app", &[]).as_deref(),
+            Some("localhost/app")
+        );
+        assert_eq!(
+            canonicalize_task_repo("local://masters", &[]).as_deref(),
+            Some("local://masters")
+        );
+        // Rejects invalid inputs and keys that would exceed REPO_KEY_MAX after prefixing.
+        assert_eq!(canonicalize_task_repo("/abs/path", &gh_board), None);
+        assert_eq!(canonicalize_task_repo("only-one-segment", &gh_board), None);
+        let too_long = format!("org/{}", "a".repeat(REPO_KEY_MAX - "org/".len() - 2));
+        assert_eq!(canonicalize_task_repo(&too_long, &[]), None);
+    }
+
+    #[test]
+    fn resolve_task_repo_canonicalizes_stored_bare_owner_repo() {
+        let gh_board = vec!["github.com/acme/app".to_owned()];
+        assert_eq!(
+            resolve_task_repo(Some("acme/app"), &gh_board, "Fix bug", "", "", &[]).as_deref(),
+            Some("github.com/acme/app")
+        );
+        let gl_board = vec!["gitlab.com/acme/app".to_owned()];
+        assert_eq!(
+            resolve_task_repo(Some("acme/app"), &gl_board, "Fix bug", "", "", &[]).as_deref(),
+            Some("gitlab.com/acme/app")
+        );
+        // Works even when board.repos does not list the repo yet.
+        assert_eq!(
+            resolve_task_repo(Some("acme/other"), &gh_board, "Fix bug", "", "", &[]).as_deref(),
+            Some("github.com/acme/other")
+        );
     }
 
     #[test]
@@ -1016,7 +1183,7 @@ mod tests {
                 "prose={prose:?}"
             );
             assert_eq!(
-                resolve_task_repo(None, &repos, "Add PDF summary cache", prose, "", &[]),
+                resolve_task_repo(None, &repos, "Add PDF summary cache", prose, "", &[]).as_deref(),
                 Some("github.com/acme/research-lab"),
                 "prose={prose:?}"
             );

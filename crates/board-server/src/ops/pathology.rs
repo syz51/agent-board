@@ -297,13 +297,19 @@ fn detect_unschedulable(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Re
         let (_, cost_units) = task_weight_and_units(&task);
         let effective_requires = board_proto::merge_requires(&board.requires, &task.requires);
         let any_match = online_devices.iter().any(|dev| {
-            device_matches_worker_task(dev, &task, &effective_requires, repo, cost_units)
+            device_matches_worker_task(dev, &task, &effective_requires, repo.as_deref(), cost_units)
         });
         if any_match {
             continue;
         }
         let waited_on_sleeping = sleeping_devices.iter().any(|dev| {
-            sleeping_device_matches_worker_task(dev, &task, &effective_requires, repo, cost_units)
+            sleeping_device_matches_worker_task(
+                dev,
+                &task,
+                &effective_requires,
+                repo.as_deref(),
+                cost_units,
+            )
         });
         if waited_on_sleeping {
             continue;
@@ -358,7 +364,7 @@ fn detect_unschedulable(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Re
             task.board,
             waited_mins,
             cx.s.unschedulable_after_secs,
-            repo.unwrap_or("none"),
+            repo.as_deref().unwrap_or("none"),
             online_devices.len(),
         );
         let summary = format!(
@@ -578,7 +584,7 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
         let (_, cost_units) = task_weight_and_units(&task);
         let effective_requires = board_proto::merge_requires(&board.requires, &task.requires);
         let any_match = online_devices.iter().any(|dev| {
-            device_matches_worker_task(dev, &task, &effective_requires, repo, cost_units)
+            device_matches_worker_task(dev, &task, &effective_requires, repo.as_deref(), cost_units)
         });
         if !any_match {
             continue;

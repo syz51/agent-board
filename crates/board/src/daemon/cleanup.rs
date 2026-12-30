@@ -296,7 +296,15 @@ impl Daemon {
     ) -> Option<String> {
         let fetched_board;
         let repo_key = if let Some(repo) = explicit_repo.or(task.repo.as_deref()) {
-            Some(repo)
+            let board_repos = self
+                .boards
+                .get(board_slug)
+                .map(|b| b.repos.as_slice())
+                .unwrap_or(&[]);
+            Some(
+                board_proto::canonicalize_task_repo(repo, board_repos)
+                    .unwrap_or_else(|| repo.to_owned()),
+            )
         } else {
             let board_repos = if let Some(board) = self.boards.get(board_slug) {
                 board.repos.as_slice()
@@ -314,10 +322,11 @@ impl Daemon {
                 &task.acceptance,
                 lease_repos,
             )
+            .map(std::borrow::Cow::into_owned)
         };
         self.ctx
             .config
-            .base_branch(board_slug, repo_key)
+            .base_branch(board_slug, repo_key.as_deref())
             .map(ToOwned::to_owned)
     }
 

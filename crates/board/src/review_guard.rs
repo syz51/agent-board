@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use board_proto::{TaskDetail, TaskId, normalize_repo};
+use board_proto::{TaskDetail, TaskId};
 
 use crate::ops::Ctx;
 
@@ -106,7 +106,9 @@ pub(crate) fn should_skip_for_task(detail: &TaskDetail, cwd_repo_key: Option<&st
 }
 
 fn same_repo(a: &str, b: &str) -> bool {
-    let norm = |s: &str| normalize_repo(s).unwrap_or_else(|| s.trim().to_ascii_lowercase());
+    let norm = |s: &str| {
+        board_proto::canonicalize_task_repo(s, &[]).unwrap_or_else(|| s.trim().to_ascii_lowercase())
+    };
     norm(a) == norm(b)
 }
 
