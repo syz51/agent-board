@@ -7626,7 +7626,7 @@ done
                 actual.as_deref(),
                 case.expected,
                 "recovered board_task mismatch for {}",
-                case.session_id
+                case.run_id
             );
         }
     }
