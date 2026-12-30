@@ -360,7 +360,14 @@ export function AnswerForm({ ask }: { ask: Ask }) {
   const client = useQueryClient();
   const mutation = useMutation({
     mutationFn: fetching((answer: string) => api.answerAsk(ask.id, answer)),
-    onSuccess: () => invalidateTags(client, [tags.asks, tags.boards]),
+    onSuccess: () =>
+      invalidateTags(client, [
+        tags.asks,
+        tags.boards,
+        tags.tasks,
+        tags.board(ask.board),
+        ...(ask.task ? [tags.task(ask.task)] : []),
+      ]),
   });
   const missingText =
     ask.options.length > 0 ? "Choose an answer or write your own first." : "Write an answer first.";

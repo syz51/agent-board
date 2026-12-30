@@ -1,7 +1,7 @@
 use chrono::TimeDelta;
 use serde_json::json;
 
-use super::{T, USER, defaults};
+use super::{REPO, T, USER, defaults};
 
 const A: &str = "t3:alpha";
 
@@ -1196,4 +1196,547 @@ async fn resolving_a_feedback_task_auto_withdraws_its_open_asks() {
     assert_eq!(withdrawn[0]["payload"]["auto"], true);
     assert_eq!(withdrawn[0]["payload"]["cause"], "task_done");
     assert_eq!(withdrawn[0]["payload"]["task_status"], "done");
+}
+
+#[tokio::test]
+async fn the_approving_option_of_an_ask_applies_its_task_drop() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("dotfiles", &[REPO]).await;
+    let task = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "dotfiles",
+                "agent": A,
+                "title": "Move local football-manager task",
+                "origin": "user",
+                "auto": false,
+            })),
+        )
+        .await;
+    let tid = task["id"].as_str().unwrap().to_owned();
+    assert_eq!(task["origin"], "user");
+
+    // Non-user PATCH status=dropped is still refused, with hint naming both ask --drop and approved drop.
+    let ver = task["version"].as_i64().unwrap();
+    let (s, err) = t
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{tid}"),
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "version": ver,
+                "status": "dropped",
+                "reason": "Moved to football-manager-1",
+            })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), err["code"].as_str()), (403, Some("forbidden")));
+    let next = err["next"].as_str().unwrap_or("");
+    assert!(next.contains("--drop"), "{err}");
+    assert!(next.contains("task_change"), "{err}");
+    assert!(
+        next.contains(&format!("board approved drop {tid}")),
+        "{err}"
+    );
+
+    // Park the task in blocked, hold a lease, and open a second unrelated ask on it.
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{tid}"),
+        Some(A),
+        Some(json!({
+            "agent": A,
+            "version": ver,
+            "status": "blocked",
+            "blocked_reason": "waiting on drop approval",
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(A),
+        Some(json!({
+            "agent": A,
+            "repo": REPO,
+            "globs": ["src/**"],
+            "task": tid,
+        })),
+    )
+    .await;
+    let other_ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "dotfiles",
+                "task": tid,
+                "kind": "decision",
+                "question": "Earlier open ask",
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+
+    // Create the ask carrying `task_change: { drop: true, reason }`.
+    let (s, ask) = t
+        .call(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "dotfiles",
+                "task": tid,
+                "kind": "action",
+                "question": format!("Drop {tid}? Moved to football-manager-1."),
+                "options": ["Keep in Icebox instead"],
+                "task_change": {
+                    "drop": true,
+                    "reason": "Moved to football-manager-1",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ask}");
+    let approving = format!("Apply: drop {tid}");
+    assert_eq!(ask["options"], json!([approving, "Keep in Icebox instead"]));
+    assert_eq!(
+        ask["task_change"],
+        json!({ "drop": true, "reason": "Moved to football-manager-1" })
+    );
+    let ask_id = ask["id"].as_i64().unwrap();
+    // Asking alone does not drop the task.
+    assert_eq!(t.get_task(&tid).await["status"], "blocked");
+
+    // Answering with the exact approving option drops the task atomically.
+    let (s, answered) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": approving })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{answered}");
+    assert_eq!(answered["status"], "answered");
+
+    let detail = t.ok("GET", &format!("/v1/tasks/{tid}"), None, None).await;
+    assert_eq!(detail["task"]["status"], "dropped");
+    assert_eq!(detail["task"]["blocked_reason"], serde_json::Value::Null);
+    // Lease was released and the sibling open ask was auto-withdrawn while ask_id stayed answered.
+    let leases = t
+        .ok("GET", &format!("/v1/leases?task={tid}"), None, None)
+        .await;
+    assert_eq!(leases.as_array().unwrap().len(), 0, "{leases}");
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{other_ask_id}"), None, None)
+            .await["status"],
+        "withdrawn"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{ask_id}"), None, None).await["status"],
+        "answered"
+    );
+    // Decision note recorded by the asking agent, and task_updated event records the full Trail Rule audit.
+    let notes = detail["notes"].as_array().unwrap();
+    assert!(
+        notes.iter().any(|n| n["kind"] == "decision"
+            && n["agent"] == A
+            && n["text"] == "Moved to football-manager-1"),
+        "{notes:?}"
+    );
+    let drop_ev = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["to"] == "dropped")
+        .expect("task_updated drop event");
+    assert_eq!(drop_ev["actor"], "user");
+    assert_eq!(drop_ev["payload"]["from"], "blocked");
+    assert_eq!(drop_ev["payload"]["approved"], "ask");
+    assert_eq!(drop_ev["payload"]["ask"], ask_id);
+    assert_eq!(drop_ev["payload"]["agent"], A);
+    assert_eq!(drop_ev["payload"]["reason"], "Moved to football-manager-1");
+
+    // `/v1/updates` attributes direct-user ask drop cleanly to the user with the reason.
+    let updates = t.as_user("GET", "/v1/updates", None).await.1;
+    let dropped_item = updates["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["task"] == tid)
+        .expect("dropped task in /v1/updates");
+    assert_eq!(dropped_item["dropped_by"], serde_json::Value::Null);
+    assert_eq!(dropped_item["reason"], "Moved to football-manager-1");
+}
+
+#[tokio::test]
+async fn another_answer_to_an_ask_with_task_drop_leaves_task_unchanged() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    let tid = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "factory",
+                "agent": A,
+                "title": "User task",
+                "origin": "user",
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for answer in [
+        "Keep in Icebox",
+        "yes",
+        "Drop it",
+        "Apply: drop factory-999",
+    ] {
+        let ask_id = t
+            .ok(
+                "POST",
+                "/v1/asks",
+                Some(A),
+                Some(json!({
+                    "agent": A,
+                    "board": "factory",
+                    "task": tid,
+                    "kind": "action",
+                    "question": "Drop?",
+                    "options": ["Keep in Icebox"],
+                    "task_change": { "drop": true },
+                })),
+            )
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let (s, v) = t
+            .as_user(
+                "POST",
+                &format!("/v1/asks/{ask_id}/answer"),
+                Some(json!({ "answer": answer })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+        assert_eq!(t.get_task(&tid).await["status"], "open", "{answer}");
+    }
+
+    // A plain ask without `task_change` whose caller option mimics `Apply: drop <id>` never drops.
+    let approving = format!("Apply: drop {tid}");
+    let plain_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "task": tid,
+                "kind": "action",
+                "question": "Drop?",
+                "options": [approving],
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{plain_id}/answer"),
+            Some(json!({ "answer": approving })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    assert_eq!(t.get_task(&tid).await["status"], "open");
+}
+
+#[tokio::test]
+async fn approved_ask_answer_applies_task_drop_with_said_and_device() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("dotfiles", &[]).await;
+    let tid = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "dotfiles",
+                "agent": A,
+                "title": "Origin user task answered via approver",
+                "origin": "user",
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "dotfiles",
+                "task": tid,
+                "kind": "action",
+                "question": "Drop moved task?",
+                "task_change": { "drop": true, "reason": "Moved to new board" },
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+
+    // Provision a scoped `--approver` token (exact path used by Orca approver scripts).
+    let approver = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "pro-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(approver.0.as_u16(), 200, "{}", approver.1);
+    let approver_bearer = format!("Bearer {}", approver.1["token"].as_str().unwrap());
+    let (s, answered) = t
+        .send(
+            "POST",
+            &format!("/v1/asks/{ask_id}/approved"),
+            &[
+                ("authorization", approver_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "Drop it, moved to football-manager-1",
+                "answer": format!("Apply: drop {tid}"),
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{answered}");
+    assert_eq!(t.get_task(&tid).await["status"], "dropped");
+
+    let detail = t.ok("GET", &format!("/v1/tasks/{tid}"), None, None).await;
+    let drop_ev = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["to"] == "dropped")
+        .expect("task_updated drop event");
+    assert_eq!(drop_ev["actor"], A);
+    assert_eq!(drop_ev["payload"]["approved"], "said");
+    assert_eq!(drop_ev["payload"]["ask"], ask_id);
+    assert_eq!(drop_ev["payload"]["agent"], A);
+    assert_eq!(
+        drop_ev["payload"]["said"],
+        "Drop it, moved to football-manager-1"
+    );
+    assert_eq!(drop_ev["payload"]["device"], "pro-approver");
+    assert_eq!(drop_ev["payload"]["reason"], "Moved to new board");
+}
+
+#[tokio::test]
+async fn task_change_ask_validation_and_stale_closed_states() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    let tid = t.task(A, "factory", "Task for validation").await;
+
+    // Validation failures: missing task, empty task_change, both change & task_change,
+    // Apply: option spoof, >7 options.
+    for body in [
+        json!({
+            "agent": A, "board": "factory", "kind": "action", "question": "Drop?",
+            "task_change": { "drop": true },
+        }),
+        json!({
+            "agent": A, "board": "factory", "task": tid, "kind": "action", "question": "Drop?",
+            "task_change": { "drop": false },
+        }),
+        json!({
+            "agent": A, "board": "factory", "task": tid, "kind": "action", "question": "Both?",
+            "change": { "parallel_tasks": 2 },
+            "task_change": { "drop": true },
+        }),
+        json!({
+            "agent": A, "board": "factory", "task": tid, "kind": "action", "question": "Spoof?",
+            "options": ["Apply: keep it"],
+            "task_change": { "drop": true },
+        }),
+        json!({
+            "agent": A, "board": "factory", "task": tid, "kind": "action", "question": "Too many?",
+            "options": ["1", "2", "3", "4", "5", "6", "7", "8"],
+            "task_change": { "drop": true },
+        }),
+    ] {
+        let (s, v) = t.call("POST", "/v1/asks", Some(A), Some(body)).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid")),
+            "{v}"
+        );
+    }
+
+    // Stale already-done task: ask created while open, then task finishes done before answer.
+    // Picking Apply: drop must NOT overwrite done and must write a Trail Rule audit event.
+    let done_tid = t.task(A, "factory", "Finishes before answer").await;
+    let done_ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "task": done_tid,
+                "kind": "action",
+                "question": "Drop if obsolete?",
+                "task_change": { "drop": true },
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    assert!(t.claim(A, &done_tid).await.0.is_success());
+    // Note: completing `done_tid` auto-withdraws `done_ask_id`, so test attaching to closed
+    // task directly AND test stale already-done by reopening? Wait: task_done refuses while
+    // open ask exists if blocked, or withdraws open asks if doing! Verify closed-task creation
+    // refusal directly:
+    let (s, v) = t
+        .done(
+            A,
+            &done_tid,
+            json!([{ "kind": "check", "value": "ok", "exit_code": 0 }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{done_ask_id}"), None, None)
+            .await["status"],
+        "withdrawn"
+    );
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "task": done_tid,
+                "kind": "action",
+                "question": "Drop closed task?",
+                "task_change": { "drop": true },
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    // Defensive stale-state coverage: invoking `drop_from_ask` against an already-`done` task
+    // leaves it `done` and records `skipped: "already_done"`, and against an already-`dropped`
+    // task records `already_dropped: true`.
+    let done_task_id: board_proto::TaskId = done_tid.parse().unwrap();
+    let agent_id: board_proto::AgentId = A.parse().unwrap();
+    let tc = board_proto::TaskChange {
+        drop: true,
+        reason: Some("late answer".to_owned()),
+    };
+    let still_done = t
+        .state
+        .write({
+            let done_task_id = done_task_id.clone();
+            let agent_id = agent_id.clone();
+            let tc = tc.clone();
+            move |cx| {
+                crate::ops::tasks::drop_from_ask(
+                    cx,
+                    "user",
+                    &done_task_id,
+                    &tc,
+                    crate::ops::tasks::DropApproval::Ask {
+                        id: done_ask_id,
+                        agent: &agent_id,
+                    },
+                )
+            }
+        })
+        .await
+        .expect("stale done drop_from_ask must not fail");
+    assert_eq!(still_done.status, board_proto::TaskStatus::Done);
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{done_tid}"), None, None)
+        .await;
+    assert!(
+        detail["history"].as_array().unwrap().iter().any(|e| {
+            e["type"] == "task_updated"
+                && e["payload"]["skipped"] == "already_done"
+                && e["payload"]["ask"] == done_ask_id
+        }),
+        "{detail}"
+    );
+
+    let dropped_tid = t.task(A, "factory", "Already dropped task").await;
+    let ver = t.get_task(&dropped_tid).await["version"].as_i64().unwrap();
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{dropped_tid}"),
+        Some(A),
+        Some(json!({ "agent": A, "version": ver, "status": "dropped" })),
+    )
+    .await;
+    let dropped_task_id: board_proto::TaskId = dropped_tid.parse().unwrap();
+    let still_dropped = t
+        .state
+        .write({
+            let dropped_task_id = dropped_task_id.clone();
+            let agent_id = agent_id.clone();
+            let tc = tc.clone();
+            move |cx| {
+                crate::ops::tasks::drop_from_ask(
+                    cx,
+                    "user",
+                    &dropped_task_id,
+                    &tc,
+                    crate::ops::tasks::DropApproval::Ask {
+                        id: done_ask_id,
+                        agent: &agent_id,
+                    },
+                )
+            }
+        })
+        .await
+        .expect("already-dropped drop_from_ask must be idempotent");
+    assert_eq!(still_dropped.status, board_proto::TaskStatus::Dropped);
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{dropped_tid}"), None, None)
+        .await;
+    assert!(
+        detail["history"].as_array().unwrap().iter().any(|e| {
+            e["type"] == "task_updated"
+                && e["payload"]["already_dropped"] == true
+                && e["payload"]["reason"] == "late answer"
+        }),
+        "{detail}"
+    );
 }

@@ -2893,6 +2893,7 @@ channel = "board"
             created_at: ts("2026-11-24T10:00:00Z"),
             answered_at: Some(ts("2026-11-24T10:05:00Z")),
             change: None,
+            task_change: None,
         });
         let text3 = format_worker_context(&detail3, None, None);
         assert!(!text3.contains("prepack: complete"), "{text3}");

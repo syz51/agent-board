@@ -6285,6 +6285,7 @@ async fn ask_for_human_review(
                         "Reopen for a worker".to_owned(),
                     ],
                     change: None,
+                    task_change: None,
                 })
                 .await
                 .with_context(|| format!("asking the user to review {url} for {}", task.id))?;
@@ -6404,6 +6405,7 @@ pub(crate) async fn ask_for_unclear_pr(
                         "Reopen for a worker".to_owned(),
                     ],
                     change: None,
+                    task_change: None,
                 })
                 .await
                 .with_context(|| format!("asking the user about unclear PR for {}", task.id))?;

@@ -9155,6 +9155,253 @@ async fn approved_expedite_toggles_expedited_with_audit_trail_and_guards() {
 }
 
 #[tokio::test]
+async fn approved_drop_drops_origin_user_task_with_audit_trail_and_guards() {
+    let t = setup().await;
+    let created = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "factory",
+                "agent": A,
+                "title": "User-origin task to drop",
+                "origin": "user",
+                "auto": false,
+            })),
+        )
+        .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/tasks/{id}/approved-drop");
+    let user_bearer = format!("Bearer {}", t.user_token);
+
+    // 1. Direct PATCH status=dropped is still 403 forbidden with actionable hint naming both routes.
+    let ver = created["version"].as_i64().unwrap();
+    let (s, v) = t
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{id}"),
+            Some(A),
+            Some(json!({ "agent": A, "version": ver, "status": "dropped" })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (403, Some("forbidden")));
+    let hint = v["next"].as_str().unwrap_or("");
+    assert!(
+        hint.contains(&format!("board approved drop {id}")),
+        "403 hint must guide to board approved drop: {v}"
+    );
+    assert!(
+        hint.contains("--drop"),
+        "403 hint must mention ask --drop: {v}"
+    );
+
+    // 2. Non-user regular device token is refused with 403 forbidden.
+    let (s, v) = t
+        .call(
+            "POST",
+            &path,
+            Some(A),
+            Some(json!({ "said": "Drop it.", "reason": "moved" })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (403, Some("forbidden")));
+    assert_eq!(t.get_task(&id).await["status"], "open");
+
+    // 3. Missing/unknown agent and invalid/unknown fields are rejected.
+    let (s, v) = t
+        .as_user("POST", &path, Some(json!({ "said": "Drop it." })))
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (400, Some("invalid")));
+    let (s, v) = t
+        .send(
+            "POST",
+            &path,
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", "t3:ghost"),
+            ],
+            Some(json!({ "said": "Drop it." })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (404, Some("not_found")));
+    let too_long = "x".repeat(board_proto::APPROVAL_SAID_CHARS_MAX + 1);
+    for bad in [
+        json!({ "said": "   " }),
+        json!({ "said": too_long }),
+        json!({ "said": "Drop it.", "extra": 1 }),
+    ] {
+        let (s, v) = t
+            .send(
+                "POST",
+                &path,
+                &[
+                    ("authorization", user_bearer.as_str()),
+                    ("x-board-agent", A),
+                ],
+                Some(bad),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid")),
+            "{v}"
+        );
+    }
+
+    // Park in blocked with a lease and open ask so we verify full cleanup on drop.
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{id}"),
+        Some(A),
+        Some(json!({
+            "agent": A,
+            "version": ver,
+            "status": "blocked",
+            "blocked_reason": "moved to another board",
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(A),
+        Some(json!({
+            "agent": A,
+            "repo": REPO,
+            "globs": ["src/main.rs"],
+            "task": id,
+        })),
+    )
+    .await;
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "task": id,
+                "kind": "action",
+                "question": "Drop it?",
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+
+    // 4. Scoped `--approver` token drops the `origin=user` task, clears blocked_reason,
+    //    releases leases, withdraws open asks, writes a decision note, and emits audit event.
+    let approver = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(approver.0.as_u16(), 200, "{}", approver.1);
+    let approver_bearer = format!("Bearer {}", approver.1["token"].as_str().unwrap());
+    let (s, dropped) = t
+        .send(
+            "POST",
+            &path,
+            &[
+                ("authorization", approver_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "Drop dotfiles-1223 (moved to football-manager-1)",
+                "reason": "Moved to football-manager-1",
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{dropped}");
+    assert_eq!(dropped["status"], "dropped");
+    assert_eq!(dropped["blocked_reason"], serde_json::Value::Null);
+    let ver_after_drop = dropped["version"].as_i64().unwrap();
+
+    let leases = t
+        .ok("GET", &format!("/v1/leases?task={id}"), None, None)
+        .await;
+    assert_eq!(leases.as_array().unwrap().len(), 0, "{leases}");
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{ask_id}"), None, None).await["status"],
+        "withdrawn"
+    );
+    let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
+    assert!(
+        detail["notes"].as_array().unwrap().iter().any(|n| {
+            n["kind"] == "decision" && n["agent"] == A && n["text"] == "Moved to football-manager-1"
+        }),
+        "{detail}"
+    );
+    let drop_ev = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["to"] == "dropped")
+        .expect("audited task_updated drop event");
+    assert_eq!(drop_ev["actor"], A);
+    assert_eq!(drop_ev["payload"]["from"], "blocked");
+    assert_eq!(drop_ev["payload"]["approved"], "said");
+    assert_eq!(
+        drop_ev["payload"]["said"],
+        "Drop dotfiles-1223 (moved to football-manager-1)"
+    );
+    assert_eq!(drop_ev["payload"]["device"], "mac-approver");
+    assert_eq!(drop_ev["payload"]["reason"], "Moved to football-manager-1");
+
+    // 5. Idempotent re-drop keeps version and still records an audit event.
+    let (s, same) = t
+        .send(
+            "POST",
+            &path,
+            &[
+                ("authorization", approver_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "Confirm dropped." })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{same}");
+    assert_eq!(same["status"], "dropped");
+    assert_eq!(same["version"].as_i64().unwrap(), ver_after_drop);
+    let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
+    let idem_ev = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["said"] == "Confirm dropped.")
+        .expect("audited event on idempotent drop");
+    assert_eq!(idem_ev["payload"]["already_dropped"], true);
+
+    // 6. Done tasks are refused with 400 invalid_transition (never overwrite completed work).
+    let done_id = t.task(A, "factory", "Completed task").await;
+    assert!(t.claim(A, &done_id).await.0.is_success());
+    assert!(t.done(A, &done_id, check(0)).await.0.is_success());
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{done_id}/approved-drop"),
+            &[
+                ("authorization", approver_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "Drop done task." })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert_eq!(t.get_task(&done_id).await["status"], "done");
+}
+
+#[tokio::test]
 async fn interactive_agent_recovers_ended_and_idle_owners_while_protecting_active_peers_and_blocking_managed_workers()
  {
     let t = setup_with(|c| c.defaults.max_doing_per_agent = 8).await;

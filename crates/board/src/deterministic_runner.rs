@@ -7851,6 +7851,7 @@ mod tests {
                 question: "Pick A or B? Reason: design".into(),
                 options: vec!["A".into(), "B".into()],
                 change: None,
+                task_change: None,
             })
             .await
             .unwrap();

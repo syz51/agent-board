@@ -7,9 +7,9 @@ use anyhow::{Context, Result};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentStateUpdate, AnswerAsk,
     ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain, ApprovedProposalAccept,
-    ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, Ask, Board, BoardSlug,
-    CancelRunRequest, CancelRunResponse, CancelSecretPrompt, ClaimCoordinator, ClaimTask,
-    ClientError, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateRun,
+    ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, Ask, Board,
+    BoardSlug, CancelRunRequest, CancelRunResponse, CancelSecretPrompt, ClaimCoordinator,
+    ClaimTask, ClientError, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateRun,
     CreateSecretPrompt, CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT,
     DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRpcCall,
     DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DispatchClaimRequest,
@@ -1353,6 +1353,13 @@ impl Client {
             body,
         )
         .await
+    }
+
+    /// Drops a task (including `origin=user` tasks) as the user approved in their own words;
+    /// takes an approver or user token.
+    pub async fn approved_drop_task(&self, id: &TaskId, body: &ApprovedTaskDrop) -> Result<Task> {
+        self.with_body(Method::POST, &format!("/v1/tasks/{id}/approved-drop"), body)
+            .await
     }
 
     /// Per-request timeout used by [`Client::surface_task`]: at least

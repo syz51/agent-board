@@ -2987,6 +2987,7 @@ fn task_show_displays_answered_asks_and_handles_missing_asks_field() {
             created_at: at(),
             answered_at: Some(at()),
             change: None,
+            task_change: None,
         }],
         history: vec![],
         handles: Default::default(),

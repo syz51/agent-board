@@ -1050,7 +1050,7 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
         "{v}"
     );
 
-    // 4. Approver token is refused with 403 forbidden on EVERY `/v1` route except the 8
+    // 4. Approver token is refused with 403 forbidden on EVERY `/v1` route except the 9
     //    approved-change routes (verified exhaustively against `CLIENT_ERROR_ROUTES` +
     //    `POST /v1/errors`, which `contract::client_error_routes_matches_v1_router_bidirectionally`
     //    keeps in 1:1 parity with `api::router`).
@@ -1062,6 +1062,7 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
         "POST /v1/tasks/{id}/approved-take",
         "POST /v1/tasks/{id}/approved-accept",
         "POST /v1/tasks/{id}/approved-expedite",
+        "POST /v1/tasks/{id}/approved-drop",
         "POST /v1/admin/devices/{name}/approved-drain",
     ];
     let mut checked = 0usize;
@@ -1269,6 +1270,35 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
     assert_eq!(drained["name"], "mac");
     assert_eq!(drained["drain"], true);
 
+    // 5i. POST /v1/tasks/{id}/approved-drop (including origin=user tasks)
+    let user_task = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "factory",
+                "agent": A,
+                "title": "User task to drop via approver",
+                "origin": "user",
+            })),
+        )
+        .await;
+    let user_task_id = user_task["id"].as_str().unwrap().to_owned();
+    let (s, dropped) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{user_task_id}/approved-drop"),
+            &approver_headers,
+            Some(json!({
+                "said": "drop that user task",
+                "reason": "moved elsewhere"
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{dropped}");
+    assert_eq!(dropped["status"], "dropped");
+
     // Verify durable audit events record the agent, the approver device, and the quoted words.
     let events = t
         .ok("GET", "/v1/events?since=0&limit=200", None, None)
@@ -1307,6 +1337,15 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
     assert_eq!(drain_ev["payload"]["drain"], true);
     assert_eq!(drain_ev["payload"]["drain_from"], false);
     assert_eq!(drain_ev["payload"]["fields"], json!(["drain"]));
+    let drop_ev = events
+        .iter()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["said"] == "drop that user task")
+        .expect("approved drop task_updated event");
+    assert_eq!(drop_ev["actor"], A);
+    assert_eq!(drop_ev["payload"]["approved"], "said");
+    assert_eq!(drop_ev["payload"]["device"], "mac-approver");
+    assert_eq!(drop_ev["payload"]["to"], "dropped");
+    assert_eq!(drop_ev["payload"]["reason"], "moved elsewhere");
 
     // 6. Approver token cannot impersonate another device's `dispatch:<other>` agent.
     let (s, v) = t

@@ -1088,7 +1088,7 @@ pub(crate) fn live_leases(cx: &Ctx<'_>, repo: &str) -> Result<Vec<Lease>> {
 }
 
 const ASK_COLUMNS: &str = "id, board, task, agent, kind, question, options, status, answer, \
-     answered_via, created_at, answered_at, change";
+     answered_via, created_at, answered_at, change, task_change";
 
 fn ask_row(r: &Row<'_>) -> rusqlite::Result<Ask> {
     Ok(Ask {
@@ -1109,6 +1109,10 @@ fn ask_row(r: &Row<'_>) -> rusqlite::Result<Ask> {
         answered_at: r.get::<_, Option<i64>>(11)?.map(ts),
         change: r
             .get::<_, Option<String>>(12)?
+            .map(|c| parse_json(&c))
+            .transpose()?,
+        task_change: r
+            .get::<_, Option<String>>(13)?
             .map(|c| parse_json(&c))
             .transpose()?,
     })

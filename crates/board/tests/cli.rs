@@ -675,6 +675,7 @@ fn add_feedback_ask_answer_log_and_snapshot_send_their_bodies() {
         created_at: at(),
         answered_at: None,
         change: None,
+        task_change: None,
     };
     e.stub.on("POST /v1/asks", &ask);
     let out = e.run(&[
@@ -1406,6 +1407,7 @@ fn ask_warns_of_open_asks_on_its_task_and_withdraw_closes_one() {
         created_at: at(),
         answered_at: None,
         change: None,
+        task_change: None,
     };
     let mut theirs = open(8, "factory-3");
     theirs.agent = "t3:c2d0".parse().unwrap();
@@ -3924,6 +3926,7 @@ fn status_and_asks_list_a_bounded_number_by_default() {
             created_at: at(),
             answered_at: None,
             change: None,
+            task_change: None,
         })
         .collect();
     e.stub.on("GET /v1/asks", &asks);
@@ -5414,6 +5417,7 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
         created_at: at(),
         answered_at: Some(at()),
         change: None,
+        task_change: None,
     };
     e.stub.on("POST /v1/asks/42/approved", &ask);
 
@@ -5704,6 +5708,45 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
         json!({ "said": "Hold off.", "expedited": false })
     );
 
+    // `board approved drop` sends `POST /v1/tasks/<id>/approved-drop` using the user/approver
+    // login (ignoring `BOARD_TOKEN`) and forwards optional `--reason`.
+    let mut dropped_task = task_fixture("factory-5", "Origin user task");
+    dropped_task.status = board_proto::TaskStatus::Dropped;
+    e.stub
+        .on("POST /v1/tasks/factory-5/approved-drop", &dropped_task);
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+            ("BOARD_TOKEN", "session-device-token-must-be-ignored"),
+        ],
+        &[
+            "approved",
+            "drop",
+            "factory-5",
+            "--reason",
+            "Moved to another board",
+            "--said",
+            "Drop factory-5",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("dropped factory-5 as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e.stub.requests_to("POST /v1/tasks/factory-5/approved-drop")[0];
+    assert_eq!(
+        sent.body,
+        json!({ "said": "Drop factory-5", "reason": "Moved to another board" })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
+
     // `board approved device-drain` sets or clears `drain` using the user/approver login
     // (ignoring `BOARD_TOKEN`) and works whether `BOARD_HOME` points at the regular home or
     // the user home.
@@ -5830,6 +5873,7 @@ fn ask_sends_a_board_change_and_says_who_applies_it() {
         created_at: at(),
         answered_at: None,
         change: Some(change),
+        task_change: None,
     };
     e.stub.on("POST /v1/asks", &ask);
     let args = [
@@ -5860,6 +5904,66 @@ fn ask_sends_a_board_change_and_says_who_applies_it() {
     let text = stdout(&e.run(&args));
     assert!(
         text.contains("warning: the server ignored the change (parallel_tasks=2)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn ask_sends_a_task_drop_change_and_says_who_applies_it() {
+    let e = env();
+    let task_id: board_proto::TaskId = "factory-12".parse().unwrap();
+    let tc = board_proto::TaskChange {
+        drop: true,
+        reason: Some("Moved to another board".into()),
+    };
+    let mut ask = Ask {
+        id: 19,
+        board: "factory".parse().unwrap(),
+        task: Some(task_id.clone()),
+        agent: ME.parse().unwrap(),
+        kind: AskKind::Action,
+        question: "Drop factory-12?".into(),
+        options: vec![tc.approving_option(&task_id), "Keep in Icebox".into()],
+        status: AskStatus::Open,
+        answer: None,
+        answered_via: None,
+        created_at: at(),
+        answered_at: None,
+        change: None,
+        task_change: Some(tc),
+    };
+    e.stub.on("POST /v1/asks", &ask);
+    let args = [
+        "ask",
+        "Drop factory-12?",
+        "--task",
+        "factory-12",
+        "--kind",
+        "action",
+        "--option",
+        "Keep in Icebox",
+        "--drop",
+        "--drop-reason",
+        "Moved to another board",
+    ];
+    let out = e.run(&args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/asks")[0].body["task_change"],
+        json!({ "drop": true, "reason": "Moved to another board" })
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("\"Apply: drop factory-12\", the server drops factory-12"),
+        "{text}"
+    );
+
+    // A server that predates task_change on asks drops it: the text warns no answer applies it.
+    ask.task_change = None;
+    e.stub.on("POST /v1/asks", &ask);
+    let text = stdout(&e.run(&args));
+    assert!(
+        text.contains("warning: the server ignored task_change (drop factory-12)"),
         "{text}"
     );
 }
@@ -6422,6 +6526,7 @@ fn board_reserve_exempt_cli_update_approved_and_ask_flags() {
         created_at: at(),
         answered_at: None,
         change: Some(change),
+        task_change: None,
     };
     e.stub.on("POST /v1/asks", &ask);
     let out = e.run(&[

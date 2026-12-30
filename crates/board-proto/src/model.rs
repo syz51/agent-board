@@ -2074,6 +2074,47 @@ pub struct Ask {
     /// with the ask's first option. Absent without one, and from servers that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<BoardChange>,
+    /// The task change the ask carries, which the server applies when the user answers
+    /// with the ask's first option. Absent without one, and from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_change: Option<TaskChange>,
+}
+
+/// A task change only the user may apply (currently dropping a task, including
+/// `origin=user` tasks), attached to an ask ([`Ask::task_change`]): the server puts
+/// the approving option first ([`TaskChange::approving_option`]) and applies the change
+/// atomically when the user picks that exact option.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskChange {
+    /// Move the ask's task to `dropped` when approved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop: bool,
+    /// Optional reason why the task is being dropped, stored as a `decision` note and
+    /// recorded on the `task_updated` event when applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl TaskChange {
+    pub fn is_empty(&self) -> bool {
+        !self.drop
+    }
+
+    /// Short description of the task action for user-facing notices.
+    pub fn summary(&self, task: &TaskId) -> String {
+        if self.drop {
+            format!("drop {task}")
+        } else {
+            String::new()
+        }
+    }
+
+    /// The option the server puts first on an ask that carries this task change. Answering
+    /// with exactly this text applies the change.
+    pub fn approving_option(&self, task: &TaskId) -> String {
+        format!("Apply: {}", self.summary(task))
+    }
 }
 
 /// The board settings only the user may raise or turn on, as a change the user approves:

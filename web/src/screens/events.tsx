@@ -168,6 +168,10 @@ export function describe(
     case "task_created":
       return ["created", ""];
     case "task_updated":
+      if (to === "dropped") {
+        if (payload.approved === "ask") return ["dropped", "by your answer to an ask"];
+        if (payload.approved === "said") return ["dropped", "with your approval, as quoted"];
+      }
       if (to) return ["moved", `to ${to}`];
       if (owner) return ["handed", `to ${agents.get(owner)?.handle ?? owner}`];
       return ["updated", ""];

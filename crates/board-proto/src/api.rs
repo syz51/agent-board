@@ -506,6 +506,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "POST /v1/tasks/{id}/approved-take",
     "POST /v1/tasks/{id}/approved-accept",
     "POST /v1/tasks/{id}/approved-expedite",
+    "POST /v1/tasks/{id}/approved-drop",
     "POST /v1/tasks/{id}/surface",
     "POST /v1/tasks/{id}/done",
     "POST /v1/tasks/{id}/notes",
@@ -1213,6 +1214,12 @@ pub struct CreateAsk {
     /// A server that predates it ignores it, so a client checks the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<crate::BoardChange>,
+    /// A change to the ask's task that the server applies when the user answers with the
+    /// approving option, which the server puts first ([`TaskChange::approving_option`]).
+    /// Requires `task` and is mutually exclusive with `change`. A server that predates it
+    /// ignores it, so a client checks the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_change: Option<crate::TaskChange>,
 }
 
 /// `POST /v1/boards/{slug}/approved` (user only): applies a change the user approved in
@@ -1306,6 +1313,24 @@ pub struct ApprovedTaskExpedite {
     pub said: String,
     /// Whether to expedite (`true`) or clear expedited (`false`) on the task.
     pub expedited: bool,
+}
+
+/// `POST /v1/tasks/{id}/approved-drop` (approver or user only): moves a task (including
+/// `origin=user` tasks) to `dropped` when the user explicitly approved dropping it in their
+/// own words. Refuses `done` tasks (`400 invalid_transition`), handles already-`dropped`
+/// tasks idempotently, releases leases, withdraws open asks, cancels waiting merge runs,
+/// and records an immutable `task_updated` event carrying the calling agent, device, `said`,
+/// and optional `reason` (also stored as a `decision` note).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedTaskDrop {
+    /// The user's words approving dropping this task, quoted; at most
+    /// [`crate::APPROVAL_SAID_CHARS_MAX`] characters.
+    pub said: String,
+    /// Optional reason why the task is being dropped, stored as a `decision` note and
+    /// recorded on the `task_updated` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `POST /v1/tasks/{id}/surface`: surface a task into an interactive host cockpit session

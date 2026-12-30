@@ -79,6 +79,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0061_run_ready_at.sql"),
     include_str!("../migrations/0062_run_reason.sql"),
     include_str!("../migrations/0063_board_requires.sql"),
+    include_str!("../migrations/0064_ask_task_change.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1964,5 +1965,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated.as_deref(), Some("gh pr merge failed"));
+    }
+
+    #[test]
+    fn migration_0064_adds_nullable_task_change_column_to_asks() {
+        let conn = migrated_to(63);
+        let t = 1_760_000_000_000_i64;
+        conn.execute(
+            "INSERT INTO boards (slug, title, goal, status, repos, autopilot, home_devices, \
+             created_at, updated_at) \
+             VALUES ('app', 'App', '', 'active', '[]', 1, '[]', ?1, ?1)",
+            [t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, handle, runtime, device, role, state, last_seen, created_at) \
+             VALUES ('t3:a', 't3:a', 'claude', 'mac', 'worker', 'running', ?1, ?1)",
+            [t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asks (board, agent, kind, question, options, status, created_at) \
+             VALUES ('app', 't3:a', 'decision', 'Drop it?', '[]', 'open', ?1)",
+            [t],
+        )
+        .unwrap();
+        let ask_id = conn.last_insert_rowid();
+
+        migrate(&conn).unwrap();
+
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT task_change FROM asks WHERE id = ?1",
+                [ask_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(existing, None);
+
+        conn.execute(
+            "UPDATE asks SET task_change = '{\"drop\":true}' WHERE id = ?1",
+            [ask_id],
+        )
+        .unwrap();
+        let updated: Option<String> = conn
+            .query_row(
+                "SELECT task_change FROM asks WHERE id = ?1",
+                [ask_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated.as_deref(), Some("{\"drop\":true}"));
     }
 }

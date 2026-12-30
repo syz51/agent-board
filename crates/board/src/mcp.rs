@@ -773,7 +773,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "ask_user",
         description: ToolDescription::Static(
-            "Notify the user only for a design, cost, irreversible, outside, only-me, security or intent reason, named as `Reason: <name>`; do every other step yourself, even one a hook blocked. Question: at most 1500 characters. Then continue with other ready work: the answer wakes you.",
+            "Ask the user only for design, cost, irreversible, outside, only-me, security or intent (`Reason: <name>`), at most 1500 characters. Continue other work; the answer wakes you.",
         ),
         params: || {
             vec![
@@ -796,19 +796,13 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "options",
                     strings(
-                        &format!(
-                            "Suggested answers, recommended first; at most {ASK_OPTION_CHARS_MAX} characters each."
-                        ),
+                        &format!("Recommended first; <= {ASK_OPTION_CHARS_MAX} chars each."),
                         ASK_OPTION_CHARS_MAX,
                     ),
                     false,
                 ),
-                ("task", task_arg("The task it is about."), false),
-                (
-                    "board",
-                    board_arg("Board slug (default: task's or repo's board)."),
-                    false,
-                ),
+                ("task", task_arg("Task id."), false),
+                ("board", board_arg("Board slug."), false),
                 (
                     "change",
                     json!({
@@ -821,7 +815,20 @@ const TOOLS: &[ToolSpec] = &[
                             "reserve_exempt": {"type": "boolean"},
                             "until": {"type": "string", "maxLength": 40},
                         },
-                        "description": "A board setting only the user may raise (optional RFC 3339 until). The server puts the applying option first and applies it when picked.",
+                        "description": "User-only board setting (optional RFC 3339 until); applied if option 1 picked.",
+                    }),
+                    false,
+                ),
+                (
+                    "task_change",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "drop": {"type": "boolean"},
+                            "reason": {"type": "string", "maxLength": limits().note_chars},
+                        },
+                        "description": "User-only task drop ({drop:true, reason?}); needs task, applied if option 1 picked.",
                     }),
                     false,
                 ),
@@ -844,14 +851,14 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "feedback",
         description: ToolDescription::Static(
-            "Report anything in a setup that cost you a step (the board, instructions, skills, hooks, tools, storage, a project's setup), then continue your work. It files a task for the fix, or adds your report to the same one.",
+            "Report setup friction (board, skills, hooks, tools, storage, project), then continue. Files or increments a feedback task.",
         ),
         params: || {
             vec![
                 (
                     "about",
                     s(
-                        "The setup, a slug such as board, skills:rust, hooks, t3 or storage; other when unsure.",
+                        "Setup slug (board, skills:rust, hooks, t3, storage; or other).",
                         FEEDBACK_ABOUT_MAX,
                     ),
                     true,
@@ -909,7 +916,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_join",
         description: ToolDescription::Static(
-            "Join a board so its state appears in your snapshot and you can work its tasks. Defaults to the board for this repo.",
+            "Join a board (default: this repo's board) so it appears in your snapshot.",
         ),
         params: || vec![("board", board_arg("Board slug."), false)],
     },
@@ -1513,6 +1520,7 @@ impl BoardMcp {
                     question: a.question,
                     options: a.options,
                     change: a.change,
+                    task_change: a.task_change,
                 };
                 ops::ask_user(&ctx, ask).await?
             }
@@ -1996,6 +2004,7 @@ struct AskArgs {
     task: Option<TaskId>,
     board: Option<BoardSlug>,
     change: Option<board_proto::BoardChange>,
+    task_change: Option<board_proto::TaskChange>,
 }
 
 #[derive(Deserialize)]

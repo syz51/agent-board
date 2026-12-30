@@ -1098,6 +1098,7 @@ fn answered_ask(id: i64, agent: &str) -> Ask {
         created_at: at(),
         answered_at: Some(at()),
         change: None,
+        task_change: None,
     }
 }
 
