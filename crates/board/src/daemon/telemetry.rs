@@ -452,7 +452,7 @@ pub(super) fn compute_file_sha256(path: &Path) -> Result<String> {
 const ARCHIVE_SIGTERM_GRACE: Duration = Duration::from_millis(500);
 /// Maximum wait after `SIGKILL` for the archive process group to leave the OS process table.
 #[cfg(unix)]
-const ARCHIVE_SIGKILL_WAIT: Duration = Duration::from_millis(500);
+const ARCHIVE_SIGKILL_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
 fn signal_archive_process_group(pgid: u32, signal: rustix::process::Signal) -> bool {
@@ -535,6 +535,13 @@ async fn teardown_archive_process_group(child: &mut tokio::process::Child, pgid:
             && tokio::time::Instant::now() < kill_deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
+            // Re-signal SIGKILL while the group still exists so any descendant forked concurrently
+            // with the initial SIGKILL is also terminated rather than outliving teardown.
+            if let Some(pg) = pgid
+                && crate::process_identity::raw_process_group_exists(pg)
+            {
+                let _ = signal_archive_process_group(pg, rustix::process::Signal::KILL);
+            }
         }
     }
 
@@ -1324,6 +1331,16 @@ mod tests {
         (sh_pid, grandchild_pid)
     }
 
+    async fn wait_for_process_group_exit(sh_pid: u32, grandchild_pid: u32, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while (crate::process_identity::raw_process_exists(grandchild_pid)
+            || crate::process_identity::raw_process_group_exists(sh_pid))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
     #[tokio::test]
     async fn run_archive_command_kills_process_group_grandchild_on_timeout() {
         let dir = tempfile::tempdir().unwrap();
@@ -1354,6 +1371,7 @@ mod tests {
         );
 
         let (sh_pid, grandchild_pid) = read_pid_pair(&pid_file);
+        wait_for_process_group_exit(sh_pid, grandchild_pid, Duration::from_secs(2)).await;
         assert!(
             !crate::process_identity::raw_process_exists(grandchild_pid),
             "grandchild pid {grandchild_pid} survived archive command timeout"
@@ -1393,6 +1411,7 @@ mod tests {
         );
 
         let (sh_pid, grandchild_pid) = read_pid_pair(&pid_file);
+        wait_for_process_group_exit(sh_pid, grandchild_pid, Duration::from_secs(2)).await;
         assert!(
             !crate::process_identity::raw_process_exists(grandchild_pid),
             "SIGTERM-ignoring grandchild pid {grandchild_pid} survived SIGKILL escalation"
@@ -1441,13 +1460,7 @@ mod tests {
 
         drop(fut);
 
-        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while (crate::process_identity::raw_process_exists(grandchild_pid)
-            || crate::process_identity::raw_process_group_exists(sh_pid))
-            && tokio::time::Instant::now() < kill_deadline
-        {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_for_process_group_exit(sh_pid, grandchild_pid, Duration::from_secs(2)).await;
         assert!(
             !crate::process_identity::raw_process_exists(grandchild_pid),
             "grandchild pid {grandchild_pid} survived future drop"
