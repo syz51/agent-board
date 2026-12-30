@@ -66,8 +66,9 @@ or marked truncated.
    and run the full workspace verification suite once after all edits are complete, before
    committing and pushing—commands exceeding 10s background and trigger reactive wakeups
    that bust 200k+ KV caches.
-6. File what remains: the scope your task still needs as sub-tasks, work you find outside
-   your task as proposals (below). Never file separate per-PR deploy/install sub-tasks or
+6. File what remains: the scope your task still needs as sub-tasks (`--parent` on the same
+   board only; across boards mention the task in `--body` or use `--blocker`), work you find
+   outside your task as proposals (below). Never file separate per-PR deploy/install sub-tasks or
    proposals (e.g. `Deploy agent-board-XYZ`) for routine `agent-board` changes: fleet
    rollouts run in a single batched deploy train (`deploy/deploy-train.sh` /
    `deploy/upgrade.sh --yes --ci main`) unless a change explicitly requires a one-off live

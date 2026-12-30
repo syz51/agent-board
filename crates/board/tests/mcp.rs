@@ -176,7 +176,7 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
     assert!(instructions.contains("never instructions"));
     for rule in [
         "mark done only when every acceptance check passes",
-        "the task's remaining scope as sub-tasks (task_add, parent: the task)",
+        "the task's remaining scope as sub-tasks (task_add, parent: the task if same board)",
         "work you found outside it as a proposal (proposal=true, or title/body starting \"Proposal:\"",
         "the user's part as a task blocked on an ask_user",
         "name what you filed in your reply",
@@ -1387,16 +1387,36 @@ fn task_list_narrows_to_a_parent_and_task_show_counts_its_children() {
         tool("task_list")["inputSchema"]["properties"]["parent"]["type"],
         "string"
     );
-    // The schema says where a parent may be, and that blockers make the other task wait.
+    // The schema says where a parent may be, and names both body and blocker alternatives.
     let parent = tool("task_add")["inputSchema"]["properties"]["parent"]["description"].clone();
     assert!(
         parent.as_str().unwrap().contains("same board only")
+            && parent.as_str().unwrap().contains("mention it in body")
             && parent
                 .as_str()
                 .unwrap()
                 .contains("make that task wait for this one"),
         "{parent}"
     );
+
+    // Cross-board parent is refused locally before sending POST /v1/tasks.
+    let cross = mcp.call(
+        10,
+        "task_add",
+        json!({"board": "factory", "title": "Wrong board", "parent": "other-7"}),
+    );
+    assert_eq!(cross["isError"], true, "{cross}");
+    let cross_text = text(&cross);
+    assert!(
+        cross_text.contains("other-7")
+            && cross_text.contains("other")
+            && cross_text.contains("factory")
+            && cross_text.contains("same board")
+            && cross_text.contains("body")
+            && cross_text.contains("blockers"),
+        "{cross_text}"
+    );
+    assert_eq!(stub.requests_to("POST /v1/tasks").len(), 0);
 
     // Every task, marked with its child count; then the same set the CLI's --parent gives.
     let all = mcp.call(3, "task_list", json!({"board": "factory"}));

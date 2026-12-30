@@ -4374,7 +4374,14 @@ async fn a_parent_on_another_board_is_refused_with_the_alternatives() {
         "{v}"
     );
     let next = v["next"].as_str().unwrap();
-    assert!(next.contains("name it in the body, or make that task wait for this one by adding this one to its blockers"), "{v}");
+    assert!(
+        next.contains(&format!(
+            "parent {elsewhere} belongs to board other, not factory"
+        )) && next.contains(
+            "name it in the body, or make that task wait for this one by adding this one to its blockers"
+        ),
+        "{v}"
+    );
 }
 
 #[tokio::test]

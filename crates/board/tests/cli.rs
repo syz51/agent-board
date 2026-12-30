@@ -8577,13 +8577,15 @@ fn add_and_update_accept_blocker_and_blockers_aliases_and_forms() {
     assert!(!out.status.success());
     assert_eq!(e.stub.requests_to("PATCH /v1/tasks/factory-12").len(), 4);
 
-    // `--help` on both commands shows the visible aliases.
+    // `--help` on both commands shows the visible aliases and same-board `--parent` rule.
     let add_help = e.run(&["add", "--help"]);
     assert!(add_help.status.success());
     let add_help_text = stdout(&add_help);
     assert!(
         add_help_text.contains("--blocker <BLOCKERS>")
-            && add_help_text.contains("[alias: --blockers]"),
+            && add_help_text.contains("[alias: --blockers]")
+            && add_help_text.contains("same board only")
+            && add_help_text.contains("mention it in --body"),
         "{add_help_text}"
     );
 
@@ -8595,6 +8597,56 @@ fn add_and_update_accept_blocker_and_blockers_aliases_and_forms() {
             && update_help_text.contains("[alias: --blocker]"),
         "{update_help_text}"
     );
+}
+
+#[test]
+fn add_rejects_cross_board_parent_before_request_via_board_or_repo() {
+    let e = env();
+    let other_board = board_fixture("guwen", &["github.com/o/guwen"]);
+    e.stub
+        .on("GET /v1/boards", serde_json::json!([other_board]));
+
+    // Explicit `--board` differing from `--parent`'s board fails locally without HTTP POST.
+    let out = e.run(&[
+        "add",
+        "Cross-board child",
+        "--board",
+        "guwen",
+        "--parent",
+        "research-factory-712",
+    ]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("research-factory-712")
+            && err.contains("research-factory")
+            && err.contains("guwen")
+            && err.contains("same board")
+            && err.contains("body")
+            && err.contains("blockers"),
+        "{err}"
+    );
+    assert_eq!(e.stub.requests_to("POST /v1/tasks").len(), 0);
+
+    // `--repo` resolving to a different board than `--parent`'s board also fails before POST.
+    let out = e.run(&[
+        "add",
+        "Cross-board repo child",
+        "--repo",
+        "github.com/o/guwen",
+        "--parent",
+        "research-factory-712",
+    ]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("research-factory-712")
+            && err.contains("research-factory")
+            && err.contains("guwen")
+            && err.contains("same board"),
+        "{err}"
+    );
+    assert_eq!(e.stub.requests_to("POST /v1/tasks").len(), 0);
 }
 
 #[test]
