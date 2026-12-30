@@ -659,6 +659,24 @@ fn lease_paths_prints_the_servers_warning_above_the_lease() {
         &format!("GET /v1/agents/{}", enc("t3:thread-1")),
         agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
     );
+    stub.on(
+        "GET /v1/boards/factory",
+        board_fixture("factory", &["github.com/acme/dotfiles"]),
+    );
+    stub.on(
+        "GET /v1/tasks/factory-12",
+        board_proto::TaskDetail {
+            task: task_fixture("factory-12", "Dotfiles task"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
     let lease = board_proto::Lease {
         id: 7,
         agent: "t3:thread-1".parse().unwrap(),
@@ -728,6 +746,20 @@ fn lease_paths_retries_transient_send_request_connection_reset() {
         board_proto::AgentState::Running,
     ))
     .unwrap();
+    let task_body = serde_json::to_string(&board_proto::TaskDetail {
+        task: task_fixture("factory-12", "Retry task"),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    })
+    .unwrap();
+    let board_body =
+        serde_json::to_string(&board_fixture("factory", &["github.com/acme/dotfiles"])).unwrap();
     let lease = board_proto::Lease {
         id: 7,
         agent: "t3:thread-1".parse().unwrap(),
@@ -746,7 +778,7 @@ fn lease_paths_retries_transient_send_request_connection_reset() {
     let attempts_bg = Arc::clone(&lease_attempts);
     let done_bg = Arc::clone(&done);
     let server = std::thread::spawn(move || {
-        fn read_http(stream: &mut std::net::TcpStream, first: u8) -> std::io::Result<()> {
+        fn read_http(stream: &mut std::net::TcpStream, first: u8) -> std::io::Result<String> {
             let mut buf = vec![first];
             let mut chunk = [0u8; 1024];
             let header_end = loop {
@@ -755,11 +787,11 @@ fn lease_paths_retries_transient_send_request_connection_reset() {
                 }
                 let n = stream.read(&mut chunk)?;
                 if n == 0 {
-                    return Ok(());
+                    return Ok(String::new());
                 }
                 buf.extend_from_slice(&chunk[..n]);
             };
-            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
             let content_len = headers
                 .lines()
                 .find_map(|line| {
@@ -777,7 +809,7 @@ fn lease_paths_retries_transient_send_request_connection_reset() {
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
-            Ok(())
+            Ok(headers.lines().next().unwrap_or("").to_owned())
         }
 
         for conn in listener.incoming() {
@@ -787,6 +819,8 @@ fn lease_paths_retries_transient_send_request_connection_reset() {
             let Ok(mut stream) = conn else { break };
             let attempts_bg = Arc::clone(&attempts_bg);
             let agent_body = agent_body.clone();
+            let task_body = task_body.clone();
+            let board_body = board_body.clone();
             let lease_body = lease_body.clone();
             std::thread::spawn(move || {
                 loop {
@@ -795,15 +829,22 @@ fn lease_paths_retries_transient_send_request_connection_reset() {
                         return;
                     }
                     if first[0] == b'G' {
-                        if read_http(&mut stream, first[0]).is_err() {
+                        let Ok(req_line) = read_http(&mut stream, first[0]) else {
                             return;
-                        }
+                        };
+                        let body = if req_line.contains("/v1/tasks/") {
+                            &task_body
+                        } else if req_line.contains("/v1/boards/") {
+                            &board_body
+                        } else {
+                            &agent_body
+                        };
                         // Keep-alive warms the MCP client's pooled connection so the next
                         // `POST /v1/leases` reuses this socket and hits the reset.
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{}",
-                            agent_body.len(),
-                            agent_body
+                            body.len(),
+                            body
                         );
                         if stream.write_all(resp.as_bytes()).is_err() {
                             return;
@@ -2509,6 +2550,24 @@ fn lease_paths_accepts_paths_and_id_aliases_while_rejecting_unknown_fields() {
         &format!("GET /v1/agents/{}", enc("t3:thread-1")),
         agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
     );
+    stub.on(
+        "GET /v1/boards/factory",
+        board_fixture("factory", &["github.com/acme/dotfiles"]),
+    );
+    stub.on(
+        "GET /v1/tasks/factory-12",
+        board_proto::TaskDetail {
+            task: task_fixture("factory-12", "Alias lease task"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
     let lease = board_proto::Lease {
         id: 11,
         agent: "t3:thread-1".parse().unwrap(),
@@ -3651,4 +3710,86 @@ fn task_add_and_update_forward_bare_and_explicit_single_label_repos() {
     assert_eq!(patches[1].body["repo"], "local/masters");
     assert_eq!(patches[2].body["repo"], "local:masters");
     assert_eq!(patches[3].body["repo"], "local:masters");
+}
+
+#[test]
+fn mcp_lease_paths_infers_repo_from_task_and_feedback_accepts_verify_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        "GET /v1/boards/dotfiles",
+        board_fixture("dotfiles", &["github.com/acme/dotfiles"]),
+    );
+    stub.on(
+        "GET /v1/tasks/dotfiles-1207",
+        board_proto::TaskDetail {
+            task: task_fixture("dotfiles-1207", "Edit zshrc"),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
+    let lease = board_proto::Lease {
+        id: 15,
+        agent: "t3:thread-1".parse().unwrap(),
+        task: Some("dotfiles-1207".parse().unwrap()),
+        repo: "github.com/acme/dotfiles".to_owned(),
+        glob: "zshrc".into(),
+        expires_at: at(),
+        created_at: None,
+    };
+    stub.on(
+        "POST /v1/leases",
+        json!({"leases": [lease], "conflicts": []}),
+    );
+    stub.on(
+        "POST /v1/feedback",
+        board_proto::FeedbackResult {
+            task: task_fixture("board-feedback-9", "Verify step hit friction"),
+            duplicate: false,
+            reports: 1,
+        },
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    // Session cwd is in another repo (`web`), not `dotfiles`.
+    let cwd = git_repo(dir.path(), "git@github.com:acme/web.git");
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let leased = mcp.call(
+        2,
+        "lease_paths",
+        json!({"globs": ["zshrc"], "task": "dotfiles-1207"}),
+    );
+    assert_ne!(leased["isError"], true, "{leased}");
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/dotfiles"
+    );
+
+    let fb = mcp.call(
+        3,
+        "feedback",
+        json!({"about": "board", "activity": "verify", "text": "Verify step hit friction"}),
+    );
+    assert_ne!(fb["isError"], true, "{fb}");
+    assert_eq!(
+        stub.requests_to("POST /v1/feedback")[0].body["activity"],
+        "verify"
+    );
 }

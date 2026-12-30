@@ -2089,8 +2089,9 @@ fn check_subcommand_like_glob(
     bail!(
         "glob {first:?} looks like a subcommand and matches no path in this checkout: \
          to list active leases run `board leases` (MCP: `lease_list`), \
-         to release a lease run `board unlease <id|glob>` or `board lease --release <id|glob>` \
-         (MCP: `lease_release`). If you really want to lease a path named {first:?}, pass --force"
+         to release a lease run `board lease release <id|glob>`, `board unlease <id|glob>`, \
+         or `board lease --release <id|glob>` (MCP: `lease_release`). \
+         If you really want to lease a path named {first:?}, pass --force"
     )
 }
 
@@ -2145,12 +2146,12 @@ pub async fn lease_paths(
     ttl_secs: Option<u32>,
     force: bool,
 ) -> Result<Output> {
-    let has_dir = dir.is_some();
-    if !force && !has_dir {
+    let pre_check = !force && dir.is_none() && task.is_none() && board.is_none();
+    if pre_check {
         check_subcommand_like_glob(&globs, ctx.repo.root.as_deref())?;
     }
     let target = resolve_lease_target(ctx, board.as_ref(), task.as_ref(), dir).await?;
-    if !force && has_dir {
+    if !force && !pre_check {
         check_subcommand_like_glob(&globs, target.checkout_root.as_deref())?;
     }
     let result = ctx
@@ -2278,11 +2279,13 @@ struct LeaseTarget {
     checkout_root: Option<std::path::PathBuf>,
 }
 
-/// Resolves the repo key (and checkout root when local) to lease in: an explicit `dir`'s git
-/// repo key (origin remote or `local://<name>`), else the current checkout's repo key, else
-/// (when `dir` was omitted) `task.repo` or the task's/explicit board's sole repo. When `board`
-/// is given, validates that `task` (if any) belongs to `board` and that any local checkout repo
-/// is covered by `board`.
+/// Resolves the repo key (and checkout root when local) to lease in:
+/// 1. Explicit `dir`: uses that checkout's git repo key (validated against `board` if given).
+/// 2. Explicit `task` (without `dir`): checks `task.repo` and the task's board repos so running
+///    `board lease --task <id> <glob>` from another checkout infers the task's repo (or errors
+///    clearly when the task's board covers several repos and `cwd` matches none).
+/// 3. Current checkout (`cwd`): uses `ctx.repo.key` (validated against `board` if given).
+/// 4. Explicit `board` outside a git checkout: uses the board's sole repo.
 async fn resolve_lease_target(
     ctx: &Ctx,
     board: Option<&BoardSlug>,
@@ -2299,144 +2302,189 @@ async fn resolve_lease_target(
         }
     }
 
-    let local_target = if let Some(dir) = dir {
-        if dir.as_os_str().is_empty() {
-            bail!(
-                "dir is empty: pass a directory inside a git checkout, or omit dir to use the \
-                 current checkout"
-            );
-        }
-        let expanded = crate::cli::expand_tilde(dir.clone());
-        let path = if expanded.is_relative() {
-            ctx.repo.cwd.join(&expanded)
-        } else {
-            expanded
-        };
-        let meta = std::fs::metadata(&path).map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => anyhow!(
-                "directory {} does not exist: pass an existing git checkout directory in dir \
-                 (CLI: --dir)",
-                dir.display()
-            ),
-            std::io::ErrorKind::NotADirectory => anyhow!(
-                "{} is not a directory: pass a directory inside a git checkout in dir (CLI: --dir)",
-                dir.display()
-            ),
-            _ => anyhow!(
-                "cannot access directory {}: {err}: pass a readable git checkout directory in dir \
-                 (CLI: --dir)",
-                dir.display()
-            ),
-        })?;
-        if !meta.is_dir() {
-            bail!(
-                "{} is not a directory: pass a directory inside a git checkout in dir (CLI: --dir)",
-                dir.display()
-            );
-        }
-        let detected = tokio::task::spawn_blocking(move || RepoInfo::detect(&path)).await?;
-        let Some(root) = detected.root else {
-            bail!(
-                "{} is not in a git repo: pass a directory inside a git checkout in dir (CLI: --dir)",
-                dir.display()
-            );
-        };
-        let repo = detected.key.with_context(|| {
-            format!(
-                "git repo at {} has no valid repo key (origin URL is not a remote, or the \
-                 origin-less folder name cannot form a local://<name> key): fix the origin \
-                 remote or folder name, pass another checkout in dir (CLI: --dir), or omit dir \
-                 with task to use the task's board repo",
-                dir.display()
-            )
-        })?;
-        Some((
-            LeaseTarget {
-                repo,
-                checkout_root: Some(root),
-            },
-            Some(dir),
-        ))
-    } else {
-        ctx.repo.key.clone().map(|key| {
-            (
-                LeaseTarget {
-                    repo: key,
-                    checkout_root: ctx.repo.root.clone(),
-                },
-                None,
-            )
-        })
-    };
-
-    if let Some((target, explicit_dir)) = local_target {
+    if let Some(dir) = dir {
+        let target = resolve_dir_lease_target(ctx, &dir).await?;
         if let Some(board_slug) = board {
             let b = ctx.client.board(board_slug).await?;
-            if !b.repos.iter().any(|r| r == &target.repo) {
-                match (explicit_dir, b.repos.as_slice()) {
-                    (Some(dir), []) => bail!(
-                        "directory {} is in repo {}, and board {} lists no repos: drop --board \
-                         to lease in {}",
-                        dir.display(),
-                        target.repo,
-                        b.slug,
-                        target.repo
-                    ),
-                    (Some(dir), repos) => bail!(
-                        "directory {} is in repo {}, which is not in board {} (covers: {}): pass \
-                         --dir for one of {}'s repos, or drop --board to lease in {}",
-                        dir.display(),
-                        target.repo,
-                        b.slug,
-                        repos.join(", "),
-                        b.slug,
-                        target.repo
-                    ),
-                    (None, []) => bail!(
-                        "current checkout repo {} does not match board {}, which lists no repos: \
-                         drop --board to lease in {}",
-                        target.repo,
-                        b.slug,
-                        target.repo
-                    ),
-                    (None, repos) => bail!(
-                        "current checkout repo {} is not in board {} (covers: {}): pass --dir \
-                         naming a checkout of {}, run from that checkout, or drop --board to \
-                         lease in {}",
-                        target.repo,
-                        b.slug,
-                        repos.join(", "),
-                        b.slug,
-                        target.repo
-                    ),
-                }
-            }
+            validate_local_repo_against_board(&target.repo, Some(&dir), &b)?;
         }
         return Ok(target);
     }
 
+    let cwd_target = ctx.repo.key.clone().map(|key| LeaseTarget {
+        repo: key,
+        checkout_root: ctx.repo.root.clone(),
+    });
+
     if let Some(task_id) = task {
         let slug = task_id.board();
         let (task_res, board_res) = tokio::join!(ctx.client.task(task_id), ctx.client.board(&slug));
-        if let Some(repo) = task_res?.task.repo {
+        if let Some(task_repo) = task_res?.task.repo {
+            if let Some(cwd) = cwd_target
+                && cwd.repo == task_repo
+            {
+                return Ok(cwd);
+            }
             return Ok(LeaseTarget {
-                repo,
+                repo: task_repo,
                 checkout_root: None,
             });
         }
-        let board = board_res?;
-        return single_repo_from_board(&board);
+        let b = board_res?;
+        return match cwd_target {
+            Some(cwd) => {
+                if b.repos.iter().any(|r| r == &cwd.repo) {
+                    Ok(cwd)
+                } else {
+                    match b.repos.as_slice() {
+                        [only] => Ok(LeaseTarget {
+                            repo: only.clone(),
+                            checkout_root: None,
+                        }),
+                        [] => {
+                            if board.is_some() {
+                                validate_local_repo_against_board(&cwd.repo, None, &b)?;
+                            }
+                            Ok(cwd)
+                        }
+                        repos => bail!(
+                            "current checkout repo {} is not in task {}'s board {} (covers: {}): \
+                             pass dir (CLI: --dir) naming a checkout of one of those repos, or \
+                             drop --task to lease in {}",
+                            cwd.repo,
+                            task_id,
+                            b.slug,
+                            repos.join(", "),
+                            cwd.repo
+                        ),
+                    }
+                }
+            }
+            None => single_repo_from_board(&b),
+        };
+    }
+
+    if let Some(cwd) = cwd_target {
+        if let Some(board_slug) = board {
+            let b = ctx.client.board(board_slug).await?;
+            validate_local_repo_against_board(&cwd.repo, None, &b)?;
+        }
+        return Ok(cwd);
     }
 
     if let Some(board_slug) = board {
-        let board = ctx.client.board(board_slug).await?;
-        return single_repo_from_board(&board);
+        let b = ctx.client.board(board_slug).await?;
+        return single_repo_from_board(&b);
     }
 
     bail!(
         "not in a git repo with a valid repo key: run from the repo, pass dir (CLI: --dir) \
          naming the checkout directory, or pass task (or CLI: --board) to use its board repo"
     )
+}
+
+async fn resolve_dir_lease_target(ctx: &Ctx, dir: &std::path::Path) -> Result<LeaseTarget> {
+    if dir.as_os_str().is_empty() {
+        bail!(
+            "dir is empty: pass a directory inside a git checkout, or omit dir to use the \
+             current checkout"
+        );
+    }
+    let expanded = crate::cli::expand_tilde(dir.to_path_buf());
+    let path = if expanded.is_relative() {
+        ctx.repo.cwd.join(&expanded)
+    } else {
+        expanded
+    };
+    let meta = std::fs::metadata(&path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => anyhow!(
+            "directory {} does not exist: pass an existing git checkout directory in dir \
+             (CLI: --dir)",
+            dir.display()
+        ),
+        std::io::ErrorKind::NotADirectory => anyhow!(
+            "{} is not a directory: pass a directory inside a git checkout in dir (CLI: --dir)",
+            dir.display()
+        ),
+        _ => anyhow!(
+            "cannot access directory {}: {err}: pass a readable git checkout directory in dir \
+             (CLI: --dir)",
+            dir.display()
+        ),
+    })?;
+    if !meta.is_dir() {
+        bail!(
+            "{} is not a directory: pass a directory inside a git checkout in dir (CLI: --dir)",
+            dir.display()
+        );
+    }
+    let detected = tokio::task::spawn_blocking(move || RepoInfo::detect(&path)).await?;
+    let Some(root) = detected.root else {
+        bail!(
+            "{} is not in a git repo: pass a directory inside a git checkout in dir (CLI: --dir)",
+            dir.display()
+        );
+    };
+    let repo = detected.key.with_context(|| {
+        format!(
+            "git repo at {} has no valid repo key (origin URL is not a remote, or the \
+             origin-less folder name cannot form a local://<name> key): fix the origin \
+             remote or folder name, pass another checkout in dir (CLI: --dir), or omit dir \
+             with task to use the task's board repo",
+            dir.display()
+        )
+    })?;
+    Ok(LeaseTarget {
+        repo,
+        checkout_root: Some(root),
+    })
+}
+
+fn validate_local_repo_against_board(
+    repo: &str,
+    explicit_dir: Option<&std::path::Path>,
+    b: &Board,
+) -> Result<()> {
+    if b.repos.iter().any(|r| r == repo) {
+        return Ok(());
+    }
+    match (explicit_dir, b.repos.as_slice()) {
+        (Some(dir), []) => bail!(
+            "directory {} is in repo {}, and board {} lists no repos: drop --board \
+             to lease in {}",
+            dir.display(),
+            repo,
+            b.slug,
+            repo
+        ),
+        (Some(dir), repos) => bail!(
+            "directory {} is in repo {}, which is not in board {} (covers: {}): pass \
+             --dir for one of {}'s repos, or drop --board to lease in {}",
+            dir.display(),
+            repo,
+            b.slug,
+            repos.join(", "),
+            b.slug,
+            repo
+        ),
+        (None, []) => bail!(
+            "current checkout repo {} does not match board {}, which lists no repos: \
+             drop --board to lease in {}",
+            repo,
+            b.slug,
+            repo
+        ),
+        (None, repos) => bail!(
+            "current checkout repo {} is not in board {} (covers: {}): pass --dir \
+             naming a checkout of {}, run from that checkout, or drop --board to \
+             lease in {}",
+            repo,
+            b.slug,
+            repos.join(", "),
+            b.slug,
+            repo
+        ),
+    }
 }
 
 fn single_repo_from_board(board: &Board) -> Result<LeaseTarget> {

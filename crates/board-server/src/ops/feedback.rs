@@ -76,6 +76,12 @@ pub(crate) fn validate_create(
             "send source agent (the default) or capture",
         ));
     }
+    if req.activity == Some(FeedbackActivity::Unknown) {
+        return Err(invalid(
+            "unknown feedback activity",
+            "send one of: explore, research, design, plan, build, verify, review, operate, other",
+        ));
+    }
     let text = req.text.trim();
     if text.is_empty() {
         return Err(invalid(

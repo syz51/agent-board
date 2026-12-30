@@ -5451,6 +5451,35 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
     assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
     assert_eq!(sent.agent.as_deref(), Some(ME));
 
+    // `--answer` flag works as an ergonomic equivalent to the positional answer.
+    e.stub.clear();
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "answer",
+            "42",
+            "--answer",
+            "Host is awake and verified",
+            "--said",
+            "go ahead and unblock them",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/asks/42/approved")[0].body,
+        json!({
+            "said": "go ahead and unblock them",
+            "answer": "Host is awake and verified",
+        })
+    );
+
     let mut task = task_fixture("factory-1", "Deploy update");
     task.status = board_proto::TaskStatus::Doing;
     task.owner = Some(ME.parse().unwrap());
@@ -6423,15 +6452,65 @@ fn cli_aliases_list_lease_paths_acceptance_and_numeric_priority_work() {
     let task = task_fixture("factory-12", "Alias check");
     e.stub.on("GET /v1/tasks", [&task]);
 
-    // `board list` aliases `board ls`.
-    let out = e.run(&["list", "--ready", "--board", "factory"]);
+    // `board list` aliases `board ls`, and both accept positional `<BOARD>`.
+    let out = e.run(&["list", "factory", "--ready"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("factory-12"), "{}", stdout(&out));
     let q = e.stub.requests_to("GET /v1/tasks")[0].query_pairs();
     assert_eq!(q["board"], "factory");
     assert_eq!(q["ready"], "true");
 
+    e.stub.clear();
+    let out = e.run(&["ls", "factory"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("GET /v1/tasks")[0].query_pairs()["board"],
+        "factory"
+    );
+
+    // `board feedback --activity verify` sends `"activity": "verify"`.
+    e.stub.clear();
+    e.stub.on(
+        "POST /v1/feedback",
+        board_proto::FeedbackResult {
+            task: task_fixture("board-feedback-7", "Verify friction"),
+            duplicate: false,
+            reports: 1,
+        },
+    );
+    let out = e.run(&[
+        "feedback",
+        "--about",
+        "board",
+        "--activity",
+        "verify",
+        "Verify friction",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/feedback")[0].body["activity"],
+        "verify"
+    );
+
     // `board lease-paths` aliases `board lease`.
+    e.stub.on(
+        "GET /v1/boards/factory",
+        board_fixture("factory", &["github.com/acme/web"]),
+    );
+    e.stub.on(
+        "GET /v1/tasks/factory-12",
+        board_proto::TaskDetail {
+            task: task.clone(),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
     let repo = git_repo(&e.cwd.join("repo"), "https://github.com/acme/web.git");
     let now = chrono::Utc::now();
     let lease = board_proto::Lease {

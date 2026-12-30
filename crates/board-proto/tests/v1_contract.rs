@@ -394,16 +394,20 @@ fn all_closed_enums_reject_unknown_and_pin_wire_spellings() {
         (Priority::P2, "p2"),
         (Priority::P3, "p3"),
     ]);
-    assert_closed_enum(&[
-        (FeedbackActivity::Explore, "explore"),
-        (FeedbackActivity::Research, "research"),
-        (FeedbackActivity::Design, "design"),
-        (FeedbackActivity::Plan, "plan"),
-        (FeedbackActivity::Build, "build"),
-        (FeedbackActivity::Review, "review"),
-        (FeedbackActivity::Operate, "operate"),
-        (FeedbackActivity::Other, "other"),
-    ]);
+    assert_open_enum(
+        &[
+            (FeedbackActivity::Explore, "explore"),
+            (FeedbackActivity::Research, "research"),
+            (FeedbackActivity::Design, "design"),
+            (FeedbackActivity::Plan, "plan"),
+            (FeedbackActivity::Build, "build"),
+            (FeedbackActivity::Verify, "verify"),
+            (FeedbackActivity::Review, "review"),
+            (FeedbackActivity::Operate, "operate"),
+            (FeedbackActivity::Other, "other"),
+        ],
+        FeedbackActivity::Unknown,
+    );
     assert_closed_enum(&[
         (FeedbackSource::Agent, "agent"),
         (FeedbackSource::Capture, "capture"),
@@ -648,6 +652,7 @@ fn every_public_enum_in_board_proto_is_classified_open_or_closed() {
         "DispatchHoldReason",
         "AutotuneMode",
         "AutotuneDecision",
+        "FeedbackActivity",
         "ResolutionKind",
         "EventType",
         "HealthPosture",
@@ -670,7 +675,6 @@ fn every_public_enum_in_board_proto_is_classified_open_or_closed() {
         "UsageWindowKind",
         "TaskStatus",
         "Priority",
-        "FeedbackActivity",
         "FeedbackSource",
         "Runtime",
         "AgentState",

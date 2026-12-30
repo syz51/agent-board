@@ -2387,9 +2387,11 @@ fn feedback_activity_str(activity: FeedbackActivity) -> &'static str {
         FeedbackActivity::Design => "design",
         FeedbackActivity::Plan => "plan",
         FeedbackActivity::Build => "build",
+        FeedbackActivity::Verify => "verify",
         FeedbackActivity::Review => "review",
         FeedbackActivity::Operate => "operate",
         FeedbackActivity::Other => "other",
+        FeedbackActivity::Unknown => "unknown",
     }
 }
 

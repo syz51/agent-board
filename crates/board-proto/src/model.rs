@@ -1696,6 +1696,8 @@ impl Task {
 }
 
 /// What the reporter was doing when a setup cost it a step.
+/// Open enum: unknown values from a newer server deserialize as `Unknown`, which write
+/// endpoints reject with `400 invalid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedbackActivity {
@@ -1704,9 +1706,12 @@ pub enum FeedbackActivity {
     Design,
     Plan,
     Build,
+    Verify,
     Review,
     Operate,
     Other,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where a feedback report came from.
