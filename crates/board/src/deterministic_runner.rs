@@ -1704,6 +1704,11 @@ pub enum HousekeepingOutcome {
         task_id: TaskId,
         action: &'static str,
     },
+    /// Posted the Trail Rule note and parked `task_id` as `blocked` (e.g. pending an open ask).
+    Blocked {
+        task_id: TaskId,
+        action: &'static str,
+    },
     /// Posted the Trail Rule note and returned `task_id` from `blocked` to `review`.
     ResumedReview {
         task_id: TaskId,
@@ -1719,6 +1724,11 @@ impl HousekeepingOutcome {
         match self {
             Self::Opened { task_id, action } => json!({
                 "status": "opened",
+                "task_id": task_id,
+                "action": action,
+            }),
+            Self::Blocked { task_id, action } => json!({
+                "status": "blocked",
                 "task_id": task_id,
                 "action": action,
             }),
@@ -3172,6 +3182,69 @@ impl DeterministicRunner {
                     .or_else(|| info.and_then(|i| i.branch))
                     .map_or_else(|| "none recorded".to_owned(), |b| format!("`{b}`"));
                 let since_at = away_since.unwrap_or(detail.task.updated_at);
+                if let Some(open_ask) = detail.asks.iter().find(|a| a.status == AskStatus::Open) {
+                    let text = clip_note(format!(
+                        "note: the owner was away or ended since {} while ask #{} remains open, \
+                         so the dispatcher parked this task as blocked until the ask is answered. \
+                         Old thread: {thread}. Branch: {branch}.",
+                        since_at.format("%Y-%m-%d %H:%MZ"),
+                        open_ask.id
+                    ));
+                    add_note(client, task_id, agent, NoteKind::Note, text).await?;
+                    client
+                        .update_task(
+                            task_id,
+                            &UpdateTask {
+                                agent: Some(agent.clone().into()),
+                                version: detail.task.version,
+                                status: Some(TaskStatus::Blocked),
+                                title: None,
+                                body: None,
+                                acceptance: None,
+                                priority: None,
+                                blockers: None,
+                                blocked_reason: Some(format!(
+                                    "waiting on open ask #{} (owner {owner} away/ended)",
+                                    open_ask.id
+                                )),
+                                auto: None,
+                                not_before: None,
+                                rank: None,
+                                owner: None,
+                                reason: None,
+                                repo: None,
+                                weight: None,
+                                resource_units: None,
+                                requires: None,
+                                tolerations: None,
+                                conflict_keys: None,
+                                affinity: None,
+                                preferred_runner: None,
+                                size: None,
+                                cooled: None,
+                                before: None,
+                                after: None,
+                                expedited: None,
+                                wait_for_device: None,
+                                proposal: None,
+                            },
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "parking {task_id} as blocked for away {owner} on open ask #{}",
+                                open_ask.id
+                            )
+                        })?;
+                    tracing::info!(
+                        "{task_id}: {owner} away since {since_at} with open ask #{}; parked blocked via deterministic runner",
+                        open_ask.id
+                    );
+                    return Ok(HousekeepingOutcome::Blocked {
+                        task_id: task_id.clone(),
+                        action: "release_away_owner",
+                    });
+                }
                 let text = clip_note(format!(
                     "note: the owner was away from this task since {} and still was after the \
                      server's repeat notice, or its thread is gone, so the dispatcher set it \
@@ -7584,6 +7657,246 @@ mod tests {
             }
         );
         assert!(out_none.to_outcome_json().get("pr_head_sha").is_none());
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_housekeeping_release_away_owner_reopens_without_ask_and_blocks_with_open_ask()
+    {
+        use board_proto::{
+            AgentRole, AgentState, AgentStateUpdate, CreateAsk, CreateBoard, CreateTask,
+            DeviceName, Priority, RegisterAgent, Runtime,
+        };
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("board.db");
+        let db = Db::open(&db_path).unwrap();
+        let now: Timestamp = "2026-12-30T09:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+        let dev: DeviceName = "mac-pro".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let client_as =
+            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
+        let dispatch_id: AgentId = "dispatch:mac-pro".parse().unwrap();
+        let worker_a: AgentId = "antigravity:run-a".parse().unwrap();
+        let worker_b: AgentId = "antigravity:run-b".parse().unwrap();
+        let dispatch_client = client_as(Some(dispatch_id.clone()));
+        let client_a = client_as(Some(worker_a.clone()));
+        let client_b = client_as(Some(worker_b.clone()));
+
+        for (c, id, role) in [
+            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
+            (&client_a, &worker_a, AgentRole::Worker),
+            (&client_b, &worker_b, AgentRole::Worker),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev.clone(),
+                role,
+                title: None,
+                repo: Some("github.com/o/r".into()),
+                branch: Some("task/demo".into()),
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+                parent_agent: None,
+                wakeable: None,
+            })
+            .await
+            .unwrap();
+        }
+        let board = dispatch_client
+            .create_board(&CreateBoard {
+                slug: "hkrel".parse().unwrap(),
+                title: "Housekeeping release test".into(),
+                goal: "Ship".into(),
+                autopilot: true,
+                temporary: false,
+                repos: vec!["github.com/o/r".into()],
+                home_devices: vec![dev.clone()],
+            })
+            .await
+            .unwrap();
+
+        let make_doing = |c: Client, owner_id: AgentId, title: &'static str| {
+            let board_slug = board.slug.clone();
+            async move {
+                let task = c
+                    .create_task(&CreateTask {
+                        board: board_slug,
+                        title: title.into(),
+                        body: "Work".into(),
+                        acceptance: "Pass".into(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers: vec![],
+                        auto: Some(true),
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        claim: true,
+                        agent: owner_id,
+                        size: None,
+                        repo: None,
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        before: None,
+                        after: None,
+                        origin: None,
+                        expedited: None,
+                        wait_for_device: None,
+                        proposal: None,
+                    })
+                    .await
+                    .unwrap();
+                task.id
+            }
+        };
+
+        // 1. No open ask -> Trail Rule note + released to `open`.
+        let t_open = make_doing(client_a.clone(), worker_a.clone(), "Preempted without ask").await;
+        client_a
+            .set_state(
+                &worker_a,
+                &AgentStateUpdate {
+                    state: AgentState::Ended,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+        let runner = DeterministicRunner::new();
+        let workers = BTreeMap::new();
+        let out_open = runner
+            .execute_housekeeping(
+                &HousekeepingAction::ReleaseAwayOwner {
+                    task_id: t_open.clone(),
+                    owner: worker_a.clone(),
+                    away_since: Some(now),
+                },
+                &dispatch_id,
+                &dispatch_client,
+                &workers,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out_open,
+            HousekeepingOutcome::Opened {
+                task_id: t_open.clone(),
+                action: "release_away_owner",
+            }
+        );
+        let detail_open = dispatch_client.task(&t_open).await.unwrap();
+        assert_eq!(detail_open.task.status, TaskStatus::Open);
+        assert!(detail_open.task.owner.is_none());
+        assert!(
+            detail_open
+                .notes
+                .iter()
+                .any(|n| n.text.contains("set it open for a new worker")),
+            "expected Trail Rule note on reopened task: {:?}",
+            detail_open.notes
+        );
+
+        // 2. Open ask present -> Trail Rule note + parked `blocked` (never released to `open`).
+        let t_ask = make_doing(
+            client_b.clone(),
+            worker_b.clone(),
+            "Preempted with open ask",
+        )
+        .await;
+        let ask = client_b
+            .create_ask(&CreateAsk {
+                agent: worker_b.clone(),
+                board: board.slug.clone(),
+                task: Some(t_ask.clone()),
+                kind: board_proto::AskKind::Decision,
+                question: "Pick A or B? Reason: design".into(),
+                options: vec!["A".into(), "B".into()],
+                change: None,
+            })
+            .await
+            .unwrap();
+        client_b
+            .set_state(
+                &worker_b,
+                &AgentStateUpdate {
+                    state: AgentState::Ended,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+        let out_blocked = runner
+            .execute_housekeeping(
+                &HousekeepingAction::ReleaseAwayOwner {
+                    task_id: t_ask.clone(),
+                    owner: worker_b.clone(),
+                    away_since: Some(now),
+                },
+                &dispatch_id,
+                &dispatch_client,
+                &workers,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out_blocked,
+            HousekeepingOutcome::Blocked {
+                task_id: t_ask.clone(),
+                action: "release_away_owner",
+            }
+        );
+        assert_eq!(out_blocked.to_outcome_json()["status"], json!("blocked"));
+        let detail_blocked = dispatch_client.task(&t_ask).await.unwrap();
+        assert_eq!(detail_blocked.task.status, TaskStatus::Blocked);
+        assert!(
+            detail_blocked
+                .task
+                .blocked_reason
+                .as_deref()
+                .is_some_and(|r| r.contains(&format!("#{}", ask.ask.id))),
+            "expected blocked_reason citing ask #{}: {:?}",
+            ask.ask.id,
+            detail_blocked.task.blocked_reason
+        );
+        assert!(
+            detail_blocked
+                .notes
+                .iter()
+                .any(|n| n.text.contains(&format!("ask #{}", ask.ask.id))
+                    && n.text.contains("parked this task as blocked")),
+            "expected Trail Rule note citing ask #{}: {:?}",
+            ask.ask.id,
+            detail_blocked.notes
+        );
 
         state.shutdown();
         server_handle.abort();

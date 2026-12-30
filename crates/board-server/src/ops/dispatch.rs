@@ -3436,18 +3436,36 @@ fn revalidate_candidate_db(
                     return Ok(false);
                 }
                 if fresh.write_max_event_seq != fresh.read_max_event_seq {
-                    let agent_info: Option<(String, Option<i64>)> = cx
+                    let agent_info: Option<(String, i64, Option<i64>)> = cx
                         .db
-                        .prepare_cached("SELECT state, paused_until FROM agents WHERE id = ?1")?
-                        .query_row([owner.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .prepare_cached(
+                            "SELECT state, last_seen, paused_until FROM agents WHERE id = ?1",
+                        )?
+                        .query_row([owner.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                         .optional()?;
-                    let Some((state, paused_until)) = agent_info else {
+                    let Some((state, last_seen, paused_until)) = agent_info else {
                         return Ok(false);
                     };
-                    if state == "running"
-                        || (matches!(state.as_str(), "paused" | "ended")
-                            && paused_until.is_some_and(|p| p > now))
+                    if (matches!(state.as_str(), "paused" | "ended")
+                        && paused_until.is_some_and(|p| p > now))
                         || delegate_at_work(cx, owner)?
+                    {
+                        return Ok(false);
+                    }
+                    let has_active_run = cx.exists(
+                        "SELECT 1 FROM runs \
+                         WHERE (agent_id = ?1 OR (task_id = ?2 AND kind = 'worker')) \
+                           AND state IN ('queued', 'leased', 'starting', 'running', 'waiting_external')",
+                        params![owner.as_str(), task_id.as_str()],
+                    )?;
+                    if has_active_run {
+                        return Ok(false);
+                    }
+                    if state == "running"
+                        && crate::ops::runs::terminal_non_resumable_worker_run(
+                            cx, owner, task_id, &state, last_seen,
+                        )?
+                        .is_none()
                     {
                         return Ok(false);
                     }
@@ -6960,8 +6978,11 @@ fn enumerate_housekeeping(
         });
     }
 
-    // (b) `doing` tasks on active autopilot boards past repeat `idle_doing` + grace whose
-    //     owner is still away.
+    // (b) `doing` tasks on active autopilot boards whose owner is either:
+    //     - a non-resumable managed worker whose latest worker run already reached a terminal
+    //       state (`preempted`, `failed`, `orphaned`, `cancelled`, or `succeeded` without
+    //       leaving `doing`) — eligible immediately without waiting 65m for `idle_doing`, or
+    //     - past repeat `idle_doing` + grace while still away (interactive/resumable owners).
     for task in doing_tasks {
         let Some(ref owner) = task.owner else {
             continue;
@@ -6994,72 +7015,83 @@ fn enumerate_housekeeping(
         if waits_for_reset {
             continue;
         }
-        let last_run: i64 = cx
-            .db
-            .prepare_cached(LAST_RUN)?
-            .query_row([owner.as_str()], |r| r.get(0))?;
-        let entered: i64 = cx
-            .db
-            .prepare_cached(ENTERED_DOING)?
-            .query_row([task.id.as_str()], |r| r.get(0))?;
-        let running = state == "running";
-        // Match `ops::tasks::announce_idle_doing` spell boundaries: group by `idle_doing`
-        // spell timestamp and, when `running`, only count notices at/after `last_seen`.
-        let spell: Option<(i64, i64, String)> = cx
-            .db
-            .prepare_cached(
-                "SELECT COUNT(*), MAX(at), json_extract(payload, '$.idle_doing') AS spell \
-                 FROM events \
-                 WHERE task = ?1 AND seq > ?2 AND type = 'task_updated' \
-                   AND json_extract(payload, '$.idle_doing') IS NOT NULL \
-                   AND json_extract(payload, '$.away') = ?3 \
-                   AND (?4 IS NULL OR at >= ?4) \
-                 GROUP BY spell \
-                 ORDER BY MAX(seq) DESC \
-                 LIMIT 1",
-            )?
-            .query_row(
-                params![
-                    task.id.as_str(),
-                    last_run.max(entered),
-                    owner.as_str(),
-                    running.then_some(last_seen)
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((count, noticed_at, idle_since)) = spell else {
-            continue;
-        };
-        let away_since = DateTime::parse_from_rfc3339(&idle_since)
-            .ok()
-            .map(|dt| dt.to_utc());
-        // Release after either the repeat notice (`count >= 2`) or a late first notice
-        // recorded at or past twice `doing_idle_secs`, for which `announce_idle_doing`
-        // emits no separate repeat.
-        let twice_ms = away_since.map(|dt| {
-            dt.timestamp_millis()
-                .saturating_add(2 * cx.s.doing_idle_ms())
-        });
-        let late_first = count >= 1 && twice_ms.is_some_and(|twice| noticed_at >= twice);
-        if count < 2 && !late_first {
-            continue;
-        }
-        if now < noticed_at.saturating_add(RELEASE_GRACE_MS) {
-            continue;
-        }
-        // A transition back to `running` already advanced `last_run` and excluded the spell
-        // above, and an `ended` agent's API call revives it to `running` via `touch_agent`.
-        // Keep the `last_seen > noticed_at` guard for non-`ended` states so an `idle` or
-        // `paused` owner calling board APIs during the grace window is not released, while
-        // still letting T3's idle-to-`ended` session close proceed.
-        if state != "ended" && last_seen > noticed_at {
-            continue;
-        }
         if delegate_at_work(cx, owner)? {
             continue;
         }
-        let grace_ready = noticed_at.saturating_add(RELEASE_GRACE_MS);
+        let (noticed_at, away_since, grace_ready) = if let Some((_run_id, _run_state, ended_at)) =
+            crate::ops::runs::terminal_non_resumable_worker_run(
+                cx, owner, &task.id, &state, last_seen,
+            )? {
+            (ended_at, Some(ts(ended_at)), ended_at)
+        } else {
+            let last_run: i64 = cx
+                .db
+                .prepare_cached(LAST_RUN)?
+                .query_row([owner.as_str()], |r| r.get(0))?;
+            let entered: i64 = cx
+                .db
+                .prepare_cached(ENTERED_DOING)?
+                .query_row([task.id.as_str()], |r| r.get(0))?;
+            let running = state == "running";
+            // Match `ops::tasks::announce_idle_doing` spell boundaries: group by `idle_doing`
+            // spell timestamp and, when `running`, only count notices at/after `last_seen`.
+            let spell: Option<(i64, i64, String)> = cx
+                .db
+                .prepare_cached(
+                    "SELECT COUNT(*), MAX(at), json_extract(payload, '$.idle_doing') AS spell \
+                     FROM events \
+                     WHERE task = ?1 AND seq > ?2 AND type = 'task_updated' \
+                       AND json_extract(payload, '$.idle_doing') IS NOT NULL \
+                       AND json_extract(payload, '$.away') = ?3 \
+                       AND (?4 IS NULL OR at >= ?4) \
+                     GROUP BY spell \
+                     ORDER BY MAX(seq) DESC \
+                     LIMIT 1",
+                )?
+                .query_row(
+                    params![
+                        task.id.as_str(),
+                        last_run.max(entered),
+                        owner.as_str(),
+                        running.then_some(last_seen)
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((count, noticed_at, idle_since)) = spell else {
+                continue;
+            };
+            let away_since = DateTime::parse_from_rfc3339(&idle_since)
+                .ok()
+                .map(|dt| dt.to_utc());
+            // Release after either the repeat notice (`count >= 2`) or a late first notice
+            // recorded at or past twice `doing_idle_secs`, for which `announce_idle_doing`
+            // emits no separate repeat.
+            let twice_ms = away_since.map(|dt| {
+                dt.timestamp_millis()
+                    .saturating_add(2 * cx.s.doing_idle_ms())
+            });
+            let late_first = count >= 1 && twice_ms.is_some_and(|twice| noticed_at >= twice);
+            if count < 2 && !late_first {
+                continue;
+            }
+            if now < noticed_at.saturating_add(RELEASE_GRACE_MS) {
+                continue;
+            }
+            // A transition back to `running` already advanced `last_run` and excluded the spell
+            // above, and an `ended` agent's API call revives it to `running` via `touch_agent`.
+            // Keep the `last_seen > noticed_at` guard for non-`ended` states so an `idle` or
+            // `paused` owner calling board APIs during the grace window is not released, while
+            // still letting T3's idle-to-`ended` session close proceed.
+            if state != "ended" && last_seen > noticed_at {
+                continue;
+            }
+            (
+                noticed_at,
+                away_since,
+                noticed_at.saturating_add(RELEASE_GRACE_MS),
+            )
+        };
         let board_woke = crate::ops::runs::board_worker_wake_ms(cx, task.board.as_str(), now)?;
         let prior_ended = crate::ops::runs::prior_terminal_run_ended_ms(
             cx,

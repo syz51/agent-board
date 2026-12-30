@@ -902,6 +902,12 @@ impl Daemon {
             let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
         }
         self.sync_resource_ledger(now);
+        // Persist removal of preempted runs immediately so a forced exit during `flush()`
+        // cannot leave stale `managed_runs` entries that trigger duplicate post-restart
+        // `managed_run_interrupted` drops.
+        if let Err(err) = self.save_at(now) {
+            tracing::warn!("saving daemon state after preempting in-flight ACP runs: {err:#}");
+        }
     }
 
     /// Finalizes in-flight ACP runs, sends what is queued within [`Timing::stop_budget`], and
