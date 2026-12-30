@@ -1572,6 +1572,7 @@ pub struct AddArgs {
         )
     )]
     title: Option<String>,
+    /// Board slug (default: parent's board, repo's board, or this checkout's board).
     #[arg(long)]
     board: Option<BoardSlug>,
     /// Target repository URL or key; sets task.repo and also resolves the board when --board is omitted.
@@ -1587,6 +1588,8 @@ pub struct AddArgs {
         limits().body_chars,
     ))]
     acceptance: String,
+    /// Parent task id (same board only; for a task on another board, mention it in --body
+    /// or use blockers).
     #[arg(long)]
     parent: Option<TaskId>,
     /// Tasks that must be done first, on any board (comma-separated and/or repeated).
@@ -2488,6 +2491,9 @@ impl Command {
                 check_task_board(board.as_ref(), std::slice::from_ref(id))?;
             }
             Self::Add(a) => {
+                if let (Some(board), Some(parent)) = (a.board.as_ref(), a.parent.as_ref()) {
+                    ops::check_parent_board(board, parent)?;
+                }
                 a.parsed_blockers()?;
             }
             Self::Update(a) => {
@@ -6132,6 +6138,61 @@ mod tests {
             .to_string();
         assert!(help.contains("[TITLE]"), "{help}");
         assert!(help.contains("--title <TITLE>"), "{help}");
+    }
+
+    #[test]
+    fn add_help_documents_same_board_parent_and_guard_rejects_cross_board() {
+        let mut cmd = command();
+        let help = cmd
+            .try_get_matches_from_mut(["board", "add", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            help.contains("same board only")
+                && help.contains("mention it in --body")
+                && help.contains("blockers"),
+            "{help}"
+        );
+        assert!(help.contains("default: parent's board"), "{help}");
+
+        // Cross-board `--board` + `--parent` is refused locally with both board names.
+        let cli = try_parse_from([
+            "board",
+            "add",
+            "Child",
+            "--board",
+            "guwen",
+            "--parent",
+            "research-factory-712",
+        ])
+        .unwrap();
+        let err = cli.command.check_cli_guards().unwrap_err().to_string();
+        assert!(
+            err.contains("research-factory-712")
+                && err.contains("research-factory")
+                && err.contains("guwen")
+                && err.contains("same board")
+                && err.contains("body")
+                && err.contains("blockers"),
+            "{err}"
+        );
+
+        // Same-board `--board` + `--parent` and `--parent` without `--board` pass the guard.
+        for argv in [
+            &[
+                "board",
+                "add",
+                "Child",
+                "--board",
+                "factory",
+                "--parent",
+                "factory-12",
+            ][..],
+            &["board", "add", "Child", "--parent", "factory-12"][..],
+        ] {
+            let cli = try_parse_from(argv).unwrap();
+            assert!(cli.command.check_cli_guards().is_ok(), "{argv:?}");
+        }
     }
 
     #[test]

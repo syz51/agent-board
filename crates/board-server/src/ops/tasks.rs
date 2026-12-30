@@ -802,9 +802,15 @@ pub(crate) fn create(cx: &mut Ctx<'_>, mut req: CreateTask, by_user: bool) -> Re
     }
     if let Some(parent) = &req.parent {
         if parent.board() != req.board {
+            let parent_board = parent.board();
             return Err(invalid(
                 format!("parent {parent} is on another board"),
-                "a parent must be on the same board; for a task on another board, name it in the body, or make that task wait for this one by adding this one to its blockers",
+                format!(
+                    "parent {parent} belongs to board {parent_board}, not {board}; a parent must \
+                     be on the same board; for a task on another board, name it in the body, or \
+                     make that task wait for this one by adding this one to its blockers",
+                    board = req.board,
+                ),
             ));
         }
         if !cx.exists("SELECT 1 FROM tasks WHERE id = ?1", [parent.as_str()])? {

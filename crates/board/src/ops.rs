@@ -1279,6 +1279,21 @@ pub struct NewTask {
     pub proposal: Option<bool>,
 }
 
+/// Rejects a cross-board `parent` locally before sending `POST /v1/tasks`, naming both
+/// boards and the alternatives so CLI and MCP callers stop retrying invalid parent ids.
+pub(crate) fn check_parent_board(board: &BoardSlug, parent: &TaskId) -> Result<()> {
+    let parent_board = parent.board();
+    if parent_board != *board {
+        bail!(
+            "parent {parent} is on board {parent_board}, not {board}: a parent must be on the \
+             same board; omit --parent/parent and mention {parent} in the body, or link across \
+             boards with blockers (e.g. --blocker {parent}, or add the new task to {parent}'s \
+             blockers)"
+        );
+    }
+    Ok(())
+}
+
 pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
     let (board, normalized_repo) = match (&new.board, new.repo.as_deref(), &new.parent) {
         (Some(board), repo, _) => (board.clone(), repo.map(task_repo_input).transpose()?),
@@ -1289,6 +1304,9 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
         (None, None, Some(parent)) => (parent.board(), None),
         (None, None, None) => (ctx.resolve_board(None).await?, None),
     };
+    if let Some(parent) = &new.parent {
+        check_parent_board(&board, parent)?;
+    }
     let task = ctx
         .client
         .create_task(&CreateTask {

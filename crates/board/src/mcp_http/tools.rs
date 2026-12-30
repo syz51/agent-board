@@ -886,12 +886,18 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "parent",
-                    s("Parent task id for a sub-task.", TASK_ID_MAX),
+                    s(
+                        "Parent task id for a sub-task (same board only; for a task on another board, mention it in body or use blockers).",
+                        TASK_ID_MAX,
+                    ),
                     false,
                 ),
                 (
                     "blockers",
-                    strings("Blocker task ids that must finish first.", TASK_ID_MAX),
+                    strings(
+                        "Blocker task ids that must finish first (any board).",
+                        TASK_ID_MAX,
+                    ),
                     false,
                 ),
                 (
@@ -1642,6 +1648,9 @@ impl FleetMcp {
             }
             "task_add" => {
                 let a: TaskAddArgs = parse(name, args)?;
+                if let Some(parent) = &a.parent {
+                    ops::check_parent_board(&a.board, parent)?;
+                }
                 self.ensure_agent_registered().await?;
                 let not_before = ops::parse_not_before(a.not_before.as_deref())?.flatten();
                 let wait_for_device =
@@ -3211,6 +3220,55 @@ mod tests {
         assert_eq!(
             by_name("run_steer").input_schema["properties"]["message"]["maxLength"],
             4000
+        );
+
+        let parent_desc = by_name("task_add").input_schema["properties"]["parent"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            parent_desc.contains("same board only")
+                && parent_desc.contains("body")
+                && parent_desc.contains("blockers"),
+            "task_add.parent: {parent_desc}"
+        );
+        let blockers_desc =
+            by_name("task_add").input_schema["properties"]["blockers"]["description"]
+                .as_str()
+                .unwrap();
+        assert!(
+            blockers_desc.contains("any board"),
+            "task_add.blockers: {blockers_desc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_add_rejects_cross_board_parent_before_request() {
+        let client = Client::new("http://127.0.0.1:1", "unused".into(), None, None).unwrap();
+        let mcp = FleetMcp::new(
+            client,
+            "antigravity:mcp-http".parse().unwrap(),
+            "test-mac".parse().unwrap(),
+        );
+        let err = mcp
+            .call(
+                "task_add",
+                json!({
+                    "board": "demo",
+                    "title": "Cross-board child",
+                    "parent": "other-42"
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("other-42")
+                && err.contains("other")
+                && err.contains("demo")
+                && err.contains("same board")
+                && err.contains("body")
+                && err.contains("blockers"),
+            "{err}"
         );
     }
 
