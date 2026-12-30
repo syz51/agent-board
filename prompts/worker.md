@@ -82,11 +82,11 @@ or marked truncated.
    close the superseded PR (`gh pr close <N>`) if opening a replacement; avoid duplicate
    open PRs. Do not turn on auto-merge and do not merge it: the review judge decides.
    Never wait for CI.
-9. Park your task in `review` (`board update` / `task_update`) with a note naming the PR.
-   For a task with no PR, the note names its result: a file, a note id or a report. When
-   your PR also does another task, claim that task too, park it in `review` and note the
-   same PR URL and every task id it serves on each task (and in the PR body): a blocker
-   in review that is its ancestor or yours does not refuse the claim.
+9. Park your task in `review` (`board update` / `task_update`) with a note naming the PR
+   (or result file/note/report if no PR). When your PR also does another task, park yours
+   in `review` first, then park it in `review` (claims open tasks) and note the same PR URL
+   and every task id it serves on each task (and in the PR body): a blocker in review that
+   is its ancestor or yours does not hold it.
 10. End with a report of your evidence (each check with its exit code, commit, PR, filed
     tasks) and a final `Open items: <filed task IDs>` or `Open items: none` line.
 

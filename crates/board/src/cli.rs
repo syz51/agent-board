@@ -1707,7 +1707,8 @@ pub struct UpdateArgs {
     /// when it does not match the task id's board.
     #[arg(long)]
     board: Option<BoardSlug>,
-    /// Done goes through `board done`, with evidence.
+    /// Done goes through `board done`, with evidence; `open` to `doing` uses `board claim`
+    /// (`open` to `review` claims for you if claimable).
     #[arg(long, value_parser = enum_arg_hiding::<TaskStatus>(&["done"]))]
     status: Option<TaskStatus>,
     #[arg(long, allow_hyphen_values = true, help = at_most(
@@ -5252,6 +5253,12 @@ mod tests {
         assert!(
             help_words.contains(
                 "blocks other agents from claiming even after blockers complete; use --status open with --blockers if waiting only on blockers"
+            ),
+            "{update_help}"
+        );
+        assert!(
+            help_words.contains(
+                "`open` to `doing` uses `board claim` (`open` to `review` claims for you if claimable)"
             ),
             "{update_help}"
         );
