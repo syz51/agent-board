@@ -180,6 +180,8 @@ export const task = object({
   expedited: withDefault(boolean, false),
   /** Device name whose next online heartbeat auto-unparks this task; null when unset or from older servers. */
   wait_for_device: nullable(string),
+  /** Normalized repository key (`host/owner/repo`) this task targets; null when unset or from older servers. */
+  repo: nullable(string),
 });
 
 /** A child task as its parent's detail lists it. */

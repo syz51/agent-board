@@ -518,4 +518,175 @@ describe("a task's page", () => {
     const rawTags = [...boardLink.querySelectorAll("code.raw-tag")].map((node) => node.textContent);
     expect(rawTags).toEqual(["</board>", "<script>", "</script>"]);
   });
+
+  test("omits Repo row on a single-repo board when task.repo is null", async () => {
+    await renderRoute("/tasks/factory-12", { seed: seed("factory-12") });
+    const aside = await waitFor(() => screen.getByRole("complementary", { name: "Properties" }));
+    expect(within(aside).queryByText("Repo")).toBeNull();
+    expect(within(aside).queryByRole("combobox", { name: /Target repo/ })).toBeNull();
+  });
+
+  test("shows read-only Repo on a single-repo board when task.repo is explicitly set", async () => {
+    const baseDetail = state.task("factory-12");
+    await renderRoute("/tasks/factory-12", {
+      seed: (client) => {
+        seed("factory-12")(client);
+        client.setQueryData(queries.task("factory-12").queryKey, {
+          ...baseDetail,
+          task: { ...baseDetail.task, repo: "github.com/example/override" },
+        });
+      },
+    });
+    const asideWithRepo = await waitFor(() =>
+      screen.getByRole("complementary", { name: "Properties" }),
+    );
+    const repoField = asideWithRepo.querySelector("[data-field=repo]");
+    expect(repoField?.textContent).toBe("example/override");
+    expect(repoField?.getAttribute("title")).toBe("github.com/example/override");
+    expect(within(asideWithRepo).queryByRole("combobox", { name: /Target repo/ })).toBeNull();
+  });
+
+  test("displays and updates/clears task.repo via selector on non-closed tasks of multi-repo boards", async () => {
+    const localState = new DevState(() => now);
+    const calls: { url: string; method: string | undefined; body: string | undefined }[] = [];
+    const original = globalThis.fetch;
+    const multiRepos = ["github.com/example/factory", "github.com/example/factory-web"];
+    const multiBoards = localState
+      .boards()
+      .map((board) => (board.slug === "factory" ? { ...board, repos: multiRepos } : board));
+    const initialDetail = localState.task("factory-12");
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, body });
+      if (url === "/v1/tasks/factory-12" && init?.method === "PATCH") {
+        return Response.json(localState.updateTask("factory-12", JSON.parse(body ?? "{}")));
+      }
+      if (url === "/v1/tasks/factory-12" && (!init?.method || init.method === "GET")) {
+        return Response.json(localState.task("factory-12"));
+      }
+      if (url === "/v1/boards") {
+        return Response.json(multiBoards);
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      await renderRoute("/tasks/factory-12", {
+        seed: (client) => {
+          client.setQueryData(queries.boards().queryKey, multiBoards);
+          client.setQueryData(queries.openAsks().queryKey, []);
+          client.setQueryData(queries.agents().queryKey, localState.agents(none));
+          client.setQueryData(queries.devices().queryKey, []);
+          client.setQueryData(queries.task("factory-12").queryKey, initialDetail);
+          client.setQueryData(
+            queries.boardTasks("factory").queryKey,
+            localState.tasks(new URLSearchParams({ board: "factory" })),
+          );
+        },
+      });
+
+      const select = (await waitFor(() =>
+        screen.getByRole("combobox", { name: "Target repo for factory-12" }),
+      )) as HTMLSelectElement;
+      expect(select.value).toBe("");
+      expect(Array.from(select.options, (option) => [option.value, option.textContent])).toEqual([
+        ["", "Auto (inferred)"],
+        ["github.com/example/factory", "example/factory"],
+        ["github.com/example/factory-web", "example/factory-web"],
+      ]);
+
+      // Set task.repo to one of the board's repos.
+      fireEvent.change(select, { target: { value: "github.com/example/factory-web" } });
+      await waitFor(() => {
+        expect(select.value).toBe("github.com/example/factory-web");
+      });
+      const setPatch = calls.find((c) => c.method === "PATCH" && c.url === "/v1/tasks/factory-12");
+      expect(JSON.parse(setPatch?.body ?? "{}")).toEqual({
+        agent: "user",
+        version: initialDetail.task.version,
+        repo: "github.com/example/factory-web",
+      });
+
+      // Clear task.repo back to Auto (inferred) -> sends repo: null.
+      fireEvent.change(select, { target: { value: "" } });
+      await waitFor(() => {
+        expect(select.value).toBe("");
+      });
+      const patches = calls.filter((c) => c.method === "PATCH" && c.url === "/v1/tasks/factory-12");
+      expect(JSON.parse(patches[1]?.body ?? "{}")).toEqual({
+        agent: "user",
+        version: initialDetail.task.version + 1,
+        repo: null,
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test("preserves an unlisted task.repo option in the multi-repo selector", async () => {
+    const multiRepos = ["github.com/example/factory", "github.com/example/factory-web"];
+    const multiBoards = state
+      .boards()
+      .map((board) => (board.slug === "factory" ? { ...board, repos: multiRepos } : board));
+    const openDetail = state.task("factory-12");
+
+    await renderRoute("/tasks/factory-12", {
+      seed: (client) => {
+        seed("factory-12")(client);
+        client.setQueryData(queries.boards().queryKey, multiBoards);
+        client.setQueryData(queries.task("factory-12").queryKey, {
+          ...openDetail,
+          task: { ...openDetail.task, repo: "gitlab.com/custom/service" },
+        });
+      },
+    });
+    const select = (await waitFor(() =>
+      screen.getByRole("combobox", { name: "Target repo for factory-12" }),
+    )) as HTMLSelectElement;
+    expect(select.value).toBe("gitlab.com/custom/service");
+  });
+
+  test("renders Repo read-only without selector on closed tasks of multi-repo boards", async () => {
+    const multiRepos = ["github.com/example/factory", "github.com/example/factory-web"];
+    const multiBoards = state
+      .boards()
+      .map((board) => (board.slug === "factory" ? { ...board, repos: multiRepos } : board));
+    const doneDetail = state.task("factory-9");
+
+    await renderRoute("/tasks/factory-9", {
+      seed: (client) => {
+        seed("factory-9")(client);
+        client.setQueryData(queries.boards().queryKey, multiBoards);
+        client.setQueryData(queries.task("factory-9").queryKey, {
+          ...doneDetail,
+          task: { ...doneDetail.task, repo: "github.com/example/factory-web" },
+        });
+      },
+    });
+    const aside = await waitFor(() => screen.getByRole("complementary", { name: "Properties" }));
+    expect(within(aside).queryByRole("combobox", { name: /Target repo/ })).toBeNull();
+    expect(aside.querySelector("[data-field=repo]")?.textContent).toBe("example/factory-web");
+    expect(aside.querySelector("[data-field=repo]")?.getAttribute("title")).toBe(
+      "github.com/example/factory-web",
+    );
+  });
+
+  test("shows Auto (inferred) read-only on closed tasks of multi-repo boards when task.repo is null", async () => {
+    const multiRepos = ["github.com/example/factory", "github.com/example/factory-web"];
+    const multiBoards = state
+      .boards()
+      .map((board) => (board.slug === "factory" ? { ...board, repos: multiRepos } : board));
+
+    await renderRoute("/tasks/factory-9", {
+      seed: (client) => {
+        seed("factory-9")(client);
+        client.setQueryData(queries.boards().queryKey, multiBoards);
+      },
+    });
+    const aside = await waitFor(() => screen.getByRole("complementary", { name: "Properties" }));
+    expect(within(aside).queryByRole("combobox", { name: /Target repo/ })).toBeNull();
+    expect(aside.querySelector("[data-field=repo]")?.textContent).toBe("Auto (inferred)");
+  });
 });

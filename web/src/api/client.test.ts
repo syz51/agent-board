@@ -555,4 +555,71 @@ describe("api client parsing", () => {
       },
     });
   });
+
+  test("decodes task repo (present, null, or omitted on older servers) and sends repo patches", async () => {
+    const sample = state.task("factory-16").task;
+    const legacy = Object.fromEntries(Object.entries(sample).filter(([key]) => key !== "repo"));
+    const { api, calls } = fakeFetch((url, init) => {
+      if (url === "/v1/tasks?board=factory&limit=1000") {
+        return json([
+          legacy,
+          { ...sample, id: "factory-98", repo: null },
+          { ...sample, id: "factory-99", repo: "github.com/example/factory-web" },
+        ]);
+      }
+      if (url === "/v1/tasks/factory-16" && init?.method === "PATCH") {
+        const raw = typeof init.body === "string" ? init.body : "{}";
+        const parsed = JSON.parse(raw) as { repo?: string | null };
+        return json({
+          ...sample,
+          repo: parsed.repo === undefined ? sample.repo : parsed.repo,
+          version: sample.version + 1,
+        });
+      }
+      return json({}, 404);
+    });
+
+    const list = await api.tasks({ board: "factory" });
+    expect(list.map((item) => item.repo)).toEqual([null, null, "github.com/example/factory-web"]);
+
+    const bad = fakeFetch(() => json([{ ...sample, repo: 42 }]));
+    expect((await failure(bad.api.tasks({}))).message).toContain("[0].repo: expected a string");
+
+    const setRes = await api.updateTask("factory-16", {
+      version: sample.version,
+      repo: "github.com/example/factory-web",
+    });
+    expect(setRes.repo).toBe("github.com/example/factory-web");
+
+    const clearRes = await api.updateTask("factory-16", {
+      version: setRes.version,
+      repo: null,
+    });
+    expect(clearRes.repo).toBeNull();
+
+    expect(calls.slice(1)).toMatchObject([
+      {
+        url: "/v1/tasks/factory-16",
+        init: {
+          method: "PATCH",
+          body: JSON.stringify({
+            agent: "user",
+            version: sample.version,
+            repo: "github.com/example/factory-web",
+          }),
+        },
+      },
+      {
+        url: "/v1/tasks/factory-16",
+        init: {
+          method: "PATCH",
+          body: JSON.stringify({
+            agent: "user",
+            version: setRes.version,
+            repo: null,
+          }),
+        },
+      },
+    ]);
+  });
 });

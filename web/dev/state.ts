@@ -623,6 +623,26 @@ export class DevState {
       task.is_proposal = body.proposal;
       fields.push("proposal");
     }
+    if (body.repo === null) {
+      if (task.repo !== null) {
+        task.repo = null;
+        fields.push("repo");
+      }
+    } else if (typeof body.repo === "string") {
+      const trimmed = body.repo.trim();
+      if (!trimmed) {
+        throw new DevApiError(
+          400,
+          "invalid",
+          "repo is empty",
+          "send null to clear repo or a normalized host/owner/repo key",
+        );
+      }
+      if (task.repo !== trimmed) {
+        task.repo = trimmed;
+        fields.push("repo");
+      }
+    }
     if (typeof body.expedited === "boolean") {
       if (body.expedited && (nextStatus === "done" || nextStatus === "dropped")) {
         throw new DevApiError(
@@ -900,6 +920,7 @@ export class DevState {
       not_before: null,
       auto: true,
       wait_for_device: null,
+      repo: null,
       created_by: coordinator.id,
       version: 1,
       created_at: at,

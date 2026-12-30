@@ -51,6 +51,7 @@ export interface UpdateTaskPatch {
   proposal?: boolean | undefined;
   expedited?: boolean | undefined;
   wait_for_device?: string | null | undefined;
+  repo?: string | null | undefined;
 }
 
 export function createApi(fetchImpl: Fetch = (input, init) => fetch(input, init)) {
