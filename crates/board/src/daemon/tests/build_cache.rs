@@ -562,7 +562,8 @@ async fn execute_claimed_review_seeds_target_before_spawn_and_across_rereview_cl
     cfg.projects.insert(repo_key.clone(), repo.clone());
     let mut daemon = srv
         .make_daemon(&home, cfg, UsageSource::Server)
-        .with_clock(Arc::new(move || t0));
+        .with_clock(Arc::new(move || t0))
+        .with_interactive_host(None);
     daemon =
         daemon.with_interactive_host(Some(Arc::new(crate::interactive_host::t3::T3Host::new(
             Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing")))),
@@ -955,7 +956,8 @@ async fn daemon_worker_build_cache_baseline_seeding_and_bun_deps_for_acp_and_t3(
     cfg.projects.insert(repo_key.clone(), repo.clone());
     let mut daemon = srv
         .make_daemon(&home, cfg, UsageSource::Server)
-        .with_clock(Arc::new(move || t0));
+        .with_clock(Arc::new(move || t0))
+        .with_interactive_host(None);
     daemon =
         daemon.with_interactive_host(Some(Arc::new(crate::interactive_host::t3::T3Host::new(
             Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing")))),
@@ -1197,6 +1199,15 @@ async fn daemon_worker_build_cache_baseline_seeding_and_bun_deps_for_acp_and_t3(
         .managed_runs
         .get(&run_c)
         .expect("T3 worker managed run persisted");
+    assert_eq!(managed_c.repo.as_deref(), Some(repo_key.as_str()));
+    assert!(
+        managed_c
+            .project
+            .as_deref()
+            .is_some_and(|p| crate::worktree::same_path_paths(p, &repo)),
+        "managed run should record resolved project root, got {:?}",
+        managed_c.project
+    );
     assert!(
         managed_c
             .worktree_path
@@ -1515,6 +1526,8 @@ async fn finalize_and_merged_and_done_resolve_multi_repo_and_uncached_board_base
             runner: "t3".to_owned(),
             native_id: Some(format!("thread-{rid}")),
             agent_id: Some("t3:worker".parse().unwrap()),
+            repo: None,
+            project: None,
             worktree_id: None,
             worktree_path: Some(wt.to_path_buf()),
             branch: branch.map(ToOwned::to_owned),
@@ -2317,7 +2330,8 @@ async fn daemon_llm_spawn_skips_orca_setup_on_review_and_runs_only_trusted_check
     cfg.projects.insert(repo_key.clone(), repo.clone());
     let mut daemon = srv
         .make_daemon(&home, cfg, UsageSource::Server)
-        .with_clock(Arc::new(move || t0));
+        .with_clock(Arc::new(move || t0))
+        .with_interactive_host(None);
     daemon =
         daemon.with_interactive_host(Some(Arc::new(crate::interactive_host::t3::T3Host::new(
             Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing")))),
@@ -2373,5 +2387,962 @@ async fn daemon_llm_spawn_skips_orca_setup_on_review_and_runs_only_trusted_check
             && events.contains("\"action\":\"orca_setup_succeeded\"")
             && events.contains("\"source\":\"trusted_main_checkout\""),
         "expected both review skip and trusted worker success Trail Rule events, got: {events}"
+    );
+}
+
+#[tokio::test]
+async fn managed_run_persists_secondary_repo_and_t3_cleanup_avoids_primary_baseline_poisoning() {
+    use crate::runner::{FakeRunner, RunnerState, RunnerStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {} failed: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let init_repo = |name: &str| {
+        let origin = dir.path().join(format!("origin-{name}.git"));
+        let repo = dir.path().join(format!("checkout-{name}"));
+        std::fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        run_git(
+            dir.path(),
+            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+        );
+        std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(repo.join("src.txt"), format!("{name}-v0\n")).unwrap();
+        run_git(&repo, &["add", ".gitignore", "src.txt"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+        repo
+    };
+
+    let repo_a = init_repo("primary-a");
+    let repo_b = init_repo("secondary-b");
+
+    let t0: Timestamp = "2026-12-30T02:00:00Z".parse().unwrap();
+    let t1 = t0 + TimeDelta::minutes(1);
+    let t2 = t0 + TimeDelta::minutes(2);
+    let t3 = t0 + TimeDelta::minutes(3);
+    let t4 = t0 + TimeDelta::minutes(4);
+    let t5 = t0 + TimeDelta::minutes(5);
+
+    let board_slug: BoardSlug = "multi".parse().unwrap();
+    let repo_key_a = "github.com/org/primary-a".to_owned();
+    let repo_key_b = "github.com/org/secondary-b".to_owned();
+    let slug_a = crate::worktree::repo_slug(Some(&repo_key_a), &repo_a);
+    let slug_b = crate::worktree::repo_slug(Some(&repo_key_b), &repo_b);
+    assert_ne!(slug_a, slug_b);
+
+    let board_json = serde_json::json!({
+        "slug": board_slug,
+        "title": "Multi Repo Board",
+        "goal": "",
+        "repos": [repo_key_a, repo_key_b],
+        "status": "active",
+        "autopilot": true,
+        "coordinator": null,
+        "home_devices": ["test-mac"],
+        "counts": {
+            "open": 1,
+            "doing": 0,
+            "blocked": 0,
+            "review": 1,
+            "done": 0,
+            "dropped": 0,
+            "ready": 1,
+            "ready_auto": 1,
+        },
+        "open_asks": 0,
+        "created_at": t0.to_rfc3339(),
+        "updated_at": t0.to_rfc3339(),
+    });
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), format!("/v1/boards/{board_slug}")),
+        (StatusCode::OK, board_json),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("POST".to_owned(), "/v1/agents".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": "dispatch:test-mac",
+                "handle": "dispatch:test-mac",
+                "runtime": "claude",
+                "device": "test-mac",
+                "role": "coordinator",
+                "title": "dispatcher on test-mac",
+                "repo": null,
+                "branch": null,
+                "cwd": null,
+                "native_ids": {},
+                "forked_from": null,
+                "state": "running",
+                "paused_until": null,
+                "boards": [board_slug],
+                "last_seen": t0.to_rfc3339(),
+                "created_at": t0.to_rfc3339(),
+            }),
+        ),
+    );
+
+    let stub_task =
+        |tid: &TaskId, status: &str, owner: Option<&str>, history: serde_json::Value| {
+            srv.responses.lock().unwrap().insert(
+                ("GET".to_owned(), format!("/v1/tasks/{tid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "task": {
+                            "id": tid,
+                            "board": board_slug,
+                            "parent": null,
+                            "title": "Generic task without repo hint",
+                            "body": "Fix bug without naming either repository.",
+                            "acceptance": "Tests pass",
+                            "priority": "p2",
+                            "status": status,
+                            "blocked_reason": null,
+                            "owner": owner,
+                            "owner_stale": false,
+                            "blockers": [],
+                            "ready": status == "open",
+                            "auto": true,
+                            "repo": null,
+                            "version": 1,
+                            "created_by": "t3:user",
+                            "created_at": t0.to_rfc3339(),
+                            "updated_at": t0.to_rfc3339(),
+                        },
+                        "notes": [],
+                        "evidence": [],
+                        "blocks": [],
+                        "children": [],
+                        "history": history,
+                    }),
+                ),
+            );
+        };
+
+    let mut cfg = Config {
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    cfg.projects.insert(repo_key_a.clone(), repo_a.clone());
+    cfg.projects.insert(repo_key_b.clone(), repo_b.clone());
+
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = srv
+        .make_daemon(&home, cfg, UsageSource::Server)
+        .with_clock(Arc::new(move || t0))
+        .with_interactive_host(None);
+    daemon.runners = RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+    daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
+
+    // 1. Pull-dispatch spawn persists `repo` and `project` on `ManagedRun` when server
+    //    `claimed.repo` resolves the secondary repo (even with `task.repo == None` and no leases).
+    let spawn_task: TaskId = "multi-10".parse().unwrap();
+    let spawn_run: RunId = "run-spawn-secondary".parse().unwrap();
+    stub_task(&spawn_task, "open", None, serde_json::json!([]));
+    srv.responses.lock().unwrap().insert(
+        ("PATCH".to_owned(), format!("/v1/runs/{spawn_run}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": spawn_run,
+                "board": board_slug,
+                "task_id": spawn_task,
+                "device": "test-mac",
+                "kind": "worker",
+                "origin": "managed",
+                "runner": "acp",
+                "state": "running",
+                "cost_units": 2,
+                "lease_expires_at": (t0 + TimeDelta::minutes(3)).to_rfc3339(),
+                "created_at": t0.to_rfc3339(),
+                "updated_at": t0.to_rfc3339(),
+            }),
+        ),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("POST".to_owned(), format!("/v1/tasks/{spawn_task}/notes")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": 1,
+                "task": spawn_task,
+                "agent": "dispatch:test-mac",
+                "kind": "note",
+                "text": "started",
+                "at": t0.to_rfc3339(),
+            }),
+        ),
+    );
+    fake_acp.set_status(
+        "acp-1",
+        RunnerStatus {
+            state: RunnerState::Running,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: None,
+            runs: Some(1),
+            reason: None,
+        },
+    );
+    let claimed = board_proto::ClaimedRun {
+        run: board_proto::Run {
+            id: spawn_run.clone(),
+            board: Some(board_slug.clone()),
+            task_id: Some(spawn_task.clone()),
+            kind: RunKind::Worker,
+            origin: board_proto::RunOrigin::Managed,
+            device: "test-mac".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: RunState::Leased,
+            cost_units: 2,
+            policy_version: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("worker multi-10".to_owned()),
+            attach_hint: None,
+            transcript_uri: None,
+            transcript_sha256: None,
+            reason: None,
+            conflict_locks: vec![],
+            lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+            created_at: t0,
+            started_at: Some(t0),
+            ended_at: None,
+            updated_at: t0,
+            outcome: None,
+        },
+        board: board_slug.clone(),
+        task_id: Some(spawn_task.clone()),
+        tasks: vec![spawn_task.clone()],
+        score: 1.0,
+        score_breakdown: board_proto::ScoreBreakdown::default(),
+        conflict_keys: vec![],
+        housekeeping_action: None,
+        repo: Some(repo_key_b.clone()),
+    };
+    let mut merge_deferred = BTreeMap::new();
+    daemon
+        .execute_claimed_run(claimed, t0, &mut merge_deferred)
+        .await;
+    let persisted = daemon
+        .state
+        .managed_runs
+        .remove(&spawn_run)
+        .expect("spawned managed run persisted");
+    assert_eq!(persisted.repo.as_deref(), Some(repo_key_b.as_str()));
+    assert!(
+        persisted
+            .project
+            .as_deref()
+            .is_some_and(|p| crate::worktree::same_path_paths(p, &repo_b)),
+        "spawned ManagedRun must persist secondary project root, got {:?}",
+        persisted.project
+    );
+    // Additive serde check: round-trip with fields set, and deserialize legacy JSON without them.
+    let round_trip: ManagedRun =
+        serde_json::from_str(&serde_json::to_string(&persisted).unwrap()).unwrap();
+    assert_eq!(round_trip.repo.as_deref(), Some(repo_key_b.as_str()));
+    assert_eq!(round_trip.project, persisted.project);
+    let mut legacy_json = serde_json::to_value(&persisted).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("repo");
+    legacy_json.as_object_mut().unwrap().remove("project");
+    let legacy_decoded: ManagedRun = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy_decoded.repo, None);
+    assert_eq!(legacy_decoded.project, None);
+    if let Some(wt_id) = persisted.worktree_id.as_deref() {
+        daemon.cleanup_worktree(wt_id, t0).await;
+    }
+
+    // Create a clean T3 worktree for secondary repo B + target/ in both worktree and shared root.
+    let t3_wt_b = dir.path().join("t3-wt-secondary-b");
+    run_git(
+        &repo_b,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/multi-20",
+            t3_wt_b.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    std::fs::create_dir_all(t3_wt_b.join("target/debug/deps")).unwrap();
+    std::fs::write(
+        t3_wt_b.join("target/debug/deps/libb.rlib"),
+        b"secondary-persisted-v1",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo_b.join("target/debug/deps")).unwrap();
+    std::fs::write(
+        repo_b.join("target/debug/deps/libshared_b.rlib"),
+        b"shared-secondary-must-not-refresh",
+    )
+    .unwrap();
+
+    let make_t3_run = |rid: &str,
+                       kind: RunKind,
+                       tid: &TaskId,
+                       wt: &Path,
+                       branch: Option<&str>,
+                       repo: Option<String>,
+                       project: Option<PathBuf>| ManagedRun {
+        run_id: rid.parse().unwrap(),
+        board: board_slug.clone(),
+        kind,
+        task_id: Some(tid.clone()),
+        tasks: vec![tid.clone()],
+        runner: "t3".to_owned(),
+        native_id: Some(format!("thread-{rid}")),
+        agent_id: Some("t3:worker".parse().unwrap()),
+        repo,
+        project,
+        worktree_id: None,
+        worktree_path: Some(wt.to_path_buf()),
+        branch: branch.map(ToOwned::to_owned),
+        cost_units: 2,
+        title: format!("{rid} test"),
+        started_at: t0,
+        last_renewed_at: None,
+        lease_expires_at: None,
+        noted: false,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+
+    // 2. Clean T3 Worker + Review completion with persisted `run.repo`/`run.project`
+    //    (task.repo is None, no lease history, boards cache cleared):
+    //    must refresh secondary repo B's `_baseline` and NEVER pollute primary repo A.
+    let task_persisted: TaskId = "multi-20".parse().unwrap();
+    stub_task(
+        &task_persisted,
+        "review",
+        Some("t3:worker"),
+        serde_json::json!([]),
+    );
+    daemon.boards.clear();
+    let worker_persisted = make_t3_run(
+        "run-t3-sec-worker-persisted",
+        RunKind::Worker,
+        &task_persisted,
+        &t3_wt_b,
+        Some("task/multi-20"),
+        Some(repo_key_b.clone()),
+        Some(repo_b.clone()),
+    );
+    daemon
+        .finalize_ended_managed_run_worktree(
+            &worker_persisted,
+            Some(&t3_wt_b),
+            Some(RunState::Succeeded),
+            t1,
+        )
+        .await;
+    assert_eq!(
+        std::fs::read(
+            daemon
+                .worktrees
+                .baseline_build_cache_slot(&slug_b)
+                .join("target/debug/deps/libb.rlib")
+        )
+        .unwrap(),
+        b"secondary-persisted-v1",
+        "persisted run.repo/project must refresh secondary repo B _baseline"
+    );
+    assert!(
+        daemon
+            .worktrees
+            .baseline_build_cache_candidate(&slug_a)
+            .is_none(),
+        "secondary repo B worker must NEVER poison primary repo A _baseline"
+    );
+
+    // Shared checkout of repo B must be filtered against persisted `run.project` (repo_b),
+    // not compared against primary repo A.
+    let shared_persisted = make_t3_run(
+        "run-t3-sec-shared-persisted",
+        RunKind::Worker,
+        &task_persisted,
+        &repo_b,
+        Some("task/multi-20"),
+        Some(repo_key_b.clone()),
+        Some(repo_b.clone()),
+    );
+    daemon
+        .finalize_ended_managed_run_worktree(
+            &shared_persisted,
+            Some(&repo_b),
+            Some(RunState::Succeeded),
+            t2,
+        )
+        .await;
+    assert!(
+        !daemon
+            .worktrees
+            .baseline_build_cache_slot(&slug_b)
+            .join("target/debug/deps/libshared_b.rlib")
+            .exists(),
+        "shared repo B checkout must be filtered out using persisted run.project"
+    );
+    assert!(
+        daemon
+            .worktrees
+            .baseline_build_cache_candidate(&slug_a)
+            .is_none(),
+        "shared repo B checkout must NEVER poison primary repo A _baseline"
+    );
+
+    std::fs::write(
+        t3_wt_b.join("target/debug/deps/libb.rlib"),
+        b"secondary-review-persisted-v2",
+    )
+    .unwrap();
+    let review_persisted = make_t3_run(
+        "run-t3-sec-review-persisted",
+        RunKind::Review,
+        &task_persisted,
+        &t3_wt_b,
+        None,
+        Some(repo_key_b.clone()),
+        Some(repo_b.clone()),
+    );
+    daemon
+        .finalize_ended_managed_run_worktree(
+            &review_persisted,
+            Some(&t3_wt_b),
+            Some(RunState::Succeeded),
+            t3,
+        )
+        .await;
+    assert_eq!(
+        std::fs::read(
+            daemon
+                .worktrees
+                .baseline_build_cache_slot(&slug_b)
+                .join("target/debug/deps/libb.rlib")
+        )
+        .unwrap(),
+        b"secondary-review-persisted-v2",
+        "persisted run.repo/project on T3 review must refresh secondary repo B _baseline"
+    );
+    assert!(
+        daemon
+            .worktrees
+            .baseline_build_cache_candidate(&slug_a)
+            .is_none(),
+        "secondary repo B review must NEVER poison primary repo A _baseline"
+    );
+
+    // 3. Pre-existing `ManagedRun` without persisted `repo`/`project` falls back to
+    //    `lease_repos_from_history(&detail.history)` for both Worker and Review.
+    let task_leased: TaskId = "multi-21".parse().unwrap();
+    let lease_history = serde_json::json!([
+        {
+            "seq": 1,
+            "at": t0.to_rfc3339(),
+            "board": board_slug,
+            "actor": "t3:worker",
+            "type": "lease_created",
+            "task": task_leased,
+            "payload": {
+                "repo": repo_key_b,
+                "ids": [42],
+                "paths": ["src/lib.rs"],
+            },
+        }
+    ]);
+    stub_task(&task_leased, "review", Some("t3:worker"), lease_history);
+    daemon.boards.clear();
+
+    std::fs::write(
+        t3_wt_b.join("target/debug/deps/libb.rlib"),
+        b"secondary-lease-worker-v3",
+    )
+    .unwrap();
+    let worker_legacy = make_t3_run(
+        "run-t3-sec-worker-legacy",
+        RunKind::Worker,
+        &task_leased,
+        &t3_wt_b,
+        Some("task/multi-20"),
+        None,
+        None,
+    );
+    daemon
+        .finalize_ended_managed_run_worktree(
+            &worker_legacy,
+            Some(&t3_wt_b),
+            Some(RunState::Succeeded),
+            t4,
+        )
+        .await;
+    assert_eq!(
+        std::fs::read(
+            daemon
+                .worktrees
+                .baseline_build_cache_slot(&slug_b)
+                .join("target/debug/deps/libb.rlib")
+        )
+        .unwrap(),
+        b"secondary-lease-worker-v3",
+        "legacy ManagedRun without repo/project must use lease_repos_from_history for Worker"
+    );
+    assert!(
+        daemon
+            .worktrees
+            .baseline_build_cache_candidate(&slug_a)
+            .is_none(),
+        "lease fallback Worker must NEVER poison primary repo A _baseline"
+    );
+
+    std::fs::write(
+        t3_wt_b.join("target/debug/deps/libb.rlib"),
+        b"secondary-lease-review-v4",
+    )
+    .unwrap();
+    let review_legacy = make_t3_run(
+        "run-t3-sec-review-legacy",
+        RunKind::Review,
+        &task_leased,
+        &t3_wt_b,
+        None,
+        None,
+        None,
+    );
+    daemon
+        .finalize_ended_managed_run_worktree(
+            &review_legacy,
+            Some(&t3_wt_b),
+            Some(RunState::Succeeded),
+            t5,
+        )
+        .await;
+    assert_eq!(
+        std::fs::read(
+            daemon
+                .worktrees
+                .baseline_build_cache_slot(&slug_b)
+                .join("target/debug/deps/libb.rlib")
+        )
+        .unwrap(),
+        b"secondary-lease-review-v4",
+        "legacy ManagedRun without repo/project must use lease_repos_from_history for Review"
+    );
+    assert!(
+        daemon
+            .worktrees
+            .baseline_build_cache_candidate(&slug_a)
+            .is_none(),
+        "lease fallback Review must NEVER poison primary repo A _baseline"
+    );
+}
+
+#[tokio::test]
+async fn managed_empty_worker_cleanup_resolves_secondary_repo_project_and_custom_base_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {} failed: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Local-only checkouts (no `origin` remote) so `count_unpushed_worker_commits` evaluates
+    // the resolved `base` branch directly. In `repo_b`, `develop` sits 1 commit ahead of
+    // `main`: an empty worker branch at `develop` is only recognized as empty (0 unpushed
+    // commits) when cleanup resolves `repo_b` AND its custom base branch `develop`.
+    let repo_a = dir.path().join("checkout-primary-a");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    run_git(&repo_a, &["init", "--initial-branch=main"]);
+    std::fs::write(repo_a.join("a.txt"), "a-v0\n").unwrap();
+    run_git(&repo_a, &["add", "a.txt"]);
+    run_git(&repo_a, &["commit", "-m", "init a"]);
+
+    let repo_b = dir.path().join("checkout-secondary-b");
+    std::fs::create_dir_all(&repo_b).unwrap();
+    run_git(&repo_b, &["init", "--initial-branch=main"]);
+    std::fs::write(repo_b.join("b.txt"), "b-main-v0\n").unwrap();
+    run_git(&repo_b, &["add", "b.txt"]);
+    run_git(&repo_b, &["commit", "-m", "init b main"]);
+    run_git(&repo_b, &["checkout", "-b", "develop"]);
+    std::fs::write(repo_b.join("b.txt"), "b-develop-v1\n").unwrap();
+    run_git(&repo_b, &["add", "b.txt"]);
+    run_git(&repo_b, &["commit", "-m", "develop head ahead of main"]);
+    run_git(&repo_b, &["checkout", "main"]);
+
+    let t0: Timestamp = "2026-12-30T03:00:00Z".parse().unwrap();
+    let t1 = t0 + TimeDelta::minutes(1);
+    let t2 = t0 + TimeDelta::minutes(2);
+    let t3 = t0 + TimeDelta::minutes(3);
+
+    let board_slug: BoardSlug = "multi".parse().unwrap();
+    let repo_key_a = "github.com/org/primary-a".to_owned();
+    let repo_key_b = "github.com/org/secondary-b".to_owned();
+
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), format!("/v1/boards/{board_slug}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "slug": board_slug,
+                "title": "Multi Repo Board",
+                "goal": "",
+                "repos": [repo_key_a, repo_key_b],
+                "status": "active",
+                "autopilot": true,
+                "coordinator": null,
+                "home_devices": ["test-mac"],
+                "counts": {
+                    "open": 3,
+                    "doing": 0,
+                    "blocked": 0,
+                    "review": 0,
+                    "done": 0,
+                    "dropped": 0,
+                    "ready": 3,
+                    "ready_auto": 3,
+                },
+                "open_asks": 0,
+                "created_at": t0.to_rfc3339(),
+                "updated_at": t0.to_rfc3339(),
+            }),
+        ),
+    );
+
+    let stub_open_task = |tid: &TaskId, history: serde_json::Value| {
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), format!("/v1/tasks/{tid}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "task": {
+                        "id": tid,
+                        "board": board_slug,
+                        "parent": null,
+                        "title": "Generic empty worker task",
+                        "body": "No repo name mentioned here.",
+                        "acceptance": "Tests pass",
+                        "priority": "p2",
+                        "status": "open",
+                        "blocked_reason": null,
+                        "owner": null,
+                        "owner_stale": false,
+                        "blockers": [],
+                        "ready": true,
+                        "auto": true,
+                        "repo": null,
+                        "version": 1,
+                        "created_by": "t3:user",
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t0.to_rfc3339(),
+                    },
+                    "notes": [],
+                    "evidence": [],
+                    "blocks": [],
+                    "children": [],
+                    "history": history,
+                }),
+            ),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), format!("/v1/tasks/{tid}/notes")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": 1,
+                    "task": tid,
+                    "agent": "dispatch:test-mac",
+                    "kind": "note",
+                    "text": "cleaned up",
+                    "at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+    };
+
+    let mut cfg = Config {
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    cfg.projects.insert(repo_key_a.clone(), repo_a.clone());
+    cfg.projects.insert(repo_key_b.clone(), repo_b.clone());
+    cfg.project_base_branches
+        .insert(repo_key_a.clone(), "main".to_owned());
+    cfg.project_base_branches
+        .insert(repo_key_b.clone(), "develop".to_owned());
+
+    let mut daemon = srv
+        .make_daemon(&home, cfg, UsageSource::Server)
+        .with_clock(Arc::new(move || t0))
+        .with_interactive_host(None);
+    daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
+
+    let branch_exists = |repo: &Path, branch: &str| {
+        std::process::Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .current_dir(repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+
+    // 1. Empty worker without `worktree_id` and with persisted `run.repo`/`run.project`
+    //    (task.repo is None, no leases, boards uncached): resolves `repo_b` + `develop` and
+    //    removes both worktree and local branch.
+    let task_1: TaskId = "multi-31".parse().unwrap();
+    let branch_1 = "task/multi-31";
+    let wt_1 = dir.path().join("wt-empty-1");
+    run_git(
+        &repo_b,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch_1,
+            wt_1.to_str().unwrap(),
+            "develop",
+        ],
+    );
+    stub_open_task(&task_1, serde_json::json!([]));
+    daemon.boards.clear();
+    let run_1 = ManagedRun {
+        run_id: "run-empty-persisted".parse().unwrap(),
+        board: board_slug.clone(),
+        kind: RunKind::Worker,
+        task_id: Some(task_1.clone()),
+        tasks: vec![task_1.clone()],
+        runner: "t3".to_owned(),
+        native_id: Some("thread-empty-1".to_owned()),
+        agent_id: Some("t3:empty-1".parse().unwrap()),
+        repo: Some(repo_key_b.clone()),
+        project: Some(repo_b.clone()),
+        worktree_id: None,
+        worktree_path: Some(wt_1.clone()),
+        branch: Some(branch_1.to_owned()),
+        cost_units: 2,
+        title: "empty worker persisted".to_owned(),
+        started_at: t0,
+        last_renewed_at: None,
+        lease_expires_at: None,
+        noted: false,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+    daemon
+        .finalize_ended_managed_run_worktree(&run_1, Some(&wt_1), Some(RunState::Succeeded), t1)
+        .await;
+    assert!(
+        !wt_1.exists(),
+        "empty worker worktree in secondary repo B must be removed using persisted run.project/base"
+    );
+    assert!(
+        !branch_exists(&repo_b, branch_1),
+        "empty worker branch at secondary repo B's custom develop base must be deleted"
+    );
+
+    // 2. Legacy `ManagedRun` (`run.repo == None`, `run.project == None`, `worktree_id == None`)
+    //    with a secondary-repo lease in `detail.history` (and uncached `daemon.boards`):
+    //    resolves `repo_b` + `develop` via `lease_repos_from_history` and cleans up cleanly.
+    let task_2: TaskId = "multi-32".parse().unwrap();
+    let branch_2 = "task/multi-32";
+    let wt_2 = dir.path().join("wt-empty-2");
+    run_git(
+        &repo_b,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch_2,
+            wt_2.to_str().unwrap(),
+            "develop",
+        ],
+    );
+    let lease_history_2 = serde_json::json!([
+        {
+            "seq": 2,
+            "at": t0.to_rfc3339(),
+            "board": board_slug,
+            "actor": "t3:empty-2",
+            "type": "lease_created",
+            "task": task_2,
+            "payload": {
+                "repo": repo_key_b,
+                "ids": [77],
+                "paths": ["src/main.rs"],
+            },
+        }
+    ]);
+    stub_open_task(&task_2, lease_history_2);
+    daemon.boards.clear();
+    let run_2 = ManagedRun {
+        run_id: "run-empty-lease-fallback".parse().unwrap(),
+        board: board_slug.clone(),
+        kind: RunKind::Worker,
+        task_id: Some(task_2.clone()),
+        tasks: vec![task_2.clone()],
+        runner: "t3".to_owned(),
+        native_id: Some("thread-empty-2".to_owned()),
+        agent_id: Some("t3:empty-2".parse().unwrap()),
+        repo: None,
+        project: None,
+        worktree_id: None,
+        worktree_path: Some(wt_2.clone()),
+        branch: Some(branch_2.to_owned()),
+        cost_units: 2,
+        title: "empty worker lease fallback".to_owned(),
+        started_at: t0,
+        last_renewed_at: None,
+        lease_expires_at: None,
+        noted: false,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+    daemon
+        .finalize_ended_managed_run_worktree(&run_2, Some(&wt_2), Some(RunState::Succeeded), t2)
+        .await;
+    assert!(
+        !wt_2.exists(),
+        "empty worker worktree must be removed via lease_repos_from_history fallback"
+    );
+    assert!(
+        !branch_exists(&repo_b, branch_2),
+        "empty worker branch must be deleted against secondary repo B's custom develop base via lease fallback"
+    );
+
+    // 3. `worktree_id` is `Some(...)` on secondary repo B: verify `base_branch_for_empty_worker`
+    //    resolves secondary repo B's custom `develop` base both with persisted `run.repo` and
+    //    via `lease_repos` fallback (with uncached `daemon.boards`), never primary repo A's `main`.
+    let task_3: TaskId = "multi-33".parse().unwrap();
+    let branch_3 = "task/multi-33";
+    let lease_history_3 = serde_json::json!([
+        {
+            "seq": 3,
+            "at": t0.to_rfc3339(),
+            "board": board_slug,
+            "actor": "acp:empty-3",
+            "type": "lease_created",
+            "task": task_3,
+            "payload": {
+                "repo": repo_key_b,
+                "ids": [88],
+                "paths": ["Cargo.toml"],
+            },
+        }
+    ]);
+    stub_open_task(&task_3, lease_history_3);
+    let detail_3 = daemon.client().task(&task_3).await.unwrap();
+    let lease_repos_3 = board_proto::lease_repos_from_history(&detail_3.history);
+    daemon.boards.clear();
+    assert_eq!(
+        daemon
+            .base_branch_for_empty_worker(&board_slug, Some(&repo_key_b), &detail_3.task, &[])
+            .await
+            .as_deref(),
+        Some("develop"),
+        "persisted run.repo must resolve secondary repo custom base_branch"
+    );
+    assert_eq!(
+        daemon
+            .base_branch_for_empty_worker(&board_slug, None, &detail_3.task, &lease_repos_3)
+            .await
+            .as_deref(),
+        Some("develop"),
+        "lease_repos fallback must resolve secondary repo custom base_branch even when boards are uncached"
+    );
+    let wt_rec_3 = daemon
+        .worktrees
+        .create(
+            &repo_b,
+            Some(&repo_key_b),
+            "run-empty-managed-wt",
+            &crate::t3::NewWorktree {
+                base: "develop".to_owned(),
+                branch: branch_3.to_owned(),
+            },
+            crate::worktree::WorktreePurpose::Worker,
+            t0,
+        )
+        .await
+        .unwrap();
+    let run_3 = ManagedRun {
+        run_id: "run-empty-managed-wt".parse().unwrap(),
+        board: board_slug.clone(),
+        kind: RunKind::Worker,
+        task_id: Some(task_3.clone()),
+        tasks: vec![task_3.clone()],
+        runner: "acp".to_owned(),
+        native_id: Some("acp-empty-3".to_owned()),
+        agent_id: Some("antigravity:empty-3".parse().unwrap()),
+        repo: Some(repo_key_b.clone()),
+        project: Some(repo_b.clone()),
+        worktree_id: Some(wt_rec_3.id.clone()),
+        worktree_path: Some(wt_rec_3.path.clone()),
+        branch: Some(branch_3.to_owned()),
+        cost_units: 2,
+        title: "empty worker managed wt".to_owned(),
+        started_at: t0,
+        last_renewed_at: None,
+        lease_expires_at: None,
+        noted: false,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+    daemon
+        .finalize_ended_managed_run_worktree(
+            &run_3,
+            Some(&wt_rec_3.path),
+            Some(RunState::Failed),
+            t3,
+        )
+        .await;
+    assert!(
+        !wt_rec_3.path.exists(),
+        "managed worktree on secondary repo B must be removed on empty worker cleanup"
+    );
+    assert!(
+        !branch_exists(&repo_b, branch_3),
+        "managed empty worker branch on secondary repo B must be deleted"
     );
 }
