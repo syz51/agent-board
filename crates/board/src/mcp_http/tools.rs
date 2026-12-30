@@ -1118,7 +1118,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "ask_answer",
         title: "Answer Ask",
-        description: "Answer an open ask as the user. Answering with option 1 on an ask with an attached change automatically applies that board change.",
+        description: "Answer an open ask as the user. Answering with option 1 on an ask with an attached change or task_change automatically applies that board or task change (e.g. dropping an origin=user task).",
         safety: ToolSafety::Write,
         params: || {
             vec![
@@ -2549,7 +2549,7 @@ fn render_asks_compact(asks: &[Ask], now: Timestamp) -> String {
         if let Some(task) = &a.task {
             let _ = write!(h, " {task}");
         }
-        if a.change.is_some() {
+        if a.change.is_some() || a.task_change.is_some() {
             h.push_str(" [change]");
         }
         headers.push(h);
