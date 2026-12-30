@@ -554,6 +554,9 @@ pub(crate) fn derive_repo_key(
 impl RepoInfo {
     /// Reads repo key, root and branch with `git`; outside a repo only `cwd` is set.
     pub fn detect(cwd: &Path) -> Self {
+        if cwd.as_os_str().is_empty() {
+            return Self::default();
+        }
         // The three reads do not depend on each other, so they run at once: a hook waits
         // for the slowest one, not for their sum.
         let spawn = |args: &[&str]| {
@@ -1367,6 +1370,14 @@ mod tests {
         let none = RepoInfo::detect(outside.path());
         assert_eq!(none.key, None);
         assert_eq!(none.root, None);
+    }
+
+    #[test]
+    fn repo_detect_returns_empty_without_spawning_git_for_empty_cwd() {
+        // `git -C ""` treats an empty path as a no-op and inherits the process cwd, so
+        // running inside a git checkout would populate `root`/`key`/`branch` if `detect`
+        // spawned `git`. Returning early keeps everything empty.
+        assert_eq!(RepoInfo::detect(Path::new("")), RepoInfo::default());
     }
 
     #[test]
