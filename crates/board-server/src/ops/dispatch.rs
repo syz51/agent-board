@@ -4997,10 +4997,14 @@ pub(crate) fn task_weight_and_units(task: &Task) -> (ResourceWeight, u32) {
     weight_and_units(task.weight, task.resource_units)
 }
 
-fn verdict_lock_key(board: &BoardSlug, parent: Option<&TaskId>) -> String {
-    match parent {
+fn verdict_lock_key(board: &BoardSlug, parent: Option<&TaskId>, repo: Option<&str>) -> String {
+    let base = match parent {
         Some(p) => format!("verdict:{board}:{p}"),
         None => format!("verdict:{board}:root"),
+    };
+    match repo {
+        Some(repo) => format!("{base}:{repo}"),
+        None => base,
     }
 }
 
@@ -5886,7 +5890,8 @@ fn enumerate_candidates(
     }
     let latest_verdict_runs = load_latest_succeeded_verdict_runs(cx, &candidate_proposals)?;
     let verdict_lease_repos_map = load_task_lease_repos(cx, &candidate_proposals, boards_map)?;
-    let mut by_board_parent: BTreeMap<(BoardSlug, Option<TaskId>), Vec<Task>> = BTreeMap::new();
+    let mut by_board_parent_repo: BTreeMap<(BoardSlug, Option<TaskId>, Option<String>), Vec<Task>> =
+        BTreeMap::new();
     for p in candidate_proposals {
         if let Some(latest) = latest_verdict_runs.get(&p.id)
             && let Some(hold) = check_verdict_hold(cx, &p, latest)?
@@ -5894,18 +5899,33 @@ fn enumerate_candidates(
             verdict_holds.push(hold);
             continue;
         }
+        let Some(board) = boards_map.get(&p.board) else {
+            continue;
+        };
         boards_with_proposals.insert(p.board.clone());
-        by_board_parent
-            .entry((p.board.clone(), p.parent.clone()))
+        let repo_bucket = if board.repos.len() > 1 {
+            let lease_repos = verdict_lease_repos_map
+                .get(&p.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            effective_task_repo(&p, board, lease_repos)
+        } else {
+            None
+        };
+        by_board_parent_repo
+            .entry((p.board.clone(), p.parent.clone(), repo_bucket))
             .or_default()
             .push(p);
     }
-    for ((board_slug, parent), group) in by_board_parent {
+    for ((board_slug, parent, repo_bucket), group) in by_board_parent_repo {
         let Some(board) = boards_map.get(&board_slug) else {
             continue;
         };
-        let lock_key = verdict_lock_key(&board_slug, parent.as_ref());
-        if conflict_locks.contains_key(&lock_key) {
+        let lock_key = verdict_lock_key(&board_slug, parent.as_ref(), repo_bucket.as_deref());
+        let base_lock_key = verdict_lock_key(&board_slug, parent.as_ref(), None);
+        if conflict_locks.contains_key(&lock_key)
+            || (repo_bucket.is_some() && conflict_locks.contains_key(&base_lock_key))
+        {
             continue;
         }
         if !board.autopilot && legacy_verdict_boards.contains(&board_slug) {
@@ -5970,11 +5990,13 @@ fn enumerate_candidates(
             {
                 continue;
             }
-            let lease_repos = verdict_lease_repos_map
-                .get(&first.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let repo = effective_task_repo(first, board, lease_repos);
+            let repo = repo_bucket.clone().or_else(|| {
+                let lease_repos = verdict_lease_repos_map
+                    .get(&first.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                effective_task_repo(first, board, lease_repos)
+            });
             let key = if is_expedited {
                 format!("{lock_key}:expedited")
             } else {

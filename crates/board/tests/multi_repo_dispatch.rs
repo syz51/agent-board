@@ -1575,3 +1575,464 @@ async fn push_dispatch_review_judge_honors_lease_repo_and_refuses_wrong_repo_fal
 
     server_task.abort();
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn add_proposal(
+    client: &Client,
+    agent: &AgentId,
+    board: &str,
+    title: &str,
+    body: &str,
+    repo: Option<&str>,
+) -> board_proto::TaskId {
+    client
+        .create_task(&CreateTask {
+            agent: agent.clone(),
+            board: board.parse().unwrap(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            acceptance: "verdict decides".to_owned(),
+            priority: Priority::P1,
+            blockers: Vec::new(),
+            auto: Some(false),
+            parent: None,
+            not_before: None,
+            claim: false,
+            repo: repo.map(str::to_owned),
+            weight: Some(board_proto::ResourceWeight::Light),
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            conflict_keys: Vec::new(),
+            affinity: None,
+            preferred_runner: None,
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            origin: None,
+            size: Some(TaskSize::S),
+            expedited: None,
+            wait_for_device: None,
+            proposal: Some(true),
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn push_dispatch_verdict_judge_partitions_by_repo_and_routes_to_matching_project() {
+    let dir = TempDir::new().unwrap();
+    let primary_repo = repo_with_origin(dir.path(), "research-lab", "PRIMARY.txt");
+    let secondary_repo = repo_with_origin(dir.path(), "profiler", "SECONDARY.txt");
+    let now = t0();
+
+    let db_path = dir.path().join("board.db");
+    let db = Db::open(&db_path).unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let mut cfg = ServerConfig::new(db_path);
+    cfg.defaults.sweeper_initial_delay_secs = 0;
+    let state = AppState::new(db, &cfg, Arc::clone(&clock) as Arc<dyn board_server::Clock>);
+
+    let user_dev: DeviceName = "admin-user".parse().unwrap();
+    let user_token = state.create_device(&user_dev, true).unwrap();
+    let primary_dev: DeviceName = "mac-push-verdict-primary".parse().unwrap();
+    let primary_token = state.create_device(&primary_dev, false).unwrap();
+    let secondary_dev: DeviceName = "mac-push-verdict-secondary".parse().unwrap();
+    let secondary_token = state.create_device(&secondary_dev, false).unwrap();
+    let both_dev: DeviceName = "mac-push-verdict-both".parse().unwrap();
+    let both_token = state.create_device(&both_dev, false).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = board_server::app(state.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let admin_agent: AgentId = "t3:admin".parse().unwrap();
+    let user_client = Client::new(&base_url, user_token, Some(admin_agent.clone()), None).unwrap();
+    user_client
+        .register(&RegisterAgent {
+            id: admin_agent.clone(),
+            runtime: Runtime::Antigravity,
+            device: user_dev,
+            role: AgentRole::Coordinator,
+            title: Some("admin".to_owned()),
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Primary-only push daemon: must spawn only the PRIMARY_REPO proposal in PRIMARY_REPO
+    //    and record a Trail Rule `judge_missing_project` drop for the SECONDARY_REPO batch
+    //    without mixing secondary proposals into the primary batch.
+    user_client
+        .create_board(&CreateBoard {
+            slug: "verdict-primary".parse().unwrap(),
+            title: "Verdict Primary".to_owned(),
+            goal: "Push verdict multi-repo primary-only".to_owned(),
+            repos: vec![PRIMARY_REPO.to_owned(), SECONDARY_REPO.to_owned()],
+            autopilot: true,
+            home_devices: vec![primary_dev.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+    user_client
+        .update_board(
+            &"verdict-primary".parse().unwrap(),
+            &UpdateBoard {
+                verdict_judges: Some(true),
+                ..UpdateBoard::default()
+            },
+        )
+        .await
+        .unwrap();
+    let p_prim = add_proposal(
+        &user_client,
+        &admin_agent,
+        "verdict-primary",
+        "Proposal: validate config defaults",
+        "Proposal: check src/config.rs.",
+        None,
+    )
+    .await;
+    let p_sec_explicit = add_proposal(
+        &user_client,
+        &admin_agent,
+        "verdict-primary",
+        "Proposal: tighten profiler ring check",
+        "Proposal: fix src/ring.rs.",
+        Some(SECONDARY_REPO),
+    )
+    .await;
+    let p_sec_lease = add_proposal(
+        &user_client,
+        &admin_agent,
+        "verdict-primary",
+        "Proposal: guard empty sample buffer",
+        "Proposal: avoid panic in src/lib.rs.",
+        None,
+    )
+    .await;
+    user_client
+        .lease(&CreateLeases {
+            agent: admin_agent.clone(),
+            repo: SECONDARY_REPO.to_owned(),
+            globs: vec!["src/lib.rs".to_owned()],
+            task: Some(p_sec_lease.clone()),
+            ttl_secs: Some(300),
+        })
+        .await
+        .unwrap();
+
+    let fake_primary = Arc::new(FakeRunner::new("acp"));
+    let primary_home = dir.path().join("home-push-verdict-primary");
+    let mut primary_cfg = Config {
+        server: Some(base_url.clone()),
+        device: Some(primary_dev.clone()),
+        dispatch_mode: DispatchMode::Legacy,
+        runs_at_once: std::num::NonZeroU32::new(4),
+        runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+        ..Config::default()
+    };
+    primary_cfg
+        .projects
+        .insert(PRIMARY_REPO.to_owned(), primary_repo.clone());
+    let mut primary_daemon = Daemon::new(
+        Ctx {
+            home: Home::at(primary_home.clone()),
+            config: primary_cfg,
+            client: Client::new(&base_url, primary_token, None, None).unwrap(),
+            device: primary_dev.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_gh(NoopGh)
+    .with_runner_registry(
+        RunnerRegistry::new().with_runner(Arc::clone(&fake_primary) as Arc<dyn Runner>),
+    );
+    primary_daemon.reconcile(now).await.unwrap();
+
+    let primary_spawns = fake_primary.spawns();
+    assert_eq!(
+        primary_spawns.len(),
+        1,
+        "primary-only push daemon must spawn only the PRIMARY_REPO verdict batch"
+    );
+    assert!(
+        primary_spawns[0].workdir.join("PRIMARY.txt").exists(),
+        "primary verdict judge must run in PRIMARY_REPO, got {}",
+        primary_spawns[0].workdir.display()
+    );
+    assert!(
+        primary_spawns[0].spec.prompt.contains(p_prim.as_str()),
+        "primary verdict brief must include {p_prim}"
+    );
+    assert!(
+        !primary_spawns[0]
+            .spec
+            .prompt
+            .contains(p_sec_explicit.as_str())
+            && !primary_spawns[0].spec.prompt.contains(p_sec_lease.as_str()),
+        "primary verdict brief must NOT mix secondary-repo proposals into PRIMARY_REPO batch"
+    );
+    let primary_drops = std::fs::read_to_string(primary_home.join("state/daemon-drops.jsonl"))
+        .expect("expected Trail Rule drop file for missing secondary verdict project");
+    assert!(
+        primary_drops.contains("judge_missing_project")
+            && primary_drops.contains("\"kind\":\"verdict\"")
+            && primary_drops.contains(SECONDARY_REPO),
+        "expected verdict judge_missing_project drop naming {SECONDARY_REPO}, got:\n{primary_drops}"
+    );
+
+    // 2. Secondary-only push daemon: generic PRIMARY_REPO fallback proposal must NOT fall back
+    //    into SECONDARY_REPO; only the SECONDARY_REPO proposal runs in SECONDARY_REPO.
+    user_client
+        .create_board(&CreateBoard {
+            slug: "verdict-secondary".parse().unwrap(),
+            title: "Verdict Secondary".to_owned(),
+            goal: "Push verdict multi-repo secondary-only".to_owned(),
+            repos: vec![PRIMARY_REPO.to_owned(), SECONDARY_REPO.to_owned()],
+            autopilot: true,
+            home_devices: vec![secondary_dev.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+    user_client
+        .update_board(
+            &"verdict-secondary".parse().unwrap(),
+            &UpdateBoard {
+                verdict_judges: Some(true),
+                ..UpdateBoard::default()
+            },
+        )
+        .await
+        .unwrap();
+    let s_prim_generic = add_proposal(
+        &user_client,
+        &admin_agent,
+        "verdict-secondary",
+        "Proposal: generic primary fallback",
+        "Proposal: clean up src/main.rs.",
+        None,
+    )
+    .await;
+    let s_sec = add_proposal(
+        &user_client,
+        &admin_agent,
+        "verdict-secondary",
+        "Proposal: secondary repo fix",
+        "Proposal: fix src/trace.rs.",
+        Some(SECONDARY_REPO),
+    )
+    .await;
+
+    let fake_secondary = Arc::new(FakeRunner::new("acp"));
+    let secondary_home = dir.path().join("home-push-verdict-secondary");
+    let mut secondary_cfg = Config {
+        server: Some(base_url.clone()),
+        device: Some(secondary_dev.clone()),
+        dispatch_mode: DispatchMode::Legacy,
+        runs_at_once: std::num::NonZeroU32::new(4),
+        runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+        ..Config::default()
+    };
+    secondary_cfg
+        .projects
+        .insert(SECONDARY_REPO.to_owned(), secondary_repo.clone());
+    let mut secondary_daemon = Daemon::new(
+        Ctx {
+            home: Home::at(secondary_home.clone()),
+            config: secondary_cfg,
+            client: Client::new(&base_url, secondary_token, None, None).unwrap(),
+            device: secondary_dev.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_gh(NoopGh)
+    .with_runner_registry(
+        RunnerRegistry::new().with_runner(Arc::clone(&fake_secondary) as Arc<dyn Runner>),
+    );
+    secondary_daemon.reconcile(now).await.unwrap();
+
+    let secondary_spawns = fake_secondary.spawns();
+    assert_eq!(
+        secondary_spawns.len(),
+        1,
+        "secondary-only push daemon must spawn only the SECONDARY_REPO verdict batch"
+    );
+    assert!(
+        secondary_spawns[0].workdir.join("SECONDARY.txt").exists(),
+        "secondary verdict judge must run in SECONDARY_REPO, got {}",
+        secondary_spawns[0].workdir.display()
+    );
+    assert!(
+        secondary_spawns[0].spec.prompt.contains(s_sec.as_str())
+            && !secondary_spawns[0]
+                .spec
+                .prompt
+                .contains(s_prim_generic.as_str()),
+        "secondary verdict judge must contain only {s_sec}, not {s_prim_generic}"
+    );
+    let secondary_drops = std::fs::read_to_string(secondary_home.join("state/daemon-drops.jsonl"))
+        .expect("expected Trail Rule drop file for missing primary verdict project");
+    assert!(
+        secondary_drops.contains("judge_missing_project")
+            && secondary_drops.contains("\"kind\":\"verdict\"")
+            && secondary_drops.contains(PRIMARY_REPO),
+        "expected verdict judge_missing_project drop naming {PRIMARY_REPO}, got:\n{secondary_drops}"
+    );
+
+    // 3. Push daemon with both repos configured spawns two separate Verdict judges, each in
+    //    its matching repository checkout and containing only that repo's proposals.
+    user_client
+        .create_board(&CreateBoard {
+            slug: "verdict-both".parse().unwrap(),
+            title: "Verdict Both".to_owned(),
+            goal: "Push verdict multi-repo both repos".to_owned(),
+            repos: vec![PRIMARY_REPO.to_owned(), SECONDARY_REPO.to_owned()],
+            autopilot: true,
+            home_devices: vec![both_dev.clone()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+    user_client
+        .update_board(
+            &"verdict-both".parse().unwrap(),
+            &UpdateBoard {
+                verdict_judges: Some(true),
+                ..UpdateBoard::default()
+            },
+        )
+        .await
+        .unwrap();
+    let b_prim = add_proposal(
+        &user_client,
+        &admin_agent,
+        "verdict-both",
+        "Proposal: primary config check",
+        "Proposal: update src/config.rs.",
+        None,
+    )
+    .await;
+    let b_sec_explicit = add_proposal(
+        &user_client,
+        &admin_agent,
+        "verdict-both",
+        "Proposal: secondary profiler check",
+        "Proposal: update src/ring.rs.",
+        Some(SECONDARY_REPO),
+    )
+    .await;
+    let b_sec_lease = add_proposal(
+        &user_client,
+        &admin_agent,
+        "verdict-both",
+        "Proposal: secondary lease-routed check",
+        "Proposal: update src/lib.rs.",
+        None,
+    )
+    .await;
+    user_client
+        .lease(&CreateLeases {
+            agent: admin_agent.clone(),
+            repo: SECONDARY_REPO.to_owned(),
+            globs: vec!["src/lib.rs".to_owned()],
+            task: Some(b_sec_lease.clone()),
+            ttl_secs: Some(300),
+        })
+        .await
+        .unwrap();
+
+    let fake_both = Arc::new(FakeRunner::new("acp"));
+    let mut both_cfg = Config {
+        server: Some(base_url.clone()),
+        device: Some(both_dev.clone()),
+        dispatch_mode: DispatchMode::Legacy,
+        runs_at_once: std::num::NonZeroU32::new(4),
+        runners: vec!["acp".to_owned(), "deterministic".to_owned()],
+        ..Config::default()
+    };
+    both_cfg
+        .projects
+        .insert(PRIMARY_REPO.to_owned(), primary_repo.clone());
+    both_cfg
+        .projects
+        .insert(SECONDARY_REPO.to_owned(), secondary_repo.clone());
+    let mut both_daemon = Daemon::new(
+        Ctx {
+            home: Home::at(dir.path().join("home-push-verdict-both")),
+            config: both_cfg,
+            client: Client::new(&base_url, both_token, None, None).unwrap(),
+            device: both_dev.clone(),
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_gh(NoopGh)
+    .with_runner_registry(
+        RunnerRegistry::new().with_runner(Arc::clone(&fake_both) as Arc<dyn Runner>),
+    );
+    both_daemon.reconcile(now).await.unwrap();
+
+    let both_spawns = fake_both.spawns();
+    assert_eq!(
+        both_spawns.len(),
+        2,
+        "both-repos push daemon must spawn two separate Verdict judges (one per repo)"
+    );
+    let prim_spawn = both_spawns
+        .iter()
+        .find(|s| s.workdir.join("PRIMARY.txt").exists())
+        .expect("expected a Verdict judge spawned in PRIMARY_REPO");
+    let sec_spawn = both_spawns
+        .iter()
+        .find(|s| s.workdir.join("SECONDARY.txt").exists())
+        .expect("expected a Verdict judge spawned in SECONDARY_REPO");
+
+    assert!(prim_spawn.spec.prompt.contains(b_prim.as_str()));
+    assert!(!prim_spawn.spec.prompt.contains(b_sec_explicit.as_str()));
+    assert!(!prim_spawn.spec.prompt.contains(b_sec_lease.as_str()));
+
+    assert!(sec_spawn.spec.prompt.contains(b_sec_explicit.as_str()));
+    assert!(sec_spawn.spec.prompt.contains(b_sec_lease.as_str()));
+    assert!(!sec_spawn.spec.prompt.contains(b_prim.as_str()));
+
+    let registered = user_client
+        .judges(&"verdict-both".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(registered.len(), 2);
+    let mut reg_sets: Vec<Vec<String>> = registered
+        .into_iter()
+        .map(|j| {
+            let mut ids: Vec<String> = j.tasks.into_iter().map(|t| t.to_string()).collect();
+            ids.sort();
+            ids
+        })
+        .collect();
+    reg_sets.sort();
+    let mut expected_sec = vec![b_sec_explicit.to_string(), b_sec_lease.to_string()];
+    expected_sec.sort();
+    let mut expected = vec![vec![b_prim.to_string()], expected_sec];
+    expected.sort();
+    assert_eq!(reg_sets, expected);
+
+    server_task.abort();
+}

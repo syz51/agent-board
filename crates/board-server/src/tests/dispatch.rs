@@ -27002,3 +27002,362 @@ async fn multi_repo_dispatch_honors_leases_for_verdict_triage_command_and_uses_p
     assert_eq!(goal_resp["claimed"][0]["task_id"], done_id);
     assert_eq!(goal_resp["claimed"][0]["repo"], PRIMARY_REPO);
 }
+
+#[tokio::test]
+async fn multi_repo_verdict_batches_partition_by_effective_repo_and_scope_lock_keys() {
+    let t = T::new();
+    const PRIMARY_REPO: &str = "github.com/acme/research-lab";
+    const SECONDARY_REPO: &str = "github.com/acme/profiler";
+
+    let both_tok = create_device(&t, "mac-both").await;
+    let primary_tok = create_device(&t, "mac-primary").await;
+    let secondary_tok = create_device(&t, "mac-secondary").await;
+    t.register(WORKER, Some(PRIMARY_REPO), None).await;
+
+    autopilot_board(&t, "multi-verdict", &[PRIMARY_REPO, SECONDARY_REPO], 4).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/multi-verdict",
+            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    // 1. Root (`parent = None`) proposals targeting different repos on a multi-repo board must
+    //    partition into separate Verdict batches with repo-scoped lock keys, even when the first
+    //    proposal resolves to PRIMARY_REPO and another resolves to SECONDARY_REPO via lease.
+    let p_prim_generic = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "multi-verdict",
+                "priority": "p1",
+                "auto": false,
+                "proposal": true,
+                "title": "Proposal: tighten root config parsing",
+                "body": "Proposal: validate defaults in src/config.rs."
+            }),
+        )
+        .await;
+    let p_sec_explicit = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "multi-verdict",
+                "priority": "p1",
+                "auto": false,
+                "proposal": true,
+                "repo": SECONDARY_REPO,
+                "title": "Proposal: fix profiler ring buffer wrap",
+                "body": "Proposal: avoid off-by-one in src/ring.rs."
+            }),
+        )
+        .await;
+    let p_sec_lease = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "multi-verdict",
+                "priority": "p1",
+                "auto": false,
+                "proposal": true,
+                "title": "Proposal: guard empty sample slice",
+                "body": "Proposal: check empty input in src/lib.rs."
+            }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "repo": SECONDARY_REPO,
+            "task": p_sec_lease,
+            "globs": ["src/lib.rs"],
+            "ttl_secs": 300,
+        })),
+    )
+    .await;
+    let p_prim_explicit = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "multi-verdict",
+                "priority": "p1",
+                "auto": false,
+                "proposal": true,
+                "repo": PRIMARY_REPO,
+                "title": "Proposal: log metric flush errors",
+                "body": "Proposal: surface write failures in src/metrics.rs."
+            }),
+        )
+        .await;
+
+    let (s, resp) = claim_as(
+        &t,
+        &both_tok,
+        json!({
+            "device": "mac-both",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [PRIMARY_REPO, SECONDARY_REPO],
+            "supported_kinds": ["verdict"],
+            "max_claims": 4,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    let claimed = resp["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        2,
+        "multi-repo root proposals must emit two separate Verdict candidates (one per repo): {resp}"
+    );
+
+    let mut by_repo: std::collections::BTreeMap<String, (Vec<String>, Vec<String>, String)> =
+        std::collections::BTreeMap::new();
+    for item in claimed {
+        assert_eq!(item["run"]["kind"], "verdict");
+        let repo = item["repo"].as_str().unwrap().to_owned();
+        let mut tasks: Vec<String> = item["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        tasks.sort();
+        let lock_keys: Vec<String> = item["conflict_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["key"].as_str().unwrap().to_owned())
+            .collect();
+        let run_id = item["run"]["id"].as_str().unwrap().to_owned();
+        by_repo.insert(repo, (tasks, lock_keys, run_id));
+    }
+
+    let mut expected_primary = vec![p_prim_generic.clone(), p_prim_explicit.clone()];
+    expected_primary.sort();
+    let mut expected_secondary = vec![p_sec_explicit.clone(), p_sec_lease.clone()];
+    expected_secondary.sort();
+
+    let (prim_tasks, prim_locks, prim_run_id) = by_repo
+        .get(PRIMARY_REPO)
+        .expect("missing PRIMARY_REPO verdict batch");
+    assert_eq!(prim_tasks, &expected_primary);
+    assert_eq!(
+        prim_locks,
+        &vec![format!("verdict:multi-verdict:root:{PRIMARY_REPO}")]
+    );
+
+    let (sec_tasks, sec_locks, sec_run_id) = by_repo
+        .get(SECONDARY_REPO)
+        .expect("missing SECONDARY_REPO verdict batch");
+    assert_eq!(sec_tasks, &expected_secondary);
+    assert_eq!(
+        sec_locks,
+        &vec![format!("verdict:multi-verdict:root:{SECONDARY_REPO}")]
+    );
+
+    for run_id in [prim_run_id, sec_run_id] {
+        assert_eq!(
+            send_as(
+                &t,
+                &both_tok,
+                "PATCH",
+                &format!("/v1/runs/{run_id}"),
+                None,
+                Some(json!({ "state": "cancelled" })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    for tid in [
+        &p_prim_generic,
+        &p_sec_explicit,
+        &p_sec_lease,
+        &p_prim_explicit,
+    ] {
+        let (s, _) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/tasks/{tid}"),
+                Some(json!({ "status": "dropped", "version": 1 })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200);
+    }
+
+    // 2. Proposals sharing the same explicit parent under different repos must route cleanly
+    //    to single-repo devices without blocking each other via lock keys, while a sibling
+    //    proposal targeting the same repo remains serialized on its repo-scoped lock key.
+    let parent_id = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "multi-verdict",
+                "title": "Parent epic",
+                "auto": false,
+            }),
+        )
+        .await;
+    let c_prim = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "multi-verdict",
+                "parent": parent_id,
+                "priority": "p1",
+                "auto": false,
+                "proposal": true,
+                "repo": PRIMARY_REPO,
+                "title": "Proposal: primary child task",
+                "body": "Proposal: update primary repo."
+            }),
+        )
+        .await;
+    let c_sec = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "multi-verdict",
+                "parent": parent_id,
+                "priority": "p1",
+                "auto": false,
+                "proposal": true,
+                "repo": SECONDARY_REPO,
+                "title": "Proposal: secondary child task",
+                "body": "Proposal: update secondary repo."
+            }),
+        )
+        .await;
+
+    let (s, prim_claim) = claim_as(
+        &t,
+        &primary_tok,
+        json!({
+            "device": "mac-primary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [PRIMARY_REPO],
+            "supported_kinds": ["verdict"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{prim_claim}");
+    assert_eq!(prim_claim["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(prim_claim["claimed"][0]["repo"], PRIMARY_REPO);
+    assert_eq!(prim_claim["claimed"][0]["tasks"], json!([c_prim]));
+    assert_eq!(
+        prim_claim["claimed"][0]["conflict_keys"][0]["key"],
+        format!("verdict:multi-verdict:{parent_id}:{PRIMARY_REPO}")
+    );
+
+    // Add a second primary-repo proposal under the same parent while `c_prim`'s Verdict is active:
+    // the repo-scoped lock key must keep it serialized, while `c_sec` in SECONDARY_REPO claims freely.
+    let _c_prim_2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "multi-verdict",
+                "parent": parent_id,
+                "priority": "p1",
+                "auto": false,
+                "proposal": true,
+                "repo": PRIMARY_REPO,
+                "title": "Proposal: second primary child",
+                "body": "Proposal: queued behind active primary verdict."
+            }),
+        )
+        .await;
+    let (s, prim_blocked) = claim_as(
+        &t,
+        &primary_tok,
+        json!({
+            "device": "mac-primary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [PRIMARY_REPO],
+            "supported_kinds": ["verdict"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{prim_blocked}");
+    assert!(
+        prim_blocked["claimed"].as_array().unwrap().is_empty(),
+        "active repo-scoped verdict lock must serialize sibling primary-repo proposals: {prim_blocked}"
+    );
+
+    let (s, sec_claim) = claim_as(
+        &t,
+        &secondary_tok,
+        json!({
+            "device": "mac-secondary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [SECONDARY_REPO],
+            "supported_kinds": ["verdict"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{sec_claim}");
+    assert_eq!(sec_claim["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(sec_claim["claimed"][0]["repo"], SECONDARY_REPO);
+    assert_eq!(sec_claim["claimed"][0]["tasks"], json!([c_sec]));
+    assert_eq!(
+        sec_claim["claimed"][0]["conflict_keys"][0]["key"],
+        format!("verdict:multi-verdict:{parent_id}:{SECONDARY_REPO}")
+    );
+
+    // 3. Single-repo boards preserve the legacy `verdict:{board}:{parent}` lock key format.
+    autopilot_board(&t, "single-verdict", &[PRIMARY_REPO], 4).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/single-verdict",
+            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let single_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "single-verdict",
+                "priority": "p1",
+                "auto": false,
+                "proposal": true,
+                "title": "Proposal: single-repo check",
+                "body": "Proposal: keep single-repo lock key unchanged."
+            }),
+        )
+        .await;
+    let (s, single_claim) = claim_as(
+        &t,
+        &primary_tok,
+        json!({
+            "device": "mac-primary",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [PRIMARY_REPO],
+            "supported_kinds": ["verdict"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{single_claim}");
+    assert_eq!(single_claim["claimed"][0]["tasks"], json!([single_prop]));
+    assert_eq!(single_claim["claimed"][0]["repo"], PRIMARY_REPO);
+    assert_eq!(
+        single_claim["claimed"][0]["conflict_keys"][0]["key"],
+        "verdict:single-verdict:root"
+    );
+}
