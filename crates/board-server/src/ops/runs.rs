@@ -5229,25 +5229,46 @@ pub(crate) fn push_events(
     Ok(inserted)
 }
 
-/// Reads stored live events for `id` with `seq > after_seq`, oldest first.
+/// Reads stored live events for `id`, oldest first.
+///
+/// When `after_seq` is `Some(seq)`, returns up to `limit` events with `seq > seq` in ascending
+/// `seq` order (forward pagination / SSE backlog). When `after_seq` is `None`, returns the newest
+/// `limit` retained events in ascending `seq` order.
 pub(crate) fn list_events(
     cx: &Ctx<'_>,
     id: &RunId,
-    after_seq: i64,
+    after_seq: Option<i64>,
     limit: u32,
 ) -> Result<Vec<RunEventRecord>> {
     let limit = i64::from(limit.clamp(1, RUN_EVENTS_LIMIT_MAX));
-    let events = cx
-        .db
-        .prepare_cached(
-            "SELECT run_id, seq, at, kind, summary, meta_json \
-             FROM run_events \
-             WHERE run_id = ?1 AND seq > ?2 \
-             ORDER BY seq ASC \
-             LIMIT ?3",
-        )?
-        .query_map(params![id.as_str(), after_seq, limit], run_event_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let events = match after_seq {
+        Some(after_seq) => cx
+            .db
+            .prepare_cached(
+                "SELECT run_id, seq, at, kind, summary, meta_json \
+                 FROM run_events \
+                 WHERE run_id = ?1 AND seq > ?2 \
+                 ORDER BY seq ASC \
+                 LIMIT ?3",
+            )?
+            .query_map(params![id.as_str(), after_seq, limit], run_event_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        None => {
+            let mut tail = cx
+                .db
+                .prepare_cached(
+                    "SELECT run_id, seq, at, kind, summary, meta_json \
+                     FROM run_events \
+                     WHERE run_id = ?1 \
+                     ORDER BY seq DESC \
+                     LIMIT ?2",
+                )?
+                .query_map(params![id.as_str(), limit], run_event_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            tail.reverse();
+            tail
+        }
+    };
     Ok(events)
 }
 

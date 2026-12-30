@@ -105,6 +105,10 @@ describe("api client parsing", () => {
     expect(runs.length).toBe(2);
     expect((await api.run("run-01a2b3c4")).origin).toBe("managed");
     expect((await api.runEvents("run-01a2b3c4")).length).toBe(3);
+    expect((await api.runEvents("run-01a2b3c4", { limit: 2 })).map((e) => e.seq)).toEqual([2, 3]);
+    expect(
+      (await api.runEvents("run-01a2b3c4", { after_seq: 0, limit: 2 })).map((e) => e.seq),
+    ).toEqual([1, 2]);
     expect((await api.devices()).length).toBe(3);
     expect((await api.usageBuckets()).length).toBe(2);
     expect((await api.schedulerPolicy()).version).toBe("v1-default");

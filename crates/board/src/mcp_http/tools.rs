@@ -366,7 +366,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "after_seq",
                     i(
-                        "Return only events with seq strictly greater than this value.",
+                        "Return only events with seq strictly greater than this value (paginating forward). Omit to return the latest events.",
                         0,
                         i64::MAX,
                     ),
@@ -374,7 +374,11 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "limit",
-                    u("Maximum events to return (1-200, default 50).", 1, 200),
+                    u(
+                        "Maximum events to return (1-200, default 50; newest events when after_seq is omitted).",
+                        1,
+                        200,
+                    ),
                     false,
                 ),
             ]

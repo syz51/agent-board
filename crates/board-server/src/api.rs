@@ -2209,7 +2209,7 @@ async fn show_run_events(
         let after_seq = resume.or(q.after_seq).unwrap_or(0);
         return Ok(events::run_stream(state, id, after_seq).into_response());
     }
-    let after_seq = q.after_seq.unwrap_or(0);
+    let after_seq = q.after_seq;
     let limit = q
         .limit
         .unwrap_or(RUN_EVENTS_LIMIT_DEFAULT)

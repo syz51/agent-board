@@ -405,6 +405,24 @@ async fn live_event_flushing_sse_stream_and_restart_resume() {
         stored.iter().map(|e| e.seq).collect::<Vec<_>>(),
         vec![1, 2, 3, 4]
     );
+
+    // Omitting `after_seq` with `limit` returns the newest `limit` events in ascending order,
+    // while passing `Some(after_seq)` paginates forward.
+    let tail = user.list_run_events(&run_id, None, Some(2)).await.unwrap();
+    assert_eq!(tail.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3, 4]);
+    let forward = user
+        .list_run_events(&run_id, Some(0), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        forward.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let page = user
+        .list_run_events(&run_id, Some(1), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2, 3]);
 }
 
 #[tokio::test]

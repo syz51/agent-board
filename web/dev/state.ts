@@ -263,9 +263,15 @@ export class DevState {
 
   runEvents(id: string, params: URLSearchParams): RunEvent[] {
     this.run(id);
-    const afterSeq = Number(params.get("after_seq") ?? 0);
-    const limit = Number(params.get("limit") ?? 200);
-    return (this.data.runEvents[id] ?? []).filter((ev) => ev.seq > afterSeq).slice(0, limit);
+    const rawLimit = Number(params.get("limit") ?? 200);
+    const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 200));
+    const rawAfter = params.get("after_seq");
+    const all = this.data.runEvents[id] ?? [];
+    if (rawAfter !== null && rawAfter !== "") {
+      const afterSeq = Number(rawAfter);
+      return all.filter((ev) => ev.seq > afterSeq).slice(0, limit);
+    }
+    return all.slice(-limit);
   }
 
   steerRun(id: string, body: unknown): SteerRunResponse {

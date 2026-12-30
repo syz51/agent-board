@@ -218,6 +218,38 @@ async fn push_and_list_run_events_enforce_auth_validation_and_200_event_cap() {
     assert_eq!(arr.first().unwrap()["seq"], 51);
     assert_eq!(arr.last().unwrap()["seq"], 250);
 
+    // Tail-on-omit: omitting `after_seq` with `limit` returns the newest `limit` retained events
+    // in ascending `seq` order.
+    let tail = t.ok("GET", &format!("{path}?limit=5"), None, None).await;
+    let tail_seqs: Vec<i64> = tail
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tail_seqs, vec![246, 247, 248, 249, 250]);
+
+    let latest_one = t.ok("GET", &format!("{path}?limit=1"), None, None).await;
+    let latest_one_seqs: Vec<i64> = latest_one
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(latest_one_seqs, vec![250]);
+
+    // Explicit `after_seq=0` retains forward ascending pagination from the oldest retained event.
+    let from_start = t
+        .ok("GET", &format!("{path}?after_seq=0&limit=3"), None, None)
+        .await;
+    let from_start_seqs: Vec<i64> = from_start
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(from_start_seqs, vec![51, 52, 53]);
+
     // Pagination with after_seq + limit.
     let page = t
         .ok("GET", &format!("{path}?after_seq=245&limit=3"), None, None)
@@ -229,6 +261,11 @@ async fn push_and_list_run_events_enforce_auth_validation_and_200_event_cap() {
         .map(|e| e["seq"].as_i64().unwrap())
         .collect();
     assert_eq!(seqs, vec![246, 247, 248]);
+
+    let empty = t
+        .ok("GET", &format!("{path}?after_seq=250&limit=3"), None, None)
+        .await;
+    assert_eq!(empty.as_array().unwrap().len(), 0);
 
     // Unknown run -> 404 not_found.
     let (code, err, _) = t
@@ -300,6 +337,24 @@ async fn run_events_sse_streams_backlog_resumes_from_last_event_id_and_delivers_
         )
         .await;
     assert_eq!((s.as_u16(), v["code"].as_str()), (400, Some("invalid")));
+
+    // Open SSE stream without after_seq or Last-Event-ID: replays full retained backlog in
+    // ascending seq order (even when `limit` is present in the query string).
+    let full_req = Request::get(format!("/v1/runs/{run_id}/events?limit=1"))
+        .header("authorization", format!("Bearer {}", t.token))
+        .header("accept", "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    let full_resp = t.app.clone().oneshot(full_req).await.unwrap();
+    assert_eq!(full_resp.status().as_u16(), 200);
+    let mut full_body = full_resp.into_body().into_data_stream();
+    let mut full_buf = String::new();
+    let full_backlog = read_sse_events(&mut full_body, &mut full_buf, 3).await;
+    assert_eq!(
+        full_backlog.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    drop(full_body);
 
     // Open SSE stream with Last-Event-ID: 1 (wins over after_seq=0).
     let req = Request::get(format!("/v1/runs/{run_id}/events?after_seq=0"))

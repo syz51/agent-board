@@ -202,7 +202,7 @@ async fn send_run_backlog(
         let after = *last;
         let id = run_id.clone();
         let batch = match state
-            .read(move |cx| runs::list_events(cx, &id, after, RUN_EVENTS_LIMIT_MAX))
+            .read(move |cx| runs::list_events(cx, &id, Some(after), RUN_EVENTS_LIMIT_MAX))
             .await
         {
             Ok(batch) => batch,
