@@ -1649,11 +1649,16 @@ pub struct AddArgs {
         limits().body_chars,
     ))]
     body: String,
-    #[arg(long = "accept", visible_alias = "acceptance", default_value = "", allow_hyphen_values = true, help = at_most(
-        "How done is checked: one observable check per line",
-        limits().body_chars,
-    ))]
-    acceptance: String,
+    #[arg(
+        long = "accept",
+        visible_alias = "acceptance",
+        allow_hyphen_values = true,
+        help = at_most(
+            "How done is checked: one observable check per line (repeat for more, or join with newlines)",
+            limits().body_chars,
+        )
+    )]
+    acceptance: Vec<String>,
     /// Parent task id (same board only; for a task on another board, mention it in --body
     /// or use blockers).
     #[arg(long)]
@@ -1727,7 +1732,8 @@ pub struct UpdateArgs {
     #[arg(long)]
     board: Option<BoardSlug>,
     /// Done goes through `board done`, with evidence; `open` to `doing` uses `board claim`
-    /// (`open` to `review` claims for you if claimable).
+    /// (`open` to `review` claims for you if claimable); park a waiting `doing` task as
+    /// `blocked` with `--blocked-reason` to keep the owner and avoid idle "away" wakes.
     #[arg(long, value_parser = enum_arg_hiding::<TaskStatus>(&["done"]))]
     status: Option<TaskStatus>,
     #[arg(long, allow_hyphen_values = true, help = at_most(
@@ -1740,8 +1746,16 @@ pub struct UpdateArgs {
         limits().body_chars,
     ))]
     body: Option<String>,
-    #[arg(long = "accept", visible_alias = "acceptance", allow_hyphen_values = true, help = at_most("New acceptance checks", limits().body_chars))]
-    acceptance: Option<String>,
+    #[arg(
+        long = "accept",
+        visible_alias = "acceptance",
+        allow_hyphen_values = true,
+        help = at_most(
+            "New acceptance checks, one per line (repeat for more, or join with newlines)",
+            limits().body_chars,
+        )
+    )]
+    acceptance: Option<Vec<String>>,
     /// Task priority (also accepts 1, 2, 3).
     #[arg(long, value_parser = priority_arg())]
     priority: Option<Priority>,
@@ -1768,9 +1782,12 @@ pub struct UpdateArgs {
         allow_hyphen_values = true,
         help = at_most(
             "Why it is blocked, only with --status blocked or on a blocked task (leave it out \
-             otherwise), or with --status dropped why it is dropped. A blocked reason blocks \
-             other agents from claiming even after blockers complete; use --status open with \
-             --blockers if waiting only on blockers",
+             otherwise), or with --status dropped why it is dropped. Park a doing task waiting \
+             on an external event, schedule, or launched top-level t3_thread_launch thread \
+             (name its link here) as --status blocked with --blocked-reason: keeps the owner \
+             and gets no idle \"away\" wake. A blocked reason blocks other agents from claiming \
+             even after blockers complete; use --status open with --blockers if waiting only \
+             on blockers",
             limits().note_chars,
         )
     )]
@@ -1840,6 +1857,10 @@ impl AddArgs {
             .expect("clap requires <TITLE> or --title")
     }
 
+    fn resolved_acceptance(&self) -> String {
+        self.acceptance.join("\n")
+    }
+
     fn parsed_blockers(&self) -> Result<Vec<TaskId>> {
         parse_task_lists(&self.blockers)
     }
@@ -1854,6 +1875,10 @@ impl AddArgs {
 }
 
 impl UpdateArgs {
+    fn resolved_acceptance(&self) -> Option<String> {
+        self.acceptance.as_ref().map(|lines| lines.join("\n"))
+    }
+
     fn parsed_blockers(&self) -> Result<Option<Vec<TaskId>>> {
         self.blockers.as_deref().map(parse_task_lists).transpose()
     }
@@ -2964,12 +2989,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let (rank, rank_top) = ops::parse_add_rank(a.rank.as_deref())?;
             let proposal = a.effective_proposal();
             let title = a.resolved_title().to_owned();
+            let acceptance = a.resolved_acceptance();
             let new = ops::NewTask {
                 board: a.board,
                 repo: a.repo,
                 title,
                 body: a.body,
-                acceptance: a.acceptance,
+                acceptance,
                 parent: a.parent,
                 blockers,
                 requires: a.requires,
@@ -3000,6 +3026,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Take { id, board: _ } => ops::task_action(&ctx()?, &id, "take").await?,
         Command::Update(a) => {
             let blockers = a.parsed_blockers()?;
+            let acceptance = a.resolved_acceptance();
             let requires = if a.clear_requires {
                 Some(Vec::new())
             } else if a.requires.is_empty() {
@@ -3028,7 +3055,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 status: a.status,
                 title: a.title,
                 body: a.body,
-                acceptance: a.acceptance,
+                acceptance,
                 priority: a.priority,
                 blockers,
                 requires,
@@ -4532,7 +4559,7 @@ mod tests {
             let Command::Add(add) = cli.command else {
                 panic!("expected add");
             };
-            assert_eq!(add.acceptance, "tests pass");
+            assert_eq!(add.resolved_acceptance(), "tests pass");
             assert_eq!(add.priority, Some(expected), "{raw}");
 
             let cli = Cli::try_parse_from([
@@ -4548,7 +4575,7 @@ mod tests {
             let Command::Update(update) = cli.command else {
                 panic!("expected update");
             };
-            assert_eq!(update.acceptance.as_deref(), Some("checks pass"));
+            assert_eq!(update.resolved_acceptance().as_deref(), Some("checks pass"));
             assert_eq!(update.priority, Some(expected), "{raw}");
         }
 
@@ -5718,7 +5745,7 @@ mod tests {
         };
         assert_eq!(add.resolved_title(), "Support Markdown bullets");
         assert_eq!(add.body, "- first bullet\n- second bullet");
-        assert_eq!(add.acceptance, "- check 1\n- check 2");
+        assert_eq!(add.resolved_acceptance(), "- check 1\n- check 2");
         assert_eq!(add.priority, Some(Priority::P2));
         assert_eq!(add.auto, Some(false));
 
@@ -5737,7 +5764,7 @@ mod tests {
             panic!("expected Add");
         };
         assert_eq!(add.body, "--body starts with double hyphen");
-        assert_eq!(add.acceptance, "- single check");
+        assert_eq!(add.resolved_acceptance(), "- single check");
 
         // `board update` free-text flags.
         let cli = Cli::try_parse_from([
@@ -5761,7 +5788,10 @@ mod tests {
         };
         assert_eq!(upd.title.as_deref(), Some("- hyphen title"));
         assert_eq!(upd.body.as_deref(), Some("- body bullet"));
-        assert_eq!(upd.acceptance.as_deref(), Some("- accept bullet"));
+        assert_eq!(
+            upd.resolved_acceptance().as_deref(),
+            Some("- accept bullet")
+        );
         assert_eq!(upd.reason.as_deref(), Some("- waiting on upstream"));
 
         // Other free-text value options across commands.
@@ -6159,12 +6189,12 @@ mod tests {
         assert_eq!(a.effective_proposal(), None);
 
         let a = parse_add(&["add", "--accept", "--proposal", "false"]);
-        assert_eq!(a.acceptance, "--proposal");
+        assert_eq!(a.resolved_acceptance(), "--proposal");
         assert_eq!(a.resolved_title(), "false");
         assert_eq!(a.effective_proposal(), None);
 
         let a = parse_add(&["add", "--acceptance", "--proposal", "false"]);
-        assert_eq!(a.acceptance, "--proposal");
+        assert_eq!(a.resolved_acceptance(), "--proposal");
         assert_eq!(a.resolved_title(), "false");
         assert_eq!(a.effective_proposal(), None);
 
@@ -6872,5 +6902,105 @@ mod tests {
         ])
         .unwrap();
         assert!(forced.command.check_cli_guards().is_ok());
+    }
+
+    #[test]
+    fn add_and_update_repeat_accept_flags_and_document_quiet_wait_help() {
+        // `board add` without `--accept` defaults to an empty acceptance string.
+        let cli = try_parse_from(["board", "add", "No checks"]).unwrap();
+        let Command::Add(add) = cli.command else {
+            panic!("expected Add");
+        };
+        assert_eq!(add.resolved_acceptance(), "");
+
+        // `board add` joins repeated `--accept` / `--acceptance` flags with newlines.
+        let cli = try_parse_from([
+            "board",
+            "add",
+            "Repeated checks",
+            "--accept",
+            "cargo fmt --check",
+            "--accept",
+            "cargo test --workspace",
+            "--acceptance",
+            "- hyphen check",
+        ])
+        .unwrap();
+        let Command::Add(add) = cli.command else {
+            panic!("expected Add");
+        };
+        assert_eq!(
+            add.resolved_acceptance(),
+            "cargo fmt --check\ncargo test --workspace\n- hyphen check"
+        );
+
+        // `board update` omits acceptance when `--accept` is not passed.
+        let cli = try_parse_from(["board", "update", "factory-12", "--priority", "p2"]).unwrap();
+        let Command::Update(upd) = cli.command else {
+            panic!("expected Update");
+        };
+        assert_eq!(upd.resolved_acceptance(), None);
+
+        // `board update` joins repeated `--accept` / `--acceptance` flags with newlines.
+        let cli = try_parse_from([
+            "board",
+            "update",
+            "factory-12",
+            "--accept",
+            "first check",
+            "--acceptance",
+            "second check",
+        ])
+        .unwrap();
+        let Command::Update(upd) = cli.command else {
+            panic!("expected Update");
+        };
+        assert_eq!(
+            upd.resolved_acceptance().as_deref(),
+            Some("first check\nsecond check")
+        );
+
+        // `board update --accept ""` explicitly clears acceptance checks.
+        let cli = try_parse_from(["board", "update", "factory-12", "--accept", ""]).unwrap();
+        let Command::Update(upd) = cli.command else {
+            panic!("expected Update");
+        };
+        assert_eq!(upd.resolved_acceptance().as_deref(), Some(""));
+
+        let mut cmd = command();
+        let add_help = cmd
+            .find_subcommand_mut("add")
+            .expect("add subcommand")
+            .render_long_help()
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            add_help.contains("repeat for more, or join with newlines"),
+            "{add_help}"
+        );
+
+        let update_help = cmd
+            .find_subcommand_mut("update")
+            .expect("update subcommand")
+            .render_long_help()
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            update_help.contains("repeat for more, or join with newlines"),
+            "{update_help}"
+        );
+        assert!(
+            update_help.contains(
+                "external event, schedule, or launched top-level t3_thread_launch thread"
+            ) && update_help.contains("name its link here")
+                && update_help.contains("--status blocked with --blocked-reason")
+                && update_help.contains("keeps the owner")
+                && update_help.contains("no idle \"away\" wake"),
+            "{update_help}"
+        );
     }
 }

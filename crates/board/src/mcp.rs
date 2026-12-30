@@ -489,7 +489,7 @@ const TOOLS: &[ToolSpec] = &[
                     "blocked_reason",
                     s(
                         &format!(
-                            "Why it is blocked; at most {} characters. Only for status=blocked or a blocked task; omit it otherwise (a drop's reason goes in reason). Blocks other agents from claiming even after blockers finish; use status=open with blockers if waiting only on blockers.",
+                            "Why it is blocked; at most {} characters. Only for status=blocked or a blocked task; omit it otherwise (a drop's reason goes in reason). Park a doing task waiting on an external event, schedule, or launched top-level t3_thread_launch thread (name link) as blocked with this: keeps owner, no idle \"away\" wake. Blocks other agents from claiming even after blockers finish; use status=open with blockers if waiting only on blockers.",
                             limits().note_chars
                         ),
                         limits().note_chars,
@@ -2169,7 +2169,12 @@ mod tests {
         assert!(
             blocked_reason_desc
                 .contains("Blocks other agents from claiming even after blockers finish")
-                && blocked_reason_desc.contains("status=open"),
+                && blocked_reason_desc.contains("status=open")
+                && blocked_reason_desc.contains("external event")
+                && blocked_reason_desc.contains("schedule")
+                && blocked_reason_desc.contains("launched top-level t3_thread_launch thread")
+                && blocked_reason_desc.contains("keeps owner")
+                && blocked_reason_desc.contains("away"),
             "{blocked_reason_desc}"
         );
         let done = tools.iter().find(|t| t.name == "task_done").unwrap();
