@@ -622,4 +622,36 @@ describe("api client parsing", () => {
       },
     ]);
   });
+
+  test("decodes task requires when present, empty, or omitted and rejects non-string entries", async () => {
+    const sample = state.task("factory-16").task;
+    const legacy = Object.fromEntries(Object.entries(sample).filter(([key]) => key !== "requires"));
+    const { api } = fakeFetch((url) => {
+      if (url === "/v1/tasks?board=factory&limit=1000") {
+        return json([
+          legacy,
+          { ...sample, id: "factory-98", requires: [] },
+          { ...sample, id: "factory-99", requires: ["os:macos", "device:mac-pro"] },
+        ]);
+      }
+      if (url === "/v1/tasks/factory-16") {
+        return json({
+          ...state.task("factory-16"),
+          task: { ...sample, requires: ["os:macos", "custody:prod"] },
+        });
+      }
+      return json({}, 404);
+    });
+
+    const list = await api.tasks({ board: "factory" });
+    expect(list.map((item) => item.requires)).toEqual([[], [], ["os:macos", "device:mac-pro"]]);
+
+    const detail = await api.task("factory-16");
+    expect(detail.task.requires).toEqual(["os:macos", "custody:prod"]);
+
+    const bad = fakeFetch(() => json([{ ...sample, requires: ["os:macos", 42] }]));
+    expect((await failure(bad.api.tasks({}))).message).toContain(
+      "[0].requires[1]: expected a string",
+    );
+  });
 });

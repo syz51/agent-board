@@ -689,4 +689,36 @@ describe("a task's page", () => {
     expect(within(aside).queryByRole("combobox", { name: /Target repo/ })).toBeNull();
     expect(aside.querySelector("[data-field=repo]")?.textContent).toBe("Auto (inferred)");
   });
+
+  test("omits Requires row when task.requires is empty", async () => {
+    await renderRoute("/tasks/factory-12", { seed: seed("factory-12") });
+    const aside = await waitFor(() => screen.getByRole("complementary", { name: "Properties" }));
+    expect(within(aside).queryByText("Requires")).toBeNull();
+    expect(aside.querySelector("[data-field=requires]")).toBeNull();
+    expect(aside.querySelectorAll("[data-badge=requires]").length).toBe(0);
+  });
+
+  test("renders Requires capability badges in Properties when task.requires is non-empty", async () => {
+    const baseDetail = state.task("factory-12");
+    const capabilities = ["os:macos", "device:mac-pro", "custody:prod"];
+    await renderRoute("/tasks/factory-12", {
+      seed: (client) => {
+        seed("factory-12")(client);
+        client.setQueryData(queries.task("factory-12").queryKey, {
+          ...baseDetail,
+          task: { ...baseDetail.task, requires: capabilities },
+        });
+      },
+    });
+
+    const aside = await waitFor(() => screen.getByRole("complementary", { name: "Properties" }));
+    expect(within(aside).getByText("Requires")).toBeTruthy();
+    const field = aside.querySelector("[data-field=requires]");
+    expect(field).not.toBeNull();
+    const badges = Array.from(aside.querySelectorAll("[data-badge=requires]"));
+    expect(badges.map((badge) => badge.textContent)).toEqual(capabilities);
+    expect(badges.map((badge) => badge.getAttribute("title"))).toEqual(
+      capabilities.map((cap) => `Runner capability required: ${cap}`),
+    );
+  });
 });

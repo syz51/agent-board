@@ -182,6 +182,8 @@ export const task = object({
   wait_for_device: nullable(string),
   /** Normalized repository key (`host/owner/repo`) this task targets; null when unset or from older servers. */
   repo: nullable(string),
+  /** Hard capability predicates a runner device must advertise (e.g. `os:macos`); empty when unset or from older servers. */
+  requires: withDefault(array(string), []),
 });
 
 /** A child task as its parent's detail lists it. */
