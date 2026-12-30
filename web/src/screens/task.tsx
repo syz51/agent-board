@@ -378,6 +378,25 @@ function TaskView({
                 </dd>
               </div>
             )}
+            {task.requires.length > 0 && (
+              <div>
+                <dt>Requires</dt>
+                <dd data-field="requires">
+                  {task.requires.map((capability, index) => (
+                    <Badge
+                      key={`${index}-${capability}`}
+                      variant="secondary"
+                      shape="tag"
+                      className="max-w-full font-mono"
+                      data-badge="requires"
+                      title={`Runner capability required: ${capability}`}
+                    >
+                      <span className="truncate">{capability}</span>
+                    </Badge>
+                  ))}
+                </dd>
+              </div>
+            )}
             {task.origin && (
               <div>
                 <dt>Origin</dt>

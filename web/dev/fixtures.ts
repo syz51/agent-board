@@ -56,7 +56,8 @@ export type TaskFixture = Omit<
   | "any_word"
   | "dropped_words"
   | "expedited"
-> & { expedited?: boolean; is_proposal?: boolean };
+  | "requires"
+> & { expedited?: boolean; is_proposal?: boolean; requires?: string[] };
 
 /** Evidence as stored, with the task it belongs to. */
 export type EvidenceFixture = Evidence & { task: string };
@@ -321,6 +322,7 @@ export function createFixtures(now: number): Fixtures {
     auto: true,
     wait_for_device: null,
     repo: null,
+    requires: [],
     created_by: id("t3:c2d0"),
     version: version++,
     feedback: null,
@@ -337,6 +339,7 @@ export function createFixtures(now: number): Fixtures {
         title: "Rotate the release signing key",
         status: "open",
         priority: "p3",
+        requires: ["os:macos", "custody:release"],
         not_before: new Date(now + 14 * day * 60_000).toISOString(),
       },
       3 * day,

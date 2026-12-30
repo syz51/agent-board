@@ -921,6 +921,7 @@ export class DevState {
       auto: true,
       wait_for_device: null,
       repo: null,
+      requires: [],
       created_by: coordinator.id,
       version: 1,
       created_at: at,
@@ -1037,6 +1038,7 @@ export class DevState {
     return {
       ...task,
       expedited: task.expedited ?? false,
+      requires: [...(task.requires ?? [])],
       is_proposal,
       owner_stale: owner !== undefined && this.stale(owner),
       owner_handle: owner?.handle ?? null,
