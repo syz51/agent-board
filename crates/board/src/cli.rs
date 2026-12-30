@@ -312,8 +312,9 @@ pub fn parse() -> Cli {
     try_parse_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
 }
 
-/// Parses an explicit argument vector like [`Parser::try_parse_from`], with [`command`]'s help
-/// and `board add --proposal <BOOL>` space-separated normalization.
+/// Parses an explicit argument vector like [`Parser::try_parse_from`], with [`command`]'s help,
+/// `board add --proposal <BOOL>` space-separated normalization, and `board done` positional exit
+/// code normalization.
 pub fn try_parse_from<I, T>(itr: I) -> std::result::Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -322,6 +323,7 @@ where
     use clap::FromArgMatches as _;
     let mut cmd = command();
     let args = normalize_add_proposal_args(&cmd, itr.into_iter().map(Into::into).collect());
+    let args = normalize_done_check_exit_args(&cmd, args);
     let mut matches = cmd.try_get_matches_from_mut(args)?;
     Cli::from_arg_matches_mut(&mut matches).map_err(|err| err.format(&mut command()))
 }
@@ -364,17 +366,13 @@ fn short_consumes_next(rest: &str, shorts: &std::collections::HashSet<char>) -> 
     false
 }
 
-/// Rewrites `board add ... --proposal <BOOL>` into `--proposal=<BOOL>` when the token
-/// immediately following `--proposal` parses as a `BoolishValueParser` value. Keeps bare
-/// `--proposal <TITLE>` working without consuming non-boolean positional titles, and skips
-/// tokens after `--` or consumed as values of other options (such as `--body --proposal`).
-fn normalize_add_proposal_args(
+fn find_subcommand_index(
     cmd: &clap::Command,
-    args: Vec<std::ffi::OsString>,
-) -> Vec<std::ffi::OsString> {
+    args: &[std::ffi::OsString],
+    target: &str,
+) -> Option<usize> {
     let (root_longs, root_shorts) = value_taking_flags(cmd);
     let mut i = 1;
-    let mut add_idx = None;
     while i < args.len() {
         let Some(token) = args[i].to_str() else {
             break;
@@ -400,13 +398,20 @@ fn normalize_add_proposal_args(
             }
             continue;
         }
-        if token == "add" {
-            add_idx = Some(i);
-        }
-        break;
+        return (token == target).then_some(i);
     }
+    None
+}
 
-    let Some(add_idx) = add_idx else {
+/// Rewrites `board add ... --proposal <BOOL>` into `--proposal=<BOOL>` when the token
+/// immediately following `--proposal` parses as a `BoolishValueParser` value. Keeps bare
+/// `--proposal <TITLE>` working without consuming non-boolean positional titles, and skips
+/// tokens after `--` or consumed as values of other options (such as `--body --proposal`).
+fn normalize_add_proposal_args(
+    cmd: &clap::Command,
+    args: Vec<std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let Some(add_idx) = find_subcommand_index(cmd, &args, "add") else {
         return args;
     };
     let Some(add_cmd) = cmd.find_subcommand("add") else {
@@ -462,6 +467,141 @@ fn normalize_add_proposal_args(
         out.push(args[i].clone());
         i += 1;
     }
+    out
+}
+
+fn parse_i32_os(arg: &std::ffi::OsStr) -> Option<i32> {
+    arg.to_str()?.parse::<i32>().ok()
+}
+
+fn is_exit_flag_name(name: &str) -> bool {
+    matches!(name, "exit" | "exit-code" | "exit_code")
+}
+
+/// Rewrites positional integer exit codes on `board done` into `--exit=<N>` so callers can
+/// pass `--check "<cmd>" 0` (or a trailing positional integer for an unpaired `--check`) in
+/// addition to `--check "<cmd>" --exit 0`. Leaves tokens after `--`, values consumed by other
+/// options, and positionals when every `--check` already has an `--exit` untouched.
+fn normalize_done_check_exit_args(
+    cmd: &clap::Command,
+    args: Vec<std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let Some(done_idx) = find_subcommand_index(cmd, &args, "done") else {
+        return args;
+    };
+    let Some(done_cmd) = cmd.find_subcommand("done") else {
+        return args;
+    };
+    let (done_longs, done_shorts) = value_taking_flags(done_cmd);
+
+    let mut out = Vec::with_capacity(args.len());
+    out.extend_from_slice(&args[..=done_idx]);
+
+    let mut check_count = 0usize;
+    let mut exit_count = 0usize;
+    let mut positional_int_indices = Vec::new();
+
+    let mut i = done_idx + 1;
+    while i < args.len() {
+        if args[i] == "--" {
+            out.extend_from_slice(&args[i..]);
+            break;
+        }
+        if let Some(token) = args[i].to_str() {
+            if let Some(rest) = token.strip_prefix("--") {
+                let flag_name = rest.split_once('=').map_or(rest, |(name, _)| name);
+                let has_equals = rest.contains('=');
+                if flag_name == "check" {
+                    out.push(args[i].clone());
+                    let has_value = if has_equals {
+                        i += 1;
+                        true
+                    } else if let Some(val) = args.get(i + 1) {
+                        out.push(val.clone());
+                        i += 2;
+                        true
+                    } else {
+                        i += 1;
+                        false
+                    };
+                    if has_value {
+                        check_count += 1;
+                        if let Some(next) = args.get(i)
+                            && next != "--"
+                            && parse_i32_os(next).is_some()
+                        {
+                            let mut combined = std::ffi::OsString::from("--exit=");
+                            combined.push(next);
+                            out.push(combined);
+                            exit_count += 1;
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                if is_exit_flag_name(flag_name) {
+                    out.push(args[i].clone());
+                    if has_equals {
+                        exit_count += 1;
+                        i += 1;
+                    } else if let Some(val) = args.get(i + 1) {
+                        out.push(val.clone());
+                        exit_count += 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if !has_equals && done_longs.contains(flag_name) {
+                    out.push(args[i].clone());
+                    if let Some(val) = args.get(i + 1) {
+                        out.push(val.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                out.push(args[i].clone());
+                i += 1;
+                continue;
+            }
+            if parse_i32_os(&args[i]).is_some() {
+                positional_int_indices.push(out.len());
+                out.push(args[i].clone());
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = token.strip_prefix('-')
+                && !rest.is_empty()
+            {
+                out.push(args[i].clone());
+                if short_consumes_next(rest, &done_shorts)
+                    && let Some(val) = args.get(i + 1)
+                {
+                    out.push(val.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+
+    for idx in positional_int_indices {
+        if exit_count >= check_count {
+            break;
+        }
+        let mut combined = std::ffi::OsString::from("--exit=");
+        combined.push(&out[idx]);
+        out[idx] = combined;
+        exit_count += 1;
+    }
+
     out
 }
 
@@ -596,6 +736,10 @@ pub enum Command {
         /// when it does not match the task id's board.
         #[arg(long)]
         board: Option<BoardSlug>,
+        /// Ignored: task ids already carry their board, so notes do not depend on a checkout
+        /// directory.
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
         #[arg(long, default_value = "note", value_parser = enum_arg_hiding::<NoteKind>(&["feedback"]))]
         kind: NoteKind,
     },
@@ -1400,14 +1544,34 @@ pub struct LsArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("add_title").required(true)))]
 pub struct AddArgs {
-    #[arg(help = at_most(
-        &format!(
-            "Imperative title, no status or ids; put detail in --body. Aim for about {TITLE_AIM_CHARS} characters"
-        ),
-        limits().title_chars,
-    ))]
-    title: String,
+    #[arg(
+        value_name = "TITLE",
+        group = "add_title",
+        help = at_most(
+            &format!(
+                "Imperative title, no status or ids; put detail in --body (same as --title). \
+                 Aim for about {TITLE_AIM_CHARS} characters"
+            ),
+            limits().title_chars,
+        )
+    )]
+    title_pos: Option<String>,
+    #[arg(
+        long = "title",
+        value_name = "TITLE",
+        group = "add_title",
+        allow_hyphen_values = true,
+        help = at_most(
+            &format!(
+                "Imperative title, no status or ids; put detail in --body (same as positional <TITLE>). \
+                 Aim for about {TITLE_AIM_CHARS} characters"
+            ),
+            limits().title_chars,
+        )
+    )]
+    title: Option<String>,
     #[arg(long)]
     board: Option<BoardSlug>,
     /// Target repository URL or key; sets task.repo and also resolves the board when --board is omitted.
@@ -1593,6 +1757,13 @@ pub struct UpdateArgs {
 }
 
 impl AddArgs {
+    fn resolved_title(&self) -> &str {
+        self.title
+            .as_deref()
+            .or(self.title_pos.as_deref())
+            .expect("clap requires <TITLE> or --title")
+    }
+
     fn parsed_blockers(&self) -> Result<Vec<TaskId>> {
         parse_task_lists(&self.blockers)
     }
@@ -1631,13 +1802,22 @@ pub struct DoneArgs {
     /// when it does not match the task id's board.
     #[arg(long)]
     board: Option<BoardSlug>,
+    /// Ignored: task ids already carry their board, so done does not depend on a checkout
+    /// directory.
+    #[arg(long)]
+    dir: Option<std::path::PathBuf>,
     #[arg(long = "check", help = at_most(
-        "A check command that was run; pair each with --exit",
+        "A check command that was run; pair each with --exit <code> (or a positional integer exit code right after --check <cmd> <code>)",
         EVIDENCE_VALUE_CHARS_MAX,
     ))]
     checks: Vec<String>,
-    /// Exit code of the matching --check.
-    #[arg(long = "exit", allow_negative_numbers = true)]
+    /// Exit code of the matching --check (or pass it positionally after `--check <cmd> <code>`).
+    #[arg(
+        long = "exit",
+        visible_alias = "exit-code",
+        alias = "exit_code",
+        allow_negative_numbers = true
+    )]
     exits: Vec<i32>,
     #[arg(long = "commit", help = at_most("A commit SHA", EVIDENCE_VALUE_CHARS_MAX))]
     commits: Vec<String>,
@@ -2647,10 +2827,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let blockers = a.parsed_blockers()?;
             let (rank, rank_top) = ops::parse_add_rank(a.rank.as_deref())?;
             let proposal = a.effective_proposal();
+            let title = a.resolved_title().to_owned();
             let new = ops::NewTask {
                 board: a.board,
                 repo: a.repo,
-                title: a.title,
+                title,
                 body: a.body,
                 acceptance: a.acceptance,
                 parent: a.parent,
@@ -2739,6 +2920,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => ops::task_rank(&ctx()?, ids, clear_others).await?,
         Command::Done(a) => {
             a.check_evidence()?;
+            if let Some(dir) = a.dir {
+                eprintln!(
+                    "board: note: task ids already carry their board; ignoring --dir {}",
+                    dir.display()
+                );
+            }
             let evidence = ops::Evidence {
                 checks: a.checks.into_iter().zip(a.exits).collect(),
                 commits: a.commits,
@@ -2752,8 +2939,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
             id,
             text,
             board: _,
+            dir,
             kind,
-        } => ops::task_note(&ctx()?, &id, kind, text).await?,
+        } => {
+            if let Some(dir) = dir {
+                eprintln!(
+                    "board: note: task ids already carry their board; ignoring --dir {}",
+                    dir.display()
+                );
+            }
+            ops::task_note(&ctx()?, &id, kind, text).await?
+        }
         Command::Handoff {
             args,
             board,
@@ -5312,7 +5508,7 @@ mod tests {
         let Command::Add(add) = cli.command else {
             panic!("expected Add");
         };
-        assert_eq!(add.title, "Support Markdown bullets");
+        assert_eq!(add.resolved_title(), "Support Markdown bullets");
         assert_eq!(add.body, "- first bullet\n- second bullet");
         assert_eq!(add.acceptance, "- check 1\n- check 2");
         assert_eq!(add.priority, Some(Priority::P2));
@@ -5681,21 +5877,21 @@ mod tests {
             "false",
             "Wait for CI",
         ]);
-        assert_eq!(a.title, "Wait for CI");
+        assert_eq!(a.resolved_title(), "Wait for CI");
         assert_eq!(a.auto, Some(true));
         assert_eq!(a.effective_proposal(), Some(false));
 
         let a = parse_add(&["add", "--auto", "true", "--proposal", "true", "Idea"]);
-        assert_eq!(a.title, "Idea");
+        assert_eq!(a.resolved_title(), "Idea");
         assert_eq!(a.auto, Some(true));
         assert_eq!(a.effective_proposal(), Some(true));
 
         let a = parse_add(&["add", "Wait for CI", "--proposal", "false"]);
-        assert_eq!(a.title, "Wait for CI");
+        assert_eq!(a.resolved_title(), "Wait for CI");
         assert_eq!(a.effective_proposal(), Some(false));
 
         let a = parse_add(&["add", "Idea", "--proposal", "yes"]);
-        assert_eq!(a.title, "Idea");
+        assert_eq!(a.resolved_title(), "Idea");
         assert_eq!(a.effective_proposal(), Some(true));
 
         // Global flags before `add` still normalize `--proposal <BOOL>`.
@@ -5708,16 +5904,16 @@ mod tests {
             "false",
             "Title",
         ]);
-        assert_eq!(a.title, "Title");
+        assert_eq!(a.resolved_title(), "Title");
         assert_eq!(a.effective_proposal(), Some(false));
 
         // Bare `--proposal` still works before or after `<TITLE>`, or before another flag.
         let a = parse_add(&["add", "--proposal", "Fix watch drain race"]);
-        assert_eq!(a.title, "Fix watch drain race");
+        assert_eq!(a.resolved_title(), "Fix watch drain race");
         assert_eq!(a.effective_proposal(), Some(true));
 
         let a = parse_add(&["add", "Fix watch drain race", "--proposal"]);
-        assert_eq!(a.title, "Fix watch drain race");
+        assert_eq!(a.resolved_title(), "Fix watch drain race");
         assert_eq!(a.effective_proposal(), Some(true));
 
         let a = parse_add(&[
@@ -5727,41 +5923,41 @@ mod tests {
             "factory",
             "Fix watch drain race",
         ]);
-        assert_eq!(a.title, "Fix watch drain race");
+        assert_eq!(a.resolved_title(), "Fix watch drain race");
         assert_eq!(a.effective_proposal(), Some(true));
 
         // Equals syntax still works.
         let a = parse_add(&["add", "--proposal=false", "Proposal: Register domain"]);
-        assert_eq!(a.title, "Proposal: Register domain");
+        assert_eq!(a.resolved_title(), "Proposal: Register domain");
         assert_eq!(a.effective_proposal(), Some(false));
 
         let a = parse_add(&["add", "--proposal=true", "Idea"]);
-        assert_eq!(a.title, "Idea");
+        assert_eq!(a.resolved_title(), "Idea");
         assert_eq!(a.effective_proposal(), Some(true));
 
         // `--no-proposal` sets `proposal = Some(false)` cleanly.
         let a = parse_add(&["add", "--no-proposal", "Proposal: Register domain"]);
-        assert_eq!(a.title, "Proposal: Register domain");
+        assert_eq!(a.resolved_title(), "Proposal: Register domain");
         assert_eq!(a.effective_proposal(), Some(false));
 
         let a = parse_add(&["add", "Proposal: Register domain", "--no-proposal"]);
-        assert_eq!(a.title, "Proposal: Register domain");
+        assert_eq!(a.resolved_title(), "Proposal: Register domain");
         assert_eq!(a.effective_proposal(), Some(false));
 
         // `--proposal` appearing as another flag's value or before `--` is not mangled.
         let a = parse_add(&["add", "--body", "--proposal", "false"]);
         assert_eq!(a.body, "--proposal");
-        assert_eq!(a.title, "false");
+        assert_eq!(a.resolved_title(), "false");
         assert_eq!(a.effective_proposal(), None);
 
         let a = parse_add(&["add", "--accept", "--proposal", "false"]);
         assert_eq!(a.acceptance, "--proposal");
-        assert_eq!(a.title, "false");
+        assert_eq!(a.resolved_title(), "false");
         assert_eq!(a.effective_proposal(), None);
 
         let a = parse_add(&["add", "--acceptance", "--proposal", "false"]);
         assert_eq!(a.acceptance, "--proposal");
-        assert_eq!(a.title, "false");
+        assert_eq!(a.resolved_title(), "false");
         assert_eq!(a.effective_proposal(), None);
 
         let missing_agent_val =
@@ -5772,7 +5968,7 @@ mod tests {
         );
 
         let a = parse_add(&["add", "--proposal", "--", "false"]);
-        assert_eq!(a.title, "false");
+        assert_eq!(a.resolved_title(), "false");
         assert_eq!(a.effective_proposal(), Some(true));
 
         // `--agent add` does not trick the normalizer into treating `update` as `add`.
@@ -5861,5 +6057,421 @@ mod tests {
             .render_long_help()
             .to_string();
         assert!(update_help.contains("--skip-git-check"), "{update_help}");
+    }
+
+    #[test]
+    fn add_accepts_title_flag_alongside_positional_and_proposal_normalization() {
+        let parse_add = |args: &[&str]| -> AddArgs {
+            let cli = try_parse_from([&["board"][..], args].concat())
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let Command::Add(add) = cli.command else {
+                panic!("expected Add for {args:?}");
+            };
+            add
+        };
+
+        // `--title` flag works before/after other flags, with `=`, and with hyphen-prefixed values.
+        let a = parse_add(&["add", "--title", "Rotate keys", "--board", "factory"]);
+        assert_eq!(a.resolved_title(), "Rotate keys");
+        assert!(a.title_pos.is_none());
+        assert_eq!(a.title.as_deref(), Some("Rotate keys"));
+        assert_eq!(a.board.as_ref().map(BoardSlug::as_str), Some("factory"));
+
+        let a = parse_add(&["add", "--board", "factory", "--title=Rotate keys"]);
+        assert_eq!(a.resolved_title(), "Rotate keys");
+
+        let a = parse_add(&["add", "--title", "- Hyphen title", "--body", "- bullet"]);
+        assert_eq!(a.resolved_title(), "- Hyphen title");
+        assert_eq!(a.body, "- bullet");
+
+        // Interoperates cleanly with `--proposal` normalization in every order.
+        let a = parse_add(&["add", "--proposal", "false", "--title", "Ship fix"]);
+        assert_eq!(a.resolved_title(), "Ship fix");
+        assert_eq!(a.effective_proposal(), Some(false));
+
+        let a = parse_add(&["add", "--title", "Ship fix", "--proposal", "false"]);
+        assert_eq!(a.resolved_title(), "Ship fix");
+        assert_eq!(a.effective_proposal(), Some(false));
+
+        let a = parse_add(&["add", "--proposal", "--title", "Idea"]);
+        assert_eq!(a.resolved_title(), "Idea");
+        assert_eq!(a.effective_proposal(), Some(true));
+
+        let a = parse_add(&["add", "--title", "--proposal", "--body", "text"]);
+        assert_eq!(a.resolved_title(), "--proposal");
+        assert_eq!(a.body, "text");
+        assert_eq!(a.effective_proposal(), None);
+
+        // Passing both positional `<TITLE>` and `--title` is refused as a conflict.
+        for bad in [
+            &["board", "add", "Positional", "--title", "Flag"][..],
+            &["board", "add", "--title", "Flag", "Positional"],
+            &["board", "add", "--title", "--proposal", "false"],
+        ] {
+            let err = try_parse_from(bad).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{bad:?}: {err}"
+            );
+        }
+
+        // Omitting both `<TITLE>` and `--title` is refused as missing required argument.
+        let missing = try_parse_from(["board", "add", "--board", "factory"]).unwrap_err();
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{missing}"
+        );
+
+        // `board add --help` documents both `[TITLE]` and `--title <TITLE>`.
+        let mut cmd = command();
+        let help = cmd
+            .try_get_matches_from_mut(["board", "add", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("[TITLE]"), "{help}");
+        assert!(help.contains("--title <TITLE>"), "{help}");
+    }
+
+    #[test]
+    fn note_and_done_accept_dir_flag_and_reject_empty_dir() {
+        for argv in [
+            &["board", "note", "factory-12", "Checked", "--dir", "/tmp/r"][..],
+            &["board", "note", "--dir", "/tmp/r", "factory-12", "Checked"],
+            &["board", "note", "factory-12", "--dir", "/tmp/r", "Checked"],
+            &["board", "note", "factory-12", "Checked", "--dir=/tmp/r"],
+            &[
+                "board",
+                "note",
+                "factory-12",
+                "Checked",
+                "--board",
+                "factory",
+                "--dir",
+                "/tmp/r",
+            ],
+        ] {
+            let cli = try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(cli.command.check_cli_guards().is_ok(), "{argv:?}");
+            let Command::Note { id, text, dir, .. } = cli.command else {
+                panic!("expected Note");
+            };
+            assert_eq!(id.as_str(), "factory-12");
+            assert_eq!(text, "Checked");
+            assert_eq!(dir.as_deref(), Some(std::path::Path::new("/tmp/r")));
+        }
+
+        // Empty `--dir ""` is rejected by clap's path parser on both `note` and `done`.
+        for bad in [
+            &["board", "note", "factory-12", "Checked", "--dir", ""][..],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--commit",
+                "abc1234",
+                "--dir",
+                "",
+            ],
+        ] {
+            let err = try_parse_from(bad).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidValue,
+                "{bad:?}: {err}"
+            );
+        }
+
+        // Mismatched `--board` still fails locally even when `--dir` is passed.
+        let cli = try_parse_from([
+            "board",
+            "note",
+            "factory-12",
+            "Checked",
+            "--board",
+            "other",
+            "--dir",
+            "/tmp/r",
+        ])
+        .unwrap();
+        let err = cli.command.check_cli_guards().unwrap_err().to_string();
+        assert!(err.contains("belongs to board factory"), "{err}");
+
+        // `board done --dir` parses cleanly alongside `--check <cmd> 0`.
+        let cli = try_parse_from([
+            "board",
+            "done",
+            "factory-12",
+            "--dir",
+            "/tmp/r",
+            "--check",
+            "cargo test",
+            "0",
+        ])
+        .unwrap();
+        assert!(cli.command.check_cli_guards().is_ok());
+        let Command::Done(done) = cli.command else {
+            panic!("expected Done");
+        };
+        assert_eq!(done.dir.as_deref(), Some(std::path::Path::new("/tmp/r")));
+        assert_eq!(done.checks, vec!["cargo test"]);
+        assert_eq!(done.exits, vec![0]);
+
+        // Help text clearly explains `--dir` on `board note` and `board done`.
+        let mut cmd = command();
+        let note_help = cmd
+            .try_get_matches_from_mut(["board", "note", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            note_help.contains("--dir <DIR>") && note_help.contains("Ignored:"),
+            "{note_help}"
+        );
+        let done_help = cmd
+            .try_get_matches_from_mut(["board", "done", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            done_help.contains("--dir <DIR>") && done_help.contains("Ignored:"),
+            "{done_help}"
+        );
+    }
+
+    #[test]
+    fn done_accepts_positional_exit_code_and_exit_code_alias() {
+        let parse_done = |args: &[&str]| -> DoneArgs {
+            let cli = try_parse_from([&["board"][..], args].concat())
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(cli.command.check_cli_guards().is_ok(), "{args:?}");
+            let Command::Done(done) = cli.command else {
+                panic!("expected Done for {args:?}");
+            };
+            done
+        };
+
+        // Adjacent positional exit code after `--check <cmd>` and `--check=<cmd>`.
+        let d = parse_done(&["done", "factory-12", "--check", "cargo test", "0"]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+        assert_eq!(d.resolved_summary(), None);
+
+        let d = parse_done(&["done", "factory-12", "--check=cargo test", "0"]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+
+        // Non-zero and negative exit codes.
+        let d = parse_done(&["done", "factory-12", "--check", "cargo test", "1"]);
+        assert_eq!(d.exits, vec![1]);
+        let d = parse_done(&["done", "factory-12", "--check", "cargo test", "-1"]);
+        assert_eq!(d.exits, vec![-1]);
+
+        // With `--summary`, `--note`, or positional `[SUMMARY]`.
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "0",
+            "--summary",
+            "Shipped it",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+        assert_eq!(d.resolved_summary(), Some("Shipped it"));
+
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "0",
+            "Shipped it",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+        assert_eq!(d.resolved_summary(), Some("Shipped it"));
+
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "Shipped it",
+            "--check",
+            "cargo test",
+            "0",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+        assert_eq!(d.resolved_summary(), Some("Shipped it"));
+
+        // Multiple checks with positional exit codes and mixed `--exit` / `--exit-code`.
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "0",
+            "--check",
+            "cargo clippy",
+            "0",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test", "cargo clippy"]);
+        assert_eq!(d.exits, vec![0, 0]);
+
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "1",
+            "--check",
+            "cargo clippy",
+            "--exit",
+            "0",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test", "cargo clippy"]);
+        assert_eq!(d.exits, vec![1, 0]);
+
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "--exit-code",
+            "0",
+            "--check",
+            "cargo clippy",
+            "--exit_code=0",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test", "cargo clippy"]);
+        assert_eq!(d.exits, vec![0, 0]);
+
+        // Non-adjacent positional exit code when a `--check` lacks `--exit`.
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "--summary",
+            "Fixed",
+            "0",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+        assert_eq!(d.resolved_summary(), Some("Fixed"));
+
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "--commit",
+            "abc1234",
+            "0",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+        assert_eq!(d.commits, vec!["abc1234"]);
+
+        let d = parse_done(&[
+            "--json",
+            "--agent",
+            "antigravity:abcd",
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "0",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+
+        // Positional `"0"` without any `--check`, or when `--check` already has `--exit`, stays summary.
+        let d = parse_done(&["done", "factory-12", "--commit", "abc1234", "0"]);
+        assert!(d.checks.is_empty());
+        assert!(d.exits.is_empty());
+        assert_eq!(d.resolved_summary(), Some("0"));
+
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "--exit",
+            "0",
+            "0",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+        assert_eq!(d.resolved_summary(), Some("0"));
+
+        // All-digit values consumed by another flag (`--commit`) or tokens after `--` are never rewritten.
+        let cli = try_parse_from([
+            "board",
+            "done",
+            "factory-12",
+            "--commit",
+            "12345678",
+            "--check",
+            "cargo test",
+        ])
+        .unwrap();
+        let err = cli.command.check_cli_guards().unwrap_err().to_string();
+        assert!(err.contains("pair every --check"), "{err}");
+
+        let cli = try_parse_from([
+            "board",
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "--",
+            "0",
+        ])
+        .unwrap();
+        let err = cli.command.check_cli_guards().unwrap_err().to_string();
+        assert!(err.contains("pair every --check"), "{err}");
+
+        // Passing BOTH positional `0` and `--exit 0` for one check is rejected as mismatched count.
+        let cli = try_parse_from([
+            "board",
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "0",
+            "--exit",
+            "0",
+        ])
+        .unwrap();
+        let err = cli.command.check_cli_guards().unwrap_err().to_string();
+        assert!(err.contains("pair every --check"), "{err}");
+
+        // Existing valid ordering `--check "cargo test" "Shipped it" --exit 0` still works.
+        let d = parse_done(&[
+            "done",
+            "factory-12",
+            "--check",
+            "cargo test",
+            "Shipped it",
+            "--exit",
+            "0",
+        ]);
+        assert_eq!(d.checks, vec!["cargo test"]);
+        assert_eq!(d.exits, vec![0]);
+        assert_eq!(d.resolved_summary(), Some("Shipped it"));
+
+        // `--agent done` does not trick the normalizer into treating `add` as `done`.
+        let add_cli = try_parse_from(["board", "--agent", "done", "add", "--title", "Hi"]).unwrap();
+        assert!(matches!(add_cli.command, Command::Add(_)));
+
+        // `board done --help` documents positional exit code and `--exit-code` alias.
+        let mut cmd = command();
+        let help = cmd
+            .try_get_matches_from_mut(["board", "done", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("--check <cmd> <code>"), "{help}");
+        assert!(help.contains("[alias: --exit-code]"), "{help}");
     }
 }

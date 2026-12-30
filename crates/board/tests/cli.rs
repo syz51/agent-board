@@ -8912,3 +8912,153 @@ fn macos_ssh_keychain_fallback_backfill_and_actionable_error() {
     let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 }
+
+#[test]
+fn forgiving_aliases_for_add_title_note_dir_and_done_positional_exit() {
+    let e = env();
+    let task = task_fixture("factory-12", "Accept forgiving flags");
+    let detail = TaskDetail {
+        task: task.clone(),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    };
+    let note = Note {
+        id: 1,
+        task: "factory-12".parse().unwrap(),
+        agent: ME.parse().unwrap(),
+        kind: NoteKind::Note,
+        text: "Checked in worktree".into(),
+        at: at(),
+    };
+    e.stub.on("POST /v1/tasks", &task);
+    e.stub.on("GET /v1/tasks/factory-12", &detail);
+    e.stub.on("POST /v1/tasks/factory-12/notes", &note);
+    e.stub.on("POST /v1/tasks/factory-12/done", &task);
+
+    // 1. `board add --title` sends the same create request as positional `<TITLE>`.
+    let out = e.run(&[
+        "add",
+        "--board",
+        "factory",
+        "--title",
+        "Accept forgiving flags",
+        "--body",
+        "- details",
+        "--proposal",
+        "false",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let adds = e.stub.requests_to("POST /v1/tasks");
+    assert_eq!(adds.len(), 1);
+    assert_eq!(adds[0].body["title"], "Accept forgiving flags");
+    assert_eq!(adds[0].body["body"], "- details");
+    assert_eq!(adds[0].body["proposal"], false);
+
+    // Passing both positional `<TITLE>` and `--title` fails with rc=2 before any request.
+    let out = e.run(&["add", "Positional", "--title", "Flag", "--board", "factory"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(e.stub.requests_to("POST /v1/tasks").len(), 1);
+
+    // 2. `board note --dir` succeeds, sends the note, keeps `--json` stdout valid, and warns on stderr.
+    let out = e.run(&[
+        "note",
+        "factory-12",
+        "Checked in worktree",
+        "--dir",
+        "/tmp/some-repo",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed_note: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed_note["id"], 1);
+    assert!(
+        stderr(&out).contains("ignoring --dir /tmp/some-repo"),
+        "{}",
+        stderr(&out)
+    );
+    let notes = e.stub.requests_to("POST /v1/tasks/factory-12/notes");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].body["text"], "Checked in worktree");
+
+    // Empty `--dir ""` fails at CLI parse time before any request.
+    let out = e.run(&["note", "factory-12", "Checked", "--dir", ""]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("--dir"), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-12/notes").len(),
+        1
+    );
+
+    // 3. `board done` accepts positional exit codes, `--exit-code`, and `--dir`.
+    let out = e.run(&[
+        "done",
+        "factory-12",
+        "--check",
+        "cargo test",
+        "0",
+        "--check",
+        "cargo clippy",
+        "0",
+        "--summary",
+        "All checks passed",
+        "--dir",
+        "/tmp/some-repo",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("ignoring --dir /tmp/some-repo"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = e.run(&[
+        "done",
+        "factory-12",
+        "--check",
+        "cargo test",
+        "--exit-code",
+        "0",
+        "Positional summary",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = e.run(&[
+        "done",
+        "factory-12",
+        "--check",
+        "cargo test",
+        "--commit",
+        "4e1c2ab",
+        "0",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let dones = e.stub.requests_to("POST /v1/tasks/factory-12/done");
+    assert_eq!(dones.len(), 3);
+    assert_eq!(
+        dones[0].body["evidence"],
+        json!([
+            {"kind": "check", "value": "cargo test", "exit_code": 0},
+            {"kind": "check", "value": "cargo clippy", "exit_code": 0},
+        ])
+    );
+    assert_eq!(dones[0].body["summary"], "All checks passed");
+    assert_eq!(
+        dones[1].body["evidence"],
+        json!([{"kind": "check", "value": "cargo test", "exit_code": 0}])
+    );
+    assert_eq!(dones[1].body["summary"], "Positional summary");
+    assert_eq!(
+        dones[2].body["evidence"],
+        json!([
+            {"kind": "check", "value": "cargo test", "exit_code": 0},
+            {"kind": "commit", "value": "4e1c2ab", "exit_code": null},
+        ])
+    );
+}
