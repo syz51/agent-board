@@ -147,6 +147,9 @@ fn task_line_as<'a>(task: &'a Task, who: impl Fn(&'a str) -> &'a str) -> String 
         let ids: Vec<&str> = task.blockers.iter().map(|b| b.as_str()).collect();
         let _ = write!(line, " blockers {}", ids.join(","));
     }
+    if let Some(repo) = task.repo.as_deref().filter(|r| !r.is_empty()) {
+        let _ = write!(line, " repo {}", escape_angles(repo));
+    }
     if !task.requires.is_empty() {
         let _ = write!(
             line,
@@ -3037,6 +3040,82 @@ mod tests {
         let shown = task_detail(&angled, false);
         assert!(shown.contains("requires cap:\\u003ctag\\u003e"), "{shown}");
         assert!(!shown.contains('<') && !shown.contains('>'), "{shown}");
+    }
+
+    #[test]
+    fn task_line_list_and_detail_display_explicit_repo_and_omit_none() {
+        let at = "2026-12-30T10:00:00Z";
+        let make_detail = |repo: Option<&str>| -> TaskDetail {
+            serde_json::from_value(json!({
+                "task": {
+                    "id": "ops-84", "board": "ops", "parent": null, "title": "Pin target repo",
+                    "body": "", "acceptance": "", "status": "open", "priority": "p3",
+                    "blocked_reason": null, "owner": null, "owner_stale": false,
+                    "blockers": [], "repo": repo, "requires": [], "ready": true,
+                    "not_before": null, "auto": true, "created_by": "t3:a", "version": 1,
+                    "summary": null, "created_at": at, "updated_at": at,
+                },
+                "notes": [],
+                "evidence": [],
+                "blocks": [],
+                "children": [],
+                "history": [],
+                "handles": {},
+            }))
+            .unwrap()
+        };
+
+        for empty_repo in [None, Some("")] {
+            let detail = make_detail(empty_repo);
+            assert!(
+                !task_line(&detail.task).contains(" repo "),
+                "{}",
+                task_line(&detail.task)
+            );
+            assert!(
+                !task_list(std::slice::from_ref(&detail.task)).contains(" repo "),
+                "{}",
+                task_list(std::slice::from_ref(&detail.task))
+            );
+            assert!(
+                !task_detail(&detail, false).contains(" repo "),
+                "{}",
+                task_detail(&detail, false)
+            );
+        }
+
+        let pinned = make_detail(Some("github.com/syz51/agent-board"));
+        let line = task_line(&pinned.task);
+        assert!(
+            line.contains(" repo github.com/syz51/agent-board "),
+            "{line}"
+        );
+        let list = task_list(std::slice::from_ref(&pinned.task));
+        assert!(
+            list.contains(" repo github.com/syz51/agent-board "),
+            "{list}"
+        );
+        let shown = task_detail(&pinned, false);
+        assert!(
+            shown.contains(" repo github.com/syz51/agent-board "),
+            "{shown}"
+        );
+
+        let angled = make_detail(Some("github.com/acme/<tag>"));
+        for rendered in [
+            task_line(&angled.task),
+            task_list(std::slice::from_ref(&angled.task)),
+            task_detail(&angled, false),
+        ] {
+            assert!(
+                rendered.contains(" repo github.com/acme/\\u003ctag\\u003e "),
+                "{rendered}"
+            );
+            assert!(
+                !rendered.contains('<') && !rendered.contains('>'),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]
