@@ -77,6 +77,7 @@ async fn every_status_change_follows_the_table() {
     let all = [Open, Doing, Blocked, Review, Done, Dropped];
     let expected_allowed = [
         (Open, Blocked),
+        (Open, Review),
         (Open, Dropped),
         (Doing, Blocked),
         (Doing, Review),
@@ -115,12 +116,18 @@ async fn every_status_change_follows_the_table() {
                         Value::Null,
                         "{from:?} -> open clears the owner"
                     );
+                } else if (from, to) == (Open, Review) {
+                    assert_eq!(
+                        value["owner"],
+                        json!(A),
+                        "open -> review claims ownership for the caller"
+                    );
                 }
             } else {
                 assert_eq!(status.as_u16(), 400, "{from:?} -> {to:?}: {value}");
                 assert_eq!(value["code"], "invalid_transition");
                 let next = value["next"].as_str().unwrap();
-                if matches!((from, to), (Open, Doing) | (Open, Review)) {
+                if (from, to) == (Open, Doing) {
                     assert!(next.contains("task_claim"), "{next}");
                 }
                 if to == Done {
@@ -134,7 +141,7 @@ async fn every_status_change_follows_the_table() {
                             && next.contains("--artifact"),
                         "{next}"
                     );
-                } else if !matches!((from, to), (Open, Doing) | (Open, Review)) {
+                } else if (from, to) != (Open, Doing) {
                     // The hint lists exactly the moves the table allows.
                     let targets: Vec<&str> = all
                         .iter()
@@ -12690,19 +12697,335 @@ async fn doing_limit_excludes_non_direct_grandparent_in_doing() {
 }
 
 #[tokio::test]
-async fn patch_open_to_review_hints_task_claim_first() {
+async fn patch_open_to_review_claims_atomically_and_enforces_claim_guards() {
+    use crate::clock::Clock as _;
+
     let t = setup().await;
-    let id = t.task(A, "factory", "Open task").await;
-    let (s, v) = t.patch(A, &id, json!({ "status": "review" })).await;
+    t.register(B, Some(REPO), Some("main")).await;
+
+    // 1. Primary task already occupies A's doing slot (max_doing_per_agent = 1) and the
+    //    board's parallel_tasks = 1 limit, and even when the board is paused: parking an
+    //    unowned open sibling task directly in `review` succeeds atomically in one PATCH,
+    //    clears icebox `cooled_at`, sets `doing_since`, joins the board, and emits
+    //    `task_claimed` (previous_owner: null) followed by `task_updated` (open -> review).
+    t.set_parallel_tasks("factory", 1).await;
+    let primary = t.task(A, "factory", "Primary task").await;
+    assert_eq!(t.claim(A, &primary).await.0.as_u16(), 200);
+    let sibling = t.task(B, "factory", "Sibling task in same PR").await;
+    // Cool sibling into icebox first to verify open -> review clears cooled_at.
+    assert_eq!(
+        t.patch(B, &sibling, json!({ "cooled": true }))
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    let (ps, pv) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "paused": true })),
+        )
+        .await;
+    assert_eq!(ps.as_u16(), 200, "{pv}");
+
+    let (s, v) = t.patch(A, &sibling, json!({ "status": "review" })).await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(v["status"], "review");
+    assert_eq!(v["owner"], A);
+    assert_eq!(v["cooled_at"], Value::Null);
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM tasks WHERE id = '{sibling}' AND doing_since IS NOT NULL"
+        )),
+        1,
+        "open -> review must record doing_since"
+    );
+
+    let (_, detail) = t
+        .call(
+            "GET",
+            &format!("/v1/tasks/{sibling}?detailed=true"),
+            Some(A),
+            None,
+        )
+        .await;
+    let evs: Vec<(&str, &str)> = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            let ty = e["type"].as_str()?;
+            matches!(ty, "task_claimed" | "task_updated").then_some((ty, e["actor"].as_str()?))
+        })
+        .collect();
+    // Last two status-related events must be task_claimed followed by task_updated by A.
+    let tail = &evs[evs.len() - 2..];
+    assert_eq!(
+        tail,
+        &[("task_claimed", A), ("task_updated", A)],
+        "{detail}"
+    );
+    let claimed_ev = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["type"] == "task_claimed")
+        .unwrap();
+    assert!(
+        claimed_ev["payload"]["previous_owner"].is_null(),
+        "{claimed_ev}"
+    );
+
+    // Unpause for remaining sub-cases.
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "paused": false }))
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+
+    // 2. Blocker guard: an open task blocked by `primary` (still `doing`) is refused,
+    //    then succeeds once `primary` moves to `review` owned by A (ALONGSIDE_RULE).
+    let blocked_by_primary = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Blocked by primary",
+                "blockers": [primary],
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .patch(A, &blocked_by_primary, json!({ "status": "review" }))
+        .await;
     assert_eq!(
         (s.as_u16(), v["code"].as_str()),
         (400, Some("invalid_transition")),
         "{v}"
     );
-    let next = v["next"].as_str().unwrap();
     assert!(
-        next.contains(&format!("task_claim {id}")) && next.contains("review"),
-        "expected task_claim hint for open -> review, got: {next}"
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot move to review"),
+        "{v}"
+    );
+    assert_eq!(
+        t.patch(A, &primary, json!({ "status": "review" }))
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    let (s, v) = t
+        .patch(A, &blocked_by_primary, json!({ "status": "review" }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(v["status"], "review");
+    assert_eq!(v["owner"], A);
+
+    // 3. Proposal guard: an unaccepted proposal cannot jump open -> review.
+    let prop_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: skip verdict",
+                "auto": false,
+            }),
+        )
+        .await;
+    let (s, v) = t.patch(B, &prop_id, json!({ "status": "review" })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert_eq!(t.get_task(&prop_id).await["status"], "open");
+
+    // 4. Future not_before guard: refused unless cleared in the same request.
+    let future = (t.clock.now() + chrono::TimeDelta::hours(2)).to_rfc3339();
+    let deferred = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Deferred task",
+                "not_before": future,
+            }),
+        )
+        .await;
+    let (s, v) = t.patch(A, &deferred, json!({ "status": "review" })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    let (s, v) = t
+        .patch(
+            A,
+            &deferred,
+            json!({ "status": "review", "not_before": null }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(v["status"], "review");
+
+    // 5. wait_for_device guard: refused unless cleared in the same request.
+    let waiting_dev = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Waiting on mac",
+                "wait_for_device": "mac",
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .patch(A, &waiting_dev, json!({ "status": "review" }))
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    let (s, v) = t
+        .patch(
+            A,
+            &waiting_dev,
+            json!({ "status": "review", "wait_for_device": null }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(v["status"], "review");
+
+    // 6. Open ask guard: an open task with an open ask cannot jump open -> review.
+    let asked_task = t.task(A, "factory", "Task with open ask").await;
+    t.ok(
+        "POST",
+        "/v1/asks",
+        Some(A),
+        Some(json!({
+            "board": "factory",
+            "agent": A,
+            "task": asked_task,
+            "kind": "decision",
+            "question": "Proceed?",
+            "options": ["Yes", "No"],
+        })),
+    )
+    .await;
+    let (s, v) = t.patch(A, &asked_task, json!({ "status": "review" })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("waits on ask"),
+        "{v}"
+    );
+
+    // 7. Active managed worker run guard: another agent cannot steal an open task while a
+    //    managed worker run is active on it.
+    let leased_task = t.task(A, "factory", "Leased to managed worker").await;
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "origin": "managed",
+            "kind": "worker",
+            "state": "starting",
+            "device": "mac",
+            "board": "factory",
+            "task_id": leased_task,
+            "agent_id": "antigravity:run-open-review-guard",
+            "runner": "acp",
+            "title": "work leased_task",
+        })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(A, &leased_task, json!({ "status": "review" }))
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+
+    // 8. Handover & user-session rules: non-coordinator agent cannot assign another owner on
+    //    open -> review (403); user session requires an explicit live owner (400 without, 200
+    //    with).
+    let handover_task = t.task(A, "factory", "Handover open to review").await;
+    let (s, v) = t
+        .patch(A, &handover_task, json!({ "status": "review", "owner": B }))
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+
+    let ver = t.get_task(&handover_task).await["version"]
+        .as_i64()
+        .unwrap();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{handover_task}"),
+            Some(json!({ "version": ver, "status": "review" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{handover_task}"),
+            Some(json!({ "version": ver, "status": "review", "owner": B })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(v["status"], "review");
+    assert_eq!(v["owner"], B);
+
+    // 9. Unowned blocked task still refuses direct blocked -> review without claiming first.
+    let blocked_unowned = t.task(A, "factory", "Blocked unowned").await;
+    assert_eq!(
+        t.patch(
+            A,
+            &blocked_unowned,
+            json!({ "status": "blocked", "blocked_reason": "waiting on external" })
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let (s, v) = t
+        .patch(A, &blocked_unowned, json!({ "status": "review" }))
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("nobody owns"),
+        "{v}"
     );
 }
 

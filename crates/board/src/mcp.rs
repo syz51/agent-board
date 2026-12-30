@@ -424,7 +424,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_update",
         description: ToolDescription::Static(
-            "Change a task: title (aim for ~60, at most 300 characters), body (aim for ~3000, at most 32000 characters), status, auto, proposal, etc. Done uses task_done; open to doing/review uses task_claim first. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
+            "Change a task: title (aim for ~60, at most 300 characters), body (aim for ~3000, at most 32000 characters), status, auto, proposal, etc. Done uses task_done; open to doing uses task_claim (open to review claims for you if claimable). Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
         ),
         params: || {
             vec![
@@ -2159,8 +2159,8 @@ mod tests {
              the task: a follow-up task a check requires, found work, the user's part."
         ));
         assert!(
-            update_desc.contains("task_claim") && update_desc.contains("review"),
-            "task_update description must mention task_claim for open->doing/review: {update_desc}"
+            update_desc.contains("task_claim") && update_desc.contains("open to review claims"),
+            "task_update description must document open->doing via task_claim and open->review auto-claim: {update_desc}"
         );
         let blocked_reason_desc =
             update.input_schema["properties"]["blocked_reason"]["description"]

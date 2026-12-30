@@ -26,12 +26,15 @@ use crate::store::{
 use crate::text::{ago, canonicalize_task_repo, check_line, check_text, normalize_repo};
 
 /// Status changes allowed through `PATCH` (`docs/API.md`). A parked task moves between
-/// `review` and `blocked` directly as what it waits on changes.
+/// `review` and `blocked` directly as what it waits on changes; an unowned `open` task
+/// may move directly to `review` when claimable, atomically claiming it for the caller
+/// (without applying the `doing` / board concurrency limits since `review` does not occupy
+/// a `doing` slot, matching `POST /v1/tasks/{id}/done`).
 pub(crate) fn transition_allowed(from: TaskStatus, to: TaskStatus) -> bool {
     use TaskStatus::*;
     matches!(
         (from, to),
-        (Open, Blocked | Dropped)
+        (Open, Blocked | Review | Dropped)
             | (Doing, Blocked | Review | Open | Dropped)
             | (Blocked, Open | Doing | Review | Dropped)
             | (Review, Open | Doing | Blocked | Dropped)
@@ -4288,8 +4291,10 @@ pub(crate) fn release(
     get_task(cx, id)
 }
 
-/// Refuses a `PATCH` into `doing` for `owner` while `blockers` (the list the request leaves)
-/// has one that holds it ([`holding_blockers`]) or `not_before` is still ahead, as a claim would.
+/// Refuses a `PATCH` into `doing` (or claiming an `open` task directly into `review`) for
+/// `owner` while `blockers` (the list the request leaves) has one that holds it
+/// ([`holding_blockers`]), `not_before` is still ahead, or `wait_for_device` is set, as a
+/// claim would.
 fn check_ready_to_start(
     cx: &Ctx<'_>,
     task: &Task,
@@ -4297,6 +4302,7 @@ fn check_ready_to_start(
     not_before: Option<Timestamp>,
     wait_for_device: Option<&DeviceName>,
     owner: &AgentId,
+    target_status: TaskStatus,
 ) -> Result<()> {
     let id = &task.id;
     let waiting = holding_blockers(cx, task.parent.as_ref(), blockers, owner)?;
@@ -4318,14 +4324,15 @@ fn check_ready_to_start(
     if waits.is_empty() {
         return Ok(());
     }
+    let target = status_str(target_status);
     Err(bad_transition(
         format!(
-            "{id} waits {}, so it cannot move to doing",
+            "{id} waits {}, so it cannot move to {target}",
             waits.join(" and ")
         ),
         format!(
             "wait until that ends, or drop what it no longer waits on in the same request \
-             (task_update {id} status=doing {}); {ALONGSIDE_RULE}",
+             (task_update {id} status={target} {}); {ALONGSIDE_RULE}",
             drop.join(" ")
         ),
     ))
@@ -4426,9 +4433,6 @@ fn update_inner(
                 TaskStatus::Doing if from == TaskStatus::Open => {
                     format!("claim it with task_claim {id}")
                 }
-                TaskStatus::Review if from == TaskStatus::Open => {
-                    format!("claim it with task_claim {id} first, then move it to review")
-                }
                 TaskStatus::Done => format!("mark it done with {}", done_hint(id)),
                 _ => format!(
                     "from {} it can move to: {}",
@@ -4486,9 +4490,11 @@ fn update_inner(
             }
             left_owner = Some(owner.clone());
         }
-        // The proposal gate holds on every way into doing, not only claim: a proposal
-        // moved to blocked and on to doing is still unaccepted.
-        if to == TaskStatus::Doing
+        // The proposal gate holds on every way into doing or review, not only claim: a
+        // proposal moved to blocked and on to doing, or directly from open to review, is
+        // still unaccepted. Unowned blocked -> review still hits the owner guard below.
+        if (to == TaskStatus::Doing
+            || (to == TaskStatus::Review && (from == TaskStatus::Open || owner.is_some())))
             && effective_is_proposal
             && !effective_auto
             && task.feedback.is_none()
@@ -4529,6 +4535,22 @@ fn update_inner(
                     ),
                 ));
             }
+            // Moving an open task directly into review claims it for the caller (or for the
+            // explicitly named live agent on a user session), just as moving into doing does.
+            TaskStatus::Review if from == TaskStatus::Open => {
+                if let Some(agent) = actor_agent {
+                    owner = Some(agent.clone());
+                } else if req.owner.is_none() {
+                    return Err(invalid(
+                        format!("only an agent may own {id} in review"),
+                        format!(
+                            "send owner=<live agent id> to assign {id}, or act as an agent with X-Board-Agent"
+                        ),
+                    ));
+                } else {
+                    owner = None;
+                }
+            }
             // A task in review has an owner to finish it, who came through doing and so
             // past the proposal gate.
             TaskStatus::Review if owner.is_none() => {
@@ -4550,7 +4572,8 @@ fn update_inner(
         .as_ref()
         .map(|t| crate::store::agent_by_id_or_handle(cx, t))
         .transpose()?;
-    let owned_for_handover = owner.is_some() || to == TaskStatus::Doing;
+    let claimed_into_review = from == TaskStatus::Open && to == TaskStatus::Review;
+    let owned_for_handover = owner.is_some() || to == TaskStatus::Doing || claimed_into_review;
     if let Some(target) = target.as_ref().filter(|t| owner.as_ref() != Some(*t)) {
         check_handover(
             cx,
@@ -4825,11 +4848,22 @@ fn update_inner(
     if preferred_runner != task.preferred_runner {
         fields.push("preferred_runner");
     }
-    // Starting work waits as a claim does, on what the task names after this request: the
-    // same request may remove the blockers or the not_before it no longer waits on. Checked
-    // before the doing limit, as a claim does, so no task is parked for a refused move.
-    if to == TaskStatus::Doing && from != TaskStatus::Doing {
-        // A move to doing always leaves an agent owner; actor_agent is the fallback all the same.
+    // Starting work — or claiming an open task directly into review — waits as a claim
+    // does, on what the task names after this request: the same request may remove the
+    // blockers or the not_before it no longer waits on. Checked before the doing limit,
+    // as a claim does, so no task is parked for a refused move.
+    if (to == TaskStatus::Doing && from != TaskStatus::Doing) || claimed_into_review {
+        if claimed_into_review && let Some(ask) = open_ask(cx, id)? {
+            return Err(bad_transition(
+                format!("{id} waits on ask #{ask}, so it cannot move to review"),
+                format!(
+                    "wait for the user's answer to ask #{ask}, or {}; then move it to review",
+                    withdraw_hint(ask)
+                ),
+            ));
+        }
+        // A move to doing or open->review always leaves an agent owner; actor_agent is the
+        // fallback all the same.
         if let Some(starter) = owner.as_ref().or(actor_agent) {
             check_ready_to_start(
                 cx,
@@ -4838,7 +4872,11 @@ fn update_inner(
                 not_before,
                 wait_for_device.as_ref(),
                 starter,
+                to,
             )?;
+            if claimed_into_review && !by_user {
+                check_active_managed_worker_run(cx, id, starter, "claim")?;
+            }
         }
     }
     // A task entering doing, or changing hands in doing, counts against its owner's limit.
@@ -4947,7 +4985,7 @@ fn update_inner(
          updated_at = CASE WHEN ?13 = 1 THEN ?10 ELSE updated_at END, \
          not_before_announced = CASE WHEN not_before IS ?11 THEN not_before_announced ELSE 0 END, \
          not_before = ?11, rank = ?12, \
-         doing_since = CASE WHEN ?2 = 'doing' THEN COALESCE(doing_since, ?10) \
+         doing_since = CASE WHEN ?2 = 'doing' OR ?31 THEN COALESCE(doing_since, ?10) \
                             WHEN ?2 = 'open' THEN NULL ELSE doing_since END, \
          done_at = CASE WHEN ?2 = 'done' THEN done_at ELSE NULL END, \
          summary = CASE WHEN ?2 = 'done' THEN summary ELSE NULL END, \
@@ -4989,6 +5027,7 @@ fn update_inner(
             wait_for_device.as_ref().map(DeviceName::as_str),
             wait_resume_status,
             is_proposal,
+            claimed_into_review,
         ],
     )?;
     if fields.contains(&"blockers") {
@@ -5061,6 +5100,15 @@ fn update_inner(
     if fields.contains(&"owner") {
         payload["owner"] = serde_json::json!(owner);
         payload["previous_owner"] = serde_json::json!(task.owner);
+    }
+    if claimed_into_review {
+        cx.emit(
+            Some(&task.board),
+            actor,
+            EventType::TaskClaimed,
+            Some(id),
+            serde_json::json!({ "previous_owner": serde_json::Value::Null }),
+        )?;
     }
     cx.emit(
         Some(&task.board),
