@@ -1874,6 +1874,18 @@ fn help_states_text_limits_and_enum_values() {
         ),
         "{update}"
     );
+    assert!(
+        words.contains("external event, schedule, or launched top-level t3_thread_launch thread")
+            && words.contains("--status blocked with --blocked-reason")
+            && words.contains("keeps the owner")
+            && words.contains("no idle \"away\" wake"),
+        "{update}"
+    );
+    assert!(
+        add_words.contains("repeat for more, or join with newlines")
+            && update_words.contains("repeat for more, or join with newlines"),
+        "add:\n{add}\nupdate:\n{update}"
+    );
     let note = help(&["note", "--help"]);
     assert!(note.contains("At most 16000 characters"), "{note}");
     assert!(note.contains("Aim for about 800 characters"), "{note}");
@@ -9297,4 +9309,99 @@ fn forgiving_aliases_for_add_title_note_dir_and_done_positional_exit() {
             {"kind": "commit", "value": "4e1c2ab", "exit_code": null},
         ])
     );
+}
+
+#[test]
+fn add_and_update_repeat_accept_flags_store_newline_joined_acceptance() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let device: board_proto::DeviceName = DEVICE.parse().unwrap();
+    let token = board_server::create_device(&db_path, &device, true).unwrap();
+    let srv_cfg = board_server::ServerConfig::new(&db_path);
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(at()));
+    let state = board_server::AppState::new(db, &srv_cfg, clock);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (addr, handle)
+    });
+
+    let url = format!("http://{addr}");
+    let home = home_for(dir.path(), &url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let run = |args: &[&str]| {
+        board(
+            &home,
+            &cwd,
+            &[("BOARD_AGENT", ME), ("BOARD_TOKEN", token.as_str())],
+            args,
+            "",
+        )
+    };
+
+    let out = run(&["board", "create", "factory", "--title", "Factory"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // `board add` with two `--accept` flags stores both lines joined by a newline.
+    let out = run(&[
+        "add",
+        "Repeated accept test",
+        "--board",
+        "factory",
+        "--accept",
+        "cargo fmt --check",
+        "--accept",
+        "cargo test --workspace",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let shown = run(&["show", "factory-1", "--json"]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    let detail: Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert_eq!(
+        detail["task"]["acceptance"],
+        "cargo fmt --check\ncargo test --workspace"
+    );
+
+    // `board update` without `--accept` preserves the stored acceptance checks.
+    let out = run(&["update", "factory-1", "--priority", "p1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = run(&["show", "factory-1", "--json"]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    let detail: Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert_eq!(
+        detail["task"]["acceptance"],
+        "cargo fmt --check\ncargo test --workspace"
+    );
+
+    // `board update` with two `--accept` flags replaces acceptance with both lines joined by `\n`.
+    let out = run(&[
+        "update",
+        "factory-1",
+        "--accept",
+        "first updated check",
+        "--accept",
+        "second updated check",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = run(&["show", "factory-1", "--json"]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    let detail: Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert_eq!(
+        detail["task"]["acceptance"],
+        "first updated check\nsecond updated check"
+    );
+
+    server_handle.abort();
 }

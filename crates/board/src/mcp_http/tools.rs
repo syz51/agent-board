@@ -1037,7 +1037,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "blocked_reason",
                     s(
-                        "Reason when moving to blocked. Blocks other agents from claiming even after blockers finish; use status=open with blockers if waiting only on blockers.",
+                        "Reason when moving to blocked. Park a doing task waiting on an external event, schedule, or launched top-level t3_thread_launch thread (name its link here) as status=blocked with blocked_reason: keeps the owner and gets no idle \"away\" wake. Blocks other agents from claiming even after blockers finish; use status=open with blockers if waiting only on blockers.",
                         crate::ops::limits().note_chars,
                     ),
                     false,
@@ -3391,7 +3391,12 @@ mod tests {
             .unwrap();
         assert!(
             desc.contains("Blocks other agents from claiming even after blockers finish")
-                && desc.contains("status=open"),
+                && desc.contains("status=open")
+                && desc.contains("external event")
+                && desc.contains("schedule")
+                && desc.contains("launched top-level t3_thread_launch thread")
+                && desc.contains("keeps the owner")
+                && desc.contains("away"),
             "{desc}"
         );
     }
