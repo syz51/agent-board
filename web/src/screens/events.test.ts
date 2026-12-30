@@ -33,6 +33,34 @@ describe("event sentences", () => {
     ]);
   });
 
+  test("say when a task drop went through your approval", () => {
+    const said = event("task_updated", {
+      fields: ["status"],
+      from: "blocked",
+      to: "dropped",
+      approved: "said",
+      said: "drop it",
+      reason: "moved",
+    });
+    expect(describeEvent(said)).toEqual(["dropped", "with your approval, as quoted"]);
+    expect(detail(said)).toContain("said: drop it");
+    expect(detail(said)).toContain("reason: moved");
+    expect(
+      describeEvent(
+        event("task_updated", {
+          fields: ["status"],
+          from: "blocked",
+          to: "dropped",
+          approved: "ask",
+          ask: 283,
+        }),
+      ),
+    ).toEqual(["dropped", "by your answer to an ask"]);
+    expect(
+      describeEvent(event("task_updated", { fields: ["status"], from: "open", to: "dropped" })),
+    ).toEqual(["moved", "to dropped"]);
+  });
+
   test("say what happened around the task link", () => {
     expect(describeEvent(event("task_updated", { from: "doing", to: "review" }))).toEqual([
       "moved",

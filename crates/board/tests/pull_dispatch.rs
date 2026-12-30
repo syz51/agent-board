@@ -905,6 +905,7 @@ async fn deterministic_runner_merges_and_housekeeping_with_zero_llm_spawns() {
             question: "Which mode should we use?".to_owned(),
             options: vec!["Pull".into(), "Legacy".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -1039,6 +1040,7 @@ async fn housekeeping_answer_gone_asker_reopens_ownerless_blocked_task() {
             question: "Which target should we pick?".to_owned(),
             options: vec!["A".into(), "B".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -1220,6 +1222,7 @@ async fn sticky_wake_delivery_via_runner_send_and_ack() {
             question: "Should we enable caching?".to_owned(),
             options: vec!["Yes".into(), "No".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -1397,6 +1400,7 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
             question: "Proceed with rollout?".to_owned(),
             options: vec!["Yes".into(), "No".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -1545,6 +1549,7 @@ async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
             question: "Proceed with rollout?".to_owned(),
             options: vec!["Yes".into(), "No".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -2171,6 +2176,7 @@ async fn deterministic_runner_wakes_user_for_required_review_and_resumes_on_answ
             question: "Approve PR".to_owned(),
             options: vec!["Approved — resume merge".to_owned()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -2230,6 +2236,7 @@ async fn deterministic_runner_wakes_user_for_required_review_and_resumes_on_answ
             question: "Old ask".to_owned(),
             options: vec!["Approved — resume merge".to_owned()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -2242,6 +2249,7 @@ async fn deterministic_runner_wakes_user_for_required_review_and_resumes_on_answ
             question: "Newer open ask".to_owned(),
             options: vec!["Yes".to_owned()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -8693,6 +8701,7 @@ async fn answered_ask_on_after_merge_blocked_task_resumes_review_and_redispatche
             question: "Reason: only-me — target host offline; bring online?".into(),
             options: vec!["Bring host online and apply".into(), "Skip".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -8825,6 +8834,7 @@ async fn renew_runs_cancels_waiting_external_worker_when_task_paused_auto_false_
             question: "Pause for later or keep going?".into(),
             options: vec!["Pause for later".into(), "Keep going".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();
@@ -9020,6 +9030,7 @@ async fn reconcile_preserves_waiting_worker_on_paused_task_until_pending_sticky_
             question: "Pause or keep going?".into(),
             options: vec!["Keep going".into(), "Pause".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap();

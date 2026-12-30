@@ -2698,6 +2698,9 @@ fn render_ask_detail(ask: &board_proto::Ask) -> String {
     if let Some(change) = &ask.change {
         let _ = write!(out, "\nattached change: {}", serde_json::json!(change));
     }
+    if let Some(tc) = &ask.task_change {
+        let _ = write!(out, "\nattached task_change: {}", serde_json::json!(tc));
+    }
     let mut lines = vec![json!({
         "ask": ask.id,
         "question": ask.question,

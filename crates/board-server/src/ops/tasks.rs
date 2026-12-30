@@ -1,12 +1,12 @@
 use std::collections::{HashSet, VecDeque};
 
 use board_proto::{
-    AddNote, AgentId, AgentState, ApprovedProposalAccept, ApprovedTaskExpedite, ApprovedTaskTake,
-    Board, BoardSlug, BoardStatus, ConflictKeySpec, CreateTask, DeviceName, DoneTask,
-    EVIDENCE_ITEMS_MAX, ErrorCode, EventType, EvidenceKind, Note, NoteKind, Priority, RankTasks,
-    RankedTasks, ResourceWeight, SUMMARY_CHARS_MAX, TASKS_Q_CHARS_MAX, TASKS_Q_WORDS_MAX,
-    TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, TaskStatus,
-    Timestamp, UpdateTask,
+    AddNote, AgentId, AgentState, ApprovedProposalAccept, ApprovedTaskDrop, ApprovedTaskExpedite,
+    ApprovedTaskTake, Board, BoardSlug, BoardStatus, ConflictKeySpec, CreateTask, DeviceName,
+    DoneTask, EVIDENCE_ITEMS_MAX, ErrorCode, EventType, EvidenceKind, Note, NoteKind, Priority,
+    RankTasks, RankedTasks, ResourceWeight, SUMMARY_CHARS_MAX, TASKS_Q_CHARS_MAX,
+    TASKS_Q_WORDS_MAX, TaintEffect, TaintToleration, Task, TaskAffinity, TaskChange, TaskId,
+    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateTask,
 };
 use chrono::{DateTime, TimeDelta};
 use rusqlite::{OptionalExtension, params};
@@ -3238,6 +3238,283 @@ pub(crate) fn approved_expedite(
     get_task(cx, id)
 }
 
+/// How the user approved dropping a task (including `origin=user` tasks). The `task_updated`
+/// event records it so every approved drop leaves a durable Trail Rule audit record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DropApproval<'a> {
+    /// The user answered ask `id`, asked by `agent`, with its approving option.
+    Ask { id: i64, agent: &'a AgentId },
+    /// The user said `said`; the calling registered agent on `device`'s approver/user login
+    /// quotes it (`POST /v1/tasks/{id}/approved-drop`).
+    Said {
+        said: &'a str,
+        device: Option<&'a DeviceName>,
+    },
+    /// The user authorized answering ask `id` (asked by `agent`) in chat (`said`), spoken
+    /// for by the caller on `device`'s approver/user login (`POST /v1/asks/{id}/approved`).
+    AskSaid {
+        id: i64,
+        agent: &'a AgentId,
+        said: &'a str,
+        device: Option<&'a DeviceName>,
+    },
+}
+
+/// Checks the user's quoted words and optional drop reason on an approved task drop,
+/// normalizing a blank `reason` to `None`.
+pub(crate) fn validate_approved_drop(
+    mut req: ApprovedTaskDrop,
+    s: &Settings,
+) -> Result<ApprovedTaskDrop> {
+    if req.said.trim().is_empty() {
+        return Err(invalid(
+            "said is empty",
+            "quote the user's words that approve dropping this task",
+        ));
+    }
+    check_text("said", &req.said, board_proto::APPROVAL_SAID_CHARS_MAX)?;
+    req.reason = req.reason.filter(|r| !r.trim().is_empty());
+    if let Some(reason) = &req.reason {
+        check_text("reason", reason, s.note_chars)?;
+    }
+    Ok(req)
+}
+
+/// Drops a task (including `origin=user` tasks) for `agent` when the user explicitly
+/// approved dropping it in their own words (`POST /v1/tasks/{id}/approved-drop`). Refuses
+/// `done` tasks, handles already-`dropped` tasks idempotently, and always emits an audited
+/// `task_updated` event carrying `actor = agent`, `device`, `approved: "said"`, `said`, and
+/// optional `reason`.
+pub(crate) fn approved_drop(
+    cx: &mut Ctx<'_>,
+    id: &TaskId,
+    agent: &AgentId,
+    req: &ApprovedTaskDrop,
+    device: Option<&DeviceName>,
+) -> Result<Task> {
+    touch_agent(cx, agent)?;
+    apply_approved_drop(
+        cx,
+        agent.as_str(),
+        Some(agent),
+        id,
+        req.reason.as_deref(),
+        DropApproval::Said {
+            said: &req.said,
+            device,
+        },
+        false,
+    )
+}
+
+/// Applies an ask's `TaskChange` (`drop: true`) inside the same transaction as answering the
+/// ask. Handles already-`dropped` tasks idempotently and never overwrites a `done` task
+/// (leaving it `done` with a Trail Rule audit event noting `skipped: "already_done"`).
+pub(crate) fn drop_from_ask(
+    cx: &mut Ctx<'_>,
+    actor: &str,
+    id: &TaskId,
+    change: &TaskChange,
+    approval: DropApproval<'_>,
+) -> Result<Task> {
+    if !change.drop {
+        return get_task(cx, id);
+    }
+    let ask_agent = match approval {
+        DropApproval::Ask { agent, .. } | DropApproval::AskSaid { agent, .. } => Some(agent),
+        DropApproval::Said { .. } => None,
+    };
+    apply_approved_drop(
+        cx,
+        actor,
+        ask_agent,
+        id,
+        change.reason.as_deref(),
+        approval,
+        true,
+    )
+}
+
+fn attach_drop_approval(payload: &mut serde_json::Value, approval: DropApproval<'_>) {
+    match approval {
+        DropApproval::Ask { id, agent } => {
+            payload["approved"] = "ask".into();
+            payload["ask"] = id.into();
+            payload["agent"] = agent.as_str().into();
+        }
+        DropApproval::Said { said, device } => {
+            payload["approved"] = "said".into();
+            payload["said"] = said.into();
+            if let Some(device) = device {
+                payload["device"] = device.as_str().into();
+            }
+        }
+        DropApproval::AskSaid {
+            id,
+            agent,
+            said,
+            device,
+        } => {
+            payload["approved"] = "said".into();
+            payload["ask"] = id.into();
+            payload["agent"] = agent.as_str().into();
+            payload["said"] = said.into();
+            if let Some(device) = device {
+                payload["device"] = device.as_str().into();
+            }
+        }
+    }
+}
+
+fn apply_approved_drop(
+    cx: &mut Ctx<'_>,
+    actor: &str,
+    note_agent: Option<&AgentId>,
+    id: &TaskId,
+    reason: Option<&str>,
+    approval: DropApproval<'_>,
+    allow_done_skip: bool,
+) -> Result<Task> {
+    let task = get_task(cx, id)?;
+    let reason = reason.filter(|r| !r.trim().is_empty());
+    if task.status == TaskStatus::Done {
+        if !allow_done_skip {
+            return Err(bad_transition(
+                format!("{id} is done; done tasks cannot be dropped"),
+                format!(
+                    "reopen {id} first (task_update {id} status=open) if it genuinely needs to be \
+                     dropped"
+                ),
+            ));
+        }
+        let mut payload = serde_json::json!({
+            "fields": [],
+            "skipped": "already_done",
+        });
+        attach_drop_approval(&mut payload, approval);
+        cx.emit(
+            Some(&task.board),
+            actor,
+            EventType::TaskUpdated,
+            Some(id),
+            payload,
+        )?;
+        return Ok(task);
+    }
+    if task.status == TaskStatus::Dropped {
+        let mut fields: Vec<&str> = Vec::new();
+        if let Some(reason_text) = reason {
+            if let Some(agent) = note_agent {
+                insert_note(
+                    cx,
+                    &task.board,
+                    id,
+                    agent,
+                    NoteKind::Decision,
+                    reason_text.to_owned(),
+                )?;
+            }
+            fields.push("reason");
+        }
+        let mut payload = serde_json::json!({
+            "fields": fields,
+            "already_dropped": true,
+        });
+        if let Some(reason_text) = reason {
+            payload["reason"] = serde_json::json!(reason_text);
+        }
+        attach_drop_approval(&mut payload, approval);
+        cx.emit(
+            Some(&task.board),
+            actor,
+            EventType::TaskUpdated,
+            Some(id),
+            payload,
+        )?;
+        return Ok(task);
+    }
+
+    let now = cx.now_ms();
+    let mut fields: Vec<&str> = vec!["status"];
+    if task.blocked_reason.is_some() {
+        fields.push("blocked_reason");
+    }
+    if task.rank.is_some() {
+        fields.push("rank");
+    }
+    if task.cooled_at.is_some() {
+        fields.push("cooled_at");
+    }
+    if task.expedited {
+        fields.push("expedited");
+    }
+    if task.wait_for_device.is_some() {
+        fields.push("wait_for_device");
+    }
+    cx.db.execute(
+        "UPDATE tasks SET status = 'dropped', blocked_reason = NULL, rank = NULL, \
+         cooled_at = NULL, ready_at = NULL, expedited = 0, wait_for_device = NULL, \
+         wait_resume_status = NULL, done_at = NULL, summary = NULL, \
+         version = version + 1, updated_at = ?2 WHERE id = ?1",
+        params![id.as_str(), now],
+    )?;
+    if let Some(reason_text) = reason
+        && let Some(agent) = note_agent
+    {
+        insert_note(
+            cx,
+            &task.board,
+            id,
+            agent,
+            NoteKind::Decision,
+            reason_text.to_owned(),
+        )?;
+    }
+    crate::ops::leases::release_for_task(cx, id, &task.board, actor)?;
+    crate::ops::asks::withdraw_for_closed_task(cx, id, actor, TaskStatus::Dropped)?;
+    if task.status == TaskStatus::Review {
+        crate::ops::runs::cancel_waiting_merge_runs_for_task(
+            cx,
+            id,
+            actor,
+            &format!("task {id} moved from review to dropped"),
+        )?;
+    }
+    let mut payload = serde_json::json!({
+        "fields": fields,
+        "from": task.status,
+        "to": TaskStatus::Dropped,
+    });
+    if let Some(reason_text) = reason {
+        payload["reason"] = serde_json::json!(reason_text);
+    }
+    if task.rank.is_some() {
+        payload["rank"] = serde_json::Value::Null;
+    }
+    if task.cooled_at.is_some() {
+        payload["cooled_at"] = serde_json::Value::Null;
+    }
+    if task.expedited {
+        payload["expedited"] = serde_json::json!(false);
+        payload["expedited_from"] = serde_json::json!(true);
+    }
+    if task.wait_for_device.is_some() {
+        payload["wait_for_device"] = serde_json::Value::Null;
+    }
+    attach_drop_approval(&mut payload, approval);
+    cx.emit(
+        Some(&task.board),
+        actor,
+        EventType::TaskUpdated,
+        Some(id),
+        payload,
+    )?;
+    if let Some(ref owner) = task.owner {
+        crate::ops::runs::sync_agent_doing_task(cx, owner)?;
+    }
+    get_task(cx, id)
+}
+
 /// The query of [`acts_for_owner`]: whether `?3` delegated `?1`, directly or through
 /// its own children, within depth `?2`.
 pub(crate) const DELEGATED_BY: &str = concat!(
@@ -4243,7 +4520,12 @@ fn update_inner(
                     format!("only the user may drop origin=user task {id}"),
                     format!(
                         "if {id} already shipped, claim/resume it and close with task_done citing \
-                         the commit/PR; otherwise ask the user (ask_user) and set status=blocked"
+                         the commit/PR; otherwise ask the user with the drop attached \
+                         (ask_user with task=\"{id}\" and task_change={{\"drop\": true}}; CLI: \
+                         board ask --task {id} --drop \"<question>\") and set status=blocked: the \
+                         server drops {id} when they pick the first option. When the user already \
+                         approved dropping {id} in their own words, run \
+                         `board approved drop {id} --said \"<their words>\"` (add `--reason \"<why>\"`)"
                     ),
                 ));
             }

@@ -15,11 +15,11 @@ use axum::{Json, Router};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentState, AgentStateUpdate,
     AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain,
-    ApprovedProposalAccept, ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, Ask,
-    AskStatus, Board, BoardSlug, CancelRunRequest, CancelRunResponse, CancelSecretPrompt,
-    ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard, CreateDevice, CreateFeedback,
-    CreateLeases, CreateRun, CreateSecretPrompt, CreateTask, CreatedAsk,
-    DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat, DeviceInfo, DeviceName,
+    ApprovedProposalAccept, ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake,
+    ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
+    CancelSecretPrompt, ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard,
+    CreateDevice, CreateFeedback, CreateLeases, CreateRun, CreateSecretPrompt, CreateTask,
+    CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat, DeviceInfo, DeviceName,
     DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DeviceToken,
     DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType,
     FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse,
@@ -157,6 +157,7 @@ pub(crate) fn router(state: AppState) -> Router {
             "/tasks/{id}/approved-expedite",
             post(approved_expedite_task),
         )
+        .route("/tasks/{id}/approved-drop", post(approved_drop_task))
         .route("/tasks/{id}/surface", post(surface_task))
         .route("/tasks/{id}/done", post(done_task))
         .route("/tasks/{id}/notes", post(add_note))
@@ -1314,6 +1315,37 @@ async fn approved_expedite_task(
         .write(move |cx| {
             get_agent(cx, &agent)?;
             tasks::approved_expedite(cx, &id, &agent, &req, device.as_ref())
+        })
+        .await?;
+    Ok(Json(task))
+}
+
+/// `POST /v1/tasks/{id}/approved-drop`: moves a task (including `origin=user` tasks) to
+/// `dropped` when the user explicitly approved dropping it in their own words
+/// (`board approved drop`).
+async fn approved_drop_task(
+    State(state): State<AppState>,
+    ApprovedCaller(caller): ApprovedCaller,
+    Path(id): Path<String>,
+    Body(req): Body<ApprovedTaskDrop>,
+) -> Result<Json<Task>> {
+    if !caller.can_approve() {
+        return Err(forbidden(
+            "only an approver or user login may apply an approved task drop",
+            "run `board approved drop <id> --said \"<their words>\"` (add `--reason \"<why>\"`) \
+             where the user home holds a login with a token created with --approver (or --user), \
+             or ask the user with --drop (ask_user with task_change={\"drop\": true}; CLI: \
+             board ask --task <id> --drop)",
+        ));
+    }
+    let id = parse_task_id(&id)?;
+    let req = tasks::validate_approved_drop(req, state.settings())?;
+    let agent = caller.agent()?.clone();
+    let device = caller.device().cloned();
+    let task = state
+        .write(move |cx| {
+            get_agent(cx, &agent)?;
+            tasks::approved_drop(cx, &id, &agent, &req, device.as_ref())
         })
         .await?;
     Ok(Json(task))

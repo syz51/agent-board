@@ -1071,6 +1071,7 @@ mod tests {
             created_at: Utc::now(),
             answered_at: None,
             change: None,
+            task_change: None,
         }
     }
 

@@ -8,15 +8,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use board_proto::{
     AddNote, AdminUpdateDevice, Agent, AgentId, AgentRole, AgentSource, AgentState,
     ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain, ApprovedProposalAccept,
-    ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, AskKind, Board, BoardChange,
-    BoardKind, BoardSlug, BoardStatus, CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback,
-    CreateLeases, CreateTask, DeviceEntry, DeviceName, DoneTask, ErrorCode, EventType,
-    EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef,
+    ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, AskKind, Board,
+    BoardChange, BoardKind, BoardSlug, BoardStatus, CancelRunRequest, CreateAsk, CreateBoard,
+    CreateFeedback, CreateLeases, CreateTask, DeviceEntry, DeviceName, DoneTask, ErrorCode,
+    EventType, EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef,
     RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison,
     ResolveFeedback, RunEventKind, RunEventRecord, RunFilter, RunId, RunState, Runtime,
     SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT,
-    TASKS_LIMIT_MAX, Task, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp,
-    UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
+    TASKS_LIMIT_MAX, Task, TaskChange, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus,
+    Timestamp, UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -2555,6 +2555,9 @@ pub struct NewAsk {
     pub options: Vec<String>,
     /// A change to the board that the server applies when the user approves it.
     pub change: Option<BoardChange>,
+    /// A change to the ask's task (such as dropping an `origin=user` task) that the server
+    /// applies when the user approves it.
+    pub task_change: Option<TaskChange>,
 }
 
 pub async fn ask_user(ctx: &Ctx, ask: NewAsk) -> Result<Output> {
@@ -2573,6 +2576,7 @@ pub async fn ask_user(ctx: &Ctx, ask: NewAsk) -> Result<Output> {
             question: ask.question,
             options: ask.options,
             change: ask.change,
+            task_change: ask.task_change.clone(),
         })
         .await?;
     let created = &answer.ask;
@@ -2596,6 +2600,31 @@ pub async fn ask_user(ctx: &Ctx, ask: NewAsk) -> Result<Output> {
              no answer applies it. Upgrade the server, withdraw this ask and ask again.",
             change.settings()
         )),
+        (None, _) => {}
+    }
+    match (&ask.task_change, &created.task_change) {
+        (Some(tc), Some(kept)) if tc.drop == kept.drop => {
+            if let Some(task_id) = &created.task {
+                text.push_str(&format!(
+                    "\nWhen the user picks the first option, \"{}\", the server drops {}: no \
+                     step of yours follows. Any other answer leaves {} unchanged.",
+                    tc.approving_option(task_id),
+                    task_id,
+                    task_id,
+                ));
+            }
+        }
+        (Some(tc), _) => {
+            let desc = created
+                .task
+                .as_ref()
+                .map_or_else(|| "drop".to_owned(), |id| tc.summary(id));
+            text.push_str(&format!(
+                "\nwarning: the server ignored task_change ({desc}): it predates task changes on \
+                 asks, so no answer applies it. Upgrade the server, withdraw this ask and ask \
+                 again."
+            ));
+        }
         (None, _) => {}
     }
     if let Some(task) = &created.task {
@@ -3516,6 +3545,27 @@ pub async fn task_approved_expedite(
     Ok(Output::new(
         format!(
             "{action} {} as the user approved; the event log records you and their words",
+            task.id
+        ),
+        &task,
+    ))
+}
+
+/// Drops a task (including `origin=user` tasks) as the user approved in their own words
+/// (`board approved drop`), with the user's login; `ctx` comes from [`Ctx::load_user_login`].
+pub async fn task_approved_drop(
+    ctx: &Ctx,
+    id: &TaskId,
+    reason: Option<String>,
+    said: String,
+) -> Result<Output> {
+    // The event names who used the user's login; the server refuses a request without one.
+    ctx.agent()?;
+    let body = ApprovedTaskDrop { said, reason };
+    let task = ctx.client.approved_drop_task(id, &body).await?;
+    Ok(Output::new(
+        format!(
+            "dropped {} as the user approved; the event log records you and their words",
             task.id
         ),
         &task,

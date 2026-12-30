@@ -306,6 +306,7 @@ async fn surface_task_end_to_end_with_t3_host_worktree_ask_handoff_transcript_an
                 "Always custom scheme".into(),
             ],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap()
@@ -1147,6 +1148,7 @@ auto_surface_ask_reasons = ["design", "intent"]
             question: "Approve $100 spend?\nReason: cost".into(),
             options: vec!["Approve".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap()
@@ -1161,6 +1163,7 @@ auto_surface_ask_reasons = ["design", "intent"]
             question: "Which workflow layout should we use?\nReason: design".into(),
             options: vec!["Single panel".into(), "Split view".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap()
@@ -1554,6 +1557,7 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
             question: "Pick direction?\nReason: design".into(),
             options: vec!["A".into(), "B".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap()
@@ -2440,6 +2444,7 @@ async fn concurrent_surface_task_launches_once_rejects_second_and_guards_already
             question: "Pick architecture?\nReason: design".into(),
             options: vec!["A".into(), "B".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap()
@@ -2900,6 +2905,7 @@ async fn multi_device_auto_surface_contention_launches_single_session_without_er
             question: "Should we adopt split panes?\nReason: design".into(),
             options: vec!["Yes".into(), "No".into()],
             change: None,
+            task_change: None,
         })
         .await
         .unwrap()
@@ -3194,6 +3200,7 @@ async fn auto_surface_real_failure_records_trail_note_and_bounds_retries() {
                     question: "Clarify design?\nReason: design".into(),
                     options: vec!["A".into(), "B".into()],
                     change: None,
+                    task_change: None,
                 })
                 .await
                 .unwrap()

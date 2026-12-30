@@ -165,6 +165,7 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "approved expedite",
         "the task object {id, status, expedited, ...}",
     ),
+    ("approved drop", "the task object {id, status, ...}"),
     (
         "approved device-drain",
         "the device object {name, role, status, drain, ...}",
@@ -864,6 +865,27 @@ pub enum Command {
         /// reserve hard hold and weekly pace throttling, applied as above.
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
         set_reserve_exempt: Option<bool>,
+        /// Attach a server-applied drop to `--task`: the server puts `Apply: drop <task>`
+        /// first and drops the task atomically when the user picks that option (including
+        /// `origin=user` tasks), so no step of yours follows.
+        #[arg(
+            long,
+            requires = "task",
+            conflicts_with_all = [
+                "set_parallel_tasks",
+                "set_usage_stop_at",
+                "set_temporary",
+                "set_reserve_exempt",
+            ]
+        )]
+        drop: bool,
+        /// Optional reason recorded as a decision note and on the drop event when `--drop`
+        /// is approved.
+        #[arg(long, requires = "drop", allow_hyphen_values = true, help = at_most(
+            "Why the task should be dropped (recorded when approved)",
+            limits().note_chars,
+        ))]
+        drop_reason: Option<String>,
     },
     /// List asks, the newest when more match than the limit.
     Asks {
@@ -2133,6 +2155,25 @@ pub enum ApprovedCommand {
         ))]
         said: String,
     },
+    /// Drop a task (including `origin=user` tasks) as the user approved, quoting the user's words.
+    Drop {
+        id: TaskId,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match the task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
+        /// Optional reason why the task is dropped, stored as a decision note and on the drop event.
+        #[arg(long, allow_hyphen_values = true, help = at_most(
+            "Why the task is dropped (optional; stored as a decision note)",
+            limits().note_chars,
+        ))]
+        reason: Option<String>,
+        #[arg(long, allow_hyphen_values = true, help = at_most(
+            "The user's words that approve dropping this task, quoted",
+            board_proto::APPROVAL_SAID_CHARS_MAX,
+        ))]
+        said: String,
+    },
     /// Drain or undrain a fleet device as the user approved, quoting the user's words.
     DeviceDrain {
         name: DeviceName,
@@ -2526,7 +2567,8 @@ impl Command {
             | Self::Approved(
                 ApprovedCommand::Take { id, board, .. }
                 | ApprovedCommand::Accept { id, board, .. }
-                | ApprovedCommand::Expedite { id, board, .. },
+                | ApprovedCommand::Expedite { id, board, .. }
+                | ApprovedCommand::Drop { id, board, .. },
             ) => {
                 check_task_board(board.as_ref(), std::slice::from_ref(id))?;
             }
@@ -3131,6 +3173,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             set_usage_stop_at,
             set_temporary,
             set_reserve_exempt,
+            drop,
+            drop_reason,
         } => {
             let ask = ops::NewAsk {
                 board,
@@ -3146,6 +3190,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     until: None,
                 })
                 .filter(|change| !change.is_empty()),
+                task_change: drop.then_some(board_proto::TaskChange {
+                    drop: true,
+                    reason: drop_reason,
+                }),
             };
             ops::ask_user(&ctx()?, ask).await?
         }
@@ -3376,6 +3424,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 expedite.unwrap_or(true)
             };
             ops::task_approved_expedite(&ctx, &id, expedited, said).await?
+        }
+        Command::Approved(ApprovedCommand::Drop {
+            id,
+            board: _,
+            reason,
+            said,
+        }) => {
+            // The user's login, not the session's device token; the agent is recorded.
+            let ctx = Ctx::load_user_login(agent()?)?;
+            ops::task_approved_drop(&ctx, &id, reason, said).await?
         }
         Command::Approved(ApprovedCommand::DeviceDrain { name, drain, said }) => {
             // The user's login, not the session's device token; the agent is recorded.

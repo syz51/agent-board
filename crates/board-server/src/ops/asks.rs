@@ -31,27 +31,57 @@ pub(crate) fn validate_create(req: &CreateAsk, s: &Settings) -> Result<()> {
     for option in &req.options {
         check_line("option", option, board_proto::ASK_OPTION_CHARS_MAX)?;
     }
+    if req.change.is_some() && req.task_change.is_some() {
+        return Err(invalid(
+            "an ask cannot carry both change and task_change",
+            "attach either a board change or a task_change, not both",
+        ));
+    }
     if let Some(change) = &req.change {
         boards::validate_change(change, s)?;
-        // The server adds the approving option, so one fewer fits.
-        if req.options.len() > 7 {
+        validate_approving_options(&req.options)?;
+    }
+    if let Some(tc) = &req.task_change {
+        if req.task.is_none() {
             return Err(invalid(
-                "at most 7 options beside the approving one",
-                "the server puts the option that applies the change first; offer fewer others",
+                "task_change requires task",
+                "name the task this ask applies to (task=<id>; CLI: --task <id>)",
             ));
         }
-        // Only the server's option may read as the one that applies the change.
-        if let Some(own) = req
-            .options
-            .iter()
-            .find(|o| o.trim_start().to_lowercase().starts_with("apply:"))
+        if tc.is_empty() {
+            return Err(invalid(
+                "task_change names no action",
+                "set drop=true on task_change (CLI: --drop)",
+            ));
+        }
+        if let Some(reason) = &tc.reason
+            && !reason.trim().is_empty()
         {
-            return Err(invalid(
-                format!("option {own:?} reads like the option that applies the change"),
-                "the server writes that option itself, as \"Apply: <settings>\"; word yours \
-                 another way",
-            ));
+            check_text("reason", reason, s.note_chars)?;
         }
+        validate_approving_options(&req.options)?;
+    }
+    Ok(())
+}
+
+fn validate_approving_options(options: &[String]) -> Result<()> {
+    // The server adds the approving option, so one fewer fits.
+    if options.len() > 7 {
+        return Err(invalid(
+            "at most 7 options beside the approving one",
+            "the server puts the option that applies the change first; offer fewer others",
+        ));
+    }
+    // Only the server's option may read as the one that applies the change.
+    if let Some(own) = options
+        .iter()
+        .find(|o| o.trim_start().to_lowercase().starts_with("apply:"))
+    {
+        return Err(invalid(
+            format!("option {own:?} reads like the option that applies the change"),
+            "the server writes that option itself, as \"Apply: <action>\"; word yours \
+             another way",
+        ));
     }
     Ok(())
 }
@@ -79,7 +109,7 @@ pub(crate) fn validate_approved_answer(req: &ApprovedAskAnswer, s: &Settings) ->
 
 /// Creates the ask and warns of the board's other recent open asks, which it may repeat:
 /// the ask is made either way.
-pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateAsk) -> Result<CreatedAsk> {
+pub(crate) fn create(cx: &mut Ctx<'_>, mut req: CreateAsk) -> Result<CreatedAsk> {
     // The approving option is the server's own text, so the user reads the change that
     // their answer applies, whatever the question says.
     let mut options = req.options;
@@ -94,6 +124,9 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateAsk) -> Result<CreatedAsk> {
         }
         options.insert(0, change.approving_option());
     }
+    if let Some(tc) = &mut req.task_change {
+        tc.reason = tc.reason.take().filter(|r| !r.trim().is_empty());
+    }
     get_board_uncounted(cx, &req.board)?;
     touch_agent(cx, &req.agent)?;
     if let Some(task) = &req.task {
@@ -107,10 +140,23 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateAsk) -> Result<CreatedAsk> {
                 "ask on the task's board",
             ));
         }
+        if let Some(tc) = &req.task_change {
+            if task.status.is_closed() {
+                return Err(bad_transition(
+                    format!(
+                        "cannot attach drop to {} task {}",
+                        crate::ops::tasks::status_str(task.status),
+                        task.id
+                    ),
+                    "only open, doing, blocked, or review tasks can be dropped",
+                ));
+            }
+            options.insert(0, tc.approving_option(&task.id));
+        }
     }
     cx.db.execute(
         "INSERT INTO asks (board, task, agent, kind, question, options, status, created_at, \
-         change) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8)",
+         change, task_change) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9)",
         params![
             req.board.as_str(),
             req.task.as_ref().map(|t| t.as_str()),
@@ -120,6 +166,9 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateAsk) -> Result<CreatedAsk> {
             serde_json::to_string(&options).expect("strings serialize"),
             cx.now_ms(),
             req.change
+                .as_ref()
+                .map(|c| serde_json::to_string(c).expect("serializes")),
+            req.task_change
                 .as_ref()
                 .map(|c| serde_json::to_string(c).expect("serializes")),
         ],
@@ -300,6 +349,23 @@ fn answer_inner(
             },
         };
         boards::update_approved(cx, actor, &ask.board, change, approval)?;
+    }
+    if let (Some(task_id), Some(tc)) = (&ask.task, &ask.task_change)
+        && answer.trim() == tc.approving_option(task_id)
+    {
+        let approval = match approved {
+            None => crate::ops::tasks::DropApproval::Ask {
+                id,
+                agent: &ask.agent,
+            },
+            Some((_, said, device)) => crate::ops::tasks::DropApproval::AskSaid {
+                id,
+                agent: &ask.agent,
+                said,
+                device,
+            },
+        };
+        crate::ops::tasks::drop_from_ask(cx, actor, task_id, tc, approval)?;
     }
     // Route an answered-ask wake into the sticky wake queue when the asking agent has a
     // live managed run so its hosting device delivers it via `GET /v1/devices/{name}/wakes`.

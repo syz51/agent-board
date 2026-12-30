@@ -1332,3 +1332,67 @@ fn run_reason_is_v1_additive_and_omitted_when_none() {
         with_reason
     );
 }
+
+#[test]
+fn ask_task_change_and_approved_task_drop_are_v1_additive() {
+    let ts = "2026-12-30T16:00:00Z";
+    // Older server omitting `task_change` on `Ask` decodes cleanly with `task_change: None`.
+    let legacy: Ask = serde_json::from_value(json!({
+        "id": 283,
+        "board": "dotfiles",
+        "task": "dotfiles-1223",
+        "agent": "orca:6f22",
+        "kind": "action",
+        "question": "Drop dotfiles-1223?",
+        "options": ["Apply: drop dotfiles-1223", "Keep in Icebox"],
+        "status": "open",
+        "answer": null,
+        "answered_via": null,
+        "created_at": ts,
+        "answered_at": null
+    }))
+    .expect("legacy Ask JSON without task_change must deserialize");
+    assert_eq!(legacy.task_change, None);
+    let encoded_none = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        encoded_none.get("task_change").is_none(),
+        "Ask.task_change must be omitted when None: {encoded_none}"
+    );
+
+    let tc = TaskChange {
+        drop: true,
+        reason: Some("Moved to football-manager-1".to_owned()),
+    };
+    let tid: TaskId = "dotfiles-1223".parse().unwrap();
+    assert_eq!(tc.approving_option(&tid), "Apply: drop dotfiles-1223");
+    assert!(!tc.is_empty());
+    assert!(TaskChange::default().is_empty());
+
+    let mut with_tc = legacy.clone();
+    with_tc.task_change = Some(tc.clone());
+    let encoded_some = serde_json::to_value(&with_tc).unwrap();
+    assert_eq!(
+        encoded_some["task_change"],
+        json!({ "drop": true, "reason": "Moved to football-manager-1" })
+    );
+    assert_eq!(
+        serde_json::from_value::<Ask>(encoded_some).unwrap(),
+        with_tc
+    );
+
+    // `TaskChange` and `ApprovedTaskDrop` reject unknown fields (`deny_unknown_fields`).
+    assert!(serde_json::from_value::<TaskChange>(json!({ "drop": true, "extra": 1 })).is_err());
+    let drop_req = ApprovedTaskDrop {
+        said: "drop dotfiles-1223".to_owned(),
+        reason: Some("moved".to_owned()),
+    };
+    let drop_json = serde_json::to_value(&drop_req).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ApprovedTaskDrop>(drop_json).unwrap(),
+        drop_req
+    );
+    assert!(
+        serde_json::from_value::<ApprovedTaskDrop>(json!({ "said": "drop it", "extra": 1 }))
+            .is_err()
+    );
+}
