@@ -1261,6 +1261,7 @@ impl Daemon {
                             self.client(),
                             &board.slug,
                             &board.goal,
+                            &board.repos,
                             &target_tasks,
                         )
                         .await
