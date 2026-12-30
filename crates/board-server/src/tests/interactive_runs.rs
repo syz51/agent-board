@@ -357,8 +357,18 @@ async fn managed_runs_never_duplicate_with_interactive_hooks_in_either_order() {
     t.board("factory", &[REPO]).await;
     let creator = "t3:creator";
     t.register(creator, Some(REPO), None).await;
-    let task1 = t.task(creator, "factory", "Managed worker 1").await;
-    let task2 = t.task(creator, "factory", "Managed worker 2").await;
+    let task1 = t
+        .task_with(
+            creator,
+            json!({ "board": "factory", "title": "Managed worker 1", "auto": true }),
+        )
+        .await;
+    let task2 = t
+        .task_with(
+            creator,
+            json!({ "board": "factory", "title": "Managed worker 2", "auto": true }),
+        )
+        .await;
 
     // Order A: managed run exists BEFORE `POST /v1/agents` fires.
     let worker_a = "t3:managed-worker-a";

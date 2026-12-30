@@ -1969,7 +1969,7 @@ async fn managed_worker_starting_and_running_reject_and_auto_cancel_when_task_in
         .as_user(
             "PATCH",
             "/v1/boards/factory",
-            Some(json!({ "parallel_tasks": 4 })),
+            Some(json!({ "autopilot": true, "parallel_tasks": 4 })),
         )
         .await;
     assert!(s.is_success(), "{v}");
@@ -2278,6 +2278,313 @@ async fn managed_worker_starting_and_running_reject_and_auto_cancel_when_task_in
         .await;
     assert_eq!(running4["state"], json!("running"));
     assert_eq!(running4["agent_id"], json!(WORKER));
+}
+
+#[tokio::test]
+async fn managed_worker_rejects_non_ready_open_tasks_on_starting_and_running() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "autopilot": true, "parallel_tasks": 4 })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(OUTSIDER, Some(REPO), None).await;
+    t.register(DISPATCH_MAC, None, None).await;
+
+    // 1. Open blockers attached between `leased` and `starting` (`agent-board-1165` / vps-612):
+    //    task stays `open` and unowned, `ready` flips to `false`. Server rejects `leased -> starting`
+    //    with `409 claim_refused`, auto-cancels the run, releases conflict locks, records zero
+    //    `api_errors`, and emits Trail Rule `run_cancelled` with `open_blockers` and `task_ready`.
+    let task_blocked = t
+        .task(OUTSIDER, "factory", "Parent blocked post-lease")
+        .await;
+    let blk1 = t.task(OUTSIDER, "factory", "Child blocker 1").await;
+    let blk2 = t.task(OUTSIDER, "factory", "Child blocker 2").await;
+    let run1 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task_blocked,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+                "conflict_keys": [{ "key": format!("task:{task_blocked}:write"), "mode": "exclusive" }],
+            })),
+        )
+        .await;
+    let run1_id = run1["id"].as_str().unwrap().to_owned();
+
+    let (s, v) = t
+        .patch(OUTSIDER, &task_blocked, json!({ "blockers": [blk1, blk2] }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(v["status"], json!("open"));
+    assert_eq!(v["ready"], json!(false));
+
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/runs/{run1_id}"),
+            None,
+            Some(json!({ "state": "starting" })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    let msg = v["message"].as_str().unwrap();
+    assert!(
+        msg.contains("waits on") && msg.contains(&blk1) && msg.contains(&blk2),
+        "expected blocker detail in refusal message: {v}"
+    );
+    let run1_after = t
+        .ok("GET", &format!("/v1/runs/{run1_id}"), None, None)
+        .await;
+    assert_eq!(run1_after["state"], json!("cancelled"));
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM conflict_locks WHERE run_id = '{run1_id}'"
+        )),
+        0
+    );
+    let detail1 = t
+        .ok("GET", &format!("/v1/tasks/{task_blocked}"), None, None)
+        .await;
+    let ev1 = detail1["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "run_cancelled" && e["payload"]["run_id"] == run1_id)
+        .expect("Trail Rule run_cancelled recorded for newly blocked task");
+    assert_eq!(ev1["payload"]["from"], json!("leased"));
+    assert_eq!(ev1["payload"]["to"], json!("cancelled"));
+    assert_eq!(ev1["payload"]["attempted_to"], json!("starting"));
+    assert_eq!(ev1["payload"]["cause"], json!("task_ineligible_for_worker"));
+    assert_eq!(ev1["payload"]["task_status"], json!("open"));
+    assert_eq!(ev1["payload"]["task_ready"], json!(false));
+    assert_eq!(ev1["payload"]["task_auto"], json!(true));
+    assert_eq!(ev1["payload"]["open_blockers"], json!([blk1, blk2]));
+
+    // 2. Dropped blocker also keeps task non-ready and rejects `leased -> starting`.
+    let dropped_blk = t.task(OUTSIDER, "factory", "Dropped blocker").await;
+    let v_drop = t.get_task(&dropped_blk).await["version"].as_i64().unwrap();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{dropped_blk}"),
+            Some(json!({ "version": v_drop, "status": "dropped" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let task_dropped_blk = t
+        .task(OUTSIDER, "factory", "Task waiting on dropped blocker")
+        .await;
+    let run2 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task_dropped_blk,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let run2_id = run2["id"].as_str().unwrap().to_owned();
+    let (s, v) = t
+        .patch(
+            OUTSIDER,
+            &task_dropped_blk,
+            json!({ "blockers": [dropped_blk] }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/runs/{run2_id}"),
+            None,
+            Some(json!({ "state": "starting" })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains(&dropped_blk)
+            && v["message"].as_str().unwrap().contains("dropped"),
+        "{v}"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{run2_id}"), None, None)
+            .await["state"],
+        json!("cancelled")
+    );
+
+    // 3. `auto=false` flipped after `leased` rejects `leased -> starting` even though `ready=true`.
+    let task_manual = t
+        .task(OUTSIDER, "factory", "Flipped to manual post-lease")
+        .await;
+    let run3 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task_manual,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let run3_id = run3["id"].as_str().unwrap().to_owned();
+    let (s, v) = t
+        .patch(OUTSIDER, &task_manual, json!({ "auto": false }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(v["ready"], json!(true));
+    assert_eq!(v["auto"], json!(false));
+
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/runs/{run3_id}"),
+            None,
+            Some(json!({ "state": "starting" })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    assert!(v["message"].as_str().unwrap().contains("auto=false"), "{v}");
+    let detail3 = t
+        .ok("GET", &format!("/v1/tasks/{task_manual}"), None, None)
+        .await;
+    let ev3 = detail3["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "run_cancelled" && e["payload"]["run_id"] == run3_id)
+        .expect("Trail Rule run_cancelled recorded for auto=false task");
+    assert_eq!(ev3["payload"]["task_auto"], json!(false));
+
+    // 4. Future `not_before` set after `leased` rejects `leased -> starting`.
+    let task_deferred = t.task(OUTSIDER, "factory", "Deferred post-lease").await;
+    let run4 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task_deferred,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let run4_id = run4["id"].as_str().unwrap().to_owned();
+    let future_at = super::iso(t.state.now() + TimeDelta::hours(1));
+    let (s, v) = t
+        .patch(OUTSIDER, &task_deferred, json!({ "not_before": future_at }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(v["ready"], json!(false));
+
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/runs/{run4_id}"),
+            None,
+            Some(json!({ "state": "starting" })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("not_before="),
+        "{v}"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{run4_id}"), None, None)
+            .await["state"],
+        json!("cancelled")
+    );
+
+    // 5. Open blocker attached between `starting` and `running` while task is still `open`
+    //    (worker not yet claimed) rejects `starting -> running` and auto-cancels the run.
+    let task_mid_start = t
+        .task(OUTSIDER, "factory", "Blocked between starting and running")
+        .await;
+    let run5 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task_mid_start,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "t3",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let run5_id = run5["id"].as_str().unwrap().to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run5_id}"),
+        None,
+        Some(json!({ "state": "starting" })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(OUTSIDER, &task_mid_start, json!({ "blockers": [blk1] }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/runs/{run5_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("waits on")
+            && v["message"].as_str().unwrap().contains(&blk1),
+        "{v}"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{run5_id}"), None, None)
+            .await["state"],
+        json!("cancelled")
+    );
+
+    // 6. None of these expected startup auto-cancel refusals may pollute `api_errors`.
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM api_errors"),
+        0,
+        "expected zero api_errors rows from managed worker readiness auto-cancels"
+    );
 }
 
 #[tokio::test]

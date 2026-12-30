@@ -927,12 +927,17 @@ struct TaskIneligible {
     next: String,
     task_status: Option<String>,
     task_owner: Option<String>,
+    task_ready: Option<bool>,
+    task_auto: Option<bool>,
+    open_blockers: Vec<String>,
 }
 
 /// Checks whether `before` (a managed `worker` run transitioning `leased -> starting`,
 /// `leased -> running`, or `starting -> running`) still has an eligible target task.
-/// Returns `Some(TaskIneligible)` when the task is gone, no longer `open`, or owned by a
-/// different live agent — unless the task is already owned by this run's own `agent_id`.
+/// Returns `Some(TaskIneligible)` when the task is gone, no longer `open` and ready for a
+/// worker (unblocked, unowned/stale, `auto=true`, uncooled, not waiting `not_before`, no
+/// `wait_for_device`, not a pending proposal, not a feedback item), or owned by a different
+/// live agent — unless the task is already owned by this run's own `agent_id`.
 fn managed_worker_task_ineligible(
     cx: &Ctx<'_>,
     before: &Run,
@@ -959,13 +964,34 @@ fn managed_worker_task_ineligible(
                 ),
                 task_status: None,
                 task_owner: None,
+                task_ready: None,
+                task_auto: None,
+                open_blockers: Vec::new(),
             }));
         }
         Err(err) => return Err(err),
     };
     let owned_by_self = agent_id.is_some() && task.owner.as_ref() == agent_id;
+    let open_blockers =
+        if task.status == TaskStatus::Open && !task.blockers.is_empty() && !task.ready {
+            crate::ops::tasks::open_blockers(cx, task_id)?
+        } else {
+            Vec::new()
+        };
+    let owner_ok = task.owner.is_none() || task.owner_stale || owned_by_self;
+    let waiting_not_before = task.not_before.is_some_and(|at| at > cx.now);
     let eligible = match task.status {
-        TaskStatus::Open => task.owner.is_none() || task.owner_stale || owned_by_self,
+        TaskStatus::Open => {
+            owner_ok
+                && task.auto
+                && open_blockers.is_empty()
+                && task.cooled_at.is_none()
+                && task.wait_for_device.is_none()
+                && !waiting_not_before
+                && !task.proposal
+                && task.feedback.is_none()
+                && (task.ready || owned_by_self)
+        }
         TaskStatus::Doing => owned_by_self,
         TaskStatus::Review | TaskStatus::Blocked | TaskStatus::Done | TaskStatus::Dropped => {
             owned_by_self && before.state == RunState::Starting && next_state == RunState::Running
@@ -975,12 +1001,47 @@ fn managed_worker_task_ineligible(
         return Ok(None);
     }
     let status_name = crate::ops::tasks::status_str(task.status);
-    let detail = match task.owner.as_ref() {
-        Some(owner) if task.status == TaskStatus::Open => {
-            format!("task {task_id} is open but owned by live agent {owner}")
+    let open_blocker_ids: Vec<String> = open_blockers.iter().map(|(id, _)| id.clone()).collect();
+    let detail = if task.status == TaskStatus::Open {
+        let mut reasons = Vec::new();
+        if !owner_ok && let Some(owner) = task.owner.as_ref() {
+            reasons.push(format!("owned by live agent {owner}"));
         }
-        Some(owner) => format!("task {task_id} is {status_name} (owned by {owner})"),
-        None => format!("task {task_id} is {status_name}"),
+        if !open_blockers.is_empty() {
+            let labels: Vec<String> = open_blockers
+                .iter()
+                .map(|(id, st)| format!("{id} ({st})"))
+                .collect();
+            reasons.push(format!("waits on {}", labels.join(", ")));
+        }
+        if !task.auto {
+            if task.proposal {
+                reasons.push("is a pending proposal (auto=false)".to_owned());
+            } else {
+                reasons.push("auto=false".to_owned());
+            }
+        }
+        if let Some(at) = task.not_before.filter(|&at| at > cx.now) {
+            reasons.push(format!("not_before={}", at.to_rfc3339()));
+        }
+        if task.cooled_at.is_some() {
+            reasons.push("cooled".to_owned());
+        }
+        if let Some(ref dev) = task.wait_for_device {
+            reasons.push(format!("wait_for_device={dev}"));
+        }
+        if task.feedback.is_some() {
+            reasons.push("feedback item".to_owned());
+        }
+        if reasons.is_empty() {
+            reasons.push("not ready".to_owned());
+        }
+        format!("task {task_id} is open but {}", reasons.join("; "))
+    } else {
+        match task.owner.as_ref() {
+            Some(owner) => format!("task {task_id} is {status_name} (owned by {owner})"),
+            None => format!("task {task_id} is {status_name}"),
+        }
     };
     Ok(Some(TaskIneligible {
         cause: format!(
@@ -995,6 +1056,9 @@ fn managed_worker_task_ineligible(
         ),
         task_status: Some(status_name.to_owned()),
         task_owner: task.owner.map(|o| o.to_string()),
+        task_ready: Some(task.ready),
+        task_auto: Some(task.auto),
+        open_blockers: open_blocker_ids,
     }))
 }
 
@@ -1335,6 +1399,15 @@ pub(crate) fn update(
         }
         if let Some(ref owner) = ineligible.task_owner {
             payload["task_owner"] = serde_json::json!(owner);
+        }
+        if let Some(ready) = ineligible.task_ready {
+            payload["task_ready"] = serde_json::json!(ready);
+        }
+        if let Some(auto) = ineligible.task_auto {
+            payload["task_auto"] = serde_json::json!(auto);
+        }
+        if !ineligible.open_blockers.is_empty() {
+            payload["open_blockers"] = serde_json::json!(ineligible.open_blockers);
         }
         if let Some(ref branch) = worktree_branch {
             payload["worktree_branch"] = serde_json::json!(branch);
