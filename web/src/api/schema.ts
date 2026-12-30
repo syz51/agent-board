@@ -227,6 +227,21 @@ export const evidence = object({
   at: timestamp,
 });
 
+/** Board settings the server applies when the user approves an ask's first option. */
+export const boardChange = object({
+  parallel_tasks: nullable(integer),
+  usage_stop_at: nullable(integer),
+  temporary: nullable(boolean),
+  reserve_exempt: nullable(boolean),
+  until: nullable(timestamp),
+});
+
+/** Task action the server applies when the user approves an ask's first option. */
+export const taskChange = object({
+  drop: withDefault(boolean, false),
+  reason: nullable(string),
+});
+
 export const ask = object({
   id: integer,
   board: string,
@@ -240,6 +255,10 @@ export const ask = object({
   answered_via: nullable(string),
   created_at: timestamp,
   answered_at: nullable(timestamp),
+  /** Board settings applied by the server if option 1 is chosen; null when absent or from older servers. */
+  change: nullable(boardChange),
+  /** Task action applied by the server if option 1 is chosen; null when absent or from older servers. */
+  task_change: nullable(taskChange),
 });
 
 export const taskDetail = object({
@@ -1085,6 +1104,8 @@ export type Note = Decoded<typeof note>;
 export type Evidence = Decoded<typeof evidence>;
 export type Agent = Decoded<typeof agent>;
 export type Handoff = Decoded<typeof handoff>;
+export type BoardChange = Decoded<typeof boardChange>;
+export type TaskChange = Decoded<typeof taskChange>;
 export type Ask = Decoded<typeof ask>;
 export type SurfaceTaskResponse = Decoded<typeof surfaceTaskResponse>;
 /** One entry of the event log. Named to avoid the DOM's `Event`. */

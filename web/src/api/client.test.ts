@@ -658,4 +658,101 @@ describe("api client parsing", () => {
       "[0].requires[1]: expected a string",
     );
   });
+
+  test("decodes ask change and task_change and defaults both to null when absent", async () => {
+    const sample = state.ask(7);
+    const { change: _c, task_change: _tc, ...legacyAsk } = sample;
+    const withBoardChange = {
+      ...legacyAsk,
+      id: 101,
+      change: {
+        parallel_tasks: 4,
+        usage_stop_at: 85,
+        temporary: false,
+        reserve_exempt: true,
+        until: "2026-11-07T14:00:00Z",
+      },
+    };
+    const withPartialBoardChange = {
+      ...legacyAsk,
+      id: 102,
+      change: { parallel_tasks: 2 },
+    };
+    const withTaskDrop = {
+      ...legacyAsk,
+      id: 103,
+      task_change: {
+        drop: true,
+        reason: "Superseded by PR #683",
+      },
+    };
+    const withMinimalTaskChange = {
+      ...legacyAsk,
+      id: 104,
+      task_change: {},
+    };
+
+    const { api } = fakeFetch((url) => {
+      if (url === "/v1/asks?status=open") {
+        return json([
+          legacyAsk,
+          withBoardChange,
+          withPartialBoardChange,
+          withTaskDrop,
+          withMinimalTaskChange,
+        ]);
+      }
+      return json([], 404);
+    });
+
+    const decoded = await api.asks({ status: "open" });
+    expect(decoded[0]).toMatchObject({ change: null, task_change: null });
+    expect(decoded[1]).toMatchObject({
+      change: {
+        parallel_tasks: 4,
+        usage_stop_at: 85,
+        temporary: false,
+        reserve_exempt: true,
+        until: "2026-11-07T14:00:00Z",
+      },
+      task_change: null,
+    });
+    expect(decoded[2]).toMatchObject({
+      change: {
+        parallel_tasks: 2,
+        usage_stop_at: null,
+        temporary: null,
+        reserve_exempt: null,
+        until: null,
+      },
+      task_change: null,
+    });
+    expect(decoded[3]).toMatchObject({
+      change: null,
+      task_change: { drop: true, reason: "Superseded by PR #683" },
+    });
+    expect(decoded[4]).toMatchObject({
+      change: null,
+      task_change: { drop: false, reason: null },
+    });
+
+    const badChange = fakeFetch(() =>
+      json({ ...legacyAsk, change: { parallel_tasks: "4", until: "not-a-time" } }),
+    );
+    expect((await failure(badChange.api.ask(7))).message).toContain(
+      "change.parallel_tasks: expected an integer",
+    );
+
+    const badUntil = fakeFetch(() => json({ ...legacyAsk, change: { until: "tomorrow" } }));
+    expect((await failure(badUntil.api.ask(7))).message).toContain(
+      "change.until: expected an RFC 3339 time",
+    );
+
+    const badTaskChange = fakeFetch(() =>
+      json({ ...legacyAsk, task_change: { drop: "yes", reason: null } }),
+    );
+    expect((await failure(badTaskChange.api.ask(7))).message).toContain(
+      "task_change.drop: expected a boolean",
+    );
+  });
 });

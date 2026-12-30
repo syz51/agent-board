@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getRouteApi, Link } from "@tanstack/react-router";
 import { useId, useMemo } from "react";
 import { api } from "@/api/client.ts";
-import type { Agent, Ask } from "@/api/schema.ts";
+import type { Agent, Ask, BoardChange } from "@/api/schema.ts";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Label } from "@/components/ui/label.tsx";
@@ -13,6 +13,7 @@ import { fetching, invalidateTags, queries } from "@/live/query.ts";
 import { tags } from "@/live/refresh.ts";
 import { Markdown, PlainText } from "@/text/markdown.tsx";
 import {
+  AbsTime,
   agentIndex,
   AskKind,
   Crumbs,
@@ -267,7 +268,81 @@ function AskTask({ id, agents }: { id: string; agents: Map<string, Agent> }) {
   );
 }
 
-function AskCard({
+function boardChangeParts(change: BoardChange): string[] {
+  const parts: string[] = [];
+  if (change.parallel_tasks !== null) parts.push(`parallel_tasks=${change.parallel_tasks}`);
+  if (change.usage_stop_at !== null) parts.push(`usage_stop_at=${change.usage_stop_at}`);
+  if (change.temporary !== null) parts.push(`temporary=${String(change.temporary)}`);
+  if (change.reserve_exempt !== null) {
+    parts.push(`reserve_exempt=${String(change.reserve_exempt)}`);
+  }
+  return parts;
+}
+
+function AskChangeSummary({ ask }: { ask: Ask }) {
+  const { change, task_change: taskChange } = ask;
+  if (!change && !taskChange) return null;
+
+  const isOpen = ask.status === "open";
+  const settings = change ? boardChangeParts(change) : [];
+  const reason = taskChange?.reason?.trim() ? taskChange.reason : null;
+
+  return (
+    <section
+      aria-label="Attached server action"
+      className={cn(
+        "grid gap-1 rounded-md border px-3 py-2 text-meta",
+        isOpen ? "border-warn-border bg-warn-soft" : "border-border bg-muted",
+      )}
+    >
+      <p
+        className={cn(
+          "inline-flex items-center gap-1.5 font-semibold",
+          isOpen ? "text-warn" : "text-subtle-foreground",
+        )}
+      >
+        <Icon name="bolt" className="size-3.5" />
+        {isOpen ? "Option 1 applies on the server" : "Attached server action"}
+      </p>
+      {change && (
+        <p className="[overflow-wrap:anywhere] text-foreground">
+          Board <span className="ident">{ask.board}</span>:{" "}
+          {settings.length > 0 ? (
+            <code className="font-mono text-xs">{settings.join(", ")}</code>
+          ) : (
+            <span>board settings update</span>
+          )}
+          {change.until && (
+            <>
+              {" "}
+              until <AbsTime at={change.until} />
+            </>
+          )}
+        </p>
+      )}
+      {taskChange && (
+        <div className="grid gap-1 text-foreground">
+          <p className="[overflow-wrap:anywhere]">
+            {taskChange.drop ? "Drop task" : "Update task"}{" "}
+            {ask.task ? (
+              <span className="ident">{ask.task}</span>
+            ) : (
+              <span className="text-muted-foreground">(unspecified)</span>
+            )}
+          </p>
+          {reason && (
+            <p className="[overflow-wrap:anywhere] text-subtle-foreground">
+              <span className="font-medium text-muted-foreground">Reason: </span>
+              <PlainText text={reason} />
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function AskCard({
   ask,
   agents,
   standalone,
@@ -323,6 +398,7 @@ function AskCard({
       <div className="text-sm leading-normal text-foreground">
         <Markdown text={ask.question} />
       </div>
+      <AskChangeSummary ask={ask} />
       {ask.task && isHeadlessTaskAsk(ask, agents) && (
         <div className="border-t pt-2.5">
           <SurfaceCockpitControl taskId={ask.task} board={ask.board} askId={ask.id} />

@@ -962,6 +962,8 @@ export class DevState {
       answered_via: null,
       created_at: this.iso(),
       answered_at: null,
+      change: null,
+      task_change: null,
     });
     return this.emit({
       board: "factory",

@@ -16,6 +16,8 @@ function sampleAsk(overrides: Partial<Ask> = {}): Ask {
     answered_via: null,
     created_at: "2026-12-26T08:00:00Z",
     answered_at: null,
+    change: null,
+    task_change: null,
     ...overrides,
   };
 }

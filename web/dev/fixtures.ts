@@ -746,6 +746,8 @@ export function createFixtures(now: number): Fixtures {
       answered_via: "telegram",
       created_at: ago(6 * day),
       answered_at: ago(6 * day - 20),
+      change: null,
+      task_change: null,
     },
     {
       id: 7,
@@ -761,6 +763,8 @@ export function createFixtures(now: number): Fixtures {
       answered_via: null,
       created_at: ago(12),
       answered_at: null,
+      change: null,
+      task_change: null,
     },
     {
       id: 8,
@@ -776,6 +780,8 @@ export function createFixtures(now: number): Fixtures {
       answered_via: null,
       created_at: ago(2),
       answered_at: null,
+      change: null,
+      task_change: null,
     },
     {
       id: 9,
@@ -791,6 +797,8 @@ export function createFixtures(now: number): Fixtures {
       answered_via: null,
       created_at: ago(40),
       answered_at: null,
+      change: null,
+      task_change: null,
     },
   ];
 
