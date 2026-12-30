@@ -59,6 +59,7 @@ const TRIAGE_CANDIDATES_BUDGET: usize = 2_200;
 const TRIAGE_SETUPS_BUDGET: usize = 1_500;
 const VERDICT_INDEX_BUDGET: usize = 2_500;
 const VERDICT_GOAL_BUDGET: usize = 1_000;
+const BOARD_REPOS_LINE_BUDGET: usize = 240;
 const GOAL_TEXT_BUDGET: usize = 1_800;
 const GOAL_LAST_DONE_BUDGET: usize = 1_500;
 const GOAL_DONE_BUDGET: usize = 2_400;
@@ -119,11 +120,13 @@ pub(crate) async fn build_triage_context(
     format_triage_context(&details, &candidates, setups_text.as_deref())
 }
 
-/// Best-effort pre-packed context for a `RunKind::Verdict` judge run (including `board.goal`).
+/// Best-effort pre-packed context for a `RunKind::Verdict` judge run (including `board.goal`
+/// and multi-repo `board.repos`).
 pub(crate) async fn build_verdict_context(
     client: &Client,
     board: &BoardSlug,
     board_goal: &str,
+    board_repos: &[String],
     tasks: &[TaskId],
 ) -> String {
     let open_query = TaskQuery {
@@ -156,7 +159,7 @@ pub(crate) async fn build_verdict_context(
         }
     };
 
-    format_verdict_context(board_goal, &details, &board_tasks)
+    format_verdict_context(board_goal, board_repos, &details, &board_tasks)
 }
 
 /// Best-effort pre-packed context for a `RunKind::Goal` judge run: includes `board.goal`,
@@ -279,6 +282,9 @@ pub(crate) fn format_goal_context_with_dropped(
         board.slug,
         one_line(&board.title, 120)
     );
+    if let Some(repos_line) = format_board_repos_line(&board.repos) {
+        let _ = writeln!(out, "{repos_line}");
+    }
     let c = &board.counts;
     let _ = writeln!(
         out,
@@ -306,13 +312,15 @@ pub(crate) fn format_goal_context_with_dropped(
     if let Some(detail) = last_done {
         let task = &detail.task;
         let mut section = String::new();
+        let repo_part = task_repo_tag(task.repo.as_deref());
         let _ = writeln!(
             section,
-            "\n### Last finished task ({})\n- {} [{} {}] {}",
+            "\n### Last finished task ({})\n- {} [{} {}]{} {}",
             task.id,
             task.id,
             status_str(task.status),
             priority_str(task.priority),
+            repo_part,
             one_line(&task.title, 140),
         );
         if let Some(summary) = task
@@ -360,10 +368,12 @@ pub(crate) fn format_goal_context_with_dropped(
                 .filter(|s| !s.is_empty())
                 .map(|s| format!(" — {}", one_line(s, 160)))
                 .unwrap_or_default();
+            let repo_part = task_repo_tag(task.repo.as_deref());
             let line = format!(
-                "- {} [{}] {}{summary}\n",
+                "- {} [{}]{} {}{summary}\n",
                 task.id,
                 priority_str(task.priority),
+                repo_part,
                 one_line(&task.title, 120),
             );
             if section.chars().count() + line.chars().count() > GOAL_DONE_BUDGET {
@@ -405,10 +415,12 @@ pub(crate) fn format_goal_context_with_dropped(
                 Some(TaskOrigin::Feedback) => " [fb]",
                 _ => "",
             };
+            let repo_part = task_repo_tag(task.repo.as_deref());
             let line = format!(
-                "- {} [{}{origin}] {} (dropped {})\n",
+                "- {} [{}{origin}]{} {} (dropped {})\n",
                 task.id,
                 priority_str(task.priority),
+                repo_part,
                 one_line(&task.title, 120),
                 task.updated_at.format("%Y-%m-%d"),
             );
@@ -452,11 +464,13 @@ pub(crate) fn format_goal_context_with_dropped(
             } else {
                 String::new()
             };
+            let repo_part = task_repo_tag(task.repo.as_deref());
             let line = format!(
-                "- {} [{} {}{tag}] {}{reason}\n",
+                "- {} [{} {}{tag}]{} {}{reason}\n",
                 task.id,
                 status_str(task.status),
                 priority_str(task.priority),
+                repo_part,
                 one_line(&task.title, 120),
             );
             if section.chars().count() + line.chars().count() > GOAL_OPEN_BUDGET {
@@ -612,6 +626,9 @@ pub(crate) fn format_curate_context(
         board.slug,
         one_line(&board.title, 120)
     );
+    if let Some(repos_line) = format_board_repos_line(&board.repos) {
+        let _ = writeln!(out, "{repos_line}");
+    }
     let c = &board.counts;
     let _ = writeln!(
         out,
@@ -662,8 +679,9 @@ pub(crate) fn format_curate_context(
             section.push_str("id | prio | rank | size | reports | title\n");
             for task in frontier {
                 let eff = task.effective_priority.unwrap_or(task.priority);
+                let repo_col = curate_task_repo_col(task.repo.as_deref());
                 let line = format!(
-                    "{} | {} | #{} | {} | {} | {}{}\n",
+                    "{} | {} | #{} | {} | {} | {}{}{repo_col}\n",
                     task.id,
                     priority_str(eff),
                     task.rank.unwrap_or(0),
@@ -706,8 +724,9 @@ pub(crate) fn format_curate_context(
         for task in proposals {
             let eff = task.effective_priority.unwrap_or(task.priority);
             let excerpt = one_line(task.body.trim(), 220);
+            let repo_part = task_repo_tag(task.repo.as_deref());
             let line = format!(
-                "- {} [{} size={} reports={}{}] {}\n  {}\n",
+                "- {} [{} size={} reports={}{}]{repo_part} {}\n  {}\n",
                 task.id,
                 priority_str(eff),
                 size_str(task.size),
@@ -748,8 +767,9 @@ pub(crate) fn format_curate_context(
         );
         for task in backlog {
             let eff = task.effective_priority.unwrap_or(task.priority);
+            let repo_col = curate_task_repo_col(task.repo.as_deref());
             let line = format!(
-                "{} | {} | {} | {} | {}{}\n",
+                "{} | {} | {} | {} | {}{}{repo_col}\n",
                 task.id,
                 priority_str(eff),
                 size_str(task.size),
@@ -801,8 +821,9 @@ pub(crate) fn format_curate_context(
         );
         for task in stale_p2 {
             let idle_days = (now - task.updated_at).num_days().max(0);
+            let repo_col = curate_task_repo_col(task.repo.as_deref());
             let line = format!(
-                "{} | {idle_days}d | {} | {} | {}\n",
+                "{} | {idle_days}d | {} | {} | {}{repo_col}\n",
                 task.id,
                 size_str(task.size),
                 task.report_count,
@@ -2012,11 +2033,12 @@ pub(crate) fn extract_matching_setups(raw_toml: &str, abouts: &BTreeSet<String>)
 
 /// Pure formatter for verdict pre-packed context (unit-testable without network I/O).
 ///
-/// Includes `board_goal` (when non-empty) and reserves explicit budget for the trailing
-/// open/active board task index so duplicate candidates are never truncated off the tail
-/// in a multi-proposal batch.
+/// Includes multi-repo `board_repos` (when more than one), `board_goal` (when non-empty),
+/// and reserves explicit budget for the trailing open/active board task index so duplicate
+/// candidates are never truncated off the tail in a multi-proposal batch.
 pub(crate) fn format_verdict_context(
     board_goal: &str,
+    board_repos: &[String],
     details: &[TaskDetail],
     board_tasks: &[Task],
 ) -> String {
@@ -2033,17 +2055,19 @@ pub(crate) fn format_verdict_context(
         }
     }
 
-    let goal_section = if !board_goal.trim().is_empty() {
+    let mut header_section = String::new();
+    if let Some(repos_line) = format_board_repos_line(board_repos) {
+        let _ = writeln!(header_section, "{repos_line}\n");
+    }
+    if !board_goal.trim().is_empty() {
         let (goal, cut) = truncate_chars_flag(board_goal.trim(), VERDICT_GOAL_BUDGET);
         let note = if cut {
             "\n(goal truncated; run `board status` if needed)"
         } else {
             ""
         };
-        format!("### Board goal\n{goal}{note}\n\n")
-    } else {
-        String::new()
-    };
+        let _ = write!(header_section, "### Board goal\n{goal}{note}\n\n");
+    }
 
     let index_section = format_verdict_index_section(
         board_tasks,
@@ -2054,7 +2078,7 @@ pub(crate) fn format_verdict_context(
     );
 
     let items_budget = SOFT_TOTAL_BUDGET
-        .saturating_sub(goal_section.chars().count())
+        .saturating_sub(header_section.chars().count())
         .saturating_sub(index_section.chars().count());
     let per_item_budget = if details.is_empty() {
         items_budget
@@ -2062,15 +2086,16 @@ pub(crate) fn format_verdict_context(
         (items_budget / details.len()).max(500)
     };
 
-    let mut out = goal_section;
+    let mut out = header_section;
     for detail in details {
         let item_start = out.chars().count();
         let task = &detail.task;
         let proposer = resolve_handle(&detail.handles, task.created_by.as_str());
         let parent_str = task.parent.as_ref().map(TaskId::as_str).unwrap_or("none");
+        let repo_part = task_repo_tag(task.repo.as_deref());
         let _ = writeln!(
             out,
-            "### {} [{}] proposer={} parent={} {}",
+            "### {} [{}] proposer={} parent={}{repo_part} {}",
             task.id,
             priority_str(task.priority),
             proposer,
@@ -2176,12 +2201,12 @@ fn format_verdict_index_section(
             .as_ref()
             .map(|p| format!(" (parent={p})"))
             .unwrap_or_default();
+        let repo_part = task_repo_tag(t.repo.as_deref());
         let line = format!(
-            "{} [{} {}]{} {}\n",
+            "{} [{} {}]{parent_part}{repo_part} {}\n",
             t.id,
             status_str(t.status),
             priority_str(t.priority),
-            parent_part,
             one_line(&t.title, 120),
         );
         if section.chars().count() + line.chars().count() > budget {
@@ -2377,6 +2402,38 @@ fn resolution_str(kind: ResolutionKind) -> &'static str {
         ResolutionKind::Fixed => "fixed",
         ResolutionKind::Unknown => "unknown",
     }
+}
+
+fn format_board_repos_line(repos: &[String]) -> Option<String> {
+    let clean: Vec<String> = repos
+        .iter()
+        .map(|r| one_line(r, 120))
+        .filter(|r| !r.is_empty())
+        .collect();
+    if clean.len() <= 1 {
+        return None;
+    }
+    let prefix = "repos: ";
+    let joined = clean.join(", ");
+    let (bounded, _) = truncate_chars_flag(
+        &joined,
+        BOARD_REPOS_LINE_BUDGET.saturating_sub(prefix.len()),
+    );
+    Some(format!("{prefix}{bounded}"))
+}
+
+fn task_repo_tag(repo: Option<&str>) -> String {
+    repo.map(|r| one_line(r, 120))
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(" repo={r}"))
+        .unwrap_or_default()
+}
+
+fn curate_task_repo_col(repo: Option<&str>) -> String {
+    repo.map(|r| one_line(r, 120))
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(" | repo={r}"))
+        .unwrap_or_default()
 }
 
 fn one_line(text: &str, max_chars: usize) -> String {
@@ -2654,6 +2711,7 @@ channel = "board"
 
         let text = format_verdict_context(
             "Keep board latency under 1s and minimize token waste.",
+            &[],
             &[make_detail(prop, Vec::new(), Vec::new())],
             &board_tasks,
         );
@@ -3894,7 +3952,7 @@ channel = "board"
         );
         assert!(!curate_ctx.contains("board status --board factory --detailed"));
 
-        let verdict_ctx = format_verdict_context(&long_goal, &[], &[]);
+        let verdict_ctx = format_verdict_context(&long_goal, &board.repos, &[], &[]);
         assert!(
             verdict_ctx.contains("(goal truncated; run `board status` if needed)"),
             "verdict prepack pointer must use plain board status: {verdict_ctx}"
@@ -4085,6 +4143,313 @@ channel = "board"
         assert!(
             !wrapped.contains("... [truncated]"),
             "resumed worker prepack must fit within outer fence"
+        );
+    }
+
+    fn make_board(repos: Vec<String>, now: Timestamp) -> Board {
+        Board {
+            slug: "suite".parse().unwrap(),
+            title: "Multi-repo Suite".to_owned(),
+            goal: "Ship api and web in lockstep.".to_owned(),
+            status: board_proto::BoardStatus::Active,
+            autopilot: true,
+            temporary: false,
+            repos,
+            home_devices: vec!["mac".parse().unwrap()],
+            coordinator: None,
+            parallel_tasks: 2,
+            parallel_tasks_until: None,
+            parallel_tasks_prev: None,
+            usage_stop_at: 90,
+            usage_stop_at_until: None,
+            usage_stop_at_prev: None,
+            reserve_exempt: false,
+            verdict_judges: true,
+            goal_review_every_secs: None,
+            kind: board_proto::BoardKind::Project,
+            curate_every_secs: Some(86_400),
+            deploy_mode: board_proto::DeployMode::Auto,
+            requires: Vec::new(),
+            dispatch: board_proto::Dispatch::Daemon,
+            counts: board_proto::StatusCounts::default(),
+            open_asks: 0,
+            paused_at: None,
+            created_at: ts("2026-11-01T00:00:00Z"),
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn single_repo_boards_omit_board_repos_and_unset_task_repo_in_judge_prepack() {
+        let now = ts("2026-11-26T12:00:00Z");
+        let single_board = make_board(vec!["github.com/o/solo".to_owned()], now);
+
+        let mut last_done = make_task("suite-1", "Finished item", TaskStatus::Done);
+        last_done.repo = Some("   ".to_owned()); // whitespace-only treated as unset
+        let done_item = make_task("suite-2", "Older finished item", TaskStatus::Done);
+        let mut dropped_item = make_task("suite-3", "Dropped item", TaskStatus::Dropped);
+        dropped_item.updated_at = now - TimeDelta::days(1);
+        let mut frontier_item = make_task("suite-4", "Ranked item", TaskStatus::Open);
+        frontier_item.rank = Some(1);
+        let mut proposal_item = make_task("suite-5", "Pending proposal", TaskStatus::Open);
+        proposal_item.proposal = true;
+        proposal_item.auto = false;
+        proposal_item.body = "Proposal: keep single-repo prepack clean.".to_owned();
+        let backlog_item = make_task("suite-6", "Unranked ready item", TaskStatus::Open);
+        let mut stale_item = make_task("suite-7", "Stale P2 item", TaskStatus::Open);
+        stale_item.updated_at = now - TimeDelta::days(30);
+
+        let goal_ctx = format_goal_context_with_dropped(
+            &single_board,
+            Some(&make_detail(last_done, Vec::new(), Vec::new())),
+            &[done_item],
+            &[dropped_item],
+            Some(now - TimeDelta::days(14)),
+            &[frontier_item.clone(), proposal_item.clone()],
+        );
+        assert!(!goal_ctx.contains("repos:"), "{goal_ctx}");
+        assert!(!goal_ctx.contains("repo="), "{goal_ctx}");
+
+        let curate_ctx = format_curate_context(
+            &single_board,
+            &[
+                frontier_item.clone(),
+                proposal_item.clone(),
+                backlog_item.clone(),
+                stale_item,
+            ],
+            &[],
+            None,
+            now,
+        );
+        assert!(!curate_ctx.contains("repos:"), "{curate_ctx}");
+        assert!(!curate_ctx.contains("repo="), "{curate_ctx}");
+
+        let verdict_ctx = format_verdict_context(
+            &single_board.goal,
+            &single_board.repos,
+            &[make_detail(proposal_item, Vec::new(), Vec::new())],
+            &[frontier_item, backlog_item],
+        );
+        assert!(!verdict_ctx.contains("repos:"), "{verdict_ctx}");
+        assert!(!verdict_ctx.contains("repo="), "{verdict_ctx}");
+    }
+
+    #[test]
+    fn multi_repo_boards_surface_board_repos_and_task_repo_in_goal_curate_and_verdict() {
+        let now = ts("2026-11-26T12:00:00Z");
+        let repos = vec!["github.com/o/api".to_owned(), "github.com/o/web".to_owned()];
+        let board = make_board(repos.clone(), now);
+
+        let mut last_done = make_task("suite-1", "Ship API endpoint", TaskStatus::Done);
+        last_done.repo = Some("github.com/o/api".to_owned());
+
+        let mut older_done = make_task("suite-2", "Ship Web view", TaskStatus::Done);
+        older_done.repo = Some("github.com/o/web".to_owned());
+        older_done.updated_at = now - TimeDelta::hours(2);
+
+        let mut dropped_item = make_task("suite-3", "Obsolete API spike", TaskStatus::Dropped);
+        dropped_item.repo = Some("github.com/o/api".to_owned());
+        dropped_item.updated_at = now - TimeDelta::days(1);
+
+        let mut frontier_item = make_task("suite-4", "Add API rate limit", TaskStatus::Open);
+        frontier_item.rank = Some(1);
+        frontier_item.repo = Some("github.com/o/api".to_owned());
+
+        let mut proposal_item = make_task("suite-5", "Add Web dark mode", TaskStatus::Open);
+        proposal_item.proposal = true;
+        proposal_item.auto = false;
+        proposal_item.repo = Some("github.com/o/web".to_owned());
+        proposal_item.body = "Proposal: add theme toggle in web app.".to_owned();
+
+        let mut backlog_item = make_task("suite-6", "Backlog API index", TaskStatus::Open);
+        backlog_item.repo = Some("github.com/o/api".to_owned());
+
+        let mut stale_item = make_task("suite-7", "Stale Web cleanup", TaskStatus::Open);
+        stale_item.repo = Some("github.com/o/web".to_owned());
+        stale_item.updated_at = now - TimeDelta::days(30);
+
+        let no_repo_open = make_task("suite-8", "Board-level docs", TaskStatus::Open);
+
+        // 1. Goal context
+        let goal_ctx = format_goal_context_with_dropped(
+            &board,
+            Some(&make_detail(last_done, Vec::new(), Vec::new())),
+            &[older_done],
+            &[dropped_item],
+            Some(now - TimeDelta::days(14)),
+            &[frontier_item.clone(), no_repo_open.clone()],
+        );
+        assert!(
+            goal_ctx.contains("repos: github.com/o/api, github.com/o/web\n"),
+            "{goal_ctx}"
+        );
+        assert!(
+            goal_ctx.contains("- suite-1 [done p2] repo=github.com/o/api Ship API endpoint"),
+            "{goal_ctx}"
+        );
+        assert!(
+            goal_ctx.contains("- suite-2 [p2] repo=github.com/o/web Ship Web view"),
+            "{goal_ctx}"
+        );
+        assert!(
+            goal_ctx.contains("- suite-3 [p2] repo=github.com/o/api Obsolete API spike"),
+            "{goal_ctx}"
+        );
+        assert!(
+            goal_ctx.contains("- suite-4 [open p2] repo=github.com/o/api Add API rate limit"),
+            "{goal_ctx}"
+        );
+        assert!(
+            goal_ctx.contains("- suite-8 [open p2] Board-level docs\n")
+                || goal_ctx.ends_with("- suite-8 [open p2] Board-level docs"),
+            "task without repo must omit repo= tag: {goal_ctx}"
+        );
+
+        // 2. Curate context
+        let curate_ctx = format_curate_context(
+            &board,
+            &[
+                frontier_item.clone(),
+                proposal_item.clone(),
+                backlog_item.clone(),
+                stale_item,
+                no_repo_open.clone(),
+            ],
+            &[],
+            None,
+            now,
+        );
+        assert!(
+            curate_ctx.contains("repos: github.com/o/api, github.com/o/web\n"),
+            "{curate_ctx}"
+        );
+        assert!(
+            curate_ctx
+                .contains("suite-4 | p2 | #1 | - | 0 | Add API rate limit | repo=github.com/o/api"),
+            "{curate_ctx}"
+        );
+        assert!(
+            curate_ctx.contains(
+                "- suite-5 [p2 size=- reports=0] repo=github.com/o/web Add Web dark mode"
+            ),
+            "{curate_ctx}"
+        );
+        assert!(
+            curate_ctx.contains("suite-6 | p2 | - | 0 | Backlog API index | repo=github.com/o/api"),
+            "{curate_ctx}"
+        );
+        assert!(
+            curate_ctx
+                .contains("suite-7 | 30d | - | 0 | Stale Web cleanup | repo=github.com/o/web"),
+            "{curate_ctx}"
+        );
+        assert!(
+            curate_ctx.contains("suite-8 | p2 | - | 0 | Board-level docs\n"),
+            "task without repo must omit repo column: {curate_ctx}"
+        );
+
+        // 3. Verdict context (with goal and without goal)
+        let verdict_ctx = format_verdict_context(
+            &board.goal,
+            &repos,
+            &[make_detail(proposal_item.clone(), Vec::new(), Vec::new())],
+            &[proposal_item.clone(), frontier_item, no_repo_open],
+        );
+        assert!(
+            verdict_ctx
+                .starts_with("repos: github.com/o/api, github.com/o/web\n\n### Board goal\n"),
+            "{verdict_ctx}"
+        );
+        assert!(
+            verdict_ctx.contains(
+                "### suite-5 [p2] proposer=t3:crea parent=none repo=github.com/o/web Add Web dark mode"
+            ),
+            "{verdict_ctx}"
+        );
+        assert!(
+            verdict_ctx.contains("suite-4 [open p2] repo=github.com/o/api Add API rate limit"),
+            "{verdict_ctx}"
+        );
+        assert!(
+            verdict_ctx.contains("suite-8 [open p2] Board-level docs"),
+            "index task without repo must omit repo= tag: {verdict_ctx}"
+        );
+        assert!(
+            !verdict_ctx.contains("suite-8 [open p2] repo="),
+            "{verdict_ctx}"
+        );
+
+        let verdict_no_goal = format_verdict_context(
+            "",
+            &repos,
+            &[make_detail(proposal_item, Vec::new(), Vec::new())],
+            &[],
+        );
+        assert!(
+            verdict_no_goal.starts_with("repos: github.com/o/api, github.com/o/web\n\n### suite-5"),
+            "multi-repo header must still appear when board goal is empty: {verdict_no_goal}"
+        );
+
+        // Budget check: even with many repos and repo-tagged tasks, all three stay within outer fences.
+        let many_repos: Vec<String> = (1..=12)
+            .map(|i| format!("github.com/example-organization/service-component-{i:02}"))
+            .collect();
+        let mut big_board = make_board(many_repos.clone(), now);
+        big_board.goal = "Maintain tight multi-repo invariants across every service. ".repeat(50);
+        let mut many_tasks = Vec::new();
+        for n in 1..=35 {
+            let mut t = make_task(
+                &format!("suite-{n}"),
+                &format!("Cross-repo task {n} {}", "detail ".repeat(12)),
+                TaskStatus::Open,
+            );
+            t.repo = Some(many_repos[(n as usize) % many_repos.len()].clone());
+            if n <= 15 {
+                t.rank = Some(n);
+            } else if n <= 25 {
+                t.proposal = true;
+                t.auto = false;
+                t.body = "Proposal body with verifiable evidence. ".repeat(10);
+            }
+            many_tasks.push(t);
+        }
+        let goal_bounded = format_goal_context_with_dropped(
+            &big_board,
+            None,
+            &[],
+            &[],
+            Some(now - TimeDelta::days(14)),
+            &many_tasks,
+        );
+        assert!(
+            !crate::brief::append_prepacked_context(String::new(), &goal_bounded)
+                .contains("... [truncated]"),
+            "multi-repo goal prepack must fit within PREPACKED_CONTEXT_CHARS_MAX"
+        );
+        let curate_bounded = format_curate_context(&big_board, &many_tasks, &[], None, now);
+        assert!(
+            !crate::brief::append_prepacked_context_with_limit(
+                String::new(),
+                &curate_bounded,
+                crate::brief::CURATE_PREPACKED_CONTEXT_CHARS_MAX,
+            )
+            .contains("... [truncated]"),
+            "multi-repo curate prepack must fit within CURATE_PREPACKED_CONTEXT_CHARS_MAX"
+        );
+        let verdict_details: Vec<TaskDetail> = many_tasks
+            .iter()
+            .filter(|t| t.proposal)
+            .take(5)
+            .cloned()
+            .map(|t| make_detail(t, Vec::new(), Vec::new()))
+            .collect();
+        let verdict_bounded =
+            format_verdict_context(&big_board.goal, &many_repos, &verdict_details, &many_tasks);
+        assert!(
+            !crate::brief::append_prepacked_context(String::new(), &verdict_bounded)
+                .contains("... [truncated]"),
+            "multi-repo verdict prepack must fit within PREPACKED_CONTEXT_CHARS_MAX"
         );
     }
 }
