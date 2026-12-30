@@ -1382,6 +1382,64 @@ impl Daemon {
             (project.clone(), worktree_spec)
         };
 
+        // Re-verify worker task readiness right before transitioning `leased -> starting`:
+        // worktree creation and build-cache seeding can take several seconds, during which
+        // blockers may be attached or `auto`/status/owner may change (agent-board-1165).
+        // Checking client-side here avoids transitioning to `starting` or spawning a doomed
+        // worker even against older servers; the server also enforces this atomically on
+        // `PATCH /v1/runs/{id}`.
+        if claimed.run.kind == RunKind::Worker
+            && let Some(tid) = claimed.task_id.as_ref()
+        {
+            match self.client().task(tid).await {
+                Ok(fresh) if !worker_eligible(&fresh.task) => {
+                    if let Some(wt_id) = worktree_id.as_deref() {
+                        self.cleanup_worktree(wt_id, now).await;
+                    }
+                    let cause = worker_ineligible_cause(&fresh.task);
+                    local_run.state = LocalRunState::Cancelled;
+                    local_run.updated_at = now;
+                    self.cancel_stale_claimed_worker(
+                        claimed,
+                        &cause,
+                        worker_ineligible_subject(&fresh.task, Some(run_id)),
+                        now,
+                    )
+                    .await;
+                    return Ok((ClaimedExecution::default(), git_verified));
+                }
+                Ok(_) => {}
+                Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
+                    if let Some(wt_id) = worktree_id.as_deref() {
+                        self.cleanup_worktree(wt_id, now).await;
+                    }
+                    let cause = format!("task {tid} not found before worker start");
+                    local_run.state = LocalRunState::Cancelled;
+                    local_run.updated_at = now;
+                    self.cancel_stale_claimed_worker(
+                        claimed,
+                        &cause,
+                        serde_json::json!({
+                            "run_id": run_id,
+                            "task": tid,
+                            "error": "not_found",
+                        }),
+                        now,
+                    )
+                    .await;
+                    return Ok((ClaimedExecution::default(), git_verified));
+                }
+                Err(err) => {
+                    if let Some(wt_id) = worktree_id.as_deref() {
+                        self.cleanup_worktree(wt_id, now).await;
+                    }
+                    return Err(err.context(format!(
+                        "re-reading {tid} before transitioning worker run {run_id} to starting"
+                    )));
+                }
+            }
+        }
+
         // Transition local + server state to `starting` before spawning.
         local_run.runner = runner_kind.clone();
         local_run.worktree_path = worktree_path.clone().or_else(|| Some(workdir.clone()));

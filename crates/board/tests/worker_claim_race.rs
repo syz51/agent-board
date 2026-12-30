@@ -435,9 +435,10 @@ async fn daemon_aborts_and_cleans_up_worktree_without_spawning_when_server_rejec
     let daemon_dev: DeviceName = "laptop-a".parse().unwrap();
     let daemon_token = state.create_device(&daemon_dev, false).unwrap();
 
-    // Intercept the daemon's `GET /v1/tasks/{id}` after it passes `worker_eligible`, flipping
-    // the task to `doing` owned by a live peer right before the daemon sends
-    // `PATCH /v1/runs/{id} { state: Starting }`. Also record every `PATCH /v1/runs/{id}` state.
+    // Intercept `PATCH /v1/runs/{id} { state: "starting" }` right before the server processes it,
+    // flipping the task to `doing` owned by a live peer after the daemon's client-side
+    // pre-starting `GET /v1/tasks/{id}` already passed. Also record every `PATCH /v1/runs/{id}`
+    // state.
     let injected_race = Arc::new(AtomicBool::new(false));
     let race_flag = Arc::clone(&injected_race);
     let race_db_path = db_path.clone();
@@ -457,26 +458,23 @@ async fn daemon_aborts_and_cleans_up_worktree_without_spawning_when_server_rejec
                     let state = serde_json::from_slice::<serde_json::Value>(&bytes)
                         .ok()
                         .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_owned));
+                    if state.as_deref() == Some("starting")
+                        && !race_flag.swap(true, Ordering::SeqCst)
+                    {
+                        let conn = rusqlite::Connection::open(&race_db_path).unwrap();
+                        conn.execute(
+                            "UPDATE tasks SET status = 'doing', owner = 't3:peer', \
+                             version = version + 1 WHERE id = 'factory-1'",
+                            [],
+                        )
+                        .unwrap();
+                    }
                     patch_states_mw.lock().unwrap().push(state);
                     Request::from_parts(parts, Body::from(bytes))
                 } else {
                     req
                 };
-                let resp: Response = next.run(req).await;
-                if method == axum::http::Method::GET
-                    && path.starts_with("/v1/tasks/factory-")
-                    && !race_flag.swap(true, Ordering::SeqCst)
-                {
-                    let tid = path.trim_start_matches("/v1/tasks/").to_owned();
-                    let conn = rusqlite::Connection::open(&race_db_path).unwrap();
-                    conn.execute(
-                        "UPDATE tasks SET status = 'doing', owner = 't3:peer', \
-                         version = version + 1 WHERE id = ?1",
-                        [&tid],
-                    )
-                    .unwrap();
-                }
-                resp
+                next.run(req).await
             }
         },
     ));
@@ -859,34 +857,38 @@ async fn server_auto_cancelled_worker_does_not_stop_pull_tick_or_backoff_sibling
                 let req = if method == axum::http::Method::PATCH && path.starts_with("/v1/runs/") {
                     let (parts, body) = req.into_parts();
                     let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
-                    if serde_json::from_slice::<serde_json::Value>(&bytes)
+                    let state = serde_json::from_slice::<serde_json::Value>(&bytes)
                         .ok()
-                        .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_owned))
-                        .as_deref()
-                        == Some("failed")
-                    {
+                        .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_owned));
+                    if state.as_deref() == Some("failed") {
                         failed_patches_mw.store(true, Ordering::SeqCst);
+                    }
+                    if state.as_deref() == Some("starting") {
+                        let mut slot = raced_task_mw.lock().unwrap();
+                        if slot.is_none() {
+                            let run_id = path.trim_start_matches("/v1/runs/");
+                            let conn = rusqlite::Connection::open(&race_db_path).unwrap();
+                            let tid: String = conn
+                                .query_row(
+                                    "SELECT task_id FROM runs WHERE id = ?1",
+                                    [run_id],
+                                    |r| r.get(0),
+                                )
+                                .unwrap();
+                            conn.execute(
+                                "UPDATE tasks SET status = 'doing', owner = 't3:peer', \
+                                 version = version + 1 WHERE id = ?1",
+                                [&tid],
+                            )
+                            .unwrap();
+                            *slot = Some(tid);
+                        }
                     }
                     Request::from_parts(parts, Body::from(bytes))
                 } else {
                     req
                 };
-                let resp: Response = next.run(req).await;
-                if method == axum::http::Method::GET && path.starts_with("/v1/tasks/factory-") {
-                    let mut slot = raced_task_mw.lock().unwrap();
-                    if slot.is_none() {
-                        let tid = path.trim_start_matches("/v1/tasks/").to_owned();
-                        let conn = rusqlite::Connection::open(&race_db_path).unwrap();
-                        conn.execute(
-                            "UPDATE tasks SET status = 'doing', owner = 't3:peer', \
-                             version = version + 1 WHERE id = ?1",
-                            [&tid],
-                        )
-                        .unwrap();
-                        *slot = Some(tid);
-                    }
-                }
-                resp
+                next.run(req).await
             }
         },
     ));
@@ -1001,6 +1003,423 @@ async fn server_auto_cancelled_worker_does_not_stop_pull_tick_or_backoff_sibling
             .get("task")
             .map(String::as_str),
         Some(sibling_id.as_str())
+    );
+
+    state.shutdown();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn daemon_aborts_client_side_when_task_becomes_blocked_during_worktree_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_git_repo(dir.path());
+    let db_path = dir.path().join("board.db");
+    let db = Db::open(&db_path).unwrap();
+    let clock = ManualClock::new(t0());
+    let state = AppState::new(
+        db,
+        &ServerConfig::new(db_path.clone()),
+        Arc::new(clock.clone()),
+    );
+    let user_dev: DeviceName = "admin-user".parse().unwrap();
+    let user_token = state.create_device(&user_dev, true).unwrap();
+    let daemon_dev: DeviceName = "laptop-a".parse().unwrap();
+    let daemon_token = state.create_device(&daemon_dev, false).unwrap();
+
+    // Exact `vps-612` / `agent-board-1165` window: after the daemon's initial `GET /v1/tasks/factory-1`
+    // passes `worker_eligible` (while worktree creation & build-cache seeding are in progress),
+    // attach an open blocker (`factory-2`) so `factory-1` stays `open` but becomes `ready=false`.
+    // The daemon's client-side pre-starting re-check must catch this BEFORE `PATCH state=starting`,
+    // clean up the worktree, cancel the leased run cleanly, and never spawn a worker.
+    let injected_blocker = Arc::new(AtomicBool::new(false));
+    let blocker_flag = Arc::clone(&injected_blocker);
+    let race_db_path = db_path.clone();
+    let patch_states: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let patch_states_mw = Arc::clone(&patch_states);
+    let app = board_server::app(state.clone()).layer(middleware::from_fn(
+        move |req: Request, next: Next| {
+            let blocker_flag = Arc::clone(&blocker_flag);
+            let race_db_path = race_db_path.clone();
+            let patch_states_mw = Arc::clone(&patch_states_mw);
+            let method = req.method().clone();
+            let path = req.uri().path().to_owned();
+            async move {
+                let req = if method == axum::http::Method::PATCH && path.starts_with("/v1/runs/") {
+                    let (parts, body) = req.into_parts();
+                    let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
+                    let state = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_owned));
+                    patch_states_mw.lock().unwrap().push(state);
+                    Request::from_parts(parts, Body::from(bytes))
+                } else {
+                    req
+                };
+                let resp: Response = next.run(req).await;
+                if method == axum::http::Method::GET
+                    && path == "/v1/tasks/factory-1"
+                    && !blocker_flag.swap(true, Ordering::SeqCst)
+                {
+                    let conn = rusqlite::Connection::open(&race_db_path).unwrap();
+                    conn.execute(
+                        "INSERT INTO task_blockers (task, blocker) VALUES ('factory-1', 'factory-2')",
+                        [],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "UPDATE tasks SET version = version + 1 WHERE id = 'factory-1'",
+                        [],
+                    )
+                    .unwrap();
+                }
+                resp
+            }
+        },
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let user = Client::new(&url, user_token, Some("t3:admin".parse().unwrap()), None).unwrap();
+    let admin = register_agent(&user, "t3:admin", "admin-user", AgentRole::Coordinator).await;
+    let (board, task_id) =
+        create_autopilot_board_and_task(&user, &admin, "factory", "Blocked during worktree setup")
+            .await;
+    // Create a manual (`auto=false`) child blocker so the dispatcher only claims `factory-1`.
+    let blocker_id = user
+        .create_task(&CreateTask {
+            board: board.clone(),
+            agent: admin.clone(),
+            title: "Child blocker".to_owned(),
+            body: String::new(),
+            acceptance: String::new(),
+            priority: Priority::P2,
+            blockers: Vec::new(),
+            auto: Some(false),
+            parent: Some(task_id.clone()),
+            not_before: None,
+            claim: false,
+            repo: Some(REPO.to_owned()),
+            weight: None,
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            conflict_keys: Vec::new(),
+            affinity: None,
+            preferred_runner: None,
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            origin: None,
+            size: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(blocker_id.as_str(), "factory-2");
+
+    let home = Home::at(dir.path().join("home"));
+    let mut projects = BTreeMap::new();
+    projects.insert(REPO.to_owned(), repo.clone());
+    let config = Config {
+        server: Some(url.clone()),
+        device: Some(daemon_dev.clone()),
+        weight_units: Some(4),
+        reserve_runs: Some(1),
+        projects,
+        dispatch_mode: DispatchMode::Auto,
+        ..Config::default()
+    };
+    let ctx = Ctx {
+        home: home.clone(),
+        device: daemon_dev.clone(),
+        client: Client::new(
+            &url,
+            daemon_token,
+            Some(AgentId::dispatch(&daemon_dev)),
+            None,
+        )
+        .unwrap(),
+        config,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let clock_ref = clock.clone();
+    let daemon_clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
+    let runner = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(Arc::clone(&daemon_clock));
+    let registry = RunnerRegistry::new().with_runner(Arc::new(runner.clone()));
+    let mut daemon = Daemon::new(ctx, NoopT3)
+        .with_runner_registry(registry)
+        .with_gh(NoopGh)
+        .with_clock(daemon_clock);
+
+    daemon.reconcile(clock.now()).await.unwrap();
+
+    assert!(injected_blocker.load(Ordering::SeqCst));
+    assert!(
+        runner.spawns().is_empty(),
+        "daemon must NOT spawn a worker when task became blocked during worktree setup"
+    );
+    assert_eq!(
+        git_worktree_count(&repo),
+        1,
+        "daemon must clean up the created worker worktree after client-side readiness abort"
+    );
+    assert_eq!(
+        *patch_states.lock().unwrap(),
+        vec![Some("cancelled".to_owned())],
+        "client-side pre-starting re-check must cancel the leased run without transitioning to starting"
+    );
+    assert_eq!(api_errors_count(&db_path), 0);
+
+    let runs = user
+        .list_runs(&RunFilter {
+            board: Some(board),
+            task: Some(task_id.clone()),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].state, RunState::Cancelled, "{runs:?}");
+    let run_id = runs[0].id.as_str();
+
+    assert_eq!(daemon_local_run_state(&home, run_id), "cancelled");
+    assert_eq!(daemon_resource_count(&home, &format!("run:{run_id}")), 0);
+    let drops = read_daemon_drops(&home);
+    assert!(
+        drops.iter().any(|d| {
+            d["kind"] == "worker_skipped_not_ready"
+                && d["subject"]["run_id"] == run_id
+                && d["subject"]["ready"] == false
+        }),
+        "expected worker_skipped_not_ready Trail Rule drop with ready=false, got: {drops:?}"
+    );
+
+    let detail = user.task(&task_id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Open);
+    assert!(!detail.task.ready);
+    assert_eq!(detail.task.blockers, vec![blocker_id]);
+
+    state.shutdown();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn daemon_aborts_when_server_rejects_starting_for_newly_blocked_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_git_repo(dir.path());
+    let db_path = dir.path().join("board.db");
+    let db = Db::open(&db_path).unwrap();
+    let clock = ManualClock::new(t0());
+    let state = AppState::new(
+        db,
+        &ServerConfig::new(db_path.clone()),
+        Arc::new(clock.clone()),
+    );
+    let user_dev: DeviceName = "admin-user".parse().unwrap();
+    let user_token = state.create_device(&user_dev, true).unwrap();
+    let daemon_dev: DeviceName = "laptop-a".parse().unwrap();
+    let daemon_token = state.create_device(&daemon_dev, false).unwrap();
+
+    // Narrow race window AFTER the daemon's client-side pre-starting `GET /v1/tasks/factory-1`
+    // and right BEFORE the server processes `PATCH /v1/runs/{id} { state: "starting" }`:
+    // attach an open blocker (`factory-2`) so `factory-1` stays `open` with `ready=false`.
+    let injected_blocker = Arc::new(AtomicBool::new(false));
+    let blocker_flag = Arc::clone(&injected_blocker);
+    let race_db_path = db_path.clone();
+    let patch_states: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let patch_states_mw = Arc::clone(&patch_states);
+    let app = board_server::app(state.clone()).layer(middleware::from_fn(
+        move |req: Request, next: Next| {
+            let blocker_flag = Arc::clone(&blocker_flag);
+            let race_db_path = race_db_path.clone();
+            let patch_states_mw = Arc::clone(&patch_states_mw);
+            let method = req.method().clone();
+            let path = req.uri().path().to_owned();
+            async move {
+                let req = if method == axum::http::Method::PATCH && path.starts_with("/v1/runs/") {
+                    let (parts, body) = req.into_parts();
+                    let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
+                    let state = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_owned));
+                    if state.as_deref() == Some("starting")
+                        && !blocker_flag.swap(true, Ordering::SeqCst)
+                    {
+                        let conn = rusqlite::Connection::open(&race_db_path).unwrap();
+                        conn.execute(
+                            "INSERT INTO task_blockers (task, blocker) VALUES ('factory-1', 'factory-2')",
+                            [],
+                        )
+                        .unwrap();
+                        conn.execute(
+                            "UPDATE tasks SET version = version + 1 WHERE id = 'factory-1'",
+                            [],
+                        )
+                        .unwrap();
+                    }
+                    patch_states_mw.lock().unwrap().push(state);
+                    Request::from_parts(parts, Body::from(bytes))
+                } else {
+                    req
+                };
+                next.run(req).await
+            }
+        },
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let user = Client::new(&url, user_token, Some("t3:admin".parse().unwrap()), None).unwrap();
+    let admin = register_agent(&user, "t3:admin", "admin-user", AgentRole::Coordinator).await;
+    let (board, task_id) =
+        create_autopilot_board_and_task(&user, &admin, "factory", "Blocked at starting RPC").await;
+    let blocker_id = user
+        .create_task(&CreateTask {
+            board: board.clone(),
+            agent: admin.clone(),
+            title: "Child blocker".to_owned(),
+            body: String::new(),
+            acceptance: String::new(),
+            priority: Priority::P2,
+            blockers: Vec::new(),
+            auto: Some(false),
+            parent: Some(task_id.clone()),
+            not_before: None,
+            claim: false,
+            repo: Some(REPO.to_owned()),
+            weight: None,
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            conflict_keys: Vec::new(),
+            affinity: None,
+            preferred_runner: None,
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            origin: None,
+            size: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(blocker_id.as_str(), "factory-2");
+
+    let home = Home::at(dir.path().join("home"));
+    let mut projects = BTreeMap::new();
+    projects.insert(REPO.to_owned(), repo.clone());
+    let config = Config {
+        server: Some(url.clone()),
+        device: Some(daemon_dev.clone()),
+        weight_units: Some(4),
+        reserve_runs: Some(1),
+        projects,
+        dispatch_mode: DispatchMode::Auto,
+        ..Config::default()
+    };
+    let ctx = Ctx {
+        home: home.clone(),
+        device: daemon_dev.clone(),
+        client: Client::new(
+            &url,
+            daemon_token,
+            Some(AgentId::dispatch(&daemon_dev)),
+            None,
+        )
+        .unwrap(),
+        config,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let clock_ref = clock.clone();
+    let daemon_clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
+    let runner = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(Arc::clone(&daemon_clock));
+    let registry = RunnerRegistry::new().with_runner(Arc::new(runner.clone()));
+    let mut daemon = Daemon::new(ctx, NoopT3)
+        .with_runner_registry(registry)
+        .with_gh(NoopGh)
+        .with_clock(daemon_clock);
+
+    daemon.reconcile(clock.now()).await.unwrap();
+
+    assert!(injected_blocker.load(Ordering::SeqCst));
+    assert!(
+        runner.spawns().is_empty(),
+        "daemon must NEVER spawn a worker when server rejects leased->starting for blocked task"
+    );
+    assert_eq!(
+        git_worktree_count(&repo),
+        1,
+        "daemon must clean up the created worker worktree when server rejects leased->starting"
+    );
+    assert_eq!(
+        *patch_states.lock().unwrap(),
+        vec![Some("starting".to_owned())],
+        "daemon must not send a redundant PATCH state=failed after server auto-cancel"
+    );
+    assert_eq!(api_errors_count(&db_path), 0);
+
+    let runs = user
+        .list_runs(&RunFilter {
+            board: Some(board),
+            task: Some(task_id.clone()),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].state, RunState::Cancelled, "{runs:?}");
+    let run_id = runs[0].id.as_str();
+
+    assert_eq!(daemon_local_run_state(&home, run_id), "cancelled");
+    assert_eq!(daemon_resource_count(&home, &format!("run:{run_id}")), 0);
+    let drops = read_daemon_drops(&home);
+    assert!(
+        drops.iter().any(|d| {
+            d["kind"] == "worker_server_auto_cancelled"
+                && d["subject"]["run_id"] == run_id
+                && d["subject"]["transition"] == "leased->starting"
+        }),
+        "expected worker_server_auto_cancelled Trail Rule drop, got: {drops:?}"
+    );
+
+    let detail = user.task(&task_id).await.unwrap();
+    let cancel_ev = detail
+        .history
+        .iter()
+        .find(|e| e.event_type == EventType::RunCancelled)
+        .expect("Trail Rule run_cancelled event must be recorded");
+    assert_eq!(cancel_ev.payload["from"], "leased");
+    assert_eq!(cancel_ev.payload["to"], "cancelled");
+    assert_eq!(cancel_ev.payload["attempted_to"], "starting");
+    assert_eq!(cancel_ev.payload["cause"], "task_ineligible_for_worker");
+    assert_eq!(cancel_ev.payload["task_status"], "open");
+    assert_eq!(cancel_ev.payload["task_ready"], false);
+    assert_eq!(cancel_ev.payload["task_auto"], true);
+    assert_eq!(
+        cancel_ev.payload["open_blockers"],
+        serde_json::json!(["factory-2"])
     );
 
     state.shutdown();

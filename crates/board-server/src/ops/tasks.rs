@@ -2021,7 +2021,7 @@ fn board_limit_hold(
 }
 
 /// Blockers of `task` that are not done, with their statuses.
-fn open_blockers(cx: &Ctx<'_>, task: &TaskId) -> Result<Vec<(String, String)>> {
+pub(crate) fn open_blockers(cx: &Ctx<'_>, task: &TaskId) -> Result<Vec<(String, String)>> {
     Ok(cx
         .db
         .prepare_cached(
