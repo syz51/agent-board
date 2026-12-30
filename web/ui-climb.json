@@ -7,7 +7,7 @@
   "setup": [["bun", "install", "--frozen-lockfile"]],
   "checks": [["bun", "run", "check"]],
   "boundaryGuard": {
-    "immutablePaths": ["ui-climb.json", "ui-brief.md", "dev/fixtures.ts"]
+    "immutablePaths": ["web/ui-climb.json", "web/ui-brief.md", "web/dev/fixtures.ts"]
   },
   "adapter": {
     "driver": "playwright",
@@ -90,7 +90,7 @@
           "id": "filtered",
           "label": "Filter by search query",
           "actions": [
-            { "fill": "input[placeholder='Search by title or id']=CRLF" },
+            { "fill": "input[placeholder='Search by title or id']=UserPromptSubmit" },
             { "wait": 200 }
           ]
         },
@@ -98,7 +98,7 @@
           "id": "opened",
           "label": "Open matching task",
           "actions": [
-            { "click": "a[href='/tasks/factory-9']" },
+            { "click": "a[href='/tasks/factory-12']" },
             { "waitFor": "h1" }
           ]
         }
