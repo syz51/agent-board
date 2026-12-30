@@ -1,8 +1,9 @@
 import { describe, expect, test } from "vite-plus/test";
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { DevState } from "../../dev/state.ts";
-import { renderInApp } from "../../test/render.tsx";
+import { renderInApp, renderRoute } from "../../test/render.tsx";
 import type { Task } from "../api/schema.ts";
+import { queries } from "../live/query.ts";
 import { agentIndex, formatAbsolute, formatDay } from "../ui/common.tsx";
 import { TaskList } from "./board.tsx";
 
@@ -11,8 +12,10 @@ const state = new DevState(() => now);
 const agents = agentIndex(state.agents(new URLSearchParams()));
 const base = state.tasks(new URLSearchParams())[0]!;
 
-const row = async (task: Task, done: ReadonlySet<string> = new Set()) => {
-  await renderInApp(<TaskList tasks={[task]} agents={agents} done={done} now={now} />);
+const row = async (task: Task, done: ReadonlySet<string> = new Set(), showRepo = false) => {
+  await renderInApp(
+    <TaskList tasks={[task]} agents={agents} done={done} now={now} showRepo={showRepo} />,
+  );
   return screen.getByRole("listitem");
 };
 
@@ -89,5 +92,89 @@ describe("an umbrella task's row", () => {
   test("omits the Expedited badge when task.expedited is false", async () => {
     const normalItem = await row({ ...base, id: "factory-99", expedited: false });
     expect(normalItem.querySelector("[data-badge=expedited]")).toBeNull();
+  });
+
+  test("shows a compact repo badge when showRepo is enabled and task.repo is set", async () => {
+    const withGithubRepo = await row(
+      { ...base, repo: "github.com/example/factory-web" },
+      new Set(),
+      true,
+    );
+    const badge = withGithubRepo.querySelector("[data-badge=repo]");
+    expect(badge?.textContent).toBe("example/factory-web");
+    expect(badge?.getAttribute("title")).toBe("github.com/example/factory-web");
+  });
+
+  test("preserves non-github host in the repo badge", async () => {
+    const withGitlabRepo = await row(
+      { ...base, id: "factory-98", repo: "gitlab.com/team/service" },
+      new Set(),
+      true,
+    );
+    const badge = withGitlabRepo.querySelector("[data-badge=repo]");
+    expect(badge?.textContent).toBe("gitlab.com/team/service");
+    expect(badge?.getAttribute("title")).toBe("gitlab.com/team/service");
+  });
+
+  test("omits the repo badge when showRepo is false", async () => {
+    const hiddenSingleRepo = await row(
+      { ...base, id: "factory-97", repo: "github.com/example/factory" },
+      new Set(),
+      false,
+    );
+    expect(hiddenSingleRepo.querySelector("[data-badge=repo]")).toBeNull();
+  });
+
+  test("omits the repo badge when task.repo is null", async () => {
+    const unsetRepo = await row({ ...base, id: "factory-96", repo: null }, new Set(), true);
+    expect(unsetRepo.querySelector("[data-badge=repo]")).toBeNull();
+  });
+});
+
+describe("multi-repo board task rows", () => {
+  const factoryTasksWithRepo = () =>
+    state
+      .tasks(new URLSearchParams({ board: "factory" }))
+      .map((task) =>
+        task.id === "factory-15" ? { ...task, repo: "github.com/example/factory-web" } : task,
+      );
+
+  test("displays repo badges on multi-repo boards when task.repo is set", async () => {
+    const multiBoards = state
+      .boards()
+      .map((board) =>
+        board.slug === "factory"
+          ? { ...board, repos: ["github.com/example/factory", "github.com/example/factory-web"] }
+          : board,
+      );
+
+    await renderRoute("/boards/factory", {
+      seed: (client) => {
+        client.setQueryData(queries.boards().queryKey, multiBoards);
+        client.setQueryData(queries.openAsks().queryKey, []);
+        client.setQueryData(queries.agents().queryKey, state.agents(new URLSearchParams()));
+        client.setQueryData(queries.devices().queryKey, []);
+        client.setQueryData(queries.boardTasks("factory").queryKey, factoryTasksWithRepo());
+      },
+    });
+    const upNext = await waitFor(() => screen.getByRole("region", { name: /Up Next/ }));
+    const badges = upNext.querySelectorAll("[data-badge=repo]");
+    expect(badges.length).toBe(1);
+    expect(badges[0]?.textContent).toBe("example/factory-web");
+    expect(badges[0]?.getAttribute("title")).toBe("github.com/example/factory-web");
+  });
+
+  test("omits repo badges on single-repo boards even when task.repo is set", async () => {
+    await renderRoute("/boards/factory", {
+      seed: (client) => {
+        client.setQueryData(queries.boards().queryKey, state.boards());
+        client.setQueryData(queries.openAsks().queryKey, []);
+        client.setQueryData(queries.agents().queryKey, state.agents(new URLSearchParams()));
+        client.setQueryData(queries.devices().queryKey, []);
+        client.setQueryData(queries.boardTasks("factory").queryKey, factoryTasksWithRepo());
+      },
+    });
+    const singleUpNext = await waitFor(() => screen.getByRole("region", { name: /Up Next/ }));
+    expect(singleUpNext.querySelector("[data-badge=repo]")).toBeNull();
   });
 });

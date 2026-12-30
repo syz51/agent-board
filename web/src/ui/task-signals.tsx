@@ -388,6 +388,26 @@ export function ExpeditedBadge() {
   );
 }
 
+/** Compact display label for a normalized repo key (`github.com/org/repo` -> `org/repo`). */
+export function formatShortRepo(repo: string): string {
+  return repo.replace(/^github\.com\//, "");
+}
+
+/** Compact repo badge shown on multi-repo board rows (full repo key on hover). */
+export function RepoBadge({ repo }: { repo: string }) {
+  return (
+    <Badge
+      variant="outline"
+      shape="tag"
+      className="relative z-1 font-mono text-2xs text-muted-foreground"
+      data-badge="repo"
+      title={repo}
+    >
+      {formatShortRepo(repo)}
+    </Badge>
+  );
+}
+
 /** Compact inline signal badges for v2 metadata (expedited, rank, inherited priority, user origin, size, reports, icebox). */
 export function TaskSignalBadges({ task }: { task: Task }) {
   const reports = reportCountOf(task);

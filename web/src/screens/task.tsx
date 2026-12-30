@@ -15,6 +15,7 @@ import type {
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select.tsx";
 import { boardOfTask } from "@/lib/ids.ts";
 import { cn } from "@/lib/utils.ts";
 import { fetching, invalidateTags, queries } from "@/live/query.ts";
@@ -44,9 +45,11 @@ import {
   buildPinTopOrder,
   EffectivePriorityBadge,
   ExpeditedBadge,
+  formatShortRepo,
   InlineDropForm,
   PriorityQuickPicker,
   RankPill,
+  RepoBadge,
   reportCountOf,
   TaskSignalBadges,
 } from "@/ui/task-signals.tsx";
@@ -69,7 +72,9 @@ export function TaskScreen() {
   useTitle(detail.data ? `${detail.data.task.id} ${detail.data.task.title}` : id);
   // The crumb names the board as its page does, from the list the sidebar already holds.
   const slug = detail.data?.task.board ?? board;
-  const boardTitle = useQuery(queries.boards()).data?.find((item) => item.slug === slug)?.title;
+  const boardInfo = useQuery(queries.boards()).data?.find((item) => item.slug === slug);
+  const boardTitle = boardInfo?.title;
+  const boardRepos = boardInfo?.repos ?? [];
 
   return (
     <>
@@ -82,7 +87,13 @@ export function TaskScreen() {
       </Crumbs>
       <QueryFrame query={detail} label="Loading task">
         {(data) => (
-          <TaskView detail={data} agents={agents} related={related} boardTasks={boardTasks.data} />
+          <TaskView
+            detail={data}
+            agents={agents}
+            related={related}
+            boardTasks={boardTasks.data}
+            boardRepos={boardRepos}
+          />
         )}
       </QueryFrame>
     </>
@@ -136,11 +147,13 @@ function TaskView({
   agents,
   related,
   boardTasks,
+  boardRepos,
 }: {
   detail: TaskDetail;
   agents: Map<string, Agent>;
   related: Map<string, Task>;
   boardTasks: Task[] | undefined;
+  boardRepos: readonly string[];
 }) {
   const { task } = detail;
   const queryClient = useQueryClient();
@@ -205,6 +218,13 @@ function TaskView({
   const inheritedPriority =
     task.effective_priority !== null && task.effective_priority !== task.priority;
   const knownSize = task.size !== null && task.size !== "unknown" ? task.size : null;
+  const isMultiRepo = boardRepos.length > 1;
+  const showRepo = task.repo !== null || isMultiRepo;
+  const canEditRepo = !isClosed && isMultiRepo;
+  const repoOptions = useMemo(() => {
+    if (!task.repo || boardRepos.includes(task.repo)) return boardRepos;
+    return [task.repo, ...boardRepos];
+  }, [boardRepos, task.repo]);
 
   const acceptance = task.acceptance
     .split("\n")
@@ -224,6 +244,7 @@ function TaskView({
           <StatusBadge status={task.status} ready={task.ready} />
           <PriorityBadge priority={task.priority} />
           <TaskSignalBadges task={task} />
+          {task.repo && <RepoBadge repo={task.repo} />}
           <Owner task={task} agents={agents} />
         </p>
         {task.blockers_closed && (
@@ -316,6 +337,43 @@ function TaskView({
                       <Icon name="pinTop" className="size-3" />
                       Pin #1
                     </Button>
+                  )}
+                </dd>
+              </div>
+            )}
+            {showRepo && (
+              <div>
+                <dt>Repo</dt>
+                <dd>
+                  {canEditRepo ? (
+                    <NativeSelect
+                      size="sm"
+                      aria-label={`Target repo for ${task.id}`}
+                      title={task.repo ?? "Auto (inferred)"}
+                      wrapperClassName="w-full min-w-0"
+                      className="h-7 px-2.5 pr-8 font-mono text-xs"
+                      disabled={busy}
+                      value={task.repo ?? ""}
+                      onChange={(event) => {
+                        const next = event.currentTarget.value || null;
+                        if (next !== task.repo) updateMutation.mutate({ repo: next });
+                      }}
+                    >
+                      <NativeSelectOption value="">Auto (inferred)</NativeSelectOption>
+                      {repoOptions.map((repo) => (
+                        <NativeSelectOption key={repo} value={repo}>
+                          {formatShortRepo(repo)}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                  ) : task.repo ? (
+                    <span className="ident min-w-0 truncate" title={task.repo} data-field="repo">
+                      {formatShortRepo(task.repo)}
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground" data-field="repo">
+                      Auto (inferred)
+                    </span>
                   )}
                 </dd>
               </div>

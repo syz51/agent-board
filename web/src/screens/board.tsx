@@ -41,6 +41,7 @@ import {
   matchesTaskFilters,
   partitionBoardTiers,
   PriorityQuickPicker,
+  RepoBadge,
   TaskSignalBadges,
   taskNumber,
   UP_NEXT_FRONTIER_SIZE,
@@ -313,6 +314,7 @@ export function BoardScreen() {
           is_proposal: nextIsProposal,
           proposal: nextProposal,
           expedited: nextExpedited,
+          repo: patch.repo !== undefined ? patch.repo : item.repo,
           ready: nextReady,
           updated_at: updatedAt,
         };
@@ -485,6 +487,8 @@ export function BoardScreen() {
     (tasks.data !== undefined &&
       (showsTasks(tasks.data, now) ||
         (!filters.parent && activeTab === "icebox" && iceboxTasks.length > 0)));
+
+  const isMultiRepo = (board?.repos.length ?? 0) > 1;
 
   const hasAnyNonIceboxTask =
     tiers !== null &&
@@ -695,6 +699,7 @@ export function BoardScreen() {
                       done={done}
                       now={now}
                       actions={baseActions}
+                      showRepo={isMultiRepo}
                     />
                   </TaskGroupSection>
                 ))}
@@ -733,6 +738,7 @@ export function BoardScreen() {
                     done={done}
                     now={now}
                     actions={baseActions}
+                    showRepo={isMultiRepo}
                   />
                 </TaskGroupSection>
               </TaskBoard>
@@ -773,6 +779,7 @@ export function BoardScreen() {
                       done={done}
                       now={now}
                       actions={baseActions}
+                      showRepo={isMultiRepo}
                     />
                   </TaskGroupSection>
                 </TaskBoard>
@@ -811,6 +818,7 @@ export function BoardScreen() {
                         done={done}
                         now={now}
                         actions={baseActions}
+                        showRepo={isMultiRepo}
                       />
                     </TaskGroupSection>
                   )}
@@ -833,6 +841,7 @@ export function BoardScreen() {
                         done={done}
                         now={now}
                         actions={baseActions}
+                        showRepo={isMultiRepo}
                       />
                     </TaskGroupSection>
                   )}
@@ -890,6 +899,7 @@ export function BoardScreen() {
                       done={done}
                       now={now}
                       actions={baseActions}
+                      showRepo={isMultiRepo}
                     />
                   </TaskGroupSection>
                 )}
@@ -912,6 +922,7 @@ export function BoardScreen() {
                       done={done}
                       now={now}
                       actions={baseActions}
+                      showRepo={isMultiRepo}
                     />
                   </TaskGroupSection>
                 )}
@@ -934,6 +945,7 @@ export function BoardScreen() {
                       done={done}
                       now={now}
                       actions={baseActions}
+                      showRepo={isMultiRepo}
                     />
                   </TaskGroupSection>
                 )}
@@ -972,6 +984,7 @@ export function BoardScreen() {
                       done={done}
                       now={now}
                       actions={frontierActions}
+                      showRepo={isMultiRepo}
                     />
                   </TaskGroupSection>
                 )}
@@ -988,7 +1001,13 @@ export function BoardScreen() {
                     collapsed={collapsed.has("done")}
                     onToggle={() => toggle("done")}
                   >
-                    <TaskList tasks={tiers.done} agents={agents} done={done} now={now} />
+                    <TaskList
+                      tasks={tiers.done}
+                      agents={agents}
+                      done={done}
+                      now={now}
+                      showRepo={isMultiRepo}
+                    />
                   </TaskGroupSection>
                 )}
                 {tiers.dropped.length > 0 && (
@@ -1004,7 +1023,13 @@ export function BoardScreen() {
                     collapsed={!droppedOpen}
                     onToggle={() => setDroppedOpen((prev) => !prev)}
                   >
-                    <TaskList tasks={tiers.dropped} agents={agents} done={done} now={now} />
+                    <TaskList
+                      tasks={tiers.dropped}
+                      agents={agents}
+                      done={done}
+                      now={now}
+                      showRepo={isMultiRepo}
+                    />
                   </TaskGroupSection>
                 )}
               </TaskBoard>
@@ -1261,6 +1286,7 @@ interface TaskRowData {
   done: ReadonlySet<string> | undefined;
   now: number;
   actions?: TaskRowActions | undefined;
+  showRepo: boolean;
   prevSamePriorityId?: string | undefined;
   nextSamePriorityId?: string | undefined;
   dropping: boolean;
@@ -1450,12 +1476,14 @@ export function TaskList({
   done,
   now,
   actions,
+  showRepo = false,
 }: {
   tasks: Task[];
   agents: Map<string, Agent>;
   done?: ReadonlySet<string>;
   now: number;
   actions?: TaskRowActions | undefined;
+  showRepo?: boolean | undefined;
 }) {
   const [droppingId, setDroppingId] = useState<string | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -1499,12 +1527,13 @@ export function TaskList({
         done,
         now,
         actions,
+        showRepo,
         prevSamePriorityId: neighbors.get(task.id)?.prev,
         nextSamePriorityId: neighbors.get(task.id)?.next,
         dropping: droppingId === task.id,
         onStartDrop: () => setDroppingId(task.id),
       })),
-    [tasks, agents, done, now, actions, neighbors, droppingId],
+    [tasks, agents, done, now, actions, showRepo, neighbors, droppingId],
   );
   const columns = hasActions ? actionColumns : baseColumns;
   const table = useTable({ features, columns, data, getRowId: (row) => row.task.id });
@@ -1620,7 +1649,7 @@ export function TaskList({
 const DEPENDENCY =
   "relative z-1 inline-flex min-h-6 items-center gap-1 text-meta text-muted-foreground";
 
-function TaskMain({ task, done, now }: TaskRowData) {
+function TaskMain({ task, done, now, showRepo }: TaskRowData) {
   // Blockers already done no longer hold the task up.
   const blockers = done ? task.blockers.filter((id) => !done.has(id)) : [];
   // Only a date still ahead holds an open task up.
@@ -1639,6 +1668,7 @@ function TaskMain({ task, done, now }: TaskRowData) {
         <PlainText className="whitespace-normal" text={task.title} />
       </Link>
       <TaskSignalBadges task={task} />
+      {showRepo && task.repo && <RepoBadge repo={task.repo} />}
       {/* What the task waits for is muted text with an icon; outlined chips are tags. */}
       {blockers.length > 0 && (
         <span className={DEPENDENCY} data-dependency="blockers">

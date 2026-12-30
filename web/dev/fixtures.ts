@@ -320,6 +320,7 @@ export function createFixtures(now: number): Fixtures {
     not_before: null,
     auto: true,
     wait_for_device: null,
+    repo: null,
     created_by: id("t3:c2d0"),
     version: version++,
     feedback: null,
