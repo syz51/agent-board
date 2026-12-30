@@ -635,18 +635,18 @@ async fn antigravity_usage_cli_timeouts_and_auth_failures_back_off_exponentially
 
     // 4. Interactive OAuth hang (`consumerOAuth: starting OAuth flow`) aborts immediately
     //    (even with a long timeout) and backs off exponentially instead of burning 20s.
-    let oauth_counter = dir.path().join("oauth-calls.txt");
-    let oauth_bin = dir.path().join("antigravity-oauth");
+    let interactive_login_counter = dir.path().join("oauth-calls.txt");
+    let interactive_login_bin = dir.path().join("antigravity-oauth");
     crate::test_script::write_script(
-        &oauth_bin,
+        &interactive_login_bin,
         &format!(
             "#!/bin/sh\nprintf 'call\\n' >> '{}'\necho 'consumerOAuth: starting OAuth flow' >&2\nsleep 30\n",
-            oauth_counter.display()
+            interactive_login_counter.display()
         ),
     );
 
     daemon.usage_source = UsageSource::Antigravity {
-        cli_bin: Some(oauth_bin),
+        cli_bin: Some(interactive_login_bin),
         snapshots: Vec::new(),
     };
     daemon.antigravity_cli_timeout = Duration::from_secs(10);
@@ -658,12 +658,12 @@ async fn antigravity_usage_cli_timeouts_and_auth_failures_back_off_exponentially
     let started = std::time::Instant::now();
     daemon.refresh_usage(t_oauth).await;
     assert!(started.elapsed() < Duration::from_secs(3));
-    assert_eq!(count_calls(&oauth_counter), 1);
+    assert_eq!(count_calls(&interactive_login_counter), 1);
     assert_eq!(daemon.usage_retry_at, Some(t_oauth + TimeDelta::minutes(5)));
 
     // Still backed off at +2m.
     daemon.refresh_usage(t_oauth + TimeDelta::minutes(2)).await;
-    assert_eq!(count_calls(&oauth_counter), 1);
+    assert_eq!(count_calls(&interactive_login_counter), 1);
 
     // While `acp` is in `runner_auth_backoffs`, usage CLI is skipped even past `usage_retry_at`.
     let board_slug: BoardSlug = "factory".parse().unwrap();
@@ -677,7 +677,7 @@ async fn antigravity_usage_cli_timeouts_and_auth_failures_back_off_exponentially
     );
     daemon.refresh_usage(t_oauth + TimeDelta::minutes(5)).await;
     assert_eq!(
-        count_calls(&oauth_counter),
+        count_calls(&interactive_login_counter),
         1,
         "usage probe must skip while acp runner auth backoff is active"
     );

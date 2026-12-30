@@ -46,6 +46,16 @@ use tokio::sync::watch;
 
 type RecordedWakes = Arc<Mutex<Vec<(String, String)>>>;
 
+fn outcome_kind(outcome: &SecretToolOutcome) -> &'static str {
+    match outcome {
+        SecretToolOutcome::Saved { .. } => "Saved",
+        SecretToolOutcome::Pending { .. } => "Pending",
+        SecretToolOutcome::Declined => "Declined",
+        SecretToolOutcome::TimedOut => "TimedOut",
+        SecretToolOutcome::Cancelled => "Cancelled",
+    }
+}
+
 struct MockWakeHost {
     wakes: RecordedWakes,
 }
@@ -322,7 +332,10 @@ async fn uds_local_card_saves_0600_file_and_detaches_with_wake_when_slow() {
             assert_eq!(note, PENDING_DETACH_NOTE);
             request_id
         }
-        other => panic!("expected Pending after sync_wait detach, got {other:?}"),
+        other => panic!(
+            "expected Pending after sync_wait detach, got {}",
+            outcome_kind(&other)
+        ),
     };
 
     uds_server.await.unwrap();
@@ -368,7 +381,10 @@ async fn uds_local_card_saves_0600_file_and_detaches_with_wake_when_slow() {
         SecretToolOutcome::Saved { file, .. } => {
             assert_eq!(file, expected_file.display().to_string());
         }
-        other => panic!("expected sudo_scope reuse Saved, got {other:?}"),
+        other => panic!(
+            "expected sudo_scope reuse Saved, got {}",
+            outcome_kind(&other)
+        ),
     }
 }
 
@@ -472,15 +488,15 @@ async fn headless_uds_falls_back_to_tailscale_web_and_daemon_delivers_without_sq
                 local_prompt_reason
                     .as_deref()
                     .is_some_and(|r| r.contains("backend_error") && r.contains("headless mode")),
-                "expected backend_error reason, got {local_prompt_reason:?}"
+                "expected backend_error reason"
             );
             request_id
         }
-        other => panic!("expected Pending, got {other:?}"),
+        other => panic!("expected Pending, got {}", outcome_kind(&other)),
     };
 
     // Device/agent tokens MUST be forbidden from listing or submitting secrets.
-    assert!(agent_client.list_secrets().await.is_err());
+    assert!(agent_client.list_pending_prompts().await.is_err());
     assert!(
         agent_client
             .submit_secret(
@@ -494,7 +510,7 @@ async fn headless_uds_falls_back_to_tailscale_web_and_daemon_delivers_without_sq
     );
 
     // User sees the pending secret in `GET /v1/secrets` and submits via Tailscale Web UI.
-    let pending = user_client.list_secrets().await.unwrap();
+    let pending = user_client.list_pending_prompts().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].request_id, request_id);
 
@@ -910,7 +926,10 @@ async fn detach_boundary_direct_submit_writes_0600_file_cancels_uds_and_does_not
     let outcome = execute_request_secret(params, runtime).await.unwrap();
     let saved_file = match outcome {
         SecretToolOutcome::Saved { file, .. } => file,
-        other => panic!("expected synchronous Saved at detach boundary, got {other:?}"),
+        other => panic!(
+            "expected synchronous Saved at detach boundary, got {}",
+            outcome_kind(&other)
+        ),
     };
 
     assert_eq!(
@@ -1016,7 +1035,10 @@ async fn detach_boundary_daemon_submit_returns_sync_cancels_uds_and_does_not_wak
             assert_eq!(file, daemon_file);
             assert_eq!(e, expires_at);
         }
-        other => panic!("expected synchronous Saved from daemon submit, got {other:?}"),
+        other => panic!(
+            "expected synchronous Saved from daemon submit, got {}",
+            outcome_kind(&other)
+        ),
     }
 
     let prompted_id = uds.prompted.lock().unwrap().first().cloned().unwrap();
@@ -1102,7 +1124,10 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
             web_url,
             ..
         } => (request_id, web_url),
-        other => panic!("expected Pending from first call, got {other:?}"),
+        other => panic!(
+            "expected Pending from first call, got {}",
+            outcome_kind(&other)
+        ),
     };
     assert_eq!(
         web_url1.as_deref(),
@@ -1136,7 +1161,10 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
             web_url,
             ..
         } => (request_id, web_url),
-        other => panic!("expected Pending from deduplicated second call, got {other:?}"),
+        other => panic!(
+            "expected Pending from deduplicated second call, got {}",
+            outcome_kind(&other)
+        ),
     };
     assert_eq!(
         id2, id1,
@@ -1166,7 +1194,7 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
     );
 
     // Server still tracks only the single pending prompt `id1`.
-    let pending = user_client.list_secrets().await.unwrap();
+    let pending = user_client.list_pending_prompts().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].request_id, id1);
 
@@ -1207,12 +1235,15 @@ async fn idempotency_key_deduplicates_inflight_web_prompt_and_cancels_duplicate_
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "dedup-secret-99");
             assert!(
                 file.ends_with(&id1),
-                "saved file {file} should use canonical deduplicated request_id {id1}"
+                "saved file should use canonical deduplicated request_id"
             );
         }
-        other => panic!("expected Saved from deduplicated waiter, got {other:?}"),
+        other => panic!(
+            "expected Saved from deduplicated waiter, got {}",
+            outcome_kind(&other)
+        ),
     }
-    assert!(user_client.list_secrets().await.unwrap().is_empty());
+    assert!(user_client.list_pending_prompts().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1275,7 +1306,10 @@ async fn detached_web_decline_wakes_once_when_both_board_watch_and_board_mcp_are
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
-        other => panic!("expected Pending after sync_wait detach, got {other:?}"),
+        other => panic!(
+            "expected Pending after sync_wait detach, got {}",
+            outcome_kind(&other)
+        ),
     };
 
     // Let background `/wait` long-poll settle, then decline via Web UI.
@@ -1398,7 +1432,10 @@ async fn detached_web_decline_falls_back_to_board_mcp_wake_when_daemon_does_not_
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
-        other => panic!("expected Pending after sync_wait detach, got {other:?}"),
+        other => panic!(
+            "expected Pending after sync_wait detach, got {}",
+            outcome_kind(&other)
+        ),
     };
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1624,7 +1661,10 @@ async fn detached_web_decline_with_open_uds_card_wakes_once_and_preserves_declin
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
-        other => panic!("expected Pending after sync_wait detach, got {other:?}"),
+        other => panic!(
+            "expected Pending after sync_wait detach, got {}",
+            outcome_kind(&other)
+        ),
     };
     *cancel_id.lock().unwrap() = Some(request_id.clone());
 
@@ -1768,7 +1808,10 @@ async fn detached_web_submit_with_open_uds_card_resolves_saved_without_409_and_w
     };
     let request_id = match execute_request_secret(params, runtime).await.unwrap() {
         SecretToolOutcome::Pending { request_id, .. } => request_id,
-        other => panic!("expected Pending after sync_wait detach, got {other:?}"),
+        other => panic!(
+            "expected Pending after sync_wait detach, got {}",
+            outcome_kind(&other)
+        ),
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1903,7 +1946,7 @@ async fn sync_web_submit_with_open_uds_card_returns_saved_not_cancelled() {
     // Wait for prompt creation on board-server, then submit via Web UI while UDS card is open.
     let mut pending_id = None;
     for _ in 0..40 {
-        let pending = user_client.list_secrets().await.unwrap();
+        let pending = user_client.list_pending_prompts().await.unwrap();
         if let Some(first) = pending.first() {
             pending_id = Some(first.request_id.clone());
             break;
@@ -1935,7 +1978,10 @@ async fn sync_web_submit_with_open_uds_card_returns_saved_not_cancelled() {
                 "sync-web-secret-42"
             );
         }
-        other => panic!("expected synchronous Saved outcome, got {other:?}"),
+        other => panic!(
+            "expected synchronous Saved outcome, got {}",
+            outcome_kind(&other)
+        ),
     }
 
     poller.abort();
@@ -2204,7 +2250,7 @@ async fn desktop_uds_always_sends_non_empty_agent_id_when_agent_is_none() {
         SecretToolOutcome::Saved { file, .. } => {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "no-agent-secret");
         }
-        other => panic!("expected Saved, got {other:?}"),
+        other => panic!("expected Saved, got {}", outcome_kind(&other)),
     }
 }
 
@@ -2339,10 +2385,13 @@ async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegra
                 local_prompt_reason
                     .as_deref()
                     .is_some_and(|r| r.contains("laptop-air") && r.contains("orcad")),
-                "expected remote host diagnostic, got {local_prompt_reason:?}"
+                "expected remote host diagnostic"
             );
         }
-        other => panic!("expected Pending for remote orcad, got {other:?}"),
+        other => panic!(
+            "expected Pending for remote orcad, got {}",
+            outcome_kind(&other)
+        ),
     }
 
     // 2. Missing socket path: `local_prompt = skipped`, `notify_telegram_after_secs == Some(0)`.
@@ -2378,10 +2427,13 @@ async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegra
                 local_prompt_reason
                     .as_deref()
                     .is_some_and(|r| r.contains("not found")),
-                "expected missing socket reason, got {local_prompt_reason:?}"
+                "expected missing socket reason"
             );
         }
-        other => panic!("expected Pending for skipped UDS, got {other:?}"),
+        other => panic!(
+            "expected Pending for skipped UDS, got {}",
+            outcome_kind(&other)
+        ),
     }
 
     // 3. Delayed UDS rejection (after 150ms fast probe, before sync_wait detach):
@@ -2435,10 +2487,13 @@ async fn pending_outcome_reports_uds_observability_and_remote_orcad_zero_telegra
                 local_prompt_reason
                     .as_deref()
                     .is_some_and(|r| r.contains("screen_locked")),
-                "expected late screen_locked reason, got {local_prompt_reason:?}"
+                "expected late screen_locked reason"
             );
         }
-        other => panic!("expected Pending for late UDS failure, got {other:?}"),
+        other => panic!(
+            "expected Pending for late UDS failure, got {}",
+            outcome_kind(&other)
+        ),
     }
 
     let delays = mock_state.notify_delays.lock().unwrap().clone();
@@ -3003,11 +3058,14 @@ async fn managed_acp_detach_parks_task_blocked_and_submit_unblocks_without_dupli
             assert_eq!(note, format_detached_parked_note(&task.id, &request_id));
             assert!(
                 !note.contains("woken automatically"),
-                "managed ACP detach note must not claim an ACP worker will be woken: {note}"
+                "managed ACP detach note must not claim an ACP worker will be woken"
             );
             request_id
         }
-        other => panic!("expected Pending with parked_task, got {other:?}"),
+        other => panic!(
+            "expected Pending with parked_task, got {}",
+            outcome_kind(&other)
+        ),
     };
 
     // Task must now be parked `blocked` (not `doing`), leases released, and Trail Rule note recorded.
@@ -3019,7 +3077,7 @@ async fn managed_acp_detach_parks_task_blocked_and_submit_unblocks_without_dupli
             .blocked_reason
             .as_deref()
             .is_some_and(|r| r.contains(&request_id)),
-        "blocked_reason must reference {request_id}, got {:?}",
+        "blocked_reason must reference the pending request id, got {:?}",
         detail.task.blocked_reason
     );
     assert!(
@@ -3040,7 +3098,7 @@ async fn managed_acp_detach_parks_task_blocked_and_submit_unblocks_without_dupli
     );
 
     // Exactly 1 pending secret card exists and carries task_id metadata.
-    let pending = user_client.list_secrets().await.unwrap();
+    let pending = user_client.list_pending_prompts().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].request_id, request_id);
     assert_eq!(pending[0].task_id.as_ref(), Some(&task.id));
@@ -3057,7 +3115,7 @@ async fn managed_acp_detach_parks_task_blocked_and_submit_unblocks_without_dupli
         .await
         .unwrap();
     assert_eq!(submitted.status, SecretPromptStatus::Saved);
-    assert!(user_client.list_secrets().await.unwrap().is_empty());
+    assert!(user_client.list_pending_prompts().await.unwrap().is_empty());
 
     // Task must be automatically unblocked back to `open`, ready, with a non-secret note
     // naming the saved 0600 file path and NEVER leaking plaintext into SQLite.
@@ -3140,10 +3198,13 @@ async fn managed_acp_detach_parks_task_blocked_and_submit_unblocks_without_dupli
         SecretToolOutcome::Saved { file, .. } => {
             assert_eq!(file, saved_file.display().to_string());
         }
-        other => panic!("expected worker 2 to reuse saved 0600 secret file, got {other:?}"),
+        other => panic!(
+            "expected worker 2 to reuse saved 0600 secret file, got {}",
+            outcome_kind(&other)
+        ),
     }
     assert!(
-        user_client.list_secrets().await.unwrap().is_empty(),
+        user_client.list_pending_prompts().await.unwrap().is_empty(),
         "worker 2 must not open a duplicate pending secret card"
     );
 
@@ -3298,7 +3359,7 @@ async fn server_auto_detects_managed_acp_run_and_deduplicates_detached_task_secr
         .unwrap();
     assert_eq!(dedup.request_id, "sec-legacy-acp-1");
     assert_eq!(
-        user_client.list_secrets().await.unwrap().len(),
+        user_client.list_pending_prompts().await.unwrap().len(),
         1,
         "must not create duplicate pending secret cards for the same task"
     );
@@ -3604,10 +3665,13 @@ async fn linux_desktop_socket_discovery_finds_xdg_runtime_socket_and_reports_acc
                     .as_deref()
                     .is_some_and(|r| r.contains("backend_error")
                         && r.contains("native secret prompt card is not supported")),
-                "expected accurate Linux desktopd backend_error reason, got {local_prompt_reason:?}"
+                "expected accurate Linux desktopd backend_error reason"
             );
         }
-        other => panic!("expected Pending with accurate desktopd reason, got {other:?}"),
+        other => panic!(
+            "expected Pending with accurate desktopd reason, got {}",
+            outcome_kind(&other)
+        ),
     }
 }
 
@@ -3941,7 +4005,7 @@ async fn manually_reopened_doing_task_reparks_when_followup_worker_deduplicates_
         .await
         .unwrap();
     assert_eq!(dedup.request_id, "sec-reopen-1");
-    assert_eq!(user_client.list_secrets().await.unwrap().len(), 1);
+    assert_eq!(user_client.list_pending_prompts().await.unwrap().len(), 1);
 
     let detached2 = agent2_client
         .detach_secret(&dedup.request_id)

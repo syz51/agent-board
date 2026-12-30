@@ -13958,3 +13958,87 @@ async fn saved_secret_with_open_ask_or_undone_blocker_updates_blocked_reason_wit
         );
     }
 }
+
+#[tokio::test]
+async fn cancel_secret_bounds_and_validates_optional_json_body() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let t = T::new();
+    let create = |req_id: &str| {
+        json!({
+            "request_id": req_id,
+            "device": "mac",
+            "agent": A,
+            "session": "sess-cancel-bounds",
+            "label": "Deploy token",
+            "reason": "Need token for deploy",
+            "fields": [{ "name": "value", "label": "Token", "optional": false }],
+            "ttl_secs": 300,
+            "prompt_ttl_secs": 300,
+            "notify_telegram_after_secs": 60
+        })
+    };
+
+    // 1. Empty body cancels cleanly with defaults (`answered_locally = false`).
+    t.ok("POST", "/v1/secrets", Some(A), Some(create("sec-empty")))
+        .await;
+    let empty_cancelled = t
+        .ok("POST", "/v1/secrets/sec-empty/cancel", Some(A), None)
+        .await;
+    assert_eq!(empty_cancelled["status"], "cancelled");
+
+    // 2. Valid JSON body parses `answered_locally: true`.
+    t.ok("POST", "/v1/secrets", Some(A), Some(create("sec-valid")))
+        .await;
+    let valid_cancelled = t
+        .ok(
+            "POST",
+            "/v1/secrets/sec-valid/cancel",
+            Some(A),
+            Some(json!({ "answered_locally": true, "reason": "answered on mac" })),
+        )
+        .await;
+    assert_eq!(valid_cancelled["status"], "saved");
+
+    // 3. Malformed JSON returns 400 `invalid` with an actionable `next` hint.
+    t.ok("POST", "/v1/secrets", Some(A), Some(create("sec-bad")))
+        .await;
+    let bearer = format!("Bearer {}", t.token);
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri("/v1/secrets/sec-bad/cancel")
+        .header("authorization", &bearer)
+        .header("x-board-agent", A)
+        .header("content-type", "application/json")
+        .body(Body::from("{not valid json"))
+        .unwrap();
+    let bad_resp = t.app.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_bytes = axum::body::to_bytes(bad_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let bad_json: Value = serde_json::from_slice(&bad_bytes).unwrap();
+    assert_eq!(bad_json["code"], "invalid");
+    assert!(bad_json["next"].is_string());
+
+    // 4. Oversized body (> 16 KiB) is rejected with 400 `invalid` before deserialization.
+    let big_reason = "x".repeat(20 * 1024);
+    let (code, err_code, body) = t
+        .fail(
+            "POST",
+            "/v1/secrets/sec-bad/cancel",
+            Some(A),
+            Some(json!({ "reason": big_reason })),
+        )
+        .await;
+    assert_eq!(code, 400);
+    assert_eq!(err_code, "invalid");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("exceeds")),
+        "expected size-limit error message, got {body}"
+    );
+}

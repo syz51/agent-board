@@ -4362,8 +4362,7 @@ esac
         formatted
             .text
             .contains(&format!("worktree_id: {expected_wt_id}")),
-        "CLI output must include worktree_id: {}",
-        formatted.text
+        "CLI output must include worktree_id: {expected_wt_id}"
     );
     assert_eq!(
         formatted.json["worktree_id"].as_str(),

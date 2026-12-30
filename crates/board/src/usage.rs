@@ -1291,16 +1291,20 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
 
         // Interactive OAuth launch on stderr must abort immediately as Ok(None) instead of
         // waiting out the full timeout.
-        let oauth_hang = dir.path().join("antigravity-oauth");
+        let interactive_login_hang = dir.path().join("antigravity-oauth");
         crate::test_script::write_script(
-            &oauth_hang,
+            &interactive_login_hang,
             "#!/bin/sh\necho 'consumerOAuth: starting OAuth flow' >&2\nsleep 30\n",
         );
 
         let started = std::time::Instant::now();
-        let res = read_antigravity_cli_with_timeout(&oauth_hang, now, Duration::from_secs(10))
-            .await
-            .expect("interactive oauth abort returns Ok(None)");
+        let res = read_antigravity_cli_with_timeout(
+            &interactive_login_hang,
+            now,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("interactive oauth abort returns Ok(None)");
         assert_eq!(res, None);
         assert!(
             started.elapsed() < Duration::from_secs(3),
