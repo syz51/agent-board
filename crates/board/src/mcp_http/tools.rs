@@ -1651,7 +1651,7 @@ impl FleetMcp {
                     prefer_warm_repo: false,
                     preferred_devices: Vec::new(),
                 });
-                let repo = a.repo.as_deref().map(ops::task_repo_key).transpose()?;
+                let repo = a.repo.as_deref().map(ops::task_repo_input).transpose()?;
                 let body = CreateTask {
                     board: a.board,
                     agent: self.agent_id.clone(),
@@ -3435,6 +3435,189 @@ mod tests {
             .await
             .unwrap();
         assert!(!out.contains("both blockers and blocked_reason"), "{out}");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn task_add_and_update_resolve_non_github_two_segment_and_explicit_host_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_db = dir.path().join("board.sqlite");
+        let db = board_server::Db::open(&server_db).unwrap();
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let token = board_server::create_device(&server_db, &device, true).unwrap();
+        let srv_cfg = board_server::ServerConfig::new(&server_db);
+        let clock = Arc::new(board_server::ManualClock::new(
+            "2026-12-30T12:00:00Z".parse().unwrap(),
+        ));
+        let state = board_server::AppState::new(db, &srv_cfg, clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        let server_url = format!("http://{addr}");
+
+        let user_client = Client::new(&server_url, token, None, None).unwrap();
+        for (slug, repos) in [
+            ("gl", vec!["gitlab.com/acme/widget".to_owned()]),
+            ("local-host", vec!["local/masters".to_owned()]),
+            ("gh", vec!["github.com/acme/gh".to_owned()]),
+        ] {
+            user_client
+                .create_board(&board_proto::CreateBoard {
+                    slug: slug.parse().unwrap(),
+                    title: slug.to_owned(),
+                    goal: String::new(),
+                    repos,
+                    autopilot: true,
+                    home_devices: Vec::new(),
+                    temporary: false,
+                })
+                .await
+                .unwrap();
+        }
+
+        let mcp = FleetMcp::new(
+            user_client.clone(),
+            "antigravity:mcp-http".parse().unwrap(),
+            device,
+        );
+
+        // 1. Non-GitHub board: bare owner/repo resolves against gitlab.com on add & update.
+        mcp.call(
+            "task_add",
+            json!({"board": "gl", "title": "GitLab task", "repo": "acme/widget"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            user_client
+                .task(&"gl-1".parse().unwrap())
+                .await
+                .unwrap()
+                .task
+                .repo
+                .as_deref(),
+            Some("gitlab.com/acme/widget")
+        );
+        mcp.call(
+            "task_update",
+            json!({"id": "gl-1", "repo": "Acme/Widget.git"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            user_client
+                .task(&"gl-1".parse().unwrap())
+                .await
+                .unwrap()
+                .task
+                .repo
+                .as_deref(),
+            Some("gitlab.com/acme/widget")
+        );
+
+        // 2. Explicit 2-segment board repo: bare local/masters is preserved on add & update.
+        mcp.call(
+            "task_add",
+            json!({"board": "local-host", "title": "Local host task", "repo": "local/masters"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            user_client
+                .task(&"local-host-1".parse().unwrap())
+                .await
+                .unwrap()
+                .task
+                .repo
+                .as_deref(),
+            Some("local/masters")
+        );
+        mcp.call(
+            "task_update",
+            json!({"id": "local-host-1", "repo": "local/masters"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            user_client
+                .task(&"local-host-1".parse().unwrap())
+                .await
+                .unwrap()
+                .task
+                .repo
+                .as_deref(),
+            Some("local/masters")
+        );
+
+        // 3. Explicit scheme/scp single-label hosts on a GitHub board stay local/masters,
+        //    while bare owner/repo defaults to github.com/<owner>/<repo>.
+        mcp.call(
+            "task_add",
+            json!({"board": "gh", "title": "Explicit https", "repo": "https://local/masters"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            user_client
+                .task(&"gh-1".parse().unwrap())
+                .await
+                .unwrap()
+                .task
+                .repo
+                .as_deref(),
+            Some("local/masters")
+        );
+        mcp.call(
+            "task_add",
+            json!({"board": "gh", "title": "Explicit scp", "repo": "git@local:masters"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            user_client
+                .task(&"gh-2".parse().unwrap())
+                .await
+                .unwrap()
+                .task
+                .repo
+                .as_deref(),
+            Some("local/masters")
+        );
+        mcp.call(
+            "task_update",
+            json!({"id": "gh-1", "repo": "https://user:pass@local:8443/masters.git"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            user_client
+                .task(&"gh-1".parse().unwrap())
+                .await
+                .unwrap()
+                .task
+                .repo
+                .as_deref(),
+            Some("local/masters")
+        );
+        mcp.call(
+            "task_add",
+            json!({"board": "gh", "title": "Bare github", "repo": "acme/tool"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            user_client
+                .task(&"gh-3".parse().unwrap())
+                .await
+                .unwrap()
+                .task
+                .repo
+                .as_deref(),
+            Some("github.com/acme/tool")
+        );
 
         server_task.abort();
     }

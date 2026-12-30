@@ -106,10 +106,11 @@ pub(crate) fn should_skip_for_task(detail: &TaskDetail, cwd_repo_key: Option<&st
 }
 
 fn same_repo(a: &str, b: &str) -> bool {
-    let norm = |s: &str| {
-        board_proto::canonicalize_task_repo(s, &[]).unwrap_or_else(|| s.trim().to_ascii_lowercase())
-    };
-    norm(a) == norm(b)
+    let norm_a = board_proto::canonicalize_task_repo(a, &[b.to_owned()])
+        .unwrap_or_else(|| a.trim().to_ascii_lowercase());
+    let norm_b = board_proto::canonicalize_task_repo(b, &[a.to_owned()])
+        .unwrap_or_else(|| b.trim().to_ascii_lowercase());
+    norm_a == norm_b
 }
 
 /// Inspects `repo_root` against `origin/<base>` without mutating the working tree, index,
@@ -1013,5 +1014,21 @@ CONFLICT (modify/delete): src/b.rs deleted in HEAD and modified in origin/main.
             matches!(skipped, ReviewGitOutcome::Skipped(_)),
             "{skipped:?}"
         );
+    }
+
+    #[test]
+    fn same_repo_matches_bare_owner_repo_across_hosts() {
+        assert!(same_repo("acme/widget", "github.com/acme/widget"));
+        assert!(same_repo("acme/widget", "gitlab.com/acme/widget"));
+        assert!(same_repo("gitlab.com/acme/widget", "acme/widget"));
+        assert!(same_repo("local/masters", "local/masters"));
+        assert!(!same_repo(
+            "https://local/masters",
+            "github.com/local/masters"
+        ));
+        assert!(!same_repo(
+            "gitlab.com/acme/widget",
+            "github.com/acme/widget"
+        ));
     }
 }

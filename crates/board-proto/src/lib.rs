@@ -22,7 +22,7 @@ pub use redact::{redact_secrets, redact_tail};
 pub use repo::{
     LOCAL_REPO_PREFIX, REPO_KEY_MAX, canonicalize_task_repo, infer_task_repo, is_local_repo_key,
     lease_repos_from_history, local_repo_key, normalize_remote_repo, normalize_repo,
-    resolve_task_repo,
+    normalize_task_repo_input, resolve_task_repo,
 };
 pub use secret::*;
 

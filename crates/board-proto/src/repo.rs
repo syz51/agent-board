@@ -255,6 +255,29 @@ pub fn canonicalize_task_repo(raw: &str, board_repos: &[String]) -> Option<Strin
     (canonical.len() <= REPO_KEY_MAX).then_some(canonical)
 }
 
+/// Normalizes a task repository string on a client before sending it to `POST /v1/tasks`
+/// or `PATCH /v1/tasks/{id}`, preserving server-side [`canonicalize_task_repo`] semantics:
+///
+/// - Validates and normalizes `raw` via [`normalize_repo`] (stripping credentials, ports,
+///   `.git`, and leading/trailing slashes, and lowercasing ASCII).
+/// - Leaves bare `owner/repo` shorthands unprefixed so the server resolves them against
+///   `board.repos` (non-GitHub boards, explicit 2-segment board repos, or `github.com/`).
+/// - When an explicit scheme (`://`) or scp (`:`) URL normalizes to a 2-segment dotless
+///   key (such as `https://local/masters` or `git@local:masters` -> `local/masters`),
+///   encodes it in credential-free scp form (`local:masters`) so the server preserves the
+///   explicit single-label host instead of mistaking it for a bare `owner/repo` shorthand.
+pub fn normalize_task_repo_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let norm = normalize_repo(trimmed)?;
+    if (trimmed.contains("://") || trimmed.contains(':'))
+        && is_bare_owner_repo(&norm)
+        && let Some((host, path)) = norm.split_once('/')
+    {
+        return Some(format!("{host}:{path}"));
+    }
+    Some(norm)
+}
+
 /// Resolves the effective target repository for a task on a board:
 /// 1. Explicit `task_repo` when set, canonicalizing bare `owner/repo` values against
 ///    `board_repos` or `github.com/<owner>/<repo>` via [`canonicalize_task_repo`].
@@ -1043,6 +1066,88 @@ mod tests {
         assert_eq!(canonicalize_task_repo("only-one-segment", &gh_board), None);
         let too_long = format!("org/{}", "a".repeat(REPO_KEY_MAX - "org/".len() - 2));
         assert_eq!(canonicalize_task_repo(&too_long, &[]), None);
+    }
+
+    #[test]
+    fn normalize_task_repo_input_preserves_canonicalization_semantics() {
+        assert_eq!(
+            normalize_task_repo_input("acme/widget").as_deref(),
+            Some("acme/widget")
+        );
+        assert_eq!(
+            normalize_task_repo_input("Acme/Widget.git").as_deref(),
+            Some("acme/widget")
+        );
+        assert_eq!(
+            normalize_task_repo_input("local/masters").as_deref(),
+            Some("local/masters")
+        );
+        assert_eq!(
+            normalize_task_repo_input("https://local/masters").as_deref(),
+            Some("local:masters")
+        );
+        assert_eq!(
+            normalize_task_repo_input("git@local:masters").as_deref(),
+            Some("local:masters")
+        );
+        assert_eq!(
+            normalize_task_repo_input("https://user:secret@local:8443/masters.git").as_deref(),
+            Some("local:masters")
+        );
+        assert_eq!(
+            normalize_task_repo_input("https://github.com/Acme/App.git").as_deref(),
+            Some("github.com/acme/app")
+        );
+        assert_eq!(
+            normalize_task_repo_input("git@github.com:Acme/App.git").as_deref(),
+            Some("github.com/acme/app")
+        );
+        assert_eq!(
+            normalize_task_repo_input("local://masters").as_deref(),
+            Some("local://masters")
+        );
+        assert_eq!(normalize_task_repo_input("/abs/path"), None);
+
+        let inputs = [
+            "acme/widget",
+            "Acme/Widget.git",
+            "local/masters",
+            "https://local/masters",
+            "git@local:masters",
+            "https://user:secret@local:8443/masters.git",
+            "localhost/app",
+            "https://localhost/app",
+            "example.com/repo",
+            "gitea/org/repo",
+            "https://github.com/Acme/App.git",
+            "git@gitlab.com:Acme/Widget.git",
+            "local://masters",
+            "acme/a:b",
+        ];
+        let board_sets: &[&[&str]] = &[
+            &[],
+            &["github.com/acme/widget"],
+            &["gitlab.com/acme/widget"],
+            &["local/masters"],
+            &["github.com/acme/widget", "gitlab.com/acme/widget"],
+        ];
+        for raw in inputs {
+            let wire = normalize_task_repo_input(raw)
+                .unwrap_or_else(|| panic!("expected valid input for {raw:?}"));
+            assert_eq!(
+                normalize_repo(&wire),
+                normalize_repo(raw),
+                "older server normalize_repo parity failed for {raw:?} -> {wire:?}"
+            );
+            for set in board_sets {
+                let board_repos: Vec<String> = set.iter().map(|s| (*s).to_owned()).collect();
+                assert_eq!(
+                    canonicalize_task_repo(&wire, &board_repos),
+                    canonicalize_task_repo(raw, &board_repos),
+                    "server canonicalization mismatch for {raw:?} -> {wire:?} with board_repos={board_repos:?}"
+                );
+            }
+        }
     }
 
     #[test]
