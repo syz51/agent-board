@@ -900,8 +900,16 @@ impl Daemon {
             let _ = self.db.remove_resource(&format!("run:{run_id}"));
             self.state.managed_runs.remove(&run_id);
             let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
+            self.sync_resource_ledger(now);
+            // Persist removal after each preempted run so a SIGKILL mid-loop or during
+            // `flush()` cannot leave already-preempted runs in `watch_state` and produce
+            // duplicate post-restart `managed_run_interrupted` drops.
+            if let Err(err) = self.save_at(now) {
+                tracing::warn!(
+                    "saving daemon state after preempting in-flight ACP run {run_id}: {err:#}"
+                );
+            }
         }
-        self.sync_resource_ledger(now);
     }
 
     /// Finalizes in-flight ACP runs, sends what is queued within [`Timing::stop_budget`], and

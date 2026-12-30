@@ -2618,8 +2618,9 @@ pub(crate) const TERMINAL_RUN_EVENT_SEQ_SQL: &str = "\
     SELECT MAX(seq) FROM events \
     WHERE json_extract(payload, '$.run_id') = ?1 \
       AND ( \
-          (type = 'run_cancelled' \
-           AND COALESCE(json_extract(payload, '$.status'), '') != 'cancel_requested') \
+          type = 'run_orphaned' \
+          OR (type = 'run_cancelled' \
+              AND COALESCE(json_extract(payload, '$.status'), '') != 'cancel_requested') \
           OR (type = 'run_updated' \
               AND json_extract(payload, '$.to') IN ('succeeded', 'failed', 'preempted', 'cancelled')) \
       )";
@@ -2742,6 +2743,130 @@ fn latest_finished_managed_run(
 /// registration, or delegated child still at work.
 pub(crate) fn is_finished_managed_agent(cx: &Ctx<'_>, agent: &AgentId) -> Result<bool> {
     Ok(latest_finished_managed_run(cx, agent, true)?.is_some())
+}
+
+/// Returns `(run_id, run_state, ended_at_ms)` when `owner` is a non-resumable managed worker
+/// whose latest started terminal managed run targeted `task_id` (`kind = 'worker'`) and ended
+/// in a terminal state (`succeeded`, `failed`, `preempted`, `cancelled`, or `orphaned`), with
+/// no active run on `owner` or `task_id`, no live coordinator lease or judge registration, and
+/// no subsequent interactive resume.
+///
+/// Used by `HousekeepingAction::ReleaseAwayOwner` to promptly reopen (or park `blocked` on an
+/// open ask) `doing` tasks abandoned by one-shot managed runners (e.g. `acp` preempted during
+/// a daemon restart or crashed/orphaned) instead of waiting 65 minutes for `idle_doing`.
+pub(crate) fn terminal_non_resumable_worker_run(
+    cx: &Ctx<'_>,
+    owner: &AgentId,
+    task_id: &TaskId,
+    owner_state: &str,
+    owner_last_seen: i64,
+) -> Result<Option<(RunId, RunState, i64)>> {
+    if owner.as_str().starts_with("dispatch:") {
+        return Ok(None);
+    }
+    let now = cx.now_ms();
+    let busy_sql = format!(
+        "SELECT EXISTS( \
+             SELECT 1 FROM boards b \
+             WHERE b.coordinator = :owner AND b.coordinator_expires_at > :now \
+         ) OR EXISTS( \
+             SELECT 1 FROM judges j WHERE j.agent = :owner AND {} \
+         ) OR EXISTS( \
+             SELECT 1 FROM runs r \
+             WHERE r.agent_id = :owner \
+               AND r.state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
+         ) OR EXISTS( \
+             SELECT 1 FROM runs r \
+             WHERE r.task_id = :task_id AND r.kind = 'worker' \
+               AND r.state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
+         )",
+        crate::ops::judges::LIVE,
+    );
+    let busy: bool = cx.db.prepare_cached(&busy_sql)?.query_row(
+        rusqlite::named_params! {
+            ":owner": owner.as_str(),
+            ":task_id": task_id.as_str(),
+            ":now": now,
+        },
+        |r| r.get(0),
+    )?;
+    if busy {
+        return Ok(None);
+    }
+
+    struct LatestManagedRun {
+        run_id: RunId,
+        kind: RunKind,
+        task_id: Option<TaskId>,
+        run_state: RunState,
+        runner: String,
+        device: String,
+        ended_at: i64,
+    }
+    let latest: Option<LatestManagedRun> = cx
+        .db
+        .prepare_cached(
+            "SELECT id, kind, task_id, state, runner, device, COALESCE(ended_at, updated_at) \
+             FROM runs \
+             WHERE agent_id = ?1 AND origin = 'managed' \
+               AND state IN ('succeeded', 'failed', 'preempted', 'cancelled', 'orphaned') \
+               AND (state != 'cancelled' OR started_at IS NOT NULL) \
+             ORDER BY COALESCE(ended_at, updated_at) DESC, id DESC LIMIT 1",
+        )?
+        .query_row([owner.as_str()], |r| {
+            let task_id = r
+                .get::<_, Option<String>>(2)?
+                .map(|s| parse_id(&s))
+                .transpose()?;
+            Ok(LatestManagedRun {
+                run_id: parse_id(&r.get::<_, String>(0)?)?,
+                kind: parse_enum(&r.get::<_, String>(1)?)?,
+                task_id,
+                run_state: parse_enum(&r.get::<_, String>(3)?)?,
+                runner: r.get(4)?,
+                device: r.get(5)?,
+                ended_at: r.get(6)?,
+            })
+        })
+        .optional()?;
+    let Some(finished) = latest else {
+        return Ok(None);
+    };
+    if finished.kind != RunKind::Worker || finished.task_id.as_ref() != Some(task_id) {
+        return Ok(None);
+    }
+    let capabilities = device_capabilities(cx, &finished.device)?;
+    if board_proto::is_resumable_runner(&finished.runner, &capabilities) {
+        return Ok(None);
+    }
+    // Non-orphaned terminal runs settle non-resumable agents to `ended` inside the run PATCH;
+    // if `owner_state` is `running`, the agent was revived or is still live. Orphaned runs
+    // deliberately leave `agents.state = 'running'` for `end_unseen`, so allow `running` there
+    // while still checking `resumed_after_terminal_run` below.
+    if finished.run_state != RunState::Orphaned && owner_state == "running" {
+        return Ok(None);
+    }
+    // Only check `resumed_after_terminal_run` when the agent is `running` or `idle`: a real
+    // revive from `ended` via `touch_agent` flips `state` back to `running`, whereas a late
+    // exit hook (`set_state(ended)`) or an expired quota pause (`set_state(paused)` whose
+    // `paused_until <= now`) advances `last_seen` without reviving the worker and must not
+    // suppress fast-release.
+    if matches!(owner_state, "running" | "idle")
+        && resumed_after_terminal_run(
+            cx,
+            owner,
+            &finished.run_id,
+            owner_last_seen,
+            finished.ended_at,
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(Some((
+        finished.run_id,
+        finished.run_state,
+        finished.ended_at,
+    )))
 }
 
 /// Transitions a managed run's registered `agent_id` out of `running` (`ended` for
