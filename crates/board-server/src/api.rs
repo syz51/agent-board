@@ -3058,11 +3058,14 @@ async fn decline_secret(
     Ok(Json(view))
 }
 
+/// Maximum request body size accepted by `POST /v1/secrets/{id}/cancel` (16 KiB).
+const MAX_CANCEL_SECRET_BODY_BYTES: usize = 16 * 1024;
+
 async fn cancel_secret(
     State(state): State<AppState>,
     caller: Caller,
     Path(id): Path<String>,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Result<Json<SecretPromptView>> {
     let id = board_proto::validate_secret_request_id(&id)
         .map_err(|msg| not_found(msg, "check the secret request id in the path"))?;
@@ -3071,10 +3074,21 @@ async fn cancel_secret(
             .secret_broker()
             .get(&id, state.now(), state.public_url())?;
     require_secret_owner_or_user(&caller, &owner_device, owner_agent.as_ref())?;
-    let parsed: CancelSecretPrompt = if body.is_empty() {
+    let bytes = axum::body::to_bytes(body, MAX_CANCEL_SECRET_BODY_BYTES)
+        .await
+        .map_err(|e| {
+            invalid(
+                format!(
+                    "cancel body exceeds {MAX_CANCEL_SECRET_BODY_BYTES} bytes or could not be read: {e}"
+                ),
+                "send a JSON object under 16 KiB or an empty body",
+            )
+        })?;
+    let parsed: CancelSecretPrompt = if bytes.is_empty() {
         CancelSecretPrompt::default()
     } else {
-        serde_json::from_slice(&body)
+        Json::<CancelSecretPrompt>::from_bytes(&bytes)
+            .map(|Json(v)| v)
             .map_err(|e| invalid(format!("invalid cancel body: {e}"), "send valid JSON"))?
     };
     let res = state.secret_broker().cancel(

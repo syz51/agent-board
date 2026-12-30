@@ -1533,24 +1533,24 @@ pub fn ask_list(asks: &[Ask]) -> String {
     format!("{}\n{}", lines.join("\n"), peer_block(&peer))
 }
 
-pub fn secret_line(secret: &SecretPromptView) -> String {
+pub fn prompt_line(prompt: &SecretPromptView) -> String {
     let mut line = format!(
         "secret {} {} on {}",
-        secret.request_id,
-        enum_str(&secret.status),
-        secret.device
+        prompt.request_id,
+        enum_str(&prompt.status),
+        prompt.device
     );
-    if let Some(agent) = &secret.agent {
+    if let Some(agent) = &prompt.agent {
         let _ = write!(line, " by {agent}");
     }
     let _ = write!(
         line,
         " expires {}",
-        secret
+        prompt
             .expires_at
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     );
-    if let Some(url) = &secret.web_url {
+    if let Some(url) = &prompt.web_url {
         let _ = write!(line, " {url}");
     }
     line
@@ -1558,12 +1558,12 @@ pub fn secret_line(secret: &SecretPromptView) -> String {
 
 /// Active pending ephemeral secret prompts with agent-authored labels/reasons as peer text.
 /// Never carries secret bytes.
-pub fn secret_list(secrets: &[SecretPromptView]) -> String {
-    if secrets.is_empty() {
+pub fn prompt_list(prompts: &[SecretPromptView]) -> String {
+    if prompts.is_empty() {
         return "no pending secret requests".into();
     }
-    let lines: Vec<String> = secrets.iter().map(secret_line).collect();
-    let peer: Vec<Value> = secrets
+    let lines: Vec<String> = prompts.iter().map(prompt_line).collect();
+    let peer: Vec<Value> = prompts
         .iter()
         .map(|s| {
             let mut v = json!({

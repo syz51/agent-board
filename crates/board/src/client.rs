@@ -1501,8 +1501,8 @@ impl Client {
         self.with_body(Method::POST, "/v1/secrets", body).await
     }
 
-    /// Lists active pending secret prompts (`GET /v1/secrets`, user only).
-    pub async fn list_secrets(&self) -> Result<Vec<SecretPromptView>> {
+    /// Lists active pending secret prompts (`GET /v1/secrets`, user only; metadata only).
+    pub async fn list_pending_prompts(&self) -> Result<Vec<SecretPromptView>> {
         self.get("/v1/secrets").await
     }
 

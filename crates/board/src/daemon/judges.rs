@@ -10012,18 +10012,18 @@ mod tests {
                 .any(|n| decision_review_verdict(n) == Some(ReviewVerdict::Void)),
             "billing refusal must never void review: pass"
         );
-        let billing_notes: Vec<_> = d_after_failed
+        let hold_notes: Vec<_> = d_after_failed
             .notes
             .iter()
             .filter(|n| n.text.starts_with(BILLING_REFUSAL_HOLD_NOTE_PREFIX))
             .collect();
         assert_eq!(
-            billing_notes.len(),
+            hold_notes.len(),
             1,
-            "Trail Rule billing-refusal hold note must be deduplicated: {billing_notes:?}"
+            "Trail Rule billing-refusal hold note must be deduplicated: {hold_notes:?}"
         );
-        assert!(billing_notes[0].text.contains("[checks_refused]"));
-        assert!(billing_notes[0].text.contains("validate"));
+        assert!(hold_notes[0].text.contains("[checks_refused]"));
+        assert!(hold_notes[0].text.contains("validate"));
 
         // 2. Fallback CI passed, but GitHub still holds MergeState::Waits due to required
         //    billing-refused Actions check -> also defers cleanly past PR_HOLD_WAIT!
