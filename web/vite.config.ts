@@ -3,6 +3,7 @@
 // server (dev/server.ts) builds the same way into a cache directory. Asset URLs are absolute
 // (`/assets/...`) so they resolve from any route, such as `/tasks/factory-12`.
 
+import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -87,6 +88,10 @@ export default defineConfig({
   },
   test: {
     pool: "threads",
+    // Cap worker concurrency so happy-dom test files do not oversubscribe loaded
+    // multi-core hosts and hit the 5s per-test timeout, while never exceeding the
+    // host's available parallelism. Callers can still override via `--maxWorkers`.
+    maxWorkers: Math.max(1, Math.min(4, availableParallelism())),
     environment: "happy-dom",
     setupFiles: ["./test/setup.ts"],
     include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.ts"],
