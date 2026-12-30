@@ -1465,13 +1465,22 @@ pub enum BriefKind {
 
 /// The brief `board brief` prints for `kind` on `board`, or what to pass instead.
 fn brief(board: &BoardSlug, kind: BriefKind, tasks: &[TaskId]) -> Result<String> {
-    use crate::brief::{JudgeKind, judge_brief, worker_brief};
+    use crate::brief::{
+        JudgeKind, append_judge_board_deploy_rules, append_worker_board_deploy_rules,
+        builtin_board_deploy_rules, judge_brief, worker_brief,
+    };
+    let board_rules = builtin_board_deploy_rules(board);
     let judge = match kind {
         BriefKind::Worker => {
             let [task] = tasks else {
                 bail!("a worker brief is for one task: pass --task <id> once");
             };
-            return Ok(worker_brief(board, task, crate::brief::WORKER_CLOSER));
+            let mut out = worker_brief(board, task, crate::brief::WORKER_CLOSER);
+            append_worker_board_deploy_rules(
+                &mut out,
+                board_rules.as_ref().and_then(|r| r.for_worker()),
+            );
+            return Ok(out);
         }
         BriefKind::Review => JudgeKind::Review,
         BriefKind::AfterMerge => JudgeKind::AfterMerge,
@@ -1486,7 +1495,12 @@ fn brief(board: &BoardSlug, kind: BriefKind, tasks: &[TaskId]) -> Result<String>
                 "a goal judge brief names at most one task (the last finished task): pass --task <id> at most once"
             );
         }
-        return Ok(judge_brief(judge, board, tasks));
+        let mut out = judge_brief(judge, board, tasks);
+        append_judge_board_deploy_rules(
+            &mut out,
+            board_rules.as_ref().and_then(|r| r.for_judge(judge)),
+        );
+        return Ok(out);
     }
     if judge.takes_tasks() && tasks.is_empty() {
         bail!(
@@ -1500,7 +1514,12 @@ fn brief(board: &BoardSlug, kind: BriefKind, tasks: &[TaskId]) -> Result<String>
             judge.as_str()
         );
     }
-    Ok(judge_brief(judge, board, tasks))
+    let mut out = judge_brief(judge, board, tasks);
+    append_judge_board_deploy_rules(
+        &mut out,
+        board_rules.as_ref().and_then(|r| r.for_judge(judge)),
+    );
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

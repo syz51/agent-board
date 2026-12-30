@@ -1,4 +1,4 @@
-//! Automated scheduling pathology signals (`docs/SCHEDULER_DESIGN.md`, Section 6.2).
+//! Automated scheduling pathology signals.
 //!
 //! Runs periodically in the server sweeper with an injectable clock, detecting chronic
 //! pathologies and filing deduplicated `FeedbackSource::Signal` items on `feedback_board`

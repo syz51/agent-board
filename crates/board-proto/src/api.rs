@@ -1824,8 +1824,7 @@ pub struct CancelRunResponse {
     pub wake_id: Option<i64>,
 }
 
-/// `POST /v1/dispatch/claim`: atomic Admission -> Filter -> Score -> Lease grant
-/// (`docs/SCHEDULER_DESIGN.md`, Section 3 Layer 2).
+/// `POST /v1/dispatch/claim`: atomic Admission -> Filter -> Score -> Lease grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchClaimRequest {
     pub device: DeviceName,

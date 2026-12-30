@@ -720,8 +720,8 @@ impl UsageBucket {
     }
 }
 
-/// Which fleet plane a device belongs to (`docs/SCHEDULER_DESIGN.md`, "Strict 3-Plane Fleet
-/// Isolation"). Open enum: unknown values from a newer server deserialize as `Unknown`,
+/// Which fleet plane a device belongs to (`docs/DEPLOY.md`, "Multi-machine 3-plane fleet
+/// isolation"). Open enum: unknown values from a newer server deserialize as `Unknown`,
 /// which the server refuses in requests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -764,7 +764,7 @@ pub enum DeviceStatusSource {
     Unknown,
 }
 
-/// Coarse resource tier for a task's execution weight (`docs/SCHEDULER_DESIGN.md`). Open
+/// Coarse resource tier for a task's execution weight. Open
 /// enum: unknown values deserialize as `Unknown`, which the server refuses in requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -788,7 +788,7 @@ impl ResourceWeight {
     }
 }
 
-/// Enforcement effect of a device taint (`docs/SCHEDULER_DESIGN.md`). Open enum: unknown
+/// Enforcement effect of a device taint. Open enum: unknown
 /// values deserialize as `Unknown`, which the server refuses in requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -893,7 +893,7 @@ pub struct DeviceEntry {
     pub telemetry_at: Option<Timestamp>,
 }
 
-/// What kind of execution a [`Run`] performs (`docs/SCHEDULER_DESIGN.md`, Section 3.3).
+/// What kind of execution a [`Run`] performs.
 /// Open enum: unknown values from a newer server deserialize as `Unknown`, which the server
 /// refuses in requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -942,7 +942,7 @@ pub enum RunOrigin {
     Unknown,
 }
 
-/// Lifecycle state of a [`Run`] (`docs/SCHEDULER_DESIGN.md`, Section 3.3). Open enum:
+/// Lifecycle state of a [`Run`]. Open enum:
 /// unknown values deserialize as `Unknown`, which the server refuses in requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1072,8 +1072,7 @@ pub struct QuotaBucketRef {
     pub account: String,
 }
 
-/// Component breakdown of the multifactor score that ranked a claimed run
-/// (`docs/SCHEDULER_DESIGN.md`, Section 3 Layer 2 & Section 6.4).
+/// Component breakdown of the multifactor score that ranked a claimed run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
     #[serde(default)]
@@ -1190,7 +1189,7 @@ fn default_w_backfill() -> f64 {
     6.0
 }
 
-/// Declarative multifactor scoring weights (`docs/SCHEDULER_DESIGN.md`, Section 3 & 6.4).
+/// Declarative multifactor scoring weights.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerWeights {
     #[serde(default = "default_w_kind")]
@@ -1241,8 +1240,8 @@ pub struct SchedulerPolicy {
     pub created_at: Timestamp,
 }
 
-/// Operating mode of the automated scheduler evaluation and self-tuning loop
-/// (`docs/SCHEDULER_DESIGN.md`, Section 6.4). Open enum: unknown values from a newer
+/// Operating mode of the automated scheduler evaluation and self-tuning loop.
+/// Open enum: unknown values from a newer
 /// server deserialize as `Unknown`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1255,8 +1254,8 @@ pub enum AutotuneMode {
     Unknown,
 }
 
-/// Decision recorded by one automated scheduler evaluation cycle
-/// (`docs/SCHEDULER_DESIGN.md`, Section 6.4). Open enum: unknown values from a newer
+/// Decision recorded by one automated scheduler evaluation cycle.
+/// Open enum: unknown values from a newer
 /// server deserialize as `Unknown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

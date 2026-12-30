@@ -1,5 +1,4 @@
-//! Zero-LLM deterministic runner for `RunKind::Merge` and `RunKind::Housekeeping`
-//! (`docs/SCHEDULER_DESIGN.md`, Section 4.3).
+//! Zero-LLM deterministic runner for `RunKind::Merge` and `RunKind::Housekeeping`.
 //!
 //! Executes verified pull-request merges, `pr: none` / already-merged task completions,
 //! gone-asker answer delivery, and away-owner task releases natively in Rust with zero LLM

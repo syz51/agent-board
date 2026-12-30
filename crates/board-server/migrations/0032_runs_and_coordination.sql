@@ -1,4 +1,4 @@
--- Slice 1.2 (docs/SCHEDULER_DESIGN.md): unified runs, bounded run event tail,
+-- Slice 1.2: unified runs, bounded run event tail,
 -- quantitative run outcomes, fleet-wide conflict locks, and sticky wakes.
 
 -- ---------------------------------------------------------------------------

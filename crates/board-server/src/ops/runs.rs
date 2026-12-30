@@ -1,5 +1,5 @@
 //! Unified runs, fleet-wide conflict locks, lease expiry sweeper, and dispatcher-agnostic
-//! standing review verification (`docs/SCHEDULER_DESIGN.md`, Section 3.3).
+//! standing review verification.
 
 use std::collections::HashMap;
 
@@ -3556,8 +3556,7 @@ pub(crate) fn is_registered_reviewer(
     Ok(by_legacy_judge)
 }
 
-/// Checks whether `task_id` currently has a standing `review: pass` decision note
-/// (`docs/SCHEDULER_DESIGN.md`, Section 3.3).
+/// Checks whether `task_id` currently has a standing `review: pass` decision note.
 ///
 /// Returns `Ok(Some(note))` if and only if:
 /// 1. The task is currently in `review`.
@@ -3663,7 +3662,7 @@ pub(crate) fn standing_review_pass_for_task(
 }
 
 // ---------------------------------------------------------------------------------------
-// Interactive session unification (`docs/SCHEDULER_DESIGN.md`, Section 5.1)
+// Interactive session unification
 
 fn interactive_runner(agent: &Agent) -> String {
     if agent.id.source() == AgentSource::T3
@@ -4169,8 +4168,7 @@ pub(crate) fn end_interactive_for_agent(
     Ok(())
 }
 
-/// Atomically computes and upserts the `run_outcomes` telemetry row for a terminal `Run`
-/// (`docs/SCHEDULER_DESIGN.md`, Section 6.1).
+/// Atomically computes and upserts the `run_outcomes` telemetry row for a terminal `Run`.
 pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
     let run = get(cx, run_id)?;
     if !run.state.is_terminal() {
@@ -5067,8 +5065,7 @@ pub(crate) fn sync_agent_doing_task(cx: &Ctx<'_>, agent: &AgentId) -> Result<()>
 
 // ---------------------------------------------------------------------------------------
 // Live run events (`POST/GET /v1/runs/{id}/events`), steering (`POST /v1/runs/{id}/steer`),
-// cancellation (`POST /v1/runs/{id}/cancel`), and retention pruning
-// (`docs/SCHEDULER_DESIGN.md`, Sections 5.2 & 5.3)
+// cancellation (`POST /v1/runs/{id}/cancel`), and retention pruning.
 
 fn run_event_row(r: &Row<'_>) -> rusqlite::Result<RunEventRecord> {
     Ok(RunEventRecord {

@@ -1,5 +1,4 @@
-//! Runtime-agnostic execution boundary for `board watch` (`docs/SCHEDULER_DESIGN.md`,
-//! Section 4.3).
+//! Runtime-agnostic execution boundary for `board watch`.
 //!
 //! Replaces direct coupling to T3-specific CLI types in the daemon's dispatch, wake, and
 //! cancellation paths with a 6-method [`Runner`] trait (`kind` plus 5 async lifecycle
@@ -40,8 +39,7 @@ pub fn system_clock() -> Clock {
     Arc::new(Utc::now)
 }
 
-/// Maximum summary length in characters for a [`RunEvent`] (`docs/SCHEDULER_DESIGN.md`,
-/// Section 5.2).
+/// Maximum summary length in characters for a [`RunEvent`].
 pub const RUN_EVENT_SUMMARY_MAX: usize = 300;
 
 /// Everything a [`Runner`] needs to start one execution attempt in `workdir`.
@@ -214,8 +212,7 @@ impl From<&str> for SteerMessage {
 }
 
 /// High-level lifecycle state reported by [`Runner::status`]. Declared as an open enum
-/// (`#[serde(other)] Unknown`) for forward compatibility (`docs/SCHEDULER_DESIGN.md`,
-/// Section 7).
+/// (`#[serde(other)] Unknown`) for forward compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerState {
@@ -830,7 +827,7 @@ pub fn read_session_transcript_token_usage(path: &Path) -> Option<RunTokenUsage>
     generic_total.is_non_zero().then_some(generic_total)
 }
 
-/// Open/extensible kind for [`RunEvent`] (`docs/SCHEDULER_DESIGN.md`, Sections 5.2 & 7).
+/// Open/extensible kind for [`RunEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunEventKind {
@@ -885,7 +882,7 @@ impl fmt::Display for CancelUnsupported {
 
 impl std::error::Error for CancelUnsupported {}
 
-/// Runtime-agnostic 6-method execution boundary (`docs/SCHEDULER_DESIGN.md`, Section 4.3).
+/// Runtime-agnostic 6-method execution boundary.
 ///
 /// Uses `BoxFuture` (matching [`crate::gh::Gh`]) so heterogeneous runners can be stored
 /// behind `Box<dyn Runner>` or `Arc<dyn Runner>`.
@@ -1711,8 +1708,7 @@ impl Runner for FakeRunner {
 }
 
 /// Dispatches execution dynamically by runner kind (`"acp"`, `"t3"`, `"fake"`, ...) with a
-/// clean fallback default so the pull scheduler can select runners per run (`docs/SCHEDULER_DESIGN.md`,
-/// Section 4.3).
+/// clean fallback default so the pull scheduler can select runners per run.
 #[derive(Clone, Default)]
 pub struct RunnerRegistry {
     runners: BTreeMap<String, Arc<dyn Runner>>,

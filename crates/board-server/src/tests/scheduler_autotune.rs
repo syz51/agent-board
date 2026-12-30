@@ -1,5 +1,5 @@
 //! Tests for automated continuous scheduler evaluation and guardrailed self-tuning
-//! (`agent-board-698`, `docs/SCHEDULER_DESIGN.md`, Section 6.4):
+//! (`agent-board-698`):
 //! - Migration 0034 (`scheduler_evaluations`, `scheduler_policies.auto_promoted` / `previous_version`)
 //! - Interval gating, `skipped_insufficient_data`, `GET /v1/scheduler/evaluations`,
 //!   `POST /v1/scheduler/evaluations/run` auth & force trigger, `latest_evaluation` on stats

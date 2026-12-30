@@ -1,4 +1,4 @@
--- Slice 1.1 (docs/SCHEDULER_DESIGN.md): device capabilities & plane metadata,
+-- Slice 1.1: device capabilities & plane metadata,
 -- optional task routing columns, and multi-provider usage buckets.
 
 -- ---------------------------------------------------------------------------

@@ -1,5 +1,4 @@
-//! Automated continuous scheduler evaluation and guardrailed self-tuning
-//! (`docs/SCHEDULER_DESIGN.md`, Section 6.4).
+//! Automated continuous scheduler evaluation and guardrailed self-tuning.
 //!
 //! Runs periodically in the server sweeper (gated by `[scheduler.autotune]`) and on demand
 //! via `POST /v1/scheduler/evaluations/run`. Uses `ops::replay::replay_candidates_on_conn`

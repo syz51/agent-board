@@ -1,5 +1,4 @@
-//! Local SQLite WAL database (`$BOARD_HOME/state/daemon.db`) for the device daemon
-//! (`docs/SCHEDULER_DESIGN.md`, Section 4.1).
+//! Local SQLite WAL database (`$BOARD_HOME/state/daemon.db`) for the device daemon.
 //!
 //! Replaces the monolithic JSON `state/watch.json` and `state/worktrees.json` files with
 //! transactional SQLite WAL storage (`PRAGMA synchronous=FULL`) so write-before-act intent

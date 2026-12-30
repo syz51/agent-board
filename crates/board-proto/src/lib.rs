@@ -369,7 +369,7 @@ pub const DEVICE_STALE_SECS_DEFAULT: u64 = 90;
 pub const RUN_LEASE_TTL_SECS_DEFAULT: u64 = 180;
 
 /// Default grace period in seconds before pending sticky wakes and `waiting_external` runs
-/// on a stale device fall back to the global pool (`docs/SCHEDULER_DESIGN.md`).
+/// on a stale device fall back to the global pool.
 pub const STICKY_GRACE_SECS_DEFAULT: u64 = 600;
 
 /// Default number of runs claimed by `POST /v1/dispatch/claim` when `max_claims` is omitted.
@@ -402,8 +402,7 @@ pub const RUNS_LIMIT_DEFAULT: u32 = 100;
 /// Most runs one `GET /v1/runs` answer lists.
 pub const RUNS_LIMIT_MAX: u32 = 500;
 
-/// Maximum bounded live run events retained per run in `run_events` (`docs/SCHEDULER_DESIGN.md`,
-/// Section 5.2).
+/// Maximum bounded live run events retained per run in `run_events`.
 pub const RUN_EVENTS_CAP: usize = 200;
 
 /// Maximum events accepted in a single `POST /v1/runs/{id}/events` batch.

@@ -535,6 +535,13 @@ impl Daemon {
                             &mut base,
                             board.deploy_mode,
                         );
+                        crate::brief::append_worker_board_deploy_rules(
+                            &mut base,
+                            self.ctx
+                                .config
+                                .worker_board_deploy_rules(&board.slug, &board.repos)
+                                .as_deref(),
+                        );
                         if let Some(ref pw) = prior_work {
                             crate::brief::append_worker_resume_assignment(
                                 &mut base,
@@ -566,6 +573,13 @@ impl Daemon {
                         crate::brief::append_worker_deploy_mode_assignment(
                             &mut base,
                             board.deploy_mode,
+                        );
+                        crate::brief::append_worker_board_deploy_rules(
+                            &mut base,
+                            self.ctx
+                                .config
+                                .worker_board_deploy_rules(&board.slug, &board.repos)
+                                .as_deref(),
                         );
                         if let Some(ref pw) = prior_work {
                             crate::brief::append_worker_resume_assignment(
@@ -738,12 +752,23 @@ impl Daemon {
                     {
                         worktree_note = Some(append_worktree_note(worktree_note, &cache_note));
                     }
-                    let brief = crate::brief::judge_brief_with_options(
+                    let mut brief = crate::brief::judge_brief_with_options(
                         crate::brief::JudgeKind::AfterMerge,
                         &board.slug,
                         &tasks,
                         worktree_note.as_deref(),
                         include_t3_settle,
+                    );
+                    crate::brief::append_judge_board_deploy_rules(
+                        &mut brief,
+                        self.ctx
+                            .config
+                            .judge_board_deploy_rules(
+                                &board.slug,
+                                &board.repos,
+                                crate::brief::JudgeKind::AfterMerge,
+                            )
+                            .as_deref(),
                     );
                     let mut prepacked = prepack::format_review_context(detail);
                     for extra_id in tasks.iter().filter(|id| *id != &detail.task.id) {
@@ -1065,6 +1090,17 @@ impl Daemon {
                         board.deploy_mode,
                     );
                     crate::brief::append_review_board_repos_assignment(&mut brief, &board.repos);
+                    crate::brief::append_judge_board_deploy_rules(
+                        &mut brief,
+                        self.ctx
+                            .config
+                            .judge_board_deploy_rules(
+                                &board.slug,
+                                &board.repos,
+                                crate::brief::JudgeKind::Review,
+                            )
+                            .as_deref(),
+                    );
                     let prepacked = prepack::build_review_context_with_files(
                         detail,
                         pr_view.as_deref(),
@@ -1239,12 +1275,19 @@ impl Daemon {
                 } else {
                     claimed.tasks.clone()
                 };
-                let brief = crate::brief::judge_brief_with_options(
+                let mut brief = crate::brief::judge_brief_with_options(
                     brief_kind,
                     &board.slug,
                     &target_tasks,
                     None,
                     include_t3_settle,
+                );
+                crate::brief::append_judge_board_deploy_rules(
+                    &mut brief,
+                    self.ctx
+                        .config
+                        .judge_board_deploy_rules(&board.slug, &board.repos, brief_kind)
+                        .as_deref(),
                 );
                 let prepacked = match claimed.run.kind {
                     RunKind::Triage => {

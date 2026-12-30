@@ -2,7 +2,7 @@
 //! Kueue-style Admission, Kubernetes Filter/Taints, Slurm Multifactor Score/Fair-Share/Backfill,
 //! fleet-wide `conflict_keys`, and 3-minute renewable `Run` leases split across a read-only
 //! enumeration/filtering phase (`prepare_claim`) and a brief `BEGIN IMMEDIATE` revalidation +
-//! grant transaction (`commit_claim`) (`docs/SCHEDULER_DESIGN.md`, Sections 2, 3, 6.4).
+//! grant transaction (`commit_claim`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

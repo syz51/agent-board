@@ -1,5 +1,4 @@
--- Automated scheduler evaluation and guardrailed self-tuning
--- (`docs/SCHEDULER_DESIGN.md`, Section 6.4).
+-- Automated scheduler evaluation and guardrailed self-tuning.
 
 -- Track auto-promoted policy provenance and rollback targets on `scheduler_policies`.
 ALTER TABLE scheduler_policies ADD COLUMN auto_promoted INTEGER NOT NULL DEFAULT 0;

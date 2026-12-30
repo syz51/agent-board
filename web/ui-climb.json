@@ -1,35 +1,179 @@
 {
-  "version": 1,
+  "version": 3,
   "name": "agent-board-web",
-  "product": "The web view of agent-board, a shared work board for AI coding agents and the person who runs them (a home page with what waits on the user, the work in progress and every board; tasks by status; task details and history; agents; asks). Developers check progress, unblock agents and answer asks, mostly on desktop, sometimes on a phone.",
-  "taste": [
-    "Quiet, dense tool interface in the spirit of Linear and GitHub.",
-    "Status reads at a glance without relying on color alone."
-  ],
+  "mode": "visual-pairwise",
   "root": ".",
+  "baseline": "origin/main",
   "setup": [["bun", "install", "--frozen-lockfile"]],
   "checks": [["bun", "run", "check"]],
-  "serve": { "command": ["bun", "dev/server.ts", "--port", "{port}", "--events", "0"], "ready": "/healthz" },
+  "boundaryGuard": {
+    "immutablePaths": ["web/ui-climb.json", "web/ui-brief.md", "web/dev/fixtures.ts"]
+  },
+  "adapter": {
+    "driver": "playwright",
+    "worktreeMode": "clean-head-reuse"
+  },
+  "serve": {
+    "command": ["bun", "dev/server.ts", "--port", "{port}", "--events", "0"],
+    "ready": "/healthz"
+  },
   "settleMs": 500,
+  "layer1": {
+    "physics": "playwright",
+    "maxDefects": 0
+  },
   "screens": [
-    { "id": "home", "title": "Home", "path": "/", "views": ["desktop-light", "desktop-dark", "phone-light"] },
-    { "id": "board", "title": "Board", "path": "/boards/factory", "views": ["desktop-light", "desktop-dark", "phone-light"] },
-    { "id": "task", "title": "Task", "path": "/tasks/factory-12", "views": ["desktop-light", "desktop-dark", "phone-light"] },
-    { "id": "agents", "title": "Agents", "path": "/agents", "views": ["desktop-light", "phone-light"] },
-    { "id": "asks", "title": "Needs you", "path": "/asks", "views": ["desktop-light"] },
-    { "id": "ask", "title": "Ask", "path": "/asks/9", "views": ["desktop-light"] },
-    { "id": "empty", "title": "Empty board", "path": "/boards/sandbox", "views": ["desktop-light"] },
-    { "id": "outage", "title": "Server down", "path": "/boards/factory", "views": ["desktop-light"], "before": ["/__dev/outage?on=1"], "after": ["/__dev/outage?on=0"] }
+    {
+      "id": "home",
+      "title": "Home",
+      "path": "/",
+      "views": ["desktop-light", "desktop-dark", "phone-light"]
+    },
+    {
+      "id": "board",
+      "title": "Board",
+      "path": "/boards/factory",
+      "views": ["desktop-light", "desktop-dark", "phone-light"]
+    },
+    {
+      "id": "task",
+      "title": "Task",
+      "path": "/tasks/factory-12",
+      "views": ["desktop-light", "desktop-dark", "phone-light"]
+    },
+    {
+      "id": "agents",
+      "title": "Agents",
+      "path": "/agents",
+      "views": ["desktop-light", "phone-light"]
+    },
+    {
+      "id": "asks",
+      "title": "Needs you",
+      "path": "/asks",
+      "views": ["desktop-light"]
+    },
+    {
+      "id": "ask",
+      "title": "Ask",
+      "path": "/asks/9",
+      "views": ["desktop-light"]
+    },
+    {
+      "id": "empty",
+      "title": "Empty board",
+      "path": "/boards/sandbox",
+      "views": ["desktop-light"]
+    },
+    {
+      "id": "outage",
+      "title": "Server down",
+      "path": "/boards/factory",
+      "views": ["desktop-light"],
+      "before": ["/__dev/outage?on=1"],
+      "after": ["/__dev/outage?on=0"]
+    }
   ],
-  "references": [
-    { "id": "github-projects", "title": "GitHub Projects board", "url": "https://github.com/orgs/github/projects/4247", "views": ["desktop-light", "desktop-dark", "phone-light"], "steps": [{ "wait": 2000 }] },
-    { "id": "github-issue", "title": "GitHub issue", "url": "https://github.com/github/roadmap/issues/1025", "views": ["desktop-light"], "steps": [{ "wait": 1500 }] }
+  "journeys": [
+    {
+      "id": "board-filter-and-open",
+      "title": "Filter board and open task",
+      "path": "/boards/factory",
+      "views": ["desktop-light", "phone-light"],
+      "steps": [
+        {
+          "id": "initial",
+          "label": "Initial board",
+          "actions": []
+        },
+        {
+          "id": "filtered",
+          "label": "Filter by search query",
+          "actions": [
+            { "fill": "input[placeholder='Search by title or id']=UserPromptSubmit" },
+            { "wait": 200 }
+          ]
+        },
+        {
+          "id": "opened",
+          "label": "Open matching task",
+          "actions": [
+            { "click": "a[href='/tasks/factory-12']" },
+            { "waitFor": "h1" }
+          ]
+        }
+      ]
+    }
   ],
-  "judges": [
-    { "model": "gemini-4-neon", "effort": "low", "samples": 2 },
-    { "model": "gemini-4-neon", "effort": "high", "samples": 2 }
-  ],
-  "pass": { "min": 9, "gain": 0.5 },
-  "budgetUsd": { "call": 3, "round": 10, "run": 60 },
-  "baseline": "origin/main"
+  "judge": {
+    "model": "gemini-4-neon",
+    "effort": "medium",
+    "structuralEffort": "high",
+    "promptMode": "unrestricted-ui",
+    "brief": "ui-brief.md",
+    "pairwiseSwap": true,
+    "settledFixes": true,
+    "jobChecks": [
+      {
+        "id": "home-triage-hierarchy",
+        "screen": "home",
+        "assertion": "Waiting asks, board status tallies, and in-progress work read cleanly in priority order without clipped board names or color-only states."
+      },
+      {
+        "id": "board-dense-scan",
+        "screen": "board",
+        "assertion": "Task rows, tier tabs, and collapsible status bands scan densely edge-to-edge with clear status labels and unobtrusive inline metadata."
+      },
+      {
+        "id": "task-detail-clarity",
+        "screen": "task",
+        "assertion": "Task title, properties, prose body, and note history have clear hierarchy and readable measure without overlapping controls."
+      },
+      {
+        "id": "agents-two-column-readability",
+        "screen": "agents",
+        "assertion": "Each agent's state, last-seen time, truncated location, and active task/handoff scan cleanly across desktop and phone viewports."
+      },
+      {
+        "id": "ask-answer-flow",
+        "screen": "ask",
+        "assertion": "The ask question, selectable options, reply input, and primary Send button are visually unambiguous alongside the related task and handoff context."
+      },
+      {
+        "id": "outage-vs-empty-distinction",
+        "screen": "outage",
+        "assertion": "The server outage state clearly distinguishes a connection failure with a Try again action from an empty board without stacked duplicate alerts."
+      },
+      {
+        "id": "filter-to-task-continuity",
+        "screen": "board-filter-and-open",
+        "assertion": "Filtering the board by query narrows rows cleanly and clicking the matching result transitions into the task detail view without layout shift or broken chrome."
+      }
+    ]
+  },
+  "budgets": {
+    "perRound": {
+      "maxJudgeCalls": 4,
+      "maxUncachedInputTokens": 400000,
+      "maxOutputTokens": 60000,
+      "maxWallMs": 600000
+    },
+    "perRun": {
+      "maxRounds": 10,
+      "maxJudgeCalls": 30,
+      "maxUncachedInputTokens": 2000000,
+      "maxOutputTokens": 300000,
+      "maxWallMs": 3600000
+    }
+  },
+  "plateau": {
+    "stalledRounds": 2,
+    "allowStructural": true,
+    "simplifyAfterWin": true,
+    "maxTournamentBranches": 4
+  },
+  "hub": {
+    "kind": "ui",
+    "autoPublish": true
+  }
 }

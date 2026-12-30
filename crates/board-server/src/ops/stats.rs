@@ -404,8 +404,7 @@ fn latency_percentiles(values: Vec<f64>) -> LatencyPercentiles {
 }
 
 /// `GET /v1/stats/scheduler?days=7&board=&policy_version=`: aggregates `run_outcomes`,
-/// `devices`, and `scheduler_holds` over `[now - days, now]` (`docs/SCHEDULER_DESIGN.md`,
-/// Section 6.1).
+/// `devices`, and `scheduler_holds` over `[now - days, now]`.
 pub(crate) fn scheduler_stats(
     cx: &Ctx<'_>,
     days: u32,

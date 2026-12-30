@@ -1,6 +1,6 @@
 //! Bounded live run events (`POST/GET /v1/runs/{id}/events` with JSON & SSE), cockpit
 //! `steer`/`cancel` controls (`POST /v1/runs/{id}/steer`, `POST /v1/runs/{id}/cancel`), and
-//! sweeper retention pruning (`docs/SCHEDULER_DESIGN.md`, Sections 5.2 & 5.3).
+//! sweeper retention pruning.
 
 use std::time::Duration;
 

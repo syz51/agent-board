@@ -1,5 +1,5 @@
 //! The git worktree a worker or judge runs in, so it never works in the project root that
-//! other threads share (`docs/SCHEDULER_DESIGN.md`, Section 4.2).
+//! other threads share.
 //!
 //! Includes both:
 //! - Branch/ref resolution (`worker_worktree`, `review_worktree`) preserving `origin/HEAD` ->

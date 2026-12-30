@@ -240,7 +240,7 @@ const RECONNECT_MAX: Duration = Duration::from_secs(60);
 /// A connection that stayed open this long resets the reconnect delay.
 const STREAM_HEALTHY: Duration = Duration::from_secs(60);
 
-/// How often `board watch` sends `PUT /v1/devices/{name}/heartbeat` (`docs/SCHEDULER_DESIGN.md`).
+/// How often `board watch` sends `PUT /v1/devices/{name}/heartbeat`.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 
 /// How often active managed runs renew their server-side 3-minute lease.
@@ -481,7 +481,7 @@ pub struct Daemon {
     /// Default runtime-agnostic execution boundary for legacy dispatch and wake delivery.
     runner: Arc<dyn Runner>,
     /// Multi-runner registry (`"t3"`, `"acp"`, `"fake"`, ...) used by capability-matched
-    /// pull dispatch (`docs/SCHEDULER_DESIGN.md`, Section 4.3).
+    /// pull dispatch.
     runners: RunnerRegistry,
     /// Zero-LLM native Rust executor for `RunKind::Merge` and `RunKind::Housekeeping`.
     deterministic: DeterministicRunner,

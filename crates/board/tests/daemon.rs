@@ -6835,8 +6835,10 @@ async fn a_passed_task_with_after_merge_checks_runs_after_merge_judge_before_fin
     assert_eq!(starts.len(), 1, "{starts:?}");
     assert_eq!(starts[0].0, "after-merge factory-4 Task factory-4");
     assert!(
-        starts[0].1.contains("## After-merge review") && starts[0].1.contains("deploy/upgrade.sh"),
-        "{}",
+        starts[0].1.contains("## After-merge review")
+            && starts[0].1.contains("after merge:")
+            && !starts[0].1.contains("deploy/upgrade.sh"),
+        "non-agent-board after-merge brief should stay generic: {}",
         starts[0].1
     );
     assert!(e.daemon.state.judges.iter().any(|j| j.after_merge));
