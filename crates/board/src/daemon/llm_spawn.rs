@@ -1549,6 +1549,8 @@ impl Daemon {
             runner: handle.runner.clone(),
             native_id: Some(handle.native_id.clone()),
             agent_id: Some(agent_id.clone()),
+            repo: repo_key.clone(),
+            project: Some(project.clone()),
             worktree_id: worktree_id.clone(),
             worktree_path: handle.workdir.clone().or(worktree_path).or(Some(workdir)),
             branch: branch.clone(),

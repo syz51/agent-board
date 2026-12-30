@@ -1975,23 +1975,6 @@ impl Daemon {
         self.save_at(now)
     }
 
-    fn project_for_run(
-        &self,
-        board: &Board,
-        task: Option<&Task>,
-    ) -> Option<(Option<String>, PathBuf)> {
-        self.project_for_run_with_leases(board, task, &[])
-    }
-
-    fn project_for_run_with_leases(
-        &self,
-        board: &Board,
-        task: Option<&Task>,
-        lease_repos: &[String],
-    ) -> Option<(Option<String>, PathBuf)> {
-        self.project_for_run_target(board, None, task, lease_repos)
-    }
-
     fn project_for_run_target(
         &self,
         board: &Board,

@@ -1795,6 +1795,8 @@ async fn transient_502_on_fail_cancel_and_renew_retries_patch_on_next_reconcile(
         runner: "acp".to_owned(),
         native_id: Some("sess-renew-1".to_owned()),
         agent_id: Some("antigravity:sess-renew-1".parse().unwrap()),
+        repo: None,
+        project: None,
         worktree_id: None,
         worktree_path: Some(dir.path().to_path_buf()),
         branch: None,

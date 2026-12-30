@@ -64,7 +64,7 @@ impl Daemon {
         final_server_state: Option<RunState>,
         now: Timestamp,
     ) {
-        let mut fetched_task: Option<Task> = None;
+        let mut fetched_detail: Option<board_proto::TaskDetail> = None;
         let mut task_fetch_attempted = false;
         if run.kind == RunKind::Worker
             && let Some(task_id) = run.task_id.as_ref()
@@ -80,43 +80,55 @@ impl Daemon {
                         Some(RunState::Failed | RunState::Cancelled | RunState::Orphaned)
                     ) && detail.task.owner.as_ref() != run.agent_id.as_ref()
                         && matches!(detail.task.status, TaskStatus::Open | TaskStatus::Doing);
-                    if (left_open || ended_unclaimed)
-                        && let Some(project) = self
+                    if left_open || ended_unclaimed {
+                        let lease_repos = board_proto::lease_repos_from_history(&detail.history);
+                        if let Some(project) = self
                             .resolve_project_for_empty_worker(
                                 &run.board,
+                                run.repo.as_deref(),
+                                run.project.as_deref(),
                                 Some(&detail.task),
+                                &lease_repos,
                                 run.worktree_id.as_deref(),
                             )
                             .await
-                    {
-                        let wt_path = observed_workdir
-                            .filter(|p| !crate::worktree::same_path_paths(p, &project))
-                            .map(Path::to_path_buf)
-                            .or_else(|| {
-                                run.worktree_path
-                                    .as_deref()
-                                    .filter(|p| !crate::worktree::same_path_paths(p, &project))
-                                    .map(Path::to_path_buf)
-                            });
-                        let base = self.base_branch_for_empty_worker(&run.board, &detail.task);
-                        let entry = PendingEmptyWorktreeCleanup {
-                            board: run.board.clone(),
-                            task: task_id.clone(),
-                            project,
-                            branch: branch.to_owned(),
-                            base,
-                            worktree_id: run.worktree_id.clone(),
-                            worktree_path: wt_path,
-                            thread: run.native_id.clone(),
-                            runner: Some(run.runner.clone()),
-                            kept_noted: false,
-                            queued_at: now,
-                        };
-                        self.cleanup_or_defer_empty_worker_worktree(entry, None, now)
-                            .await;
-                        return;
+                        {
+                            let wt_path = observed_workdir
+                                .filter(|p| !crate::worktree::same_path_paths(p, &project))
+                                .map(Path::to_path_buf)
+                                .or_else(|| {
+                                    run.worktree_path
+                                        .as_deref()
+                                        .filter(|p| !crate::worktree::same_path_paths(p, &project))
+                                        .map(Path::to_path_buf)
+                                });
+                            let base = self
+                                .base_branch_for_empty_worker(
+                                    &run.board,
+                                    run.repo.as_deref(),
+                                    &detail.task,
+                                    &lease_repos,
+                                )
+                                .await;
+                            let entry = PendingEmptyWorktreeCleanup {
+                                board: run.board.clone(),
+                                task: task_id.clone(),
+                                project,
+                                branch: branch.to_owned(),
+                                base,
+                                worktree_id: run.worktree_id.clone(),
+                                worktree_path: wt_path,
+                                thread: run.native_id.clone(),
+                                runner: Some(run.runner.clone()),
+                                kept_noted: false,
+                                queued_at: now,
+                            };
+                            self.cleanup_or_defer_empty_worker_worktree(entry, None, now)
+                                .await;
+                            return;
+                        }
                     }
-                    fetched_task = Some(detail.task);
+                    fetched_detail = Some(detail);
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -153,12 +165,14 @@ impl Daemon {
             && matches!(run.kind, RunKind::Worker | RunKind::Review)
             && (observed_workdir.is_some() || run.worktree_path.is_some())
         {
-            if fetched_task.is_none()
+            if run.project.is_none()
+                && run.repo.is_none()
+                && fetched_detail.is_none()
                 && !task_fetch_attempted
                 && let Some(task_id) = run.task_id.as_ref().or_else(|| run.tasks.first())
             {
                 match self.client().task(task_id).await {
-                    Ok(detail) => fetched_task = Some(detail.task),
+                    Ok(detail) => fetched_detail = Some(detail),
                     Err(err) => {
                         tracing::warn!(
                             "reading task {task_id} for {} run {} baseline refresh ({err:#}); falling back to board repo resolution",
@@ -168,8 +182,18 @@ impl Daemon {
                     }
                 }
             }
+            let lease_repos = fetched_detail
+                .as_ref()
+                .map(|d| board_proto::lease_repos_from_history(&d.history))
+                .unwrap_or_default();
             if let Some((repo_key, project)) = self
-                .resolve_repo_and_project_for_run(&run.board, fetched_task.as_ref())
+                .resolve_repo_and_project_for_run(
+                    &run.board,
+                    run.repo.as_deref(),
+                    run.project.as_deref(),
+                    fetched_detail.as_ref().map(|d| &d.task),
+                    &lease_repos,
+                )
                 .await
             {
                 let t3_wt = observed_workdir
@@ -205,10 +229,22 @@ impl Daemon {
     pub(super) async fn resolve_repo_and_project_for_run(
         &self,
         board_slug: &BoardSlug,
+        explicit_repo: Option<&str>,
+        explicit_project: Option<&Path>,
         task: Option<&Task>,
+        lease_repos: &[String],
     ) -> Option<(Option<String>, PathBuf)> {
+        if let Some(project) = explicit_project {
+            return Some((explicit_repo.map(ToOwned::to_owned), project.to_path_buf()));
+        }
+        if let Some(repo) = explicit_repo
+            && let Some(found) = lookup_project_repo(&self.ctx.config, repo)
+        {
+            return Some(found);
+        }
         if let Some(board) = self.boards.get(board_slug)
-            && let Some(found) = self.project_for_run(board, task)
+            && let Some(found) =
+                self.project_for_run_target(board, explicit_repo, task, lease_repos)
         {
             return Some(found);
         }
@@ -218,7 +254,8 @@ impl Daemon {
             return Some(found);
         }
         if let Ok(board) = self.client().board(board_slug).await
-            && let Some(found) = self.project_for_run(&board, task)
+            && let Some(found) =
+                self.project_for_run_target(&board, explicit_repo, task, lease_repos)
         {
             return Some(found);
         }
@@ -228,7 +265,10 @@ impl Daemon {
     pub(super) async fn resolve_project_for_empty_worker(
         &self,
         board_slug: &BoardSlug,
+        explicit_repo: Option<&str>,
+        explicit_project: Option<&Path>,
         task: Option<&Task>,
+        lease_repos: &[String],
         worktree_id: Option<&str>,
     ) -> Option<PathBuf> {
         if let Some(wt_id) = worktree_id
@@ -236,29 +276,45 @@ impl Daemon {
         {
             return Some(record.repo_root);
         }
-        self.resolve_repo_and_project_for_run(board_slug, task)
-            .await
-            .map(|(_, project)| project)
+        self.resolve_repo_and_project_for_run(
+            board_slug,
+            explicit_repo,
+            explicit_project,
+            task,
+            lease_repos,
+        )
+        .await
+        .map(|(_, project)| project)
     }
 
-    pub(super) fn base_branch_for_empty_worker(
+    pub(super) async fn base_branch_for_empty_worker(
         &self,
         board_slug: &BoardSlug,
+        explicit_repo: Option<&str>,
         task: &Task,
+        lease_repos: &[String],
     ) -> Option<String> {
-        let board_repos = self
-            .boards
-            .get(board_slug)
-            .map(|b| b.repos.as_slice())
-            .unwrap_or(&[]);
-        let repo_key = board_proto::resolve_task_repo(
-            task.repo.as_deref(),
-            board_repos,
-            &task.title,
-            &task.body,
-            &task.acceptance,
-            &[],
-        );
+        let fetched_board;
+        let repo_key = if let Some(repo) = explicit_repo.or(task.repo.as_deref()) {
+            Some(repo)
+        } else {
+            let board_repos = if let Some(board) = self.boards.get(board_slug) {
+                board.repos.as_slice()
+            } else if let Ok(board) = self.client().board(board_slug).await {
+                fetched_board = board;
+                fetched_board.repos.as_slice()
+            } else {
+                &[]
+            };
+            board_proto::resolve_task_repo(
+                None,
+                board_repos,
+                &task.title,
+                &task.body,
+                &task.acceptance,
+                lease_repos,
+            )
+        };
         self.ctx
             .config
             .base_branch(board_slug, repo_key)
