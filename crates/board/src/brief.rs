@@ -1167,6 +1167,32 @@ mod tests {
     }
 
     #[test]
+    fn worker_prompt_documents_valid_board_done_check_syntax() {
+        let worker = flat(&worker_brief(&board(), &task(7), ""));
+        assert!(
+            !worker.contains("--check \"<cmd>:0\""),
+            "worker.md must not document invalid --check \"<cmd>:0\" syntax: {worker}"
+        );
+        assert!(
+            worker.contains("board done <id> --check \"<cmd>\" --exit 0"),
+            "worker.md must show valid board done --check \"<cmd>\" --exit 0 syntax: {worker}"
+        );
+        let parsed = crate::cli::try_parse_from([
+            "board",
+            "done",
+            "agent-board-7",
+            "--check",
+            "cargo test",
+            "--exit",
+            "0",
+        ]);
+        assert!(
+            parsed.is_ok(),
+            "documented board done syntax must parse: {parsed:?}"
+        );
+    }
+
+    #[test]
     fn judge_shared_prompt_bounds_test_output_and_skips_redundant_ci_reruns() {
         let shared = flat(JUDGE_SHARED_PROMPT);
         for rule in [

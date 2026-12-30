@@ -13,7 +13,7 @@ or marked truncated.
 - `board note <id> --kind <note|finding|decision> "<text>"`
 - `board update <id> --status <open|review>` · `board update <id> --status blocked --reason "<text>"`
 - `board add "<title>" --board <slug> --priority <p1|p2|p3> --auto false --body "<text>" --accept "<checks>"`
-- `board done <id> --check "<cmd>:0"` · `board ask "<q>" --board <slug> --task <id> --option "<rec>" --option "<alt>"`
+- `board done <id> --check "<cmd>" --exit 0` · `board ask "<q>" --board <slug> --task <id> --option "<rec>" --option "<alt>"`
 - Limits: `title <= 300 chars`, `note <= 16000 chars` (aim ~800; put detail in body/PR/file).
 
 ## Steps
