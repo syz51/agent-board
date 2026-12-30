@@ -1,6 +1,414 @@
 //! Live run-event flushing, transcript archival, token backfill, and telemetry outbox.
 
 use super::*;
+use tracing::instrument::WithSubscriber as _;
+
+/// Rate-limits transcript archive `WARN` logs so prolonged storage/network slowness cannot
+/// create a `watch.log` warn storm while still surfacing periodic summaries and recoveries.
+#[derive(Debug, Default)]
+pub(super) struct ArchiveWarnLimiter {
+    last_warn_at: Option<Timestamp>,
+    suppressed: u64,
+}
+
+impl ArchiveWarnLimiter {
+    pub(super) fn warn_or_suppress(&mut self, now: Timestamp, msg: &str) {
+        let due = self
+            .last_warn_at
+            .is_none_or(|last| now - last >= ARCHIVE_WARN_SUMMARY_EVERY);
+        if due {
+            let suppressed = std::mem::take(&mut self.suppressed);
+            self.last_warn_at = Some(now);
+            if suppressed > 0 {
+                tracing::warn!(
+                    "{msg} ({suppressed} additional archive failure warning(s) suppressed since last summary)"
+                );
+            } else {
+                tracing::warn!("{msg}");
+            }
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            tracing::debug!(
+                "{msg} (archive WARN suppressed; summary every {}m)",
+                ARCHIVE_WARN_SUMMARY_EVERY.num_minutes()
+            );
+        }
+    }
+
+    pub(super) fn record_success(&mut self) {
+        if self.suppressed > 0 {
+            let suppressed = std::mem::take(&mut self.suppressed);
+            tracing::info!(
+                "transcript archiving recovered ({suppressed} earlier archive failure warning(s) had been suppressed)"
+            );
+        }
+    }
+}
+
+/// Shared handles needed by both `Daemon::flush_telemetry_outbox` (synchronous/`--once`/tests)
+/// and the background transcript archive worker spawned by `Daemon::follow`.
+#[derive(Clone)]
+pub(super) struct TelemetryArchiveContext {
+    pub(super) client: Client,
+    pub(super) db: LocalDb,
+    pub(super) home: Home,
+    pub(super) device: DeviceName,
+    pub(super) archived_transcripts: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    pub(super) exhausted_transcripts: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    pub(super) warn_limiter: Arc<std::sync::Mutex<ArchiveWarnLimiter>>,
+}
+
+impl TelemetryArchiveContext {
+    fn record_drop(
+        &self,
+        kind: &str,
+        board: Option<&BoardSlug>,
+        cause: &str,
+        subject: serde_json::Value,
+        now: Timestamp,
+    ) {
+        let record = serde_json::json!({
+            "at": now,
+            "kind": kind,
+            "device": self.device,
+            "board": board,
+            "task": Option::<&TaskId>::None,
+            "agent": Option::<&AgentId>::None,
+            "cause": cause,
+            "subject": subject,
+        });
+        if let Err(err) = state::append_daemon_drop(&self.home, &record) {
+            tracing::warn!("recording trail drop {kind}: {err:#}");
+        }
+    }
+
+    fn mark_exhausted(&self, run_id: &RunId, now: Timestamp) {
+        let snapshot = {
+            let mut exhausted = self
+                .exhausted_transcripts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            exhausted.insert(run_id.to_string());
+            exhausted.clone()
+        };
+        if let Err(err) = self
+            .db
+            .save_kv_json(KV_EXHAUSTED_TRANSCRIPT_ARCHIVES, &snapshot, now)
+        {
+            tracing::warn!("persisting exhausted transcript archive marker for {run_id}: {err:#}");
+        }
+    }
+
+    fn handle_retryable_failure(
+        &self,
+        item: &crate::local_db::TelemetryOutboxItem,
+        job: &TranscriptArchiveJob,
+        stage: &str,
+        cause: &str,
+        now: Timestamp,
+    ) {
+        let attempt = item.attempts.saturating_add(1);
+        if attempt >= ARCHIVE_MAX_ATTEMPTS {
+            let drop_cause = format!(
+                "{stage} for {} failed after {attempt}/{ARCHIVE_MAX_ATTEMPTS} attempts: {cause}",
+                job.run_id
+            );
+            let mut subject = serde_json::to_value(job).unwrap_or_default();
+            if let Some(obj) = subject.as_object_mut() {
+                obj.insert("attempts".to_owned(), serde_json::json!(attempt));
+                obj.insert(
+                    "max_attempts".to_owned(),
+                    serde_json::json!(ARCHIVE_MAX_ATTEMPTS),
+                );
+                obj.insert("error".to_owned(), serde_json::json!(cause));
+            }
+            self.record_drop(
+                "transcript_archive_retries_exhausted",
+                job.board.as_ref(),
+                &drop_cause,
+                subject,
+                now,
+            );
+            self.mark_exhausted(&job.run_id, now);
+            let _ = self.db.mark_telemetry_sent(item.id);
+            let warn_msg = format!(
+                "{drop_cause}; giving up (local transcript kept for {}d; trail: state/daemon-drops.jsonl)",
+                UNARCHIVED_TRANSCRIPT_LOCAL_RETENTION.num_days()
+            );
+            self.warn_limiter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .warn_or_suppress(now, &warn_msg);
+        } else {
+            let delay = archive_retry_delay(item.attempts);
+            let _ = self.db.mark_telemetry_retry(item.id, now + delay);
+            if attempt == 1 {
+                tracing::info!(
+                    "{stage} for {} failed (attempt {attempt}/{ARCHIVE_MAX_ATTEMPTS}): {cause}; retrying in {}s",
+                    job.run_id,
+                    delay.num_seconds()
+                );
+            } else {
+                tracing::debug!(
+                    "{stage} for {} failed (attempt {attempt}/{ARCHIVE_MAX_ATTEMPTS}): {cause}; retrying in {}s",
+                    job.run_id,
+                    delay.num_seconds()
+                );
+            }
+        }
+    }
+}
+
+/// Processes due `transcript_archive` rows in `telemetry_outbox` without holding `&mut Daemon`.
+pub(super) async fn flush_telemetry_outbox_with(
+    ctx: &TelemetryArchiveContext,
+    archive_cfg: &ArchiveConfig,
+    now: Timestamp,
+) -> Result<usize> {
+    if !archive_cfg.enabled {
+        return Ok(0);
+    }
+    let due = ctx.db.due_telemetry(now, ARCHIVE_MAX_PER_TICK)?;
+    let deadline = tokio::time::Instant::now().checked_add(archive_cfg.timeout());
+    let mut flushed = 0usize;
+    let mut attempted = 0usize;
+    for item in due {
+        if attempted > 0 && deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            break;
+        }
+        if item.kind != TELEMETRY_KIND_TRANSCRIPT_ARCHIVE {
+            continue;
+        }
+        let mut job: TranscriptArchiveJob = match serde_json::from_str(&item.payload_json) {
+            Ok(job) => job,
+            Err(err) => {
+                tracing::warn!("dropping unreadable telemetry_outbox #{} ({err})", item.id);
+                ctx.record_drop(
+                    "telemetry_outbox_unreadable",
+                    None,
+                    &format!("unreadable transcript_archive payload: {err}"),
+                    serde_json::json!({ "id": item.id, "payload": item.payload_json }),
+                    now,
+                );
+                let _ = ctx.db.mark_telemetry_sent(item.id);
+                continue;
+            }
+        };
+        let uri = match job.uploaded_uri.clone() {
+            Some(uri) if valid_transcript_uri(&uri) => uri,
+            _ => {
+                if job.uploaded_uri.is_some() {
+                    job.uploaded_uri = None;
+                    if let Ok(cleared) = serde_json::to_string(&job) {
+                        let _ = ctx.db.update_telemetry_payload(item.id, &cleared);
+                    }
+                }
+                if !job.file.is_file() {
+                    tracing::warn!(
+                        "transcript file {} for {} is missing; dropping outbox #{}",
+                        job.file.display(),
+                        job.run_id,
+                        item.id
+                    );
+                    ctx.record_drop(
+                        "transcript_archive_missing_file",
+                        job.board.as_ref(),
+                        &format!("local transcript file {} missing", job.file.display()),
+                        serde_json::to_value(&job).unwrap_or_default(),
+                        now,
+                    );
+                    let _ = ctx.db.mark_telemetry_sent(item.id);
+                    continue;
+                }
+                attempted += 1;
+                match run_archive_command(archive_cfg, &job).await {
+                    Ok(uri) if valid_transcript_uri(&uri) => {
+                        job.uploaded_uri = Some(uri.clone());
+                        if let Ok(updated_payload) = serde_json::to_string(&job) {
+                            let _ = ctx.db.update_telemetry_payload(item.id, &updated_payload);
+                        }
+                        uri
+                    }
+                    Ok(bad_uri) => {
+                        ctx.handle_retryable_failure(
+                            &item,
+                            &job,
+                            "archiving transcript",
+                            &format!("archive command returned invalid transcript_uri {bad_uri:?}"),
+                            now,
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        ctx.handle_retryable_failure(
+                            &item,
+                            &job,
+                            "archiving transcript",
+                            &format!("{err:#}"),
+                            now,
+                        );
+                        continue;
+                    }
+                }
+            }
+        };
+
+        attempted += 1;
+        match ctx
+            .client
+            .update_run(
+                &job.run_id,
+                &UpdateRun {
+                    transcript_uri: Some(Some(uri.clone())),
+                    transcript_sha256: Some(Some(job.sha256.clone())),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+        {
+            Ok(_) => {
+                let _ = ctx.db.mark_telemetry_sent(item.id);
+                ctx.archived_transcripts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(job.run_id.to_string());
+                ctx.warn_limiter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_success();
+                flushed += 1;
+                tracing::info!(
+                    "archived transcript for {} to {uri} (sha256={})",
+                    job.run_id,
+                    &job.sha256[..12.min(job.sha256.len())]
+                );
+            }
+            Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
+                ctx.record_drop(
+                    "transcript_archive_run_not_found",
+                    job.board.as_ref(),
+                    &format!(
+                        "run {} not found on server when recording transcript_uri",
+                        job.run_id
+                    ),
+                    serde_json::to_value(&job).unwrap_or_default(),
+                    now,
+                );
+                let _ = ctx.db.mark_telemetry_sent(item.id);
+            }
+            Err(err) if error_code(&err) == Some(ErrorCode::Forbidden) => {
+                ctx.record_drop(
+                    "transcript_archive_forbidden",
+                    job.board.as_ref(),
+                    &format!(
+                        "forbidden recording transcript_uri for {}: {err:#}",
+                        job.run_id
+                    ),
+                    serde_json::to_value(&job).unwrap_or_default(),
+                    now,
+                );
+                let _ = ctx.db.mark_telemetry_sent(item.id);
+            }
+            Err(err) if error_code(&err) == Some(ErrorCode::Invalid) => {
+                // Clear the cached URI so a fixed `[archive]` command can produce a valid
+                // URI on the next attempt instead of retrying the same bad PATCH forever.
+                job.uploaded_uri = None;
+                if let Ok(cleared) = serde_json::to_string(&job) {
+                    let _ = ctx.db.update_telemetry_payload(item.id, &cleared);
+                }
+                ctx.handle_retryable_failure(
+                    &item,
+                    &job,
+                    "recording transcript_uri",
+                    &format!(
+                        "server rejected transcript_uri as invalid ({err:#}); cleared cached URI"
+                    ),
+                    now,
+                );
+            }
+            Err(err) => {
+                ctx.handle_retryable_failure(
+                    &item,
+                    &job,
+                    "recording transcript_uri",
+                    &format!("{err:#}"),
+                    now,
+                );
+            }
+        }
+    }
+    Ok(flushed)
+}
+
+/// Spawns the background transcript archive worker so slow or timed-out upload commands never
+/// block `Daemon::follow`, device heartbeats, lease renewals, or wake delivery.
+pub(super) fn spawn_archive_worker(
+    ctx: TelemetryArchiveContext,
+    clock: Clock,
+    mut config_rx: tokio::sync::watch::Receiver<Option<ArchiveConfig>>,
+    notify: Arc<tokio::sync::Notify>,
+    mut shutdown: Shutdown,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(
+        async move {
+            loop {
+                let archive_cfg = config_rx
+                    .borrow_and_update()
+                    .clone()
+                    .filter(|cfg| cfg.enabled);
+                if let Some(cfg) = archive_cfg {
+                    let now = (clock)();
+                    let res = tokio::select! {
+                        res = flush_telemetry_outbox_with(&ctx, &cfg, now) => res,
+                        () = shutdown.wait() => break,
+                    };
+                    if let Err(err) = res {
+                        tracing::warn!("background transcript archive pass failed: {err:#}");
+                    }
+                    let next_wait = match ctx
+                        .db
+                        .next_telemetry_retry_at(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+                    {
+                        Ok(Some(next_at)) => {
+                            let ms = (next_at - (clock)()).num_milliseconds().max(0) as u64;
+                            Some(
+                                Duration::from_millis(ms)
+                                    .clamp(Duration::from_millis(250), Duration::from_secs(60)),
+                            )
+                        }
+                        _ => None,
+                    };
+                    tokio::select! {
+                        () = shutdown.wait() => break,
+                        () = notify.notified() => {}
+                        res = config_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                        () = async {
+                            match next_wait {
+                                Some(d) => tokio::time::sleep(d).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {}
+                    }
+                } else {
+                    tokio::select! {
+                        () = shutdown.wait() => break,
+                        () = notify.notified() => {}
+                        res = config_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .with_current_subscriber(),
+    )
+}
 
 pub(super) fn valid_transcript_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
@@ -453,9 +861,35 @@ impl Daemon {
         Ok(pushed)
     }
 
+    pub(super) fn telemetry_archive_context(&self) -> TelemetryArchiveContext {
+        TelemetryArchiveContext {
+            client: self.client().clone(),
+            db: self.db.clone(),
+            home: self.ctx.home.clone(),
+            device: self.ctx.device.clone(),
+            archived_transcripts: Arc::clone(&self.archived_transcripts),
+            exhausted_transcripts: Arc::clone(&self.exhausted_transcripts),
+            warn_limiter: Arc::clone(&self.archive_warn_limiter),
+        }
+    }
+
+    /// Wakes the background transcript archive worker when `[archive] enabled = true`.
+    pub(super) fn notify_archive_worker(&self) {
+        if self
+            .ctx
+            .config
+            .archive
+            .as_ref()
+            .is_some_and(|cfg| cfg.enabled)
+        {
+            self.archive_notify.notify_one();
+        }
+    }
+
     /// Computes SHA-256 of `$BOARD_HOME/state/transcripts/<run_id>.jsonl` (if present) and
     /// enqueues a [`TranscriptArchiveJob`] into `daemon.db`'s `telemetry_outbox` when
-    /// `[archive] enabled = true`. Deduplicates against already-queued or archived runs.
+    /// `[archive] enabled = true`. Deduplicates against already-queued, archived, or
+    /// retry-exhausted runs.
     pub fn enqueue_transcript_archive(
         &mut self,
         run_id: &RunId,
@@ -471,7 +905,17 @@ impl Daemon {
         {
             return false;
         }
-        if self.archived_transcripts.contains(run_id.as_str()) {
+        if self
+            .archived_transcripts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(run_id.as_str())
+            || self
+                .exhausted_transcripts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(run_id.as_str())
+        {
             return false;
         }
         let path = state::transcript_path(&self.ctx.home, run_id.as_str());
@@ -512,7 +956,10 @@ impl Daemon {
             .db
             .enqueue_telemetry(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE, &payload_json, now)
         {
-            Ok(_) => true,
+            Ok(_) => {
+                self.archive_notify.notify_one();
+                true
+            }
             Err(err) => {
                 tracing::warn!("enqueueing transcript archive for {run_id}: {err:#}");
                 false
@@ -558,17 +1005,32 @@ impl Daemon {
                 continue;
             };
             if self.state.managed_runs.contains_key(&run_id)
-                || self.archived_transcripts.contains(run_id.as_str())
+                || self
+                    .archived_transcripts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(run_id.as_str())
+                || self
+                    .exhausted_transcripts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(run_id.as_str())
             {
                 continue;
             }
             match self.client().get_run(&run_id).await {
                 Ok(run) if run.device != self.ctx.device => {
-                    self.archived_transcripts.insert(run_id.to_string());
+                    self.archived_transcripts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(run_id.to_string());
                 }
                 Ok(run) if run.state.is_terminal() => {
                     if run.transcript_uri.is_some() {
-                        self.archived_transcripts.insert(run_id.to_string());
+                        self.archived_transcripts
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(run_id.to_string());
                     } else if self.enqueue_transcript_archive(&run_id, run.board, now) {
                         enqueued += 1;
                     }
@@ -580,7 +1042,10 @@ impl Daemon {
                     complete = false;
                 }
                 Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
-                    self.archived_transcripts.insert(run_id.to_string());
+                    self.archived_transcripts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(run_id.to_string());
                 }
                 Err(err) => {
                     complete = false;
@@ -816,184 +1281,14 @@ impl Daemon {
 
     /// Processes due entries in `daemon.db`'s `telemetry_outbox` (`next_retry_at <= now`):
     /// runs the configured `[archive]` command, records `transcript_uri` + `transcript_sha256`
-    /// via `PATCH /v1/runs/{id}`, and backs off exponentially on transient upload/network
-    /// failures.
+    /// via `PATCH /v1/runs/{id}`, and backs off exponentially up to [`ARCHIVE_MAX_ATTEMPTS`]
+    /// on transient upload/network failures.
     pub async fn flush_telemetry_outbox(&mut self, now: Timestamp) -> Result<usize> {
         let Some(archive_cfg) = self.ctx.config.archive.clone().filter(|cfg| cfg.enabled) else {
             return Ok(0);
         };
-        let due = self.db.due_telemetry(now, ARCHIVE_MAX_PER_TICK)?;
-        let deadline = tokio::time::Instant::now().checked_add(archive_cfg.timeout());
-        let mut flushed = 0usize;
-        let mut attempted = 0usize;
-        for item in due {
-            if attempted > 0 && deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-                break;
-            }
-            if item.kind != TELEMETRY_KIND_TRANSCRIPT_ARCHIVE {
-                continue;
-            }
-            let mut job: TranscriptArchiveJob = match serde_json::from_str(&item.payload_json) {
-                Ok(job) => job,
-                Err(err) => {
-                    tracing::warn!("dropping unreadable telemetry_outbox #{} ({err})", item.id);
-                    self.record_drop(
-                        "telemetry_outbox_unreadable",
-                        None,
-                        None,
-                        None,
-                        &format!("unreadable transcript_archive payload: {err}"),
-                        serde_json::json!({ "id": item.id, "payload": item.payload_json }),
-                        now,
-                    );
-                    let _ = self.db.mark_telemetry_sent(item.id);
-                    continue;
-                }
-            };
-            let uri = match job.uploaded_uri.clone() {
-                Some(uri) if valid_transcript_uri(&uri) => uri,
-                _ => {
-                    if job.uploaded_uri.is_some() {
-                        job.uploaded_uri = None;
-                        if let Ok(cleared) = serde_json::to_string(&job) {
-                            let _ = self.db.update_telemetry_payload(item.id, &cleared);
-                        }
-                    }
-                    if !job.file.is_file() {
-                        tracing::warn!(
-                            "transcript file {} for {} is missing; dropping outbox #{}",
-                            job.file.display(),
-                            job.run_id,
-                            item.id
-                        );
-                        self.record_drop(
-                            "transcript_archive_missing_file",
-                            job.board.as_ref(),
-                            None,
-                            None,
-                            &format!("local transcript file {} missing", job.file.display()),
-                            serde_json::to_value(&job).unwrap_or_default(),
-                            now,
-                        );
-                        let _ = self.db.mark_telemetry_sent(item.id);
-                        continue;
-                    }
-                    attempted += 1;
-                    match run_archive_command(&archive_cfg, &job).await {
-                        Ok(uri) if valid_transcript_uri(&uri) => {
-                            job.uploaded_uri = Some(uri.clone());
-                            if let Ok(updated_payload) = serde_json::to_string(&job) {
-                                let _ = self.db.update_telemetry_payload(item.id, &updated_payload);
-                            }
-                            uri
-                        }
-                        Ok(bad_uri) => {
-                            let delay = archive_retry_delay(item.attempts);
-                            tracing::warn!(
-                                "archive command for {} returned invalid transcript_uri {:?}; retrying in {}s",
-                                job.run_id,
-                                bad_uri,
-                                delay.num_seconds()
-                            );
-                            let _ = self.db.mark_telemetry_retry(item.id, now + delay);
-                            continue;
-                        }
-                        Err(err) => {
-                            let delay = archive_retry_delay(item.attempts);
-                            tracing::warn!(
-                                "archiving transcript for {} failed (attempt {}): {err:#}; retrying in {}s",
-                                job.run_id,
-                                item.attempts + 1,
-                                delay.num_seconds()
-                            );
-                            let _ = self.db.mark_telemetry_retry(item.id, now + delay);
-                            continue;
-                        }
-                    }
-                }
-            };
-
-            attempted += 1;
-            match self
-                .client()
-                .update_run(
-                    &job.run_id,
-                    &UpdateRun {
-                        transcript_uri: Some(Some(uri.clone())),
-                        transcript_sha256: Some(Some(job.sha256.clone())),
-                        ..UpdateRun::default()
-                    },
-                )
-                .await
-            {
-                Ok(_) => {
-                    let _ = self.db.mark_telemetry_sent(item.id);
-                    self.archived_transcripts.insert(job.run_id.to_string());
-                    flushed += 1;
-                    tracing::info!(
-                        "archived transcript for {} to {uri} (sha256={})",
-                        job.run_id,
-                        &job.sha256[..12.min(job.sha256.len())]
-                    );
-                }
-                Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
-                    self.record_drop(
-                        "transcript_archive_run_not_found",
-                        job.board.as_ref(),
-                        None,
-                        None,
-                        &format!(
-                            "run {} not found on server when recording transcript_uri",
-                            job.run_id
-                        ),
-                        serde_json::to_value(&job).unwrap_or_default(),
-                        now,
-                    );
-                    let _ = self.db.mark_telemetry_sent(item.id);
-                }
-                Err(err) if error_code(&err) == Some(ErrorCode::Forbidden) => {
-                    self.record_drop(
-                        "transcript_archive_forbidden",
-                        job.board.as_ref(),
-                        None,
-                        None,
-                        &format!(
-                            "forbidden recording transcript_uri for {}: {err:#}",
-                            job.run_id
-                        ),
-                        serde_json::to_value(&job).unwrap_or_default(),
-                        now,
-                    );
-                    let _ = self.db.mark_telemetry_sent(item.id);
-                }
-                Err(err) if error_code(&err) == Some(ErrorCode::Invalid) => {
-                    // Clear the cached URI so a fixed `[archive]` command can produce a valid
-                    // URI on the next attempt instead of retrying the same bad PATCH forever.
-                    job.uploaded_uri = None;
-                    if let Ok(cleared) = serde_json::to_string(&job) {
-                        let _ = self.db.update_telemetry_payload(item.id, &cleared);
-                    }
-                    let delay = archive_retry_delay(item.attempts);
-                    tracing::warn!(
-                        "server rejected transcript_uri for {} as invalid ({err:#}); cleared cached URI and retrying in {}s",
-                        job.run_id,
-                        delay.num_seconds()
-                    );
-                    let _ = self.db.mark_telemetry_retry(item.id, now + delay);
-                }
-                Err(err) => {
-                    let delay = archive_retry_delay(item.attempts);
-                    tracing::warn!(
-                        "recording transcript_uri for {} failed (attempt {}): {err:#}; retrying in {}s",
-                        job.run_id,
-                        item.attempts + 1,
-                        delay.num_seconds()
-                    );
-                    let _ = self.db.mark_telemetry_retry(item.id, now + delay);
-                }
-            }
-        }
-        Ok(flushed)
+        let ctx = self.telemetry_archive_context();
+        flush_telemetry_outbox_with(&ctx, &archive_cfg, now).await
     }
 }
 
@@ -1157,5 +1452,209 @@ mod tests {
             !crate::process_identity::raw_process_group_exists(sh_pid),
             "process group {sh_pid} survived future drop"
         );
+    }
+
+    #[tokio::test]
+    async fn archive_retry_exhaustion_records_trail_drop_persists_and_rate_limits_warns() {
+        use crate::daemon::reachability::test_capture::LogCapture;
+        use tracing::Level;
+        use tracing::instrument::WithSubscriber as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.state_dir().join("transcripts")).unwrap();
+
+        let archive_cfg = ArchiveConfig {
+            enabled: true,
+            command: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                "echo 'simulated timeout/upload failure' >&2; exit 1".into(),
+            ]),
+            uri_prefix: Some("cloud:archive/runs".into()),
+            timeout_secs: Some(5),
+        };
+        let cfg = Config {
+            server: Some("http://127.0.0.1:9".into()),
+            device: Some("mac-pro".parse().unwrap()),
+            archive: Some(archive_cfg.clone()),
+            ..Config::default()
+        };
+        let client = Client::new(
+            "http://127.0.0.1:9",
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let make_daemon = || {
+            let ctx = Ctx {
+                home: home.clone(),
+                config: cfg.clone(),
+                device: "mac-pro".parse().unwrap(),
+                repo: crate::identity::RepoInfo::default(),
+                known: None,
+                client: client.clone(),
+            };
+            Daemon::new_headless(ctx)
+        };
+
+        let mut daemon = make_daemon();
+        let run1: RunId = "run-111111111111111111111111".parse().unwrap();
+        let run2: RunId = "run-222222222222222222222222".parse().unwrap();
+        let run3: RunId = "run-333333333333333333333333".parse().unwrap();
+        for rid in [&run1, &run2, &run3] {
+            let file = state::transcript_path(&home, rid.as_str());
+            std::fs::write(&file, b"{\"seq\":1}\n").unwrap();
+        }
+        let now_disk = chrono::DateTime::<chrono::Utc>::from(
+            std::fs::metadata(state::transcript_path(&home, run1.as_str()))
+                .unwrap()
+                .modified()
+                .unwrap(),
+        );
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let (capture, subscriber) = LogCapture::new();
+
+        async {
+            let mut now = now_disk;
+            assert!(daemon.enqueue_transcript_archive(&run1, Some(board.clone()), now));
+
+            // Attempts 1..(ARCHIVE_MAX_ATTEMPTS - 1): retry with exponential backoff and emit
+            // ZERO WARN lines (attempt 1 = INFO, subsequent retries = DEBUG).
+            for expected_attempts in 1..ARCHIVE_MAX_ATTEMPTS {
+                assert_eq!(daemon.flush_telemetry_outbox(now).await.unwrap(), 0);
+                let queued = daemon
+                    .db
+                    .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+                    .unwrap();
+                assert_eq!(queued.len(), 1);
+                assert_eq!(queued[0].attempts, expected_attempts);
+                assert_eq!(
+                    capture.count_level(Level::WARN),
+                    0,
+                    "transient retry attempt {expected_attempts} must not emit WARN: {:?}",
+                    capture.messages_at(Level::WARN)
+                );
+                now = queued[0].next_retry_at + TimeDelta::seconds(1);
+            }
+
+            // Final attempt (`ARCHIVE_MAX_ATTEMPTS`): exhausts retries, deletes outbox row,
+            // writes Trail Rule drop, persists exhausted marker, and emits 1 WARN.
+            assert_eq!(daemon.flush_telemetry_outbox(now).await.unwrap(), 0);
+            assert!(
+                daemon
+                    .db
+                    .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+                    .unwrap()
+                    .is_empty(),
+                "exhausted job must be removed from telemetry_outbox"
+            );
+            assert_eq!(capture.count_level(Level::WARN), 1);
+
+            // Re-enqueueing the exhausted run is ignored in this daemon AND across restarts.
+            assert!(!daemon.enqueue_transcript_archive(&run1, Some(board.clone()), now));
+            let mut restarted = make_daemon();
+            assert!(
+                !restarted.enqueue_transcript_archive(&run1, Some(board.clone()), now),
+                "restarted daemon must load persisted exhausted marker and not re-enqueue"
+            );
+
+            // Trail Rule drop exists in `state/daemon-drops.jsonl` with attempts & error.
+            let drops_raw =
+                std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+            let drops: Vec<serde_json::Value> = drops_raw
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(drops.len(), 1);
+            assert_eq!(drops[0]["kind"], "transcript_archive_retries_exhausted");
+            assert_eq!(drops[0]["subject"]["attempts"], ARCHIVE_MAX_ATTEMPTS);
+            assert_eq!(drops[0]["subject"]["max_attempts"], ARCHIVE_MAX_ATTEMPTS);
+            assert_eq!(drops[0]["subject"]["run_id"], run1.as_str());
+
+            // Local transcript survives 2h (not treated as archived), pruned after 15d along
+            // with its exhausted KV marker.
+            let run1_file = state::transcript_path(&home, run1.as_str());
+            assert!(run1_file.is_file());
+            assert_eq!(
+                restarted.prune_local_transcripts(now_disk + TimeDelta::hours(2)),
+                0
+            );
+            assert!(run1_file.is_file());
+
+            // Second run exhausting within `ARCHIVE_WARN_SUMMARY_EVERY` (15m) suppresses its WARN.
+            let mut t2 = now + TimeDelta::minutes(1);
+            assert!(daemon.enqueue_transcript_archive(&run2, Some(board.clone()), t2));
+            for _ in 0..ARCHIVE_MAX_ATTEMPTS {
+                let _ = daemon.flush_telemetry_outbox(t2).await.unwrap();
+                t2 = daemon
+                    .db
+                    .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+                    .unwrap()
+                    .first()
+                    .map_or(t2, |item| item.next_retry_at + TimeDelta::seconds(1));
+            }
+            // Note: 8 attempts span ~63.5m > 15m, so directly test the rate limiter window by
+            // pre-seeding `attempts = ARCHIVE_MAX_ATTEMPTS - 1` for `run3` 1 minute after `run2`!
+            let warn_count_after_run2 = capture.count_level(Level::WARN);
+            let t3 = t2 + TimeDelta::minutes(1);
+            assert!(daemon.enqueue_transcript_archive(&run3, Some(board.clone()), t3));
+            let row3 = daemon
+                .db
+                .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+                .unwrap()
+                .pop()
+                .unwrap();
+            for _ in 0..(ARCHIVE_MAX_ATTEMPTS - 1) {
+                daemon.db.mark_telemetry_retry(row3.id, t3).unwrap();
+            }
+            let _ = daemon.flush_telemetry_outbox(t3).await.unwrap();
+            assert_eq!(
+                capture.count_level(Level::WARN),
+                warn_count_after_run2,
+                "second exhaustion within 15m summary window must suppress WARN: {:?}",
+                capture.messages_at(Level::WARN)
+            );
+
+            // Editing `[archive]` in config.toml and reloading clears exhausted markers so a
+            // fixed archive command can retry unarchived local transcripts.
+            let mut fixed_cfg = cfg.clone();
+            fixed_cfg.archive.as_mut().unwrap().timeout_secs = Some(30);
+            std::fs::write(
+                home.config_path(),
+                toml::to_string_pretty(&fixed_cfg).unwrap(),
+            )
+            .unwrap();
+            daemon.reload_config();
+            assert!(
+                daemon.enqueue_transcript_archive(&run1, Some(board.clone()), t3),
+                "reloading changed [archive] config must clear exhausted marker"
+            );
+            // Clean up outbox so prune test below checks retention cleanly.
+            for item in daemon
+                .db
+                .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+                .unwrap()
+            {
+                daemon.db.mark_telemetry_sent(item.id).unwrap();
+            }
+            assert_eq!(
+                restarted.prune_local_transcripts(now_disk + TimeDelta::days(15)),
+                3
+            );
+            assert!(!run1_file.exists());
+            let persisted_exhausted: BTreeSet<String> = restarted
+                .db
+                .load_kv_json(KV_EXHAUSTED_TRANSCRIPT_ARCHIVES)
+                .unwrap()
+                .unwrap_or_default();
+            assert!(
+                !persisted_exhausted.contains(run1.as_str()),
+                "pruning removed transcript must clean up exhausted KV marker"
+            );
+        }
+        .with_subscriber(subscriber)
+        .await;
     }
 }

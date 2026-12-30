@@ -252,6 +252,16 @@ pub const TELEMETRY_KIND_TRANSCRIPT_ARCHIVE: &str = "transcript_archive";
 pub(super) const ARCHIVE_RETRY_FIRST_SECS: i64 = 30;
 /// Maximum retry delay (seconds) for exponential backoff in `telemetry_outbox` (1 hour).
 pub(super) const ARCHIVE_RETRY_MAX_SECS: i64 = 3600;
+/// Maximum archive attempts per queued transcript before recording a Trail Rule drop and
+/// keeping the local file for [`UNARCHIVED_TRANSCRIPT_LOCAL_RETENTION`].
+/// Backoff delays (`30s -> 60s -> 120s -> 240s -> 480s -> 960s -> 1920s`) span ~63.5 minutes.
+pub(super) const ARCHIVE_MAX_ATTEMPTS: u32 = 8;
+/// Minimum interval between `WARN` summaries emitted for transcript archive failures so
+/// prolonged storage/network slowness cannot trigger a `watch.log` warn storm.
+pub(super) const ARCHIVE_WARN_SUMMARY_EVERY: TimeDelta = TimeDelta::minutes(15);
+/// `daemon.db` `kv_state` key persisting run IDs whose transcript archive retries have been
+/// exhausted so reconnects and restarts do not re-enqueue them infinitely.
+pub(super) const KV_EXHAUSTED_TRANSCRIPT_ARCHIVES: &str = "exhausted_transcript_archives";
 /// Maximum due `telemetry_outbox` items attempted in a single flush tick.
 pub(super) const ARCHIVE_MAX_PER_TICK: u32 = 4;
 /// Maximum validated length of a `transcript_uri` recorded via `PATCH /v1/runs/{id}`.

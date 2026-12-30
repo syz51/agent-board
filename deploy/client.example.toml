@@ -24,4 +24,4 @@ enabled = true
 uri_prefix = "cloud:archive/agent-board/runs"
 command = ["storagectl", "put", "{file}", "{uri}"]
 # Optional per-invocation timeout in seconds (default: 60).
-# timeout_secs = 60
+# timeout_secs = 120

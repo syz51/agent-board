@@ -800,8 +800,7 @@ async fn transcript_archival_retries_offline_failures_and_reconciles_orphans() {
     };
 
     // Mark runner ended (`RunnerState::Gone`, `runs: Some(1)`) -> daemon observes terminal
-    // `Succeeded` transition, enqueues archive, attempt 1 fails and backs off in
-    // `telemetry_outbox`.
+    // `Succeeded` transition and enqueues archive without blocking `renew_runs`.
     runner.set_status(
         &native_id,
         RunnerStatus {
@@ -819,8 +818,16 @@ async fn transcript_archival_retries_offline_failures_and_reconciles_orphans() {
     assert_eq!(after_first.state, RunState::Succeeded);
     assert!(after_first.transcript_uri.is_none());
 
-    // Outbox has 1 pending item with retry scheduled in the future (30s backoff).
+    // `renew_runs` enqueues without blocking on the archive command (`attempts == 0`).
     let local_db = LocalDb::open_for_home(&home).unwrap();
+    let queued = local_db
+        .list_telemetry_by_kind("transcript_archive")
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].attempts, 0);
+
+    // Attempt 1 fails and schedules 30s exponential backoff in `telemetry_outbox`.
+    assert_eq!(daemon.flush_telemetry_outbox(srv.now()).await.unwrap(), 0);
     let queued = local_db
         .list_telemetry_by_kind("transcript_archive")
         .unwrap();

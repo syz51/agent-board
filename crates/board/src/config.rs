@@ -607,10 +607,10 @@ pub struct SchedulesConfig {
     pub categories: BTreeMap<String, board_proto::ScheduleCategory>,
 }
 
-/// Default per-invocation timeout for `[archive] command` (60 seconds), allowing multi-MB
-/// transcripts over high-latency links to upload while staying below `device_stale_secs` (90s)
-/// and `RUN_LEASE_TTL_SECS_DEFAULT` (180s).
-pub const DEFAULT_ARCHIVE_TIMEOUT_SECS: u64 = 60;
+/// Default per-invocation timeout for `[archive] command` (120 seconds). Transcript archiving
+/// runs in a background task off the main `board watch` event loop, so allowing 2 minutes lets
+/// multi-MB transcripts finish over slower links without blocking heartbeats or dispatch.
+pub const DEFAULT_ARCHIVE_TIMEOUT_SECS: u64 = 120;
 
 /// Optional `[archive]` configuration in `config.toml` for uploading completed run
 /// transcripts to S3-compatible object storage (`docs/SCHEDULER_DESIGN.md`, Section 5.2).
@@ -631,7 +631,7 @@ pub struct ArchiveConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri_prefix: Option<String>,
     /// Optional per-invocation timeout in seconds for `command` (must be greater than 0 when
-    /// set; defaults to [`DEFAULT_ARCHIVE_TIMEOUT_SECS`] = 60s when omitted).
+    /// set; defaults to [`DEFAULT_ARCHIVE_TIMEOUT_SECS`] = 120s when omitted).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

@@ -1192,7 +1192,7 @@ impl Daemon {
             tracing::warn!("acking executed cancel wake #{}: {err:#}", wake.id);
             return false;
         }
-        let _ = self.flush_telemetry_outbox(now).await;
+        self.notify_archive_worker();
         true
     }
 
@@ -2073,9 +2073,7 @@ impl Daemon {
         {
             tracing::warn!("flush: pushing live run events: {err:#}");
         }
-        if let Err(err) = self.flush_telemetry_outbox(now).await {
-            tracing::warn!("flush: processing telemetry outbox: {err:#}");
-        }
+        self.notify_archive_worker();
         let deadline = tokio::time::Instant::now() + self.timing.flush_budget;
         match self.usage.as_ref().map(|usage| usage.full_until(now)) {
             Some(Some(until)) => self.state.usage_full_until = Some(until),

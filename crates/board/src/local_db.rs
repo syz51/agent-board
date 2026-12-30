@@ -1015,6 +1015,17 @@ impl LocalDb {
         Ok(())
     }
 
+    /// Targeted read of a single `kv_state` key as JSON.
+    pub fn load_kv_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let conn = self.lock();
+        let Some(raw) = get_kv_raw(&conn, key)? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw)
+            .map(Some)
+            .with_context(|| format!("decoding daemon.db kv_state[{key}]"))
+    }
+
     /// Targeted upsert of a single `kv_state` key, skipping the write when the serialized JSON
     /// is unchanged.
     pub fn save_kv_json<T: Serialize>(&self, key: &str, value: &T, now: Timestamp) -> Result<()> {
@@ -1677,6 +1688,18 @@ impl LocalDb {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
+    }
+
+    /// Returns the earliest `next_retry_at` timestamp among queued `telemetry_outbox` rows of
+    /// `kind`, or `None` when no entries of `kind` are queued.
+    pub fn next_telemetry_retry_at(&self, kind: &str) -> Result<Option<Timestamp>> {
+        let conn = self.lock();
+        let next: Option<i64> = conn.query_row(
+            "SELECT MIN(next_retry_at) FROM telemetry_outbox WHERE kind = ?1",
+            [kind],
+            |r| r.get(0),
+        )?;
+        Ok(next.map(ms_ts))
     }
 
     /// Updates `payload_json` on an existing `telemetry_outbox` row (for example, caching an

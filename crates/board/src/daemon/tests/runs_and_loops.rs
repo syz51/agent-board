@@ -1514,13 +1514,21 @@ async fn prune_local_transcripts_respects_active_pending_archived_and_retention(
     // Already archived run.
     daemon
         .archived_transcripts
+        .lock()
+        .unwrap()
         .insert("run-archived".to_owned());
 
     // 2 hours later: archived transcript is pruned past 1h grace; others survive.
     let pruned_2h = daemon.prune_local_transcripts(now_disk + TimeDelta::hours(2));
     assert_eq!(pruned_2h, 1);
     assert!(!transcript_dir.join("run-archived.jsonl").exists());
-    assert!(!daemon.archived_transcripts.contains("run-archived"));
+    assert!(
+        !daemon
+            .archived_transcripts
+            .lock()
+            .unwrap()
+            .contains("run-archived")
+    );
     assert!(transcript_dir.join("run-unarchived.jsonl").exists());
     assert!(transcript_dir.join("run-active.jsonl").exists());
     assert!(transcript_dir.join("run-pending-upload.jsonl").exists());
@@ -7093,4 +7101,240 @@ async fn worker_blocked_wait_with_guards_sticky_wakes_quota_pause_and_lookup_err
         ),
         "404 agent lookup with no pending wakes must allow PausedNoOpenAsk"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn follow_heartbeats_stay_online_during_hung_archive_and_slow_reconcile() {
+    use axum::{
+        Router,
+        routing::{get, put},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // 1. A slow/hung transcript archive command runs in the background archive worker and must
+    //    NOT stall `Daemon::follow` heartbeats, and its process group must be killed on shutdown.
+    let hb_hits = Arc::new(AtomicUsize::new(0));
+    let boards_delay = Arc::new(AtomicBool::new(false));
+    let boards_entered = Arc::new(tokio::sync::Notify::new());
+    let boards_release = Arc::new(tokio::sync::Notify::new());
+
+    let hb_hits_srv = Arc::clone(&hb_hits);
+    let boards_delay_srv = Arc::clone(&boards_delay);
+    let boards_entered_srv = Arc::clone(&boards_entered);
+    let boards_release_srv = Arc::clone(&boards_release);
+
+    let app = Router::new()
+        .route(
+            "/v1/events",
+            get(|| async {
+                let body = futures_util::stream::pending::<Result<String, std::io::Error>>();
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(body))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/v1/boards",
+            get(move || {
+                let delay = Arc::clone(&boards_delay_srv);
+                let entered = Arc::clone(&boards_entered_srv);
+                let release = Arc::clone(&boards_release_srv);
+                async move {
+                    if delay.load(Ordering::SeqCst) {
+                        entered.notify_waiters();
+                        release.notified().await;
+                    }
+                    (StatusCode::OK, axum::Json(serde_json::json!([])))
+                }
+            }),
+        )
+        .route(
+            "/v1/devices/{device}/heartbeat",
+            put(move || {
+                let hits = Arc::clone(&hb_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "name": "test-mac",
+                            "online": true,
+                            "status": "online",
+                            "last_seen": "2026-12-30T09:00:00Z",
+                            "role": "runner",
+                            "drain": false
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/devices/{device}/wakes",
+            get(|| async { (StatusCode::OK, axum::Json(serde_json::json!([]))) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.state_dir().join("transcripts")).unwrap();
+    let pid_file = dir.path().join("archive_pids.txt");
+    let run_id: RunId = "run-999999999999999999999999".parse().unwrap();
+    let transcript_file = state::transcript_path(&home, run_id.as_str());
+    std::fs::write(&transcript_file, b"{\"seq\":1}\n").unwrap();
+
+    let script = format!(
+        "sleep 30 &\n\
+         child=$!\n\
+         printf '%s %s\\n' \"$$\" \"$child\" > \"{tmp}\"\n\
+         mv \"{tmp}\" \"{pid}\"\n\
+         wait\n",
+        tmp = dir.path().join("archive_pids.tmp").display(),
+        pid = pid_file.display(),
+    );
+    let archive_cfg = ArchiveConfig {
+        enabled: true,
+        command: Some(vec!["sh".into(), "-c".into(), script]),
+        uri_prefix: Some("cloud:archive/runs".into()),
+        timeout_secs: Some(30),
+    };
+    let cfg = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some("test-mac".parse().unwrap()),
+        archive: Some(archive_cfg),
+        ..Config::default()
+    };
+    let client = Client::new(
+        &format!("http://{addr}"),
+        "tok".into(),
+        None,
+        Some(Duration::from_secs(5)),
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client: client.clone(),
+    };
+    let mut daemon = Daemon::new_headless(ctx);
+    daemon.timing = Timing {
+        reconcile_every: Duration::from_secs(60),
+        local_interactive_sync_every: Duration::from_secs(60),
+        flush_every: Duration::from_millis(50),
+        heartbeat_every: Duration::from_millis(40),
+        stop_budget: Duration::from_millis(200),
+        ..Timing::default()
+    };
+    assert!(daemon.enqueue_transcript_archive(
+        &run_id,
+        Some("agent-board".parse().unwrap()),
+        (daemon.clock)()
+    ));
+
+    let (stopper, mut shutdown) = Shutdown::manual();
+    let hb_ref = Arc::clone(&hb_hits);
+    let pid_file_ref = pid_file.clone();
+    let driver = async move {
+        // Wait until the hung archive command has actually spawned its sleeping grandchild.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !pid_file_ref.is_file() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background archive worker did not launch archive command"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let baseline = hb_ref.load(Ordering::SeqCst);
+        let hb_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while hb_ref.load(Ordering::SeqCst) < baseline + 4 {
+            assert!(
+                tokio::time::Instant::now() < hb_deadline,
+                "heartbeats stalled while hung archive command was running (count={})",
+                hb_ref.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        stopper.stop();
+    };
+    let (res, ()) = tokio::join!(daemon.follow(&mut shutdown), driver);
+    res.unwrap();
+
+    // Shutdown must have cancelled the background archive worker and killed its process group.
+    let pids_text = std::fs::read_to_string(&pid_file).unwrap();
+    let mut parts = pids_text.split_whitespace();
+    let sh_pid: u32 = parts.next().unwrap().parse().unwrap();
+    let grandchild_pid: u32 = parts.next().unwrap().parse().unwrap();
+    let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (crate::process_identity::raw_process_exists(grandchild_pid)
+        || crate::process_identity::raw_process_group_exists(sh_pid))
+        && tokio::time::Instant::now() < kill_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        !crate::process_identity::raw_process_exists(grandchild_pid),
+        "grandchild pid {grandchild_pid} survived Daemon::follow shutdown"
+    );
+
+    // 2. While `Step::Reconcile` blocks inside `GET /v1/boards`, the background heartbeat
+    //    keepalive continues sending heartbeats so the device never falsely flips to `asleep`.
+    hb_hits.store(0, Ordering::SeqCst);
+    boards_delay.store(true, Ordering::SeqCst);
+    let dir2 = tempfile::tempdir().unwrap();
+    let ctx2 = Ctx {
+        home: Home::at(dir2.path().join("home")),
+        config: Config {
+            server: Some(format!("http://{addr}")),
+            device: Some("test-mac".parse().unwrap()),
+            ..Config::default()
+        },
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let mut daemon2 = Daemon::new_headless(ctx2);
+    daemon2.timing = Timing {
+        reconcile_every: Duration::from_secs(60),
+        local_interactive_sync_every: Duration::from_secs(60),
+        flush_every: Duration::from_secs(60),
+        heartbeat_every: Duration::from_millis(40),
+        reconcile_budget: Duration::from_secs(5),
+        stop_budget: Duration::from_millis(200),
+        ..Timing::default()
+    };
+    let (stopper2, mut shutdown2) = Shutdown::manual();
+    let hb_ref2 = Arc::clone(&hb_hits);
+    let entered_ref = Arc::clone(&boards_entered);
+    let release_ref = Arc::clone(&boards_release);
+    let driver2 = async move {
+        tokio::time::timeout(Duration::from_secs(2), entered_ref.notified())
+            .await
+            .expect("reconcile entered GET /v1/boards");
+        // Initial heartbeat was #1; while reconcile remains blocked in GET /v1/boards, the
+        // keepalive task (interval 1.5 * 40ms = 60ms) must send at least 2 more heartbeats.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while hb_ref2.load(Ordering::SeqCst) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "heartbeat keepalive did not fire while reconcile was blocked (count={})",
+                hb_ref2.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        release_ref.notify_waiters();
+        stopper2.stop();
+    };
+    let (res2, ()) = tokio::join!(daemon2.follow(&mut shutdown2), driver2);
+    res2.unwrap();
+    srv_task.abort();
 }
