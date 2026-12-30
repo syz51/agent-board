@@ -220,7 +220,8 @@ const server = Bun.serve({
           Number.isFinite(queryAfter) ? queryAfter : 0,
         );
         const effectiveParams = new URLSearchParams(url.searchParams);
-        if (effectiveAfter > 0) effectiveParams.set("after_seq", String(effectiveAfter));
+        effectiveParams.set("after_seq", String(effectiveAfter));
+        effectiveParams.delete("limit");
         let backlog;
         try {
           backlog = state.runEvents(id, effectiveParams);

@@ -1616,7 +1616,9 @@ impl Client {
             .await
     }
 
-    /// Lists stored live events for `id` after `after_seq` (`GET /v1/runs/{id}/events`).
+    /// Lists stored live events for `id` (`GET /v1/runs/{id}/events`), ascending by `seq`.
+    /// When `after_seq` is `Some(seq)`, paginates forward (`seq > seq`); when omitted, returns the
+    /// newest `limit` retained events.
     pub async fn list_run_events(
         &self,
         id: &RunId,

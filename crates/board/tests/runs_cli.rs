@@ -544,4 +544,56 @@ async fn cli_runs_logs_steer_cancel_and_attach_work_end_to_end() {
             .contains("reason: gh pr merge \\u003cPR#55\\u003e failed: required check rust red"),
         "{logs_failed_text}"
     );
+
+    // 9. `board logs <id> --limit N` without `--after-seq` returns the newest N events in
+    //    ascending seq order, while `--after-seq X --limit N` paginates forward.
+    //    (`local_run` now holds seqs 1, 2, 3.)
+    let out = run_cli(vec![
+        "logs".into(),
+        local_run.id.to_string(),
+        "--limit".into(),
+        "2".into(),
+        "--json".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let tail_events: Vec<RunEventRecord> = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        tail_events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+
+    let out = run_cli(vec![
+        "logs".into(),
+        local_run.id.to_string(),
+        "--after-seq".into(),
+        "0".into(),
+        "--limit".into(),
+        "2".into(),
+        "--json".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let from_start: Vec<RunEventRecord> = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        from_start.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    let out = run_cli(vec![
+        "logs".into(),
+        local_run.id.to_string(),
+        "--after-seq".into(),
+        "1".into(),
+        "--limit".into(),
+        "1".into(),
+        "--json".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let page: Vec<RunEventRecord> = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2]);
 }

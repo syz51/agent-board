@@ -1408,10 +1408,12 @@ pub struct LogsArgs {
     /// Tail live events over SSE until Ctrl-C or the run finishes.
     #[arg(short = 'f', long, conflicts_with_all = ["transcript", "entry", "raw"])]
     follow: bool,
-    /// Return only events with `seq` strictly greater than this value.
+    /// Return only events with `seq` strictly greater than this value (paginating forward;
+    /// omit to return the newest `--limit` events).
     #[arg(long, conflicts_with_all = ["transcript", "entry", "raw"])]
     after_seq: Option<i64>,
-    /// Maximum events to return in non-follow mode (1 to 200).
+    /// Maximum events to return in non-follow mode (1 to 200; newest events when `--after-seq`
+    /// is omitted).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(RUN_EVENTS_LIMIT_MAX)), conflicts_with_all = ["transcript", "entry", "raw"])]
     limit: Option<u32>,
     /// Read the ACP run transcript coalesced into numbered bounded entries (fetches archived
