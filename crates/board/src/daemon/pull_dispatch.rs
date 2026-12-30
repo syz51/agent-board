@@ -1502,7 +1502,9 @@ impl Daemon {
         let mut exec = ClaimedExecution::default();
         match result {
             Ok(outcome) => {
-                if let HousekeepingOutcome::Opened { ref task_id, .. } = outcome {
+                if let HousekeepingOutcome::Opened { ref task_id, .. }
+                | HousekeepingOutcome::Blocked { ref task_id, .. } = outcome
+                {
                     if let Some(worker) = self.state.workers.remove(task_id)
                         && let Some(wt_id) = worker.worktree_id.as_deref()
                     {

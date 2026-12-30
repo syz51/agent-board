@@ -27361,3 +27361,537 @@ async fn multi_repo_verdict_batches_partition_by_effective_repo_and_scope_lock_k
         "verdict:single-verdict:root"
     );
 }
+
+#[tokio::test]
+async fn release_away_owner_fast_releases_terminal_non_resumable_managed_workers_and_preserves_resumable_grace()
+ {
+    let t = T::new();
+    let acp_tok = create_device(&t, "mac-acp").await;
+    let oneshot_t3_tok = create_device(&t, "mac-t3-oneshot").await;
+    let resumable_acp_tok = create_device(&t, "mac-acp-resumable").await;
+    let t3_tok = create_device(&t, "mac-t3").await;
+    let hk_tok = create_device(&t, "mac-hk").await;
+
+    // Advertise runner capabilities on each device.
+    for (tok, dev, runners, caps) in [
+        (&acp_tok, "mac-acp", json!(["acp"]), json!(["runner:acp"])),
+        (
+            &oneshot_t3_tok,
+            "mac-t3-oneshot",
+            json!(["t3"]),
+            json!(["runner:t3", "runner:t3:oneshot"]),
+        ),
+        (
+            &resumable_acp_tok,
+            "mac-acp-resumable",
+            json!(["acp"]),
+            json!(["runner:acp", "runner:acp:resumable"]),
+        ),
+        (&t3_tok, "mac-t3", json!(["t3"]), json!(["runner:t3"])),
+    ] {
+        let (s, body) = send_as(
+            &t,
+            tok,
+            "PUT",
+            &format!("/v1/devices/{dev}/heartbeat"),
+            None,
+            Some(json!({
+                "role": "runner",
+                "os": "macos",
+                "arch": "aarch64",
+                "capacity": { "weight_units": 8 },
+                "free_units": 8,
+                "runners": runners,
+                "capabilities": caps,
+                "repos": [REPO],
+                "protocol_features": ["v1-json"]
+            })),
+        )
+        .await;
+        assert_eq!(s, 200, "{body}");
+    }
+
+    for slug in ["fast-hk-1", "fast-hk-2", "fast-hk-3", "fast-hk-4"] {
+        autopilot_board(&t, slug, &[REPO], 4).await;
+    }
+    t.register(WORKER, Some(REPO), None).await;
+
+    let claim_hk = || {
+        json!({
+            "device": "mac-hk",
+            "free_units": 10,
+            "max_claims": 10,
+            "runners": ["deterministic"],
+            "supported_kinds": ["housekeeping"]
+        })
+    };
+
+    // Helper: create a doing task owned by `agent_id`, start a managed worker run on
+    // `(device, runner)`, and transition it to `terminal_state` (or sweep-orphan if None).
+    #[allow(clippy::too_many_arguments)]
+    async fn setup_worker(
+        t: &T,
+        board: &str,
+        tok: &str,
+        device: &str,
+        runner: &str,
+        agent_id: &str,
+        title: &str,
+        terminal_state: Option<&str>,
+    ) -> (String, String) {
+        t.register(agent_id, Some(REPO), None).await;
+        let task_id = t.task(WORKER, board, title).await;
+        assert_eq!(t.claim(agent_id, &task_id).await.0, 200);
+        let (s, run) = send_as(
+            t,
+            tok,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_id,
+                "kind": "worker",
+                "origin": "managed",
+                "device": device,
+                "runner": runner,
+                "agent_id": agent_id,
+                "state": "running",
+                "lease_ttl_secs": 30
+            })),
+        )
+        .await;
+        assert_eq!(s, 200, "{run}");
+        let run_id = run["id"].as_str().unwrap().to_owned();
+        if let Some(state) = terminal_state {
+            let (s, patched) = send_as(
+                t,
+                tok,
+                "PATCH",
+                &format!("/v1/runs/{run_id}"),
+                None,
+                Some(json!({ "state": state, "reason": format!("test {state}") })),
+            )
+            .await;
+            assert_eq!(s, 200, "{patched}");
+        }
+        (task_id, run_id)
+    }
+
+    // 1. Preempted, failed, started-cancelled, and succeeded-still-doing non-resumable ACP
+    //    workers + oneshot t3 worker are ALL immediately claimable as ReleaseAwayOwner (0m wait).
+    let (t_preempt, _) = setup_worker(
+        &t,
+        "fast-hk-1",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        "antigravity:run-preempted",
+        "Preempted ACP worker",
+        Some("preempted"),
+    )
+    .await;
+    let (t_failed, _) = setup_worker(
+        &t,
+        "fast-hk-1",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        "antigravity:run-failed",
+        "Failed ACP worker",
+        Some("failed"),
+    )
+    .await;
+    let (t_cancelled, _) = setup_worker(
+        &t,
+        "fast-hk-1",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        "antigravity:run-cancelled",
+        "Cancelled ACP worker",
+        Some("cancelled"),
+    )
+    .await;
+    let (t_succeeded, _) = setup_worker(
+        &t,
+        "fast-hk-1",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        "antigravity:run-succeeded",
+        "Succeeded still-doing ACP worker",
+        Some("succeeded"),
+    )
+    .await;
+    let (t_oneshot_t3, _) = setup_worker(
+        &t,
+        "fast-hk-2",
+        &oneshot_t3_tok,
+        "mac-t3-oneshot",
+        "t3",
+        "t3:run-oneshot",
+        "Preempted oneshot t3 worker",
+        Some("preempted"),
+    )
+    .await;
+
+    // 2. Non-eligible owners that MUST keep existing 65m grace / protections:
+    //    (a) Default resumable t3 worker after terminal run.
+    let (t_resumable_t3, _) = setup_worker(
+        &t,
+        "fast-hk-2",
+        &t3_tok,
+        "mac-t3",
+        "t3",
+        "t3:run-resumable",
+        "Resumable t3 worker",
+        Some("preempted"),
+    )
+    .await;
+    //    (b) ACP worker on device advertising `runner:acp:resumable`.
+    let (t_resumable_acp, _) = setup_worker(
+        &t,
+        "fast-hk-2",
+        &resumable_acp_tok,
+        "mac-acp-resumable",
+        "acp",
+        "antigravity:run-resumable-acp",
+        "Resumable ACP worker",
+        Some("preempted"),
+    )
+    .await;
+    //    (c) Interactive Orca owner (no managed run).
+    let orca_owner = "orca:interactive-chat";
+    t.register(orca_owner, Some(REPO), None).await;
+    let t_interactive = t.task(WORKER, "fast-hk-2", "Interactive Orca task").await;
+    assert_eq!(t.claim(orca_owner, &t_interactive).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{orca_owner}/state"),
+        Some(orca_owner),
+        Some(json!({ "state": "idle", "paused_until": null })),
+    )
+    .await;
+    //    (d) Quota-paused non-resumable ACP worker (`paused_until > now`).
+    let quota_owner = "antigravity:run-quota";
+    let (t_quota, _) = setup_worker(
+        &t,
+        "fast-hk-3",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        quota_owner,
+        "Quota-paused ACP worker",
+        Some("preempted"),
+    )
+    .await;
+    let resume_at = (t.state.now() + TimeDelta::hours(2)).to_rfc3339();
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{quota_owner}/state"),
+        Some(quota_owner),
+        Some(json!({ "state": "paused", "paused_until": resume_at })),
+    )
+    .await;
+    //    (e) Preempted non-resumable ACP worker with an active delegated child.
+    let delegating_owner = "antigravity:run-delegating";
+    let (t_delegating, _) = setup_worker(
+        &t,
+        "fast-hk-3",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        delegating_owner,
+        "Delegating ACP worker",
+        Some("preempted"),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some("antigravity:child-1"),
+        Some(json!({
+            "id": "antigravity:child-1",
+            "runtime": "antigravity",
+            "device": "mac",
+            "role": "worker",
+            "repo": REPO,
+            "parent_agent": delegating_owner,
+        })),
+    )
+    .await;
+    //    (f) Preempted non-resumable ACP worker that has a newer active run.
+    let active_retry_owner = "antigravity:run-active-retry";
+    let (t_active_retry, _) = setup_worker(
+        &t,
+        "fast-hk-3",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        active_retry_owner,
+        "ACP worker with live run",
+        Some("preempted"),
+    )
+    .await;
+    let (s, live_run) = send_as(
+        &t,
+        &acp_tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": t_active_retry,
+            "kind": "worker",
+            "origin": "managed",
+            "device": "mac-acp",
+            "runner": "acp",
+            "agent_id": active_retry_owner,
+            "state": "running",
+            "lease_ttl_secs": 300
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{live_run}");
+
+    // Claim housekeeping immediately (0m wait, no `idle_doing` notices), draining across
+    // calls (`DISPATCH_MAX_CLAIMS_LIMIT` caps each call): ONLY the 5 eligible non-resumable
+    // terminal tasks should be claimed.
+    let mut claimed_tasks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    loop {
+        let (s, resp) = claim_as(&t, &hk_tok, claim_hk()).await;
+        assert_eq!(s, 200, "{resp}");
+        let batch = resp["claimed"].as_array().unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for c in batch {
+            assert_eq!(c["run"]["kind"], "housekeeping");
+            assert_eq!(c["housekeeping_action"]["action"], "release_away_owner");
+            claimed_tasks.insert(
+                c["housekeeping_action"]["task_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+    }
+    let expected: std::collections::BTreeSet<String> =
+        [t_preempt, t_failed, t_cancelled, t_succeeded, t_oneshot_t3]
+            .into_iter()
+            .collect();
+    assert_eq!(
+        claimed_tasks, expected,
+        "expected only the 5 terminated non-resumable workers to fast-release; got {claimed_tasks:?}"
+    );
+    for protected in [
+        &t_resumable_t3,
+        &t_resumable_acp,
+        &t_interactive,
+        &t_quota,
+        &t_delegating,
+        &t_active_retry,
+    ] {
+        assert!(
+            !claimed_tasks.contains(protected),
+            "protected task {protected} must not fast-release"
+        );
+    }
+
+    // 3. Orphaned non-resumable ACP run (lease expired -> `orphaned` while `agents.state` stays
+    //    `running` for `end_unseen`) is ALSO immediately claimable, whereas an orphaned ACP agent
+    //    that subsequently touches the board (`last_seen > ended_at`) is protected!
+    let orphan_dead = "antigravity:run-orphan-dead";
+    let (t_orphan_dead, _) = setup_worker(
+        &t,
+        "fast-hk-4",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        orphan_dead,
+        "Orphaned dead ACP worker",
+        None,
+    )
+    .await;
+    let orphan_revived = "antigravity:run-orphan-revived";
+    let (t_orphan_revived, _) = setup_worker(
+        &t,
+        "fast-hk-4",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        orphan_revived,
+        "Orphaned revived ACP worker",
+        None,
+    )
+    .await;
+    t.advance(TimeDelta::seconds(31));
+    assert!(t.sweep_runs() >= 2);
+    // Orphaned agents remain `running` for `end_unseen`.
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM agents WHERE id = '{orphan_dead}' AND state = 'running'"
+        )),
+        1
+    );
+    // Revive `orphan_revived` by calling a board API after orphan `ended_at`.
+    t.advance(TimeDelta::seconds(2));
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_orphan_revived}/notes"),
+        Some(orphan_revived),
+        Some(json!({
+            "agent": orphan_revived,
+            "kind": "note",
+            "text": "still alive"
+        })),
+    )
+    .await;
+
+    let (s, resp2) = claim_as(&t, &hk_tok, claim_hk()).await;
+    assert_eq!(s, 200, "{resp2}");
+    let claimed2: Vec<String> = resp2["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            c["housekeeping_action"]["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        claimed2,
+        vec![t_orphan_dead],
+        "orphaned dead ACP worker must fast-release while revived orphan stays protected: {resp2}"
+    );
+
+    // 4. Late `set_state(ended)` after run `ended_at` (which advances `last_seen > ended_at`)
+    //    must NOT suppress fast-release, and a quota-paused non-resumable worker (`paused`
+    //    whose `paused_until` later expires) must also fast-release once `now >= paused_until`.
+    let late_end_owner = "antigravity:run-late-ended";
+    let (t_late_end, _) = setup_worker(
+        &t,
+        "fast-hk-4",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        late_end_owner,
+        "Late exit hook ended ACP worker",
+        Some("preempted"),
+    )
+    .await;
+    t.advance(TimeDelta::seconds(5));
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{late_end_owner}/state"),
+        Some(late_end_owner),
+        Some(json!({ "state": "ended", "paused_until": null })),
+    )
+    .await;
+    let (s, resp3) = claim_as(&t, &hk_tok, claim_hk()).await;
+    assert_eq!(s, 200, "{resp3}");
+    let claimed3: Vec<String> = resp3["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            c["housekeeping_action"]["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        claimed3,
+        vec![t_late_end],
+        "late set_state(ended) advancing last_seen must not suppress fast-release: {resp3}"
+    );
+
+    // 5. Orphaned non-resumable ACP worker that filed an ask and had its task parked `blocked`
+    //    (with `owner` cleared) must be picked up immediately by `AnswerGoneAsker` once the
+    //    user answers the ask, without waiting `stale_secs` (30m) while `agents.state == 'running'`.
+    let orphan_asker = "antigravity:run-orphan-asker";
+    let (t_orphan_ask, _) = setup_worker(
+        &t,
+        "fast-hk-4",
+        &acp_tok,
+        "mac-acp",
+        "acp",
+        orphan_asker,
+        "Orphaned ACP worker with ask",
+        None,
+    )
+    .await;
+    let ask_resp = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(orphan_asker),
+            Some(json!({
+                "agent": orphan_asker,
+                "board": "fast-hk-4",
+                "task": t_orphan_ask,
+                "kind": "decision",
+                "question": "Proceed with option A? Reason: design",
+                "options": ["A", "B"]
+            })),
+        )
+        .await;
+    let orphan_ask_id = ask_resp["id"].as_i64().unwrap();
+    t.advance(TimeDelta::seconds(31));
+    assert!(t.sweep_runs() >= 1);
+    // Simulate ReleaseAwayOwner releasing the away owner and parking `blocked` on the open ask.
+    let (s, rel) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{t_orphan_ask}"),
+            Some(json!({ "version": 2, "status": "open" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{rel}");
+    let rel_ver = rel["version"].as_i64().unwrap();
+    let (s, blk) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{t_orphan_ask}"),
+            Some(json!({
+                "version": rel_ver,
+                "status": "blocked",
+                "blocked_reason": format!("waiting on open ask #{orphan_ask_id}: owner {orphan_asker} away/ended")
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{blk}");
+    // User answers the ask 1 minute later (well before stale_secs); `orphan_asker` is still
+    // `running` with a recent `last_seen`, yet `AnswerGoneAsker` must claim it immediately!
+    t.advance(TimeDelta::seconds(60));
+    let (s, ans) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{orphan_ask_id}/answer"),
+            Some(json!({ "answer": "A" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ans}");
+
+    let (s, resp4) = claim_as(&t, &hk_tok, claim_hk()).await;
+    assert_eq!(s, 200, "{resp4}");
+    let answer_claims: Vec<String> = resp4["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["housekeeping_action"]["action"] == "answer_gone_asker")
+        .map(|c| {
+            c["housekeeping_action"]["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        answer_claims,
+        vec![t_orphan_ask],
+        "answered ask from orphaned non-resumable ACP worker must trigger AnswerGoneAsker immediately: {resp4}"
+    );
+}

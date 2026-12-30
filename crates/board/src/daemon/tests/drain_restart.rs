@@ -2333,3 +2333,121 @@ async fn graceful_drain_covers_active_managed_worker_and_forced_stop_records_tra
         "{drops}"
     );
 }
+
+#[tokio::test]
+async fn finalize_in_flight_acp_runs_on_stop_persists_removed_runs_before_flush() {
+    use crate::runner::{FakeRunner, RunnerStatus};
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let t0: Timestamp = "2026-12-30T08:57:00Z".parse().unwrap();
+    let worker_run_id: RunId = "run-worker-persist-1".parse().unwrap();
+    let board: BoardSlug = "fleet-hub".parse().unwrap();
+    let tid: TaskId = "fleet-hub-22".parse().unwrap();
+
+    {
+        let mut responses = srv.responses.lock().unwrap();
+        responses.insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{worker_run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": worker_run_id,
+                    "task_id": tid,
+                    "board": board,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "preempted",
+                    "cost_units": 2,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        responses.insert(
+            ("POST".to_owned(), format!("/v1/tasks/{tid}/notes")),
+            (
+                StatusCode::CREATED,
+                serde_json::json!({
+                    "id": 99,
+                    "task": tid,
+                    "agent": "dispatch:test-mac",
+                    "kind": "note",
+                    "text": "ok",
+                    "at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+    }
+
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    fake_acp.set_status(
+        "sess-persist-1",
+        RunnerStatus {
+            state: RunnerState::Running,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(dir.path().to_path_buf()),
+            runs: Some(1),
+            reason: None,
+        },
+    );
+    let mut daemon = srv
+        .make_daemon(&home, Config::default(), UsageSource::Server)
+        .with_clock(Arc::new(move || t0));
+    daemon.runners.register(fake_acp);
+
+    let managed_worker = ManagedRun {
+        run_id: worker_run_id.clone(),
+        board: board.clone(),
+        kind: RunKind::Worker,
+        task_id: Some(tid.clone()),
+        tasks: vec![tid.clone()],
+        runner: "acp".to_owned(),
+        native_id: Some("sess-persist-1".to_owned()),
+        agent_id: Some("antigravity:run-worker-persist-1".parse().unwrap()),
+        repo: None,
+        project: None,
+        worktree_id: None,
+        worktree_path: Some(dir.path().to_path_buf()),
+        branch: Some("task/fleet-hub-22".to_owned()),
+        cost_units: 2,
+        title: "fleet-hub-22 worker".to_owned(),
+        started_at: t0 - TimeDelta::minutes(5),
+        last_renewed_at: Some(t0 - TimeDelta::seconds(10)),
+        lease_expires_at: Some(t0 + TimeDelta::minutes(2)),
+        noted: true,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+    daemon
+        .db
+        .upsert_local_run(&local_run_from_managed(&managed_worker, t0))
+        .unwrap();
+    daemon
+        .state
+        .managed_runs
+        .insert(worker_run_id.clone(), managed_worker);
+    // Persist the pre-stop snapshot containing the active run.
+    daemon.save_at(t0).unwrap();
+
+    // Call `finalize_in_flight_acp_runs_on_stop` directly (simulating a hard kill during
+    // `flush()` before `stop()`'s final `save()`).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    daemon
+        .finalize_in_flight_acp_runs_on_stop(t0, deadline)
+        .await;
+    assert!(!daemon.state.managed_runs.contains_key(&worker_run_id));
+
+    // A fresh daemon loading watch_state from `daemon.db` must NOT see the preempted run.
+    let reloaded = srv.make_daemon(&home, Config::default(), UsageSource::Server);
+    assert!(
+        !reloaded.state.managed_runs.contains_key(&worker_run_id),
+        "preempted run must already be cleared from persisted watch_state before flush()"
+    );
+}
