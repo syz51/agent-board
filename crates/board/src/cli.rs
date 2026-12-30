@@ -1463,23 +1463,52 @@ pub enum BriefKind {
     Triage,
 }
 
-/// The brief `board brief` prints for `kind` on `board`, or what to pass instead.
-fn brief(board: &BoardSlug, kind: BriefKind, tasks: &[TaskId]) -> Result<String> {
-    use crate::brief::{
-        JudgeKind, append_judge_board_deploy_rules, append_worker_board_deploy_rules,
-        builtin_board_deploy_rules, judge_brief, worker_brief,
+/// Resolves any local repo keys associated with `board` from `config.toml` for offline
+/// `[board_deploy_rules]` lookup without contacting the server.
+fn brief_repos_for_board(config: &Config, board: &BoardSlug) -> Vec<String> {
+    if config.board_deploy_rules.is_empty() {
+        return Vec::new();
+    }
+    let Some(board_path) = config.board_projects.get(board) else {
+        return Vec::new();
     };
-    let board_rules = builtin_board_deploy_rules(board);
+    let canonical_board = std::fs::canonicalize(board_path).ok();
+    let mut repos = Vec::new();
+    for (repo_key, proj_path) in &config.projects {
+        let same_path = proj_path == board_path
+            || canonical_board.as_deref().is_some_and(|canon| {
+                std::fs::canonicalize(proj_path).ok().as_deref() == Some(canon)
+            });
+        if same_path && !repos.iter().any(|r| r == repo_key) {
+            repos.push(repo_key.clone());
+        }
+    }
+    if board_path.is_dir()
+        && let Some(detected) = crate::identity::RepoInfo::detect(board_path).key
+        && !repos.iter().any(|r| {
+            r == &detected || board_proto::normalize_repo(r).as_deref() == Some(detected.as_str())
+        })
+    {
+        repos.push(detected);
+    }
+    repos
+}
+
+/// The brief `board brief` prints for `kind` on `board`, or what to pass instead.
+fn brief(config: &Config, board: &BoardSlug, kind: BriefKind, tasks: &[TaskId]) -> Result<String> {
+    use crate::brief::{
+        JudgeKind, append_judge_board_deploy_rules, append_worker_board_deploy_rules, judge_brief,
+        worker_brief,
+    };
+    let repos = brief_repos_for_board(config, board);
     let judge = match kind {
         BriefKind::Worker => {
             let [task] = tasks else {
                 bail!("a worker brief is for one task: pass --task <id> once");
             };
             let mut out = worker_brief(board, task, crate::brief::WORKER_CLOSER);
-            append_worker_board_deploy_rules(
-                &mut out,
-                board_rules.as_ref().and_then(|r| r.for_worker()),
-            );
+            let rules = config.worker_board_deploy_rules(board, &repos);
+            append_worker_board_deploy_rules(&mut out, rules.as_deref());
             return Ok(out);
         }
         BriefKind::Review => JudgeKind::Review,
@@ -1496,10 +1525,8 @@ fn brief(board: &BoardSlug, kind: BriefKind, tasks: &[TaskId]) -> Result<String>
             );
         }
         let mut out = judge_brief(judge, board, tasks);
-        append_judge_board_deploy_rules(
-            &mut out,
-            board_rules.as_ref().and_then(|r| r.for_judge(judge)),
-        );
+        let rules = config.judge_board_deploy_rules(board, &repos, judge);
+        append_judge_board_deploy_rules(&mut out, rules.as_deref());
         return Ok(out);
     }
     if judge.takes_tasks() && tasks.is_empty() {
@@ -1515,10 +1542,8 @@ fn brief(board: &BoardSlug, kind: BriefKind, tasks: &[TaskId]) -> Result<String>
         );
     }
     let mut out = judge_brief(judge, board, tasks);
-    append_judge_board_deploy_rules(
-        &mut out,
-        board_rules.as_ref().and_then(|r| r.for_judge(judge)),
-    );
+    let rules = config.judge_board_deploy_rules(board, &repos, judge);
+    append_judge_board_deploy_rules(&mut out, rules.as_deref());
     Ok(out)
 }
 
@@ -2864,7 +2889,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let Some(board) = board.or(board_pos) else {
                 unreachable!("clap requires <BOARD> or --board");
             };
-            println!("{}", brief(&board, kind, &tasks)?);
+            let config = Config::load(&home)?;
+            println!("{}", brief(&config, &board, kind, &tasks)?);
             return Ok(());
         }
         Command::Device(DeviceCommand::Wait(a)) => device_wait(&home, a).await?,
@@ -4117,20 +4143,22 @@ mod tests {
 
         // `board brief --kind goal` accepts 0 or 1 `--task` (naming the last finished task)
         // and refuses more than one.
+        let cfg = Config::default();
         let board: BoardSlug = "factory".parse().unwrap();
         let t1: TaskId = "factory-42".parse().unwrap();
         let t2: TaskId = "factory-43".parse().unwrap();
-        let goal_no_task = brief(&board, BriefKind::Goal, &[]).unwrap();
+        let goal_no_task = brief(&cfg, &board, BriefKind::Goal, &[]).unwrap();
         assert!(
             !goal_no_task.contains("Last finished task:"),
             "{goal_no_task}"
         );
-        let goal_one_task = brief(&board, BriefKind::Goal, std::slice::from_ref(&t1)).unwrap();
+        let goal_one_task =
+            brief(&cfg, &board, BriefKind::Goal, std::slice::from_ref(&t1)).unwrap();
         assert!(
             goal_one_task.contains("Last finished task: factory-42"),
             "{goal_one_task}"
         );
-        assert!(brief(&board, BriefKind::Goal, &[t1, t2]).is_err());
+        assert!(brief(&cfg, &board, BriefKind::Goal, &[t1, t2]).is_err());
 
         let cli = Cli::try_parse_from([
             "board",
@@ -6007,7 +6035,8 @@ mod tests {
         assert!(board.is_none());
         assert_eq!(kind, BriefKind::Worker);
         assert_eq!(tasks, vec!["factory-12".parse::<TaskId>().unwrap()]);
-        let pos_brief = brief(&board_pos.unwrap(), kind, &tasks).unwrap();
+        let cfg = Config::default();
+        let pos_brief = brief(&cfg, &board_pos.unwrap(), kind, &tasks).unwrap();
 
         let flag = Cli::try_parse_from([
             "board",
@@ -6033,7 +6062,7 @@ mod tests {
         assert_eq!(board.as_ref().map(BoardSlug::as_str), Some("factory"));
         assert_eq!(kind, BriefKind::Worker);
         assert_eq!(tasks, vec!["factory-12".parse::<TaskId>().unwrap()]);
-        let flag_brief = brief(&board.unwrap(), kind, &tasks).unwrap();
+        let flag_brief = brief(&cfg, &board.unwrap(), kind, &tasks).unwrap();
         assert_eq!(flag_brief, pos_brief);
 
         // Flag order after `--kind` also works for both forms.

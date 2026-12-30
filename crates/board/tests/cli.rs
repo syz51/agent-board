@@ -2757,6 +2757,265 @@ fn brief_says_which_tasks_each_kind_takes() {
 }
 
 #[test]
+fn brief_loads_board_deploy_rules_from_config_with_missing_and_malformed_handling() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let run_brief = |args: &[&str]| board(&home, &cwd, &[], args, "");
+
+    // 1. Offline without config.toml: built-in agent-board defaults still apply; other boards have none.
+    let out = run_brief(&[
+        "brief",
+        "agent-board",
+        "--kind",
+        "worker",
+        "--task",
+        "agent-board-7",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let ab_worker_default = stdout(&out);
+    assert!(
+        ab_worker_default.contains("- Board release rules:")
+            && ab_worker_default.contains("deploy/deploy-train.sh"),
+        "{ab_worker_default}"
+    );
+
+    let out = run_brief(&[
+        "brief",
+        "agent-board",
+        "--kind",
+        "after-merge",
+        "--task",
+        "agent-board-7",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let ab_after_default = stdout(&out);
+    assert!(
+        ab_after_default.contains("Board release rules:")
+            && ab_after_default.contains("--no-restart-local"),
+        "{ab_after_default}"
+    );
+
+    let out = run_brief(&[
+        "brief",
+        "factory",
+        "--kind",
+        "worker",
+        "--task",
+        "factory-7",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("Board release rules:"),
+        "{}",
+        stdout(&out)
+    );
+
+    // 2. Custom [board_deploy_rules] overrides, "" clears, and repo-keyed rules via [board_projects].
+    let checkout = dir.path().join("checkout-repo");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&checkout)
+        .status()
+        .unwrap();
+    assert!(git_init.success());
+    let git_remote = std::process::Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/checkout-app.git",
+        ])
+        .current_dir(&checkout)
+        .status()
+        .unwrap();
+    assert!(git_remote.success());
+
+    let shared_path = dir.path().join("mapped-web");
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            r#"
+[projects]
+"https://github.com/acme/web-app.git" = {shared_path:?}
+
+[board_projects]
+web-board = {shared_path:?}
+checkout-board = {checkout:?}
+
+[board_deploy_rules."factory"]
+worker = "Deploy factory via scripts/factory-release.sh."
+review = "Verify factory migration plan before merge."
+after_merge = "Run scripts/factory-rollout.sh."
+goal = "Batch factory releases weekly."
+
+[board_deploy_rules."agent-board"]
+worker = ""
+goal = "Custom agent-board goal release rule."
+
+[board_deploy_rules."github.com/acme/web-app"]
+worker = "Deploy web-app via scripts/web-release.sh."
+
+[board_deploy_rules."github.com/acme/checkout-app"]
+review = "Check checkout-app canary metrics."
+"#,
+        ),
+    )
+    .unwrap();
+
+    // Slug overrides for factory (worker + review + after-merge + goal).
+    let out = run_brief(&[
+        "brief",
+        "factory",
+        "--kind",
+        "worker",
+        "--task",
+        "factory-7",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out)
+            .contains("- Board release rules: Deploy factory via scripts/factory-release.sh."),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = run_brief(&[
+        "brief",
+        "factory",
+        "--kind",
+        "review",
+        "--task",
+        "factory-7",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Board release rules: Verify factory migration plan before merge."),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = run_brief(&[
+        "brief",
+        "factory",
+        "--kind",
+        "after-merge",
+        "--task",
+        "factory-7",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Board release rules: Run scripts/factory-rollout.sh."),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = run_brief(&["brief", "factory", "--kind", "goal"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Board release rules: Batch factory releases weekly."),
+        "{}",
+        stdout(&out)
+    );
+
+    // Built-in clear (`""`) clears worker rule, overrides goal, and preserves untouched review rule.
+    let out = run_brief(&[
+        "brief",
+        "agent-board",
+        "--kind",
+        "worker",
+        "--task",
+        "agent-board-7",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("Board release rules:"),
+        "empty string must clear built-in worker rule: {}",
+        stdout(&out)
+    );
+
+    let out = run_brief(&["brief", "agent-board", "--kind", "goal"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Board release rules: Custom agent-board goal release rule."),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = run_brief(&[
+        "brief",
+        "agent-board",
+        "--kind",
+        "review",
+        "--task",
+        "agent-board-7",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Board release rules:")
+            && stdout(&out).contains("deploy/deploy-train.sh"),
+        "untouched built-in review rule must remain: {}",
+        stdout(&out)
+    );
+
+    // Repo-keyed rules resolved through [board_projects] <-> [projects] path match.
+    let out = run_brief(&[
+        "brief",
+        "web-board",
+        "--kind",
+        "worker",
+        "--task",
+        "web-board-1",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("- Board release rules: Deploy web-app via scripts/web-release.sh."),
+        "{}",
+        stdout(&out)
+    );
+
+    // Repo-keyed rules resolved through [board_projects] git checkout origin detection.
+    let out = run_brief(&[
+        "brief",
+        "checkout-board",
+        "--kind",
+        "review",
+        "--task",
+        "checkout-board-1",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Board release rules: Check checkout-app canary metrics."),
+        "{}",
+        stdout(&out)
+    );
+
+    // 3. Malformed config.toml surfaces a parse error instead of silently falling back.
+    std::fs::write(
+        home.join("config.toml"),
+        "[board_deploy_rules.\"factory\"\nworker = ",
+    )
+    .unwrap();
+    let out = run_brief(&[
+        "brief",
+        "factory",
+        "--kind",
+        "worker",
+        "--task",
+        "factory-7",
+    ]);
+    assert!(!out.status.success(), "malformed config.toml must fail");
+    assert!(
+        stderr(&out).contains("invalid") && stderr(&out).contains("config.toml"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn usage_stop_at_is_set_shown_and_checked() {
     let e = env();
     let mut board = board_fixture("factory", &[]);
