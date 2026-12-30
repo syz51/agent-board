@@ -23,5 +23,5 @@ runners = ["t3", "acp", "deterministic"]
 enabled = true
 uri_prefix = "cloud:archive/agent-board/runs"
 command = ["storagectl", "put", "{file}", "{uri}"]
-# Optional per-invocation timeout in seconds (default: 60).
+# Optional per-invocation timeout in seconds (default: 120).
 # timeout_secs = 120

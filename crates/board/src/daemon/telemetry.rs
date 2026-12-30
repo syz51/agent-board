@@ -160,15 +160,20 @@ impl TelemetryArchiveContext {
 }
 
 /// Processes due `transcript_archive` rows in `telemetry_outbox` without holding `&mut Daemon`.
+///
+/// Samples `now_fn` at entry to select due rows and again after each async upload or server
+/// `PATCH` completes so exponential backoff (`next_retry_at`), Trail Rule drops, exhausted
+/// markers, and `ArchiveWarnLimiter` timestamps reflect completion time rather than the
+/// pre-upload start time.
 pub(super) async fn flush_telemetry_outbox_with(
     ctx: &TelemetryArchiveContext,
     archive_cfg: &ArchiveConfig,
-    now: Timestamp,
+    now_fn: &(dyn Fn() -> Timestamp + Send + Sync),
 ) -> Result<usize> {
     if !archive_cfg.enabled {
         return Ok(0);
     }
-    let due = ctx.db.due_telemetry(now, ARCHIVE_MAX_PER_TICK)?;
+    let due = ctx.db.due_telemetry(now_fn(), ARCHIVE_MAX_PER_TICK)?;
     let deadline = tokio::time::Instant::now().checked_add(archive_cfg.timeout());
     let mut flushed = 0usize;
     let mut attempted = 0usize;
@@ -188,7 +193,7 @@ pub(super) async fn flush_telemetry_outbox_with(
                     None,
                     &format!("unreadable transcript_archive payload: {err}"),
                     serde_json::json!({ "id": item.id, "payload": item.payload_json }),
-                    now,
+                    now_fn(),
                 );
                 let _ = ctx.db.mark_telemetry_sent(item.id);
                 continue;
@@ -215,7 +220,7 @@ pub(super) async fn flush_telemetry_outbox_with(
                         job.board.as_ref(),
                         &format!("local transcript file {} missing", job.file.display()),
                         serde_json::to_value(&job).unwrap_or_default(),
-                        now,
+                        now_fn(),
                     );
                     let _ = ctx.db.mark_telemetry_sent(item.id);
                     continue;
@@ -235,7 +240,7 @@ pub(super) async fn flush_telemetry_outbox_with(
                             &job,
                             "archiving transcript",
                             &format!("archive command returned invalid transcript_uri {bad_uri:?}"),
-                            now,
+                            now_fn(),
                         );
                         continue;
                     }
@@ -245,7 +250,7 @@ pub(super) async fn flush_telemetry_outbox_with(
                             &job,
                             "archiving transcript",
                             &format!("{err:#}"),
-                            now,
+                            now_fn(),
                         );
                         continue;
                     }
@@ -292,7 +297,7 @@ pub(super) async fn flush_telemetry_outbox_with(
                         job.run_id
                     ),
                     serde_json::to_value(&job).unwrap_or_default(),
-                    now,
+                    now_fn(),
                 );
                 let _ = ctx.db.mark_telemetry_sent(item.id);
             }
@@ -305,7 +310,7 @@ pub(super) async fn flush_telemetry_outbox_with(
                         job.run_id
                     ),
                     serde_json::to_value(&job).unwrap_or_default(),
-                    now,
+                    now_fn(),
                 );
                 let _ = ctx.db.mark_telemetry_sent(item.id);
             }
@@ -323,7 +328,7 @@ pub(super) async fn flush_telemetry_outbox_with(
                     &format!(
                         "server rejected transcript_uri as invalid ({err:#}); cleared cached URI"
                     ),
-                    now,
+                    now_fn(),
                 );
             }
             Err(err) => {
@@ -332,7 +337,7 @@ pub(super) async fn flush_telemetry_outbox_with(
                     &job,
                     "recording transcript_uri",
                     &format!("{err:#}"),
-                    now,
+                    now_fn(),
                 );
             }
         }
@@ -357,9 +362,8 @@ pub(super) fn spawn_archive_worker(
                     .clone()
                     .filter(|cfg| cfg.enabled);
                 if let Some(cfg) = archive_cfg {
-                    let now = (clock)();
                     let res = tokio::select! {
-                        res = flush_telemetry_outbox_with(&ctx, &cfg, now) => res,
+                        res = flush_telemetry_outbox_with(&ctx, &cfg, clock.as_ref()) => res,
                         () = shutdown.wait() => break,
                     };
                     if let Err(err) = res {
@@ -1288,7 +1292,7 @@ impl Daemon {
             return Ok(0);
         };
         let ctx = self.telemetry_archive_context();
-        flush_telemetry_outbox_with(&ctx, &archive_cfg, now).await
+        flush_telemetry_outbox_with(&ctx, &archive_cfg, &|| now).await
     }
 }
 
@@ -1656,5 +1660,190 @@ mod tests {
         }
         .with_subscriber(subscriber)
         .await;
+    }
+
+    #[tokio::test]
+    async fn spawn_archive_worker_computes_post_timeout_backoff_and_drop_from_completion_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.state_dir().join("transcripts")).unwrap();
+
+        let started_file = dir.path().join("started");
+        let script = format!(
+            "printf 'started\\n' > \"{started}\"; sleep 30",
+            started = started_file.display(),
+        );
+        let archive_cfg = ArchiveConfig {
+            enabled: true,
+            command: Some(vec!["sh".into(), "-c".into(), script]),
+            uri_prefix: Some("cloud:archive/runs".into()),
+            timeout_secs: Some(1),
+        };
+        let cfg = Config {
+            server: Some("http://127.0.0.1:9".into()),
+            device: Some("mac-pro".parse().unwrap()),
+            archive: Some(archive_cfg.clone()),
+            ..Config::default()
+        };
+        let client = Client::new(
+            "http://127.0.0.1:9",
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let ctx = Ctx {
+            home: home.clone(),
+            config: cfg,
+            device: "mac-pro".parse().unwrap(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client,
+        };
+        let mut daemon = Daemon::new_headless(ctx);
+
+        let t0: Timestamp = "2026-12-30T10:00:00Z".parse().unwrap();
+        let t_after_timeout = t0 + TimeDelta::seconds(120);
+        let clock_now = Arc::new(std::sync::Mutex::new(t0));
+        let clock_for_worker = Arc::clone(&clock_now);
+        let clock: Clock = Arc::new(move || *clock_for_worker.lock().unwrap());
+
+        let run1: RunId = "run-444444444444444444444444".parse().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        std::fs::write(
+            state::transcript_path(&home, run1.as_str()),
+            b"{\"seq\":1}\n",
+        )
+        .unwrap();
+        assert!(daemon.enqueue_transcript_archive(&run1, Some(board.clone()), t0));
+
+        let (_cfg_tx, cfg_rx) = tokio::sync::watch::channel(Some(archive_cfg));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (stopper, shutdown) = Shutdown::manual();
+        let worker = spawn_archive_worker(
+            daemon.telemetry_archive_context(),
+            clock,
+            cfg_rx,
+            Arc::clone(&notify),
+            shutdown,
+        );
+
+        // Wait until the archive command has launched (so `due_telemetry` already ran at `t0`),
+        // then advance the injectable clock by 120s to simulate a 120s archive timeout.
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !started_file.is_file() {
+            assert!(
+                tokio::time::Instant::now() < start_deadline,
+                "archive worker did not start archive command"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        *clock_now.lock().unwrap() = t_after_timeout;
+
+        // Wait for the 1s timeout to complete and record attempt #1.
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let item_after_first_timeout = loop {
+            let queued = daemon
+                .db
+                .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+                .unwrap();
+            if queued.len() == 1 && queued[0].attempts == 1 {
+                break queued.into_iter().next().unwrap();
+            }
+            assert!(
+                tokio::time::Instant::now() < retry_deadline,
+                "archive worker did not record attempt #1 after timeout: {queued:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // Backoff must be computed from completion time (`t_after_timeout`), not stale `t0`.
+        let expected_next_retry = t_after_timeout + archive_retry_delay(0);
+        assert_eq!(
+            item_after_first_timeout.next_retry_at, expected_next_retry,
+            "next_retry_at must use completion time ({t_after_timeout}) + 30s, not pre-upload {t0}"
+        );
+
+        // Even if the worker is woken (or past the 250ms sleep clamp), it must NOT immediately
+        // retry while the clock is still at `t_after_timeout` (< `expected_next_retry`).
+        notify.notify_one();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let queued = daemon
+            .db
+            .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0].attempts, 1,
+            "worker must not retry back-to-back before post-timeout backoff elapses"
+        );
+
+        stopper.stop();
+        worker.await.unwrap();
+
+        // Also verify Trail Rule drop timestamps on retry exhaustion reflect completion time
+        // rather than the pre-upload start time.
+        let started2 = dir.path().join("started2");
+        let release2 = dir.path().join("release2");
+        let script2 = format!(
+            "printf 'started\\n' > \"{started}\"; \
+             while [ ! -f \"{release}\" ]; do sleep 0.02; done; \
+             echo 'simulated upload failure' >&2; exit 1",
+            started = started2.display(),
+            release = release2.display(),
+        );
+        let fast_cfg = ArchiveConfig {
+            enabled: true,
+            command: Some(vec!["sh".into(), "-c".into(), script2]),
+            uri_prefix: Some("cloud:archive/runs".into()),
+            timeout_secs: Some(5),
+        };
+        let t1 = expected_next_retry + TimeDelta::seconds(1);
+        let t1_done = t1 + TimeDelta::seconds(120);
+        *clock_now.lock().unwrap() = t1;
+        // Advance `run1` from attempt 1 to `ARCHIVE_MAX_ATTEMPTS - 1` (due at `t1`).
+        for _ in item_after_first_timeout.attempts..(ARCHIVE_MAX_ATTEMPTS - 1) {
+            daemon
+                .db
+                .mark_telemetry_retry(item_after_first_timeout.id, t1)
+                .unwrap();
+        }
+        let pre_exhaust = daemon
+            .db
+            .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+            .unwrap();
+        assert_eq!(pre_exhaust.len(), 1);
+        assert_eq!(pre_exhaust[0].attempts, ARCHIVE_MAX_ATTEMPTS - 1);
+
+        let archive_ctx = daemon.telemetry_archive_context();
+        let clock_for_flush = Arc::clone(&clock_now);
+        let flush_clock: Clock = Arc::new(move || *clock_for_flush.lock().unwrap());
+        let flush_fut = flush_telemetry_outbox_with(&archive_ctx, &fast_cfg, flush_clock.as_ref());
+        let driver = async {
+            let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !started2.is_file() {
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "exhaustion archive script did not start"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            *clock_now.lock().unwrap() = t1_done;
+            std::fs::write(&release2, b"go\n").unwrap();
+        };
+        let (flush_res, ()) = tokio::join!(flush_fut, driver);
+        assert_eq!(flush_res.unwrap(), 0);
+
+        let drops_raw =
+            std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+        let drop_record: serde_json::Value =
+            serde_json::from_str(drops_raw.lines().last().unwrap()).unwrap();
+        assert_eq!(drop_record["kind"], "transcript_archive_retries_exhausted");
+        assert_eq!(drop_record["subject"]["attempts"], ARCHIVE_MAX_ATTEMPTS);
+        let recorded_at: Timestamp = serde_json::from_value(drop_record["at"].clone()).unwrap();
+        assert_eq!(
+            recorded_at, t1_done,
+            "Trail Rule drop timestamp must reflect completion time ({t1_done}), not start time ({t1})"
+        );
     }
 }
