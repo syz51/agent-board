@@ -1,4 +1,4 @@
-//! Deterministic offline scheduler replay simulator (`docs/SCHEDULER_DESIGN.md`, Section 6.4).
+//! Deterministic offline scheduler replay simulator.
 //!
 //! Opens a `board.db` SQLite file strictly read-only, extracts historical boards, devices,
 //! tasks, and managed runs over a configurable time window, and replays the workload

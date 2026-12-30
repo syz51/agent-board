@@ -1,6 +1,6 @@
 //! Unified runs, state machine transitions, atomic `conflict_locks`, injectable-clock
 //! lease-expiry orphan sweeper, cross-device dispatcher-agnostic judge/merger rights, and
-//! standing `review: pass` verification (`docs/SCHEDULER_DESIGN.md`, Section 3.3).
+//! standing `review: pass` verification.
 
 use chrono::TimeDelta;
 use serde_json::{Value, json};

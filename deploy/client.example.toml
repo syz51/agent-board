@@ -9,6 +9,15 @@ runners = ["t3", "acp", "deterministic"]
 [projects]
 "github.com/org/repo" = "/path/to/repo"
 
+# Optional per-board release/deploy-train rules appended after `## Assignment`
+# in worker and judge briefs (keyed by board slug or normalized repo key;
+# overrides any built-in rules, and an empty string clears a built-in role).
+# [board_deploy_rules."my-board"]
+# worker = "Batch routine deploys via scripts/deploy-train.sh."
+# review = "Close on merge unless a live migration or manual check is needed."
+# after_merge = "Run scripts/upgrade.sh --yes <commit>."
+# goal = "Do not file per-PR deploy proposals."
+
 # Optional headless ACP runner for single-shot judges and autonomous workers.
 # [acp_runner]
 # bin = "/usr/local/bin/agy"

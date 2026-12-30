@@ -69,7 +69,7 @@ export function sizeWeight(size: Task["size"]): number {
 }
 
 /**
- * Deterministic unranked WSJF tie-break score matching `docs/SCHEDULER_DESIGN.md` Section 8.2:
+ * Deterministic unranked WSJF tie-break score (matching server dispatch scoring):
  * `(1.0 + 0.5 * min(report_count, 10) + 0.5 * min(unblocks_count, 6)) / size_weight`.
  */
 export function wsjfScore(task: Task, unblocksCount = 0): number {

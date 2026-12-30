@@ -1,4 +1,4 @@
--- Slice 4.4 (docs/SCHEDULER_DESIGN.md): versioned declarative scheduler policies,
+-- Slice 4.4: versioned declarative scheduler policies,
 -- compact rolling scheduler hold telemetry, and deduplicated pathology detection state.
 
 -- ---------------------------------------------------------------------------

@@ -1,5 +1,4 @@
-//! Interactive session unification into the `Run` model (`docs/SCHEDULER_DESIGN.md`,
-//! Section 5.1; Slice 4.1).
+//! Interactive session unification into the `Run` model (Slice 4.1).
 
 use chrono::TimeDelta;
 use serde_json::{Value, json};

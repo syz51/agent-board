@@ -328,6 +328,51 @@ fn public_repo_has_no_secrets_or_real_tailnet_hostnames() {
     );
 }
 
+/// Guard against stale references to retired design docs (e.g. `docs/SCHEDULER_DESIGN.md`,
+/// which was pruned in favor of `docs/DESIGN.md`, `docs/API.md`, and `docs/DEPLOY.md`).
+#[test]
+fn repo_has_no_stale_scheduler_design_doc_references() {
+    let Some(root) = repo_root() else {
+        return;
+    };
+
+    let mut files = Vec::new();
+    collect_repo_files(&root, &mut files);
+
+    let mut stale = Vec::new();
+    for path in files {
+        let Ok(rel_path) = path.strip_prefix(&root) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if rel == "crates/board-proto/tests/repo_contracts.rs"
+            || rel.ends_with(".lock")
+            || rel.ends_with(".png")
+            || rel.ends_with(".ico")
+            || rel.ends_with(".woff2")
+        {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            if line.contains("SCHEDULER_DESIGN.md") {
+                stale.push(format!(
+                    "{rel}:{}: stale reference to deleted docs/SCHEDULER_DESIGN.md",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    assert!(
+        stale.is_empty(),
+        "stale docs/SCHEDULER_DESIGN.md references found:\n{}",
+        stale.join("\n")
+    );
+}
+
 /// Mechanized from recurring ablation defect (5/9 replicates across A and C forgot
 /// `CLIENT_ERROR_ROUTES` when adding a new `/v1` route): run the static `api.rs` parity check
 /// directly in `board-proto` so it fails in <0.2s even before `board-server` compiles.

@@ -1,4 +1,4 @@
-//! Tests for Slice 4.4 (`docs/SCHEDULER_DESIGN.md`, Section 6):
+//! Tests for Slice 4.4 (scheduler telemetry and pathology detection):
 //! - Migration 0033 (`scheduler_policies`, `scheduler_holds`, `pathology_state`) + `v1-default`
 //! - Structured `run_outcomes` recording on terminal transitions, orphan sweeps, and interactive end
 //! - Versioned `GET/PUT /v1/scheduler/policy` stamping `policy_version` and altering claim order

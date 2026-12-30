@@ -68,11 +68,8 @@ or marked truncated.
    that bust 200k+ KV caches.
 6. File what remains: the scope your task still needs as sub-tasks (`--parent` on the same
    board only; across boards mention the task in `--body` or use `--blocker`), work you find
-   outside your task as proposals (below). Never file separate per-PR deploy/install sub-tasks or
-   proposals (e.g. `Deploy agent-board-XYZ`) for routine `agent-board` changes: fleet
-   rollouts run in a single batched deploy train (`deploy/deploy-train.sh` /
-   `deploy/upgrade.sh --yes --ci main`) unless a change explicitly requires a one-off live
-   migration or manual config edit.
+   outside your task as proposals (below). Follow any per-board release rules in
+   `## Assignment`.
 7. Do not spawn an internal `diff-review` subagent: the board's independent review judge
    reviews your pull request after you park the task.
 8. Open PRs as draft (`gh pr create --draft` or `draft: true`) so auto-merge skips them;

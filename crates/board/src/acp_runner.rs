@@ -1,5 +1,4 @@
-//! Headless ACP (`Agent Client Protocol`) runner implementing [`crate::runner::Runner`]
-//! (`docs/SCHEDULER_DESIGN.md`, Section 4.3).
+//! Headless ACP (`Agent Client Protocol`) runner implementing [`crate::runner::Runner`].
 //!
 //! Invokes **only** an official, unmodified ACP-compliant vendor binary configured via
 //! `[acp_runner]` in `config.toml` (or `BOARD_ACP_BIN`) over standard newline-delimited

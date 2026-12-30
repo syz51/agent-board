@@ -1072,7 +1072,7 @@ fn check_claimable_new(
 /// that blocks no active work is deterministically cooled into the Icebox (`cooled_at = now`).
 pub(crate) const ICEBOX_COOL_AFTER_MS: i64 = 30 * 86_400_000;
 
-/// Deterministic 30-day CoDel Icebox sweeper (`docs/SCHEDULER_DESIGN.md`, Section 8.3).
+/// Deterministic 30-day CoDel Icebox sweeper.
 ///
 /// Auto-cools open tasks matching ALL of:
 /// - `status = 'open'`, `cooled_at IS NULL`, `rank IS NULL`, `priority = 'p3'`, `origin = 'agent'`,

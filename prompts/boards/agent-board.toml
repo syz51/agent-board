@@ -1,0 +1,20 @@
+# Per-board release and deploy-train rules for the `agent-board` board.
+# Applied only to board `agent-board` by default; operators can configure
+# rules for any board or repo (or override/clear any role here with `""`)
+# via `[board_deploy_rules.<slug-or-repo>]` in `$BOARD_HOME/config.toml`.
+
+worker = """
+Never file separate per-PR deploy/install sub-tasks or proposals (e.g. `Deploy agent-board-XYZ`) for routine `agent-board` changes: fleet rollouts run in a single batched deploy train (`deploy/deploy-train.sh` / `deploy/upgrade.sh --yes --ci main`) unless a change explicitly requires a one-off live migration or manual config edit.
+"""
+
+review = """
+Never emit `after merge:` for routine `agent-board` fleet deploys (batched via `deploy/deploy-train.sh` / `deploy/upgrade.sh --yes --ci main`; no per-PR `Deploy agent-board-*` tasks—close on merge unless a live migration, config edit, or explicit live check is needed).
+"""
+
+after_merge = """
+Routine `agent-board` fleet deploys run outside per-PR `after-merge` judges via the batched deploy train (`deploy/deploy-train.sh` / `deploy/upgrade.sh --yes --ci main`); `agent-board` enters `after-merge` only for an explicit one-off live migration, manual config edit, live post-deploy check, or deploy-train failure fallback. Do not file separate per-PR `Deploy agent-board-*` follow-up tasks. For `agent-board`, run `deploy/upgrade.sh --yes --ci --at-least --no-restart-local <commit>` (dispatches `main` CI if no attested GHCR image exists yet and pulls GHCR; pass `--build` only if GHCR CI is unavailable). Always include `--no-restart-local` so restarting `board watch` does not terminate this judge mid-upgrade; `board watch` self-restarts cleanly once active runs drain.
+"""
+
+goal = """
+Never file routine per-PR deploy or CLI-install proposals for `agent-board` (e.g. `Deploy agent-board main ...`) merely because live hosts lag `origin/main`: routine fleet rollouts run in the batched deploy train (`deploy/deploy-train.sh` / `deploy/upgrade.sh --yes --ci main`) unless a merged change explicitly requires a one-off live migration or manual config edit.
+"""

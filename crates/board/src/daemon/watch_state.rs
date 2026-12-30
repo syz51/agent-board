@@ -137,7 +137,7 @@ pub struct WatchState {
     )]
     pub merges: BTreeMap<TaskId, Merge>,
     /// Active pull-claimed managed runs supervised by this daemon until completion or
-    /// failure (`docs/SCHEDULER_DESIGN.md`, Section 3.3). Read leniently like `wakes`.
+    /// failure. Read leniently like `wakes`.
     #[serde(
         default,
         deserialize_with = "lenient_managed_runs",

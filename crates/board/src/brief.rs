@@ -6,6 +6,8 @@
 //! appends per-task assignment metadata and pre-packed context AT THE TAIL so consecutive
 //! workers and judges share the maximum KV cache prefix.
 
+use std::sync::OnceLock;
+
 use board_proto::{BoardSlug, DeployMode, Task, TaskId};
 
 /// The invariant static brief of a worker session, which does one task.
@@ -14,6 +16,11 @@ pub const WORKER_PROMPT: &str = include_str!("../../../prompts/worker.md");
 pub const WORKER_CLIMBS_PROMPT: &str = include_str!("../../../prompts/worker-climbs.md");
 /// Conditional `## Revisits` section injected only for `Revisit:` tasks.
 pub const WORKER_REVISITS_PROMPT: &str = include_str!("../../../prompts/worker-revisits.md");
+/// Built-in per-board release/deploy-train rules for `agent-board`
+/// (`github.com/syz51/agent-board`), kept out of generic shared prompts so other boards
+/// never inherit `agent-board`-only release rules.
+pub const AGENT_BOARD_DEPLOY_RULES_TOML: &str =
+    include_str!("../../../prompts/boards/agent-board.toml");
 /// The invariant rules every judge brief starts with.
 pub const JUDGE_SHARED_PROMPT: &str = include_str!("../../../prompts/judges/shared.md");
 /// The review judge's section, after [`JUDGE_SHARED_PROMPT`].
@@ -102,6 +109,11 @@ pub fn is_climb_task(title: &str, body: &str, acceptance: &str) -> bool {
     );
     [
         "ui-climb",
+        "climb.json",
+        "factory climb",
+        "climb round",
+        "climb tournament",
+        "decision.tsv",
         "score command",
         "score:",
         "pass bar",
@@ -111,6 +123,105 @@ pub fn is_climb_task(title: &str, body: &str, acceptance: &str) -> bool {
     ]
     .iter()
     .any(|needle| combined.contains(needle))
+}
+
+/// Per-board release and deploy-train rules appended after `## Assignment` (so the static
+/// KV cache prefix remains byte-for-byte identical across boards).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardDeployRules {
+    /// Guidance for worker briefs on this board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    /// Guidance for pre-merge review judge briefs on this board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    /// Guidance for after-merge review judge briefs on this board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_merge: Option<String>,
+    /// Guidance for goal review judge briefs on this board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+}
+
+impl BoardDeployRules {
+    /// Returns `true` when every role field is unset (`None`).
+    pub fn is_empty(&self) -> bool {
+        self.worker.is_none()
+            && self.review.is_none()
+            && self.after_merge.is_none()
+            && self.goal.is_none()
+    }
+
+    /// Non-empty trimmed guidance for workers, or `None` when unset or explicitly cleared.
+    pub fn for_worker(&self) -> Option<&str> {
+        self.worker
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Non-empty trimmed guidance for a judge of `kind`, or `None` when unset or cleared.
+    pub fn for_judge(&self, kind: JudgeKind) -> Option<&str> {
+        let raw = match kind {
+            JudgeKind::Review => self.review.as_deref(),
+            JudgeKind::AfterMerge => self.after_merge.as_deref(),
+            JudgeKind::Goal => self.goal.as_deref(),
+            JudgeKind::Verdict | JudgeKind::Curate | JudgeKind::Triage => None,
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Merges `self` over `fallback`: any role explicitly set in `self` (including `""` to
+    /// suppress a built-in rule) wins over `fallback`.
+    pub fn merge_over(&self, fallback: &Self) -> Self {
+        Self {
+            worker: self.worker.clone().or_else(|| fallback.worker.clone()),
+            review: self.review.clone().or_else(|| fallback.review.clone()),
+            after_merge: self
+                .after_merge
+                .clone()
+                .or_else(|| fallback.after_merge.clone()),
+            goal: self.goal.clone().or_else(|| fallback.goal.clone()),
+        }
+    }
+}
+
+/// Built-in per-board release rules for `board`, returning `Some` only for the
+/// `agent-board` board. All other boards return `None` unless configured explicitly in
+/// `[board_deploy_rules]` in `$BOARD_HOME/config.toml` (which matches by normalized repo
+/// key or board slug).
+pub fn builtin_board_deploy_rules(board: &BoardSlug) -> Option<BoardDeployRules> {
+    if board.as_str() != "agent-board" {
+        return None;
+    }
+    static AGENT_BOARD_RULES: OnceLock<BoardDeployRules> = OnceLock::new();
+    Some(
+        AGENT_BOARD_RULES
+            .get_or_init(|| {
+                toml::from_str(AGENT_BOARD_DEPLOY_RULES_TOML)
+                    .expect("prompts/boards/agent-board.toml must parse as BoardDeployRules")
+            })
+            .clone(),
+    )
+}
+
+/// Appends per-board release/deploy rules to a worker brief's `## Assignment` section
+/// (no-op when `rules` is `None` or blank, preserving KV cache prefix).
+pub fn append_worker_board_deploy_rules(brief: &mut String, rules: Option<&str>) {
+    if let Some(text) = rules.map(str::trim).filter(|s| !s.is_empty()) {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        brief.push_str(&format!("- Board release rules: {flat}\n"));
+    }
+}
+
+/// Appends per-board release/deploy rules to a judge brief's `## Assignment` section
+/// (no-op when `rules` is `None` or blank, preserving KV cache prefix).
+pub fn append_judge_board_deploy_rules(brief: &mut String, rules: Option<&str>) {
+    if let Some(text) = rules.map(str::trim).filter(|s| !s.is_empty()) {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        brief.push_str(&format!("Board release rules: {flat}\n"));
+    }
 }
 
 /// The judgment a judge thread is started for.
@@ -592,9 +703,12 @@ mod tests {
 
     #[test]
     fn static_prefix_is_identical_across_different_boards_and_tasks() {
+        // Use neutral board slugs that do not collide with tool names (`factory`) in prompts.
+        let alpha: BoardSlug = "alpha".parse().unwrap();
+        let beta = other_board();
         let w1 = worker_brief_with_options(
-            &board(),
-            &task(7),
+            &alpha,
+            &TaskId::new(&alpha, 7),
             WORKER_CLOSER,
             WorkerBriefOptions {
                 include_climbs: false,
@@ -603,8 +717,8 @@ mod tests {
             },
         );
         let w2 = worker_brief_with_options(
-            &other_board(),
-            &TaskId::new(&other_board(), 99),
+            &beta,
+            &TaskId::new(&beta, 99),
             WORKER_CLOSER,
             WorkerBriefOptions {
                 include_climbs: false,
@@ -620,36 +734,31 @@ mod tests {
             "worker static prefix must be byte-for-byte identical"
         );
         assert!(p1.len() > 2_000, "static prefix should hold full rules");
-        assert!(t1.contains("factory-7") && !p1.contains("factory-7"));
+        assert!(t1.contains("alpha-7") && !p1.contains("alpha-7"));
         assert!(t2.contains("infra-99") && !p2.contains("infra-99"));
 
         for kind in JudgeKind::ALL {
             let tasks1 = if kind.takes_tasks() {
-                vec![task(7)]
+                vec![TaskId::new(&alpha, 7)]
             } else {
                 vec![]
             };
             let tasks2 = if kind.takes_tasks() {
-                vec![TaskId::new(&other_board(), 42)]
+                vec![TaskId::new(&beta, 42)]
             } else {
                 vec![]
             };
             let j1 =
-                judge_brief_with_options(kind, &board(), &tasks1, Some("custom worktree A"), false);
-            let j2 = judge_brief_with_options(
-                kind,
-                &other_board(),
-                &tasks2,
-                Some("custom worktree B"),
-                false,
-            );
+                judge_brief_with_options(kind, &alpha, &tasks1, Some("custom worktree A"), false);
+            let j2 =
+                judge_brief_with_options(kind, &beta, &tasks2, Some("custom worktree B"), false);
             let (jp1, jt1) = j1.split_once(marker).expect("judge assignment section");
             let (jp2, jt2) = j2.split_once(marker).expect("judge assignment section");
             assert_eq!(
                 jp1, jp2,
                 "{kind:?} judge static prefix must be byte-for-byte identical"
             );
-            assert!(jt1.contains("factory") && !jp1.contains("factory"));
+            assert!(jt1.contains("alpha") && !jp1.contains("alpha"));
             assert!(jt2.contains("infra") && !jp2.contains("infra"));
         }
     }
@@ -936,7 +1045,10 @@ mod tests {
         assert!(after_merge.chars().count() < JUDGE_BRIEF_CHARS_MAX);
         assert!(after_merge.contains("origin/main"), "{after_merge}");
         assert!(after_merge.contains("deadbeef1234"), "{after_merge}");
-        assert!(after_merge.contains("deploy/upgrade.sh"), "{after_merge}");
+        assert!(
+            !after_merge.contains("deploy/upgrade.sh"),
+            "generic after-merge brief must not leak agent-board deploy/upgrade.sh: {after_merge}"
+        );
         assert!(
             after_merge.contains("Do not include any `after merge:` lines"),
             "{after_merge}"
@@ -966,9 +1078,8 @@ mod tests {
         let review = flat(&judge_brief(JudgeKind::Review, &board(), &[task(1000)]));
         assert!(review.contains("`after merge: <check>`"), "{review}");
         assert!(
-            review.contains("routine `agent-board` fleet deploys")
-                && review.contains("deploy/upgrade.sh --yes --ci main"),
-            "review prompt must decouple routine agent-board deploys from PR merge: {review}"
+            !review.contains("deploy/upgrade.sh") && !review.contains("deploy/deploy-train.sh"),
+            "generic review prompt must not leak agent-board deploy-train rules: {review}"
         );
         let l = crate::ops::limits();
         assert!(
@@ -982,10 +1093,8 @@ mod tests {
         );
         assert!(
             after_merge.contains("deploy train")
-                && after_merge.contains("--ci --at-least")
-                && after_merge.contains("pulls GHCR")
-                && after_merge.contains("--no-restart-local"),
-            "after-merge prompt must cover deploy trains, --ci --at-least GHCR dispatch, and --no-restart-local: {after_merge}"
+                && after_merge.contains("board release rules in `## Assignment`"),
+            "generic after-merge prompt must cover multi-task deploy trains and defer board-specific rules to Assignment: {after_merge}"
         );
         let worker = flat(&worker_brief(&board(), &task(1000), ""));
         assert!(
@@ -1332,43 +1441,184 @@ mod tests {
     }
 
     #[test]
-    fn prompts_enforce_batched_agent_board_deploy_train_and_exclude_per_pr_deploy_tasks() {
-        let worker = flat(&worker_brief(&board(), &task(7), WORKER_CLOSER));
+    fn agent_board_deploy_train_rules_live_in_per_board_config_not_generic_prompts() {
+        // Generic prompts (tested on board `factory`) must not inherit agent-board-only release rules.
+        let generic_worker = flat(&worker_brief(&board(), &task(7), WORKER_CLOSER));
+        let generic_review = flat(&judge_brief(JudgeKind::Review, &board(), &[task(7)]));
+        let generic_after_merge = flat(&judge_brief(JudgeKind::AfterMerge, &board(), &[task(7)]));
+        let generic_goal = flat(&judge_brief(JudgeKind::Goal, &board(), &[task(7)]));
+        for (name, prompt) in [
+            ("worker", &generic_worker),
+            ("review", &generic_review),
+            ("after_merge", &generic_after_merge),
+            ("goal", &generic_goal),
+        ] {
+            assert!(
+                !prompt.contains("deploy/deploy-train.sh")
+                    && !prompt.contains("deploy/upgrade.sh")
+                    && !prompt.contains("Deploy agent-board"),
+                "generic {name} prompt must not contain agent-board-specific deploy-train rules: {prompt}"
+            );
+        }
+        assert!(builtin_board_deploy_rules(&board()).is_none());
+
+        // Per-board config applies strictly to `agent-board` and appends after
+        // `## Assignment`, keeping the static KV cache prefix untouched.
+        let ab: BoardSlug = "agent-board".parse().unwrap();
+        let ab_task = TaskId::new(&ab, 7);
+        let rules = builtin_board_deploy_rules(&ab).expect("agent-board built-in rules");
+
+        let base_worker = worker_brief(&ab, &ab_task, WORKER_CLOSER);
+        let mut ab_worker = base_worker.clone();
+        append_worker_board_deploy_rules(&mut ab_worker, rules.for_worker());
+        assert!(ab_worker.starts_with(&base_worker));
+        let ab_worker_flat = flat(&ab_worker);
         assert!(
-            worker.contains("Never file separate per-PR deploy/install sub-tasks or proposals")
-                && worker.contains("deploy/deploy-train.sh")
-                && worker.contains("deploy/upgrade.sh --yes --ci main")
-                && worker.contains("one-off live migration or manual config edit"),
-            "worker brief must exclude routine per-PR deploy tasks: {worker}"
+            ab_worker_flat
+                .contains("Never file separate per-PR deploy/install sub-tasks or proposals")
+                && ab_worker_flat.contains("deploy/deploy-train.sh")
+                && ab_worker_flat.contains("deploy/upgrade.sh --yes --ci main")
+                && ab_worker_flat.contains("one-off live migration or manual config edit"),
+            "agent-board worker brief must carry deploy-train rules: {ab_worker_flat}"
         );
 
-        let review = flat(&judge_brief(JudgeKind::Review, &board(), &[task(7)]));
+        let base_review = judge_brief(JudgeKind::Review, &ab, std::slice::from_ref(&ab_task));
+        let mut ab_review = base_review.clone();
+        append_judge_board_deploy_rules(&mut ab_review, rules.for_judge(JudgeKind::Review));
+        assert!(ab_review.starts_with(&base_review));
+        let ab_review_flat = flat(&ab_review);
         assert!(
-            review.contains("routine `agent-board` fleet deploys")
-                && review.contains("deploy/deploy-train.sh")
-                && review.contains("no per-PR `Deploy agent-board-*` tasks")
-                && review.contains("live migration, config edit, or explicit live check"),
-            "review brief must exclude routine per-PR deploy tasks: {review}"
+            ab_review_flat.contains("routine `agent-board` fleet deploys")
+                && ab_review_flat.contains("deploy/deploy-train.sh")
+                && ab_review_flat.contains("no per-PR `Deploy agent-board-*` tasks")
+                && ab_review_flat.contains("live migration, config edit, or explicit live check"),
+            "agent-board review brief must carry deploy-train rules: {ab_review_flat}"
         );
 
-        let after_merge = flat(&judge_brief(JudgeKind::AfterMerge, &board(), &[task(7)]));
+        let base_after_merge =
+            judge_brief(JudgeKind::AfterMerge, &ab, std::slice::from_ref(&ab_task));
+        let mut ab_after_merge = base_after_merge.clone();
+        append_judge_board_deploy_rules(
+            &mut ab_after_merge,
+            rules.for_judge(JudgeKind::AfterMerge),
+        );
+        assert!(ab_after_merge.starts_with(&base_after_merge));
+        let ab_after_merge_flat = flat(&ab_after_merge);
         assert!(
-            after_merge.contains(
+            ab_after_merge_flat.contains(
                 "Routine `agent-board` fleet deploys run outside per-PR `after-merge` judges"
-            ) && after_merge.contains("deploy/deploy-train.sh")
-                && after_merge
+            ) && ab_after_merge_flat.contains("deploy/deploy-train.sh")
+                && ab_after_merge_flat.contains("--ci --at-least")
+                && ab_after_merge_flat.contains("pulls GHCR")
+                && ab_after_merge_flat.contains("--no-restart-local")
+                && ab_after_merge_flat
                     .contains("Do not file separate per-PR `Deploy agent-board-*` follow-up tasks"),
-            "after-merge brief must align with batched deploy train policy: {after_merge}"
+            "agent-board after-merge brief must carry deploy-train rules: {ab_after_merge_flat}"
         );
 
-        let goal = flat(&judge_brief(JudgeKind::Goal, &board(), &[task(7)]));
+        let base_goal = judge_brief(JudgeKind::Goal, &ab, std::slice::from_ref(&ab_task));
+        let mut ab_goal = base_goal.clone();
+        append_judge_board_deploy_rules(&mut ab_goal, rules.for_judge(JudgeKind::Goal));
+        assert!(ab_goal.starts_with(&base_goal));
+        let ab_goal_flat = flat(&ab_goal);
         assert!(
-            goal.contains(
+            ab_goal_flat.contains(
                 "Never file routine per-PR deploy or CLI-install proposals for `agent-board`"
-            ) && goal.contains("deploy/deploy-train.sh")
-                && goal.contains("one-off live migration or manual config edit"),
-            "goal brief must exclude routine per-PR deploy proposals: {goal}"
+            ) && ab_goal_flat.contains("deploy/deploy-train.sh")
+                && ab_goal_flat.contains("one-off live migration or manual config edit"),
+            "agent-board goal brief must carry deploy-train rules: {ab_goal_flat}"
         );
+    }
+
+    #[test]
+    fn goal_review_climbs_and_revisits_prompts_enforce_unified_meta_process_rules() {
+        // 1. Goal judge Day-0 archetype bootstrap check (skipping owner-paced & inbox boards).
+        let goal = flat(&judge_brief(JudgeKind::Goal, &board(), &[task(7)]));
+        for rule in [
+            "Day-0 archetype bootstrap check",
+            "inbox boards",
+            "governance: owner-paced",
+            "riemann",
+            "no_autonomous_proposals = true",
+            "$0",
+            "PR CI",
+            "climb.json",
+            "research.toml",
+            "p2",
+            "factory init",
+        ] {
+            assert!(goal.contains(rule), "goal prompt missing {rule:?}: {goal}");
+        }
+
+        // 2. Review judge oracle/threshold immutability + unreasoned suppression ban.
+        let review = flat(&judge_brief(JudgeKind::Review, &board(), &[task(7)]));
+        for rule in [
+            "Oracle immutability & suppression gate",
+            "weakens, deletes, or relaxes an oracle, baseline, threshold",
+            "boundaryGuard",
+            "unreasoned lint, type, or analyzer suppressions",
+            "#[allow(...)]",
+            "eslint-disable",
+            "oxlint-disable",
+            "@ts-expect-error",
+            "# noqa",
+        ] {
+            assert!(
+                review.contains(rule),
+                "review prompt missing {rule:?}: {review}"
+            );
+        }
+
+        // 3. Worker climbs prompt targets unified climb with immutability & owner-merge rules.
+        let climbs = flat(WORKER_CLIMBS_PROMPT);
+        for rule in [
+            "bun ~/.config/agents/factory/cli.js climb",
+            "decision.tsv",
+            "Champion",
+            "auto-revert",
+            "--simplify",
+            "--tournament",
+            "climb tournament --candidates",
+            "--structural",
+            "Immutability ban",
+            "Never change the bar, judges or references within a run",
+            "Owner-decision merge gate",
+            "merges only on the user's decision",
+            "ask_user",
+        ] {
+            assert!(
+                climbs.contains(rule),
+                "worker-climbs prompt missing {rule:?}: {climbs}"
+            );
+        }
+        assert!(is_climb_task("Tune eval", "Run climb.json rounds", ""));
+        assert!(is_climb_task(
+            "Optimize latency",
+            "Use factory climb and check decision.tsv",
+            ""
+        ));
+        assert!(is_climb_task(
+            "Break plateau",
+            "Run climb tournament --candidates a,b",
+            ""
+        ));
+
+        // 4. Worker revisits prompt connects 14d outcomes with factory evolve ladder.
+        let revisits = flat(WORKER_REVISITS_PROMPT);
+        for rule in [
+            "Escalation & Compression Ladder",
+            "factory/cli.js evolve --days 14 --evaluate",
+            "revisit: held",
+            "revisit: adjust",
+            "revisit: revert",
+            "$0",
+            "compress/retire",
+        ] {
+            assert!(
+                revisits.contains(rule),
+                "worker-revisits prompt missing {rule:?}: {revisits}"
+            );
+        }
     }
 
     #[test]

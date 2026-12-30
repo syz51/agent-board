@@ -1,4 +1,4 @@
-//! Versioned declarative scheduler policy (`docs/SCHEDULER_DESIGN.md`, Section 6.4 & 6.5):
+//! Versioned declarative scheduler policy:
 //! `GET /v1/scheduler/policy` and `PUT /v1/scheduler/policy`.
 
 use board_proto::{

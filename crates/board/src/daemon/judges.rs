@@ -3445,6 +3445,13 @@ impl Daemon {
                 crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
                 crate::brief::append_review_board_repos_assignment(&mut brief, &board.repos);
             }
+            crate::brief::append_judge_board_deploy_rules(
+                &mut brief,
+                self.ctx
+                    .config
+                    .judge_board_deploy_rules(&board.slug, &board.repos, run.run_brief_kind())
+                    .as_deref(),
+            );
             let sent = if self.runner.kind() == host.kind() {
                 self.runner
                     .send(
@@ -4096,6 +4103,13 @@ impl Daemon {
             crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
             crate::brief::append_review_board_repos_assignment(&mut brief, &board.repos);
         }
+        crate::brief::append_judge_board_deploy_rules(
+            &mut brief,
+            self.ctx
+                .config
+                .judge_board_deploy_rules(&board.slug, &board.repos, want_brief_kind)
+                .as_deref(),
+        );
         let run_label = want
             .tasks
             .first()

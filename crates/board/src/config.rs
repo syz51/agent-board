@@ -107,7 +107,7 @@ pub struct Config {
     #[serde(alias = "reserve")]
     pub reserve_runs: Option<u32>,
     /// Total weighted capacity units of this device (`light=1`, `standard=2`, `heavy=4`);
-    /// without it, derived from `runs_at_once * 2` or host memory (`docs/SCHEDULER_DESIGN.md`).
+    /// without it, derived from `runs_at_once * 2` or host memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_units: Option<u32>,
     /// Extra capability tags advertised in device heartbeats alongside auto-detected
@@ -138,6 +138,16 @@ pub struct Config {
         deserialize_with = "project_base_branches"
     )]
     pub project_base_branches: BTreeMap<String, String>,
+    /// Optional per-board release and deploy-train rules (`[board_deploy_rules.<slug-or-repo>]`),
+    /// appended after `## Assignment` in worker and judge briefs so board-specific release
+    /// rules stay out of generic shared prompts. Overrides any built-in rules for the same
+    /// board/repo (set a role to `""` to suppress a built-in rule).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "board_deploy_rules_map"
+    )]
+    pub board_deploy_rules: BTreeMap<String, crate::brief::BoardDeployRules>,
     /// The T3 provider instance and model for the threads `board watch` starts; without
     /// it they get the project's defaults.
     pub thread_model: Option<ThreadModel>,
@@ -173,7 +183,7 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interactive_host: Option<InteractiveHostConfig>,
     /// Optional transcript archival configuration (`[archive]`) for uploading completed run
-    /// transcripts to S3-compatible object storage (`docs/SCHEDULER_DESIGN.md`, Section 5.2).
+    /// transcripts to S3-compatible object storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<ArchiveConfig>,
     /// How `board watch` dispatches managed work: `"auto"` (default: capability-matched pull
@@ -613,7 +623,7 @@ pub struct SchedulesConfig {
 pub const DEFAULT_ARCHIVE_TIMEOUT_SECS: u64 = 120;
 
 /// Optional `[archive]` configuration in `config.toml` for uploading completed run
-/// transcripts to S3-compatible object storage (`docs/SCHEDULER_DESIGN.md`, Section 5.2).
+/// transcripts to S3-compatible object storage.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveConfig {
@@ -652,7 +662,7 @@ impl ArchiveConfig {
     }
 }
 
-/// Dispatch mode for `board watch` (`docs/SCHEDULER_DESIGN.md`, Section 3).
+/// Dispatch mode for `board watch`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchMode {
@@ -712,7 +722,7 @@ impl AcpPermissionPolicy {
 }
 
 /// Optional `[acp_runner]` configuration in `config.toml` for headless ACP execution using an
-/// official, unmodified vendor binary (`docs/SCHEDULER_DESIGN.md`, Section 4.3).
+/// official, unmodified vendor binary.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcpRunnerConfig {
@@ -1151,6 +1161,28 @@ fn project_base_branches<'de, D: serde::Deserializer<'de>>(
     Ok(normalized)
 }
 
+/// Per-board release/deploy rules map (`[board_deploy_rules]`): rejects empty keys at load
+/// time and normalizes repo keys via [`board_proto::normalize_repo`] when applicable
+/// (matching `[projects]` and `[project_base_branches]` lookup).
+fn board_deploy_rules_map<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, crate::brief::BoardDeployRules>, D::Error> {
+    let raw = BTreeMap::<String, crate::brief::BoardDeployRules>::deserialize(deserializer)?;
+    let mut normalized = BTreeMap::new();
+    for (key, rules) in raw {
+        let key_trimmed = key.trim();
+        if key_trimmed.is_empty() {
+            return Err(serde::de::Error::custom(
+                "board_deploy_rules key is empty: use a repo key or board slug",
+            ));
+        }
+        let key_norm =
+            board_proto::normalize_repo(key_trimmed).unwrap_or_else(|| key_trimmed.to_owned());
+        normalized.insert(key_norm, rules);
+    }
+    Ok(normalized)
+}
+
 fn normalize_orca_setup_repo_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1262,6 +1294,55 @@ impl Config {
         let trimmed = raw.trim();
         let name = trimmed.strip_prefix("origin/").unwrap_or(trimmed);
         (!name.is_empty()).then_some(name)
+    }
+
+    /// Resolves effective per-board release/deploy rules for `board` and its `repos`,
+    /// checking explicit `[board_deploy_rules]` entries (normalized repo key first, then
+    /// board slug) and merging over any built-in rules for that board/repo.
+    pub fn board_deploy_rules_for(
+        &self,
+        board: &BoardSlug,
+        repos: &[String],
+    ) -> Option<crate::brief::BoardDeployRules> {
+        let repo_override = repos.iter().find_map(|repo| {
+            self.board_deploy_rules.get(repo).or_else(|| {
+                let norm = board_proto::normalize_repo(repo)?;
+                self.board_deploy_rules.get(&norm)
+            })
+        });
+        let slug_override = self.board_deploy_rules.get(board.as_str());
+        let builtin = crate::brief::builtin_board_deploy_rules(board);
+        let mut effective: Option<crate::brief::BoardDeployRules> = builtin;
+        if let Some(slug_rules) = slug_override {
+            effective = Some(match effective {
+                Some(base) => slug_rules.merge_over(&base),
+                None => slug_rules.clone(),
+            });
+        }
+        if let Some(repo_rules) = repo_override {
+            effective = Some(match effective {
+                Some(base) => repo_rules.merge_over(&base),
+                None => repo_rules.clone(),
+            });
+        }
+        effective
+    }
+
+    /// Effective per-board release/deploy guidance for a worker on `board`.
+    pub fn worker_board_deploy_rules(&self, board: &BoardSlug, repos: &[String]) -> Option<String> {
+        self.board_deploy_rules_for(board, repos)
+            .and_then(|rules| rules.for_worker().map(ToOwned::to_owned))
+    }
+
+    /// Effective per-board release/deploy guidance for a judge of `kind` on `board`.
+    pub fn judge_board_deploy_rules(
+        &self,
+        board: &BoardSlug,
+        repos: &[String],
+        kind: crate::brief::JudgeKind,
+    ) -> Option<String> {
+        self.board_deploy_rules_for(board, repos)
+            .and_then(|rules| rules.for_judge(kind).map(ToOwned::to_owned))
     }
 
     /// Server URL and device name, or an error saying how to log in.
@@ -3431,6 +3512,75 @@ timeout_secs = 0
             r#"
 [project_base_branches]
 "github.com/org/fork-repo" = "bad..branch"
+"#,
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn board_deploy_rules_resolve_builtin_override_and_clear() {
+        let default_cfg = Config::default();
+        let factory: BoardSlug = "factory".parse().unwrap();
+        let ab: BoardSlug = "agent-board".parse().unwrap();
+        assert!(
+            default_cfg
+                .worker_board_deploy_rules(&factory, &[])
+                .is_none()
+        );
+        assert!(
+            default_cfg
+                .worker_board_deploy_rules(&ab, &[])
+                .as_deref()
+                .is_some_and(|r| r.contains("deploy/deploy-train.sh"))
+        );
+        assert!(
+            default_cfg
+                .judge_board_deploy_rules(&ab, &[], crate::brief::JudgeKind::AfterMerge)
+                .as_deref()
+                .is_some_and(|r| r.contains("--no-restart-local"))
+        );
+
+        let cfg: Config = toml::from_str(
+            r#"
+[board_deploy_rules."https://github.com/acme/web-app.git"]
+worker = "Deploy web-app via scripts/release.sh only."
+review = "Skip after-merge for CSS-only PRs."
+
+[board_deploy_rules."agent-board"]
+worker = ""
+goal = "Custom agent-board goal release rule."
+"#,
+        )
+        .unwrap();
+        let web_repos = vec!["github.com/acme/web-app".to_owned()];
+        assert_eq!(
+            cfg.worker_board_deploy_rules(&factory, &web_repos)
+                .as_deref(),
+            Some("Deploy web-app via scripts/release.sh only.")
+        );
+        assert_eq!(
+            cfg.judge_board_deploy_rules(&factory, &web_repos, crate::brief::JudgeKind::Review)
+                .as_deref(),
+            Some("Skip after-merge for CSS-only PRs.")
+        );
+        // Empty string clears a built-in role while preserving untouched built-in roles.
+        assert_eq!(cfg.worker_board_deploy_rules(&ab, &[]), None);
+        assert_eq!(
+            cfg.judge_board_deploy_rules(&ab, &[], crate::brief::JudgeKind::Goal)
+                .as_deref(),
+            Some("Custom agent-board goal release rule.")
+        );
+        assert!(
+            cfg.judge_board_deploy_rules(&ab, &[], crate::brief::JudgeKind::Review)
+                .as_deref()
+                .is_some_and(|r| r.contains("deploy/deploy-train.sh"))
+        );
+
+        // Empty key fails fast at config load time.
+        let bad: Result<Config, _> = toml::from_str(
+            r#"
+[board_deploy_rules."   "]
+worker = "nope"
 "#,
         );
         assert!(bad.is_err());

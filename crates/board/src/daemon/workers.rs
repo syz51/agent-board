@@ -1000,6 +1000,13 @@ impl Daemon {
             let mut brief =
                 crate::brief::worker_brief(&board.slug, task, crate::brief::WORKER_CLOSER);
             crate::brief::append_worker_deploy_mode_assignment(&mut brief, board.deploy_mode);
+            crate::brief::append_worker_board_deploy_rules(
+                &mut brief,
+                self.ctx
+                    .config
+                    .worker_board_deploy_rules(&board.slug, &board.repos)
+                    .as_deref(),
+            );
             let sent = if self.runner.kind() == host.kind() {
                 self.runner
                     .send(
@@ -1230,6 +1237,13 @@ impl Daemon {
             base_branch.as_deref(),
         );
         crate::brief::append_worker_deploy_mode_assignment(&mut brief, board.deploy_mode);
+        crate::brief::append_worker_board_deploy_rules(
+            &mut brief,
+            self.ctx
+                .config
+                .worker_board_deploy_rules(&board.slug, &board.repos)
+                .as_deref(),
+        );
         if let Some(ref pw) = prior_work {
             crate::brief::append_worker_resume_assignment(
                 &mut brief,
@@ -1254,7 +1268,7 @@ impl Daemon {
             .flatten();
         // Write-before-act: persist local_runs intent and worker record naming the planned
         // branch into daemon.db BEFORE creating any git worktree or spawning the runner
-        // (docs/SCHEDULER_DESIGN.md Section 4.1, agent-board-539).
+        // (agent-board-539).
         let mut worker = Worker {
             thread: None,
             title: title.clone(),
