@@ -162,7 +162,8 @@ impl Ctx {
                 title: None,
                 repo: self.repo.key.clone(),
                 branch: self.repo.branch.clone(),
-                cwd: Some(self.repo.cwd.display().to_string()),
+                cwd: (!self.repo.cwd.as_os_str().is_empty())
+                    .then(|| self.repo.cwd.display().to_string()),
                 native_ids: native.into_iter().collect(),
                 forked_from: None,
                 parent_agent,
@@ -5884,6 +5885,86 @@ mod tests {
             !taken_doing.text.contains("stayed blocked"),
             "{}",
             taken_doing.text
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn register_omits_empty_cwd_and_keeps_non_empty_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_db = dir.path().join("board.sqlite");
+        let db = board_server::Db::open(&server_db).unwrap();
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let token = board_server::create_device(&server_db, &device, false).unwrap();
+        let srv_cfg = board_server::ServerConfig::new(&server_db);
+        let clock = std::sync::Arc::new(board_server::ManualClock::new(
+            "2026-12-30T17:10:00Z".parse().unwrap(),
+        ));
+        let state = board_server::AppState::new(db, &srv_cfg, clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        let server_url = format!("http://{addr}");
+
+        let make_ctx = |agent: &str, cwd: std::path::PathBuf| {
+            let config = Config {
+                server: Some(server_url.clone()),
+                device: Some(device.clone()),
+                ..Default::default()
+            };
+            let id: AgentId = agent.parse().unwrap();
+            let client = Client::new(&server_url, token.clone(), Some(id), None).unwrap();
+            Ctx {
+                home: Home::at(dir.path().join("home")),
+                config,
+                device: device.clone(),
+                client,
+                repo: RepoInfo::detect(&cwd),
+                known: None,
+            }
+        };
+
+        // Empty cwd (e.g. `std::env::current_dir().unwrap_or_default()` from a deleted dir)
+        // must omit `cwd` so POST /v1/agents succeeds instead of failing with 400 `cwd is empty`.
+        let empty_ctx = make_ctx("antigravity:empty-cwd", std::path::PathBuf::new());
+        empty_ctx
+            .register(Runtime::Antigravity, Vec::new())
+            .await
+            .unwrap();
+        let registered_empty = empty_ctx
+            .client
+            .agent_info(empty_ctx.agent().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(registered_empty.cwd, None);
+
+        // `ensure_registered` on an unknown agent with empty cwd follows the same path.
+        let ensure_ctx = make_ctx("antigravity:ensure-empty-cwd", std::path::PathBuf::new());
+        assert!(ensure_ctx.ensure_registered(None).await.unwrap().is_none());
+        let registered_ensure = ensure_ctx
+            .ensure_registered(None)
+            .await
+            .unwrap()
+            .expect("agent should be registered");
+        assert_eq!(registered_ensure.cwd, None);
+
+        // Non-empty cwd continues to be sent as `Some(...)`.
+        let valid_ctx = make_ctx("antigravity:valid-cwd", dir.path().to_path_buf());
+        valid_ctx
+            .register(Runtime::Antigravity, Vec::new())
+            .await
+            .unwrap();
+        let registered_valid = valid_ctx
+            .client
+            .agent_info(valid_ctx.agent().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            registered_valid.cwd.as_deref(),
+            Some(dir.path().to_string_lossy().as_ref())
         );
 
         server_task.abort();
