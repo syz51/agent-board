@@ -3435,11 +3435,24 @@ impl Daemon {
             return Ok(None);
         };
         if !found.ran {
-            let mut brief = crate::brief::judge_brief_with_worktree(
+            let working_branch = (run.run_brief_kind() == crate::brief::JudgeKind::Verdict)
+                .then(|| {
+                    crate::brief::resolve_working_branch(
+                        &self.ctx.config,
+                        &board.slug,
+                        &board.repos,
+                        None,
+                        project,
+                    )
+                })
+                .flatten();
+            let mut brief = crate::brief::judge_brief_for_branch(
                 run.run_brief_kind(),
                 &board.slug,
                 &run.tasks,
                 run.worktree_note.as_deref(),
+                working_branch.as_deref(),
+                true,
             );
             if run.run_brief_kind() == crate::brief::JudgeKind::Review {
                 crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
@@ -4092,11 +4105,23 @@ impl Daemon {
         {
             worktree_note = Some(super::append_worktree_note(worktree_note, &cache_note));
         }
-        let mut brief = crate::brief::judge_brief_with_options(
+        let working_branch = (want_brief_kind == crate::brief::JudgeKind::Verdict)
+            .then(|| {
+                crate::brief::resolve_working_branch(
+                    &self.ctx.config,
+                    &board.slug,
+                    &board.repos,
+                    repo_key,
+                    project,
+                )
+            })
+            .flatten();
+        let mut brief = crate::brief::judge_brief_for_branch(
             want_brief_kind,
             &board.slug,
             &want.tasks,
             worktree_note.as_deref(),
+            working_branch.as_deref(),
             self.runner.kind() == "t3",
         );
         if want_brief_kind == crate::brief::JudgeKind::Review {
