@@ -1155,6 +1155,31 @@ async fn handle(
     let home = Home::from_env()?;
     handle_in(
         home,
+        HookCall {
+            event,
+            runtime,
+            explicit_agent,
+            input,
+            started,
+            hooks_disabled,
+            clock,
+        },
+    )
+    .await
+}
+
+struct HookCall<'a> {
+    event: HookEvent,
+    runtime: Runtime,
+    explicit_agent: Option<&'a str>,
+    input: &'a Value,
+    started: Instant,
+    hooks_disabled: bool,
+    clock: &'a Clock,
+}
+
+async fn handle_in(home: Home, call: HookCall<'_>) -> Result<Reply> {
+    let HookCall {
         event,
         runtime,
         explicit_agent,
@@ -1162,21 +1187,7 @@ async fn handle(
         started,
         hooks_disabled,
         clock,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_in(
-    home: Home,
-    event: HookEvent,
-    runtime: Runtime,
-    explicit_agent: Option<&str>,
-    input: &Value,
-    started: Instant,
-    hooks_disabled: bool,
-    clock: &Clock,
-) -> Result<Reply> {
+    } = call;
     let env = |name: &str| std::env::var(name).ok();
     let mut steps = Steps::new(event, started);
     let shell_call = (input["tool_name"] == SHELL_TOOL)
@@ -9183,13 +9194,15 @@ mod tests {
         });
         let reply = handle_in(
             home.clone(),
-            HookEvent::PreToolUse,
-            Runtime::Claude,
-            Some("claude:sess-clock"),
-            &input,
-            Instant::now(),
-            false,
-            &clock,
+            HookCall {
+                event: HookEvent::PreToolUse,
+                runtime: Runtime::Claude,
+                explicit_agent: Some("claude:sess-clock"),
+                input: &input,
+                started: Instant::now(),
+                hooks_disabled: false,
+                clock: &clock,
+            },
         )
         .await
         .unwrap();
