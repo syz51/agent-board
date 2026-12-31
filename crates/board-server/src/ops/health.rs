@@ -2363,7 +2363,7 @@ fn build_lease_hygiene(cx: &Ctx<'_>, now_ms: i64) -> Result<LeaseHygieneSummary>
                     EXISTS ( \
                         SELECT 1 FROM runs r \
                         WHERE r.agent_id = l.agent AND r.origin = 'managed' \
-                          AND r.state IN ('succeeded', 'failed', 'cancelled', 'orphaned') \
+                          AND r.state IN ('succeeded', 'failed', 'preempted', 'cancelled', 'orphaned') \
                     ) AND NOT EXISTS ( \
                         SELECT 1 FROM runs r \
                         WHERE r.agent_id = l.agent \
