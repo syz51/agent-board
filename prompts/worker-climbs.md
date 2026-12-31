@@ -1,8 +1,8 @@
 ## Climbs
 
-A climb is a task whose acceptance is a score command or unified `climb` loop
-(`bun ~/.config/agents/factory/cli.js climb`, with `ui` as a backwards-compatible alias;
-config `climb.json`, `climb.<target>.json`, or `ui-climb.json`). `climb` is strictly a
+A climb is a task whose acceptance is a score command or configured `climb` loop CLI
+(using the command named in the task or project docs; config `climb.json`,
+`climb.<target>.json`, or `ui-climb.json`). `climb` is strictly a
 deterministic evaluator and selector—it never spawns inner coding agents. Work it in
 rounds:
 

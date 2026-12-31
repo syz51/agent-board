@@ -5267,9 +5267,13 @@ pub(crate) fn is_revisit_or_climb_task(task: &Task) -> bool {
 }
 
 /// Returns `true` when acceptance criteria mention live-host or deploy verification keywords
-/// (`ssh`, `sai`, `svps`, `deploy`, `install`, `verify on`, `Pro`, `Air`, etc.) that CI
-/// cannot verify deterministically.
-pub(crate) fn has_live_host_or_deploy_acceptance(acceptance: &str) -> bool {
+/// (`ssh`, `deploy`, `install`, `rollout`, `systemd`, `launchd`, `verify on`, etc.) or target
+/// any registered fleet device via [`board_proto::targeted_devices_in_checks`] that CI cannot
+/// verify deterministically.
+pub(crate) fn has_live_host_or_deploy_acceptance(
+    acceptance: &str,
+    fleet_devices: &[DeviceName],
+) -> bool {
     let trimmed = acceptance.trim();
     if trimmed.is_empty() {
         return false;
@@ -5283,18 +5287,19 @@ pub(crate) fn has_live_host_or_deploy_acceptance(acceptance: &str) -> bool {
         || collapsed_ws.contains("verified on")
         || collapsed_ws.contains("live host")
         || collapsed_ws.contains("live-host")
+        || collapsed_ws.contains("smoke test on")
+        || collapsed_ws.contains("restart daemon")
+        || collapsed_ws.contains("restart service")
     {
         return true;
     }
-    trimmed
+    if trimmed
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|tok| !tok.is_empty())
         .any(|tok| {
             matches!(
                 tok.to_ascii_lowercase().as_str(),
                 "ssh"
-                    | "sai"
-                    | "svps"
                     | "deploy"
                     | "deployed"
                     | "deploying"
@@ -5306,10 +5311,19 @@ pub(crate) fn has_live_host_or_deploy_acceptance(acceptance: &str) -> bool {
                     | "installing"
                     | "reinstall"
                     | "reinstalled"
-                    | "pro"
-                    | "air"
+                    | "rollout"
+                    | "systemd"
+                    | "systemctl"
+                    | "launchd"
+                    | "launchctl"
+                    | "launchagent"
             )
         })
+    {
+        return true;
+    }
+    !fleet_devices.is_empty()
+        && !board_proto::targeted_devices_in_checks(&[trimmed], fleet_devices).is_empty()
 }
 
 /// Evaluates whether a pre-merge review meets ALL strict Tier 0 ($0 deterministic auto-pass)
@@ -5319,6 +5333,7 @@ pub(crate) fn evaluate_tier0_review_fast_path(
     detail: &TaskDetail,
     board_repos: &[String],
     board_requires: &[String],
+    fleet_devices: &[DeviceName],
     pr: Option<&PullRequest>,
     diff: &Tier0DiffSummary<'_>,
     dispatch_agent: &AgentId,
@@ -5377,7 +5392,7 @@ pub(crate) fn evaluate_tier0_review_fast_path(
     if is_revisit_or_climb_task(&detail.task) {
         return Tier0Decision::Skip("revisit_or_climb");
     }
-    if has_live_host_or_deploy_acceptance(&detail.task.acceptance) {
+    if has_live_host_or_deploy_acceptance(&detail.task.acceptance, fleet_devices) {
         return Tier0Decision::Skip("live_host_acceptance");
     }
     if detail.task.wait_for_device.is_some()
@@ -8659,6 +8674,12 @@ mod tests {
 
         let dispatch: AgentId = "dispatch:mac-pro".parse().unwrap();
         let repos = vec!["github.com/o/r".to_owned()];
+        let fleet: Vec<DeviceName> = vec![
+            "laptop-pro".parse().unwrap(),
+            "laptop-air".parse().unwrap(),
+            "board-server".parse().unwrap(),
+            "worker-host".parse().unwrap(),
+        ];
         let head = "abcdef0123456789abcdef0123456789abcdef01";
 
         let base_detail = || {
@@ -8707,7 +8728,15 @@ mod tests {
         let pr = base_pr();
         let files_xs = vec!["crates/board/src/render.rs".to_owned()];
         let diff_xs = make_diff(&files_xs, 20, 20); // exact 40-line boundary
-        match evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_xs, &dispatch) {
+        match evaluate_tier0_review_fast_path(
+            &d,
+            &repos,
+            &[],
+            &fleet,
+            Some(&pr),
+            &diff_xs,
+            &dispatch,
+        ) {
             Tier0Decision::Pass(ev) => {
                 assert_eq!(ev.basis, Tier0Basis::XsSize);
                 assert_eq!(ev.pr_url, pr.url);
@@ -8725,7 +8754,15 @@ mod tests {
         draft_ok.merge_state = MergeState::Waits;
         draft_ok.draft_mergeable = true;
         assert!(matches!(
-            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&draft_ok), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                &fleet,
+                Some(&draft_ok),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Pass(_)
         ));
 
@@ -8739,6 +8776,7 @@ mod tests {
             &d_docs,
             &repos,
             &[],
+            &fleet,
             Some(&pr),
             &diff_docs,
             &dispatch,
@@ -8759,7 +8797,15 @@ mod tests {
             let f = vec![prompt_path.to_owned()];
             let diff = make_diff(&f, 2, 1);
             assert_eq!(
-                evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff, &dispatch),
+                evaluate_tier0_review_fast_path(
+                    &d,
+                    &repos,
+                    &[],
+                    &fleet,
+                    Some(&pr),
+                    &diff,
+                    &dispatch
+                ),
                 Tier0Decision::Skip("excluded_path"),
                 "prompt path {prompt_path} must be excluded from Tier 0"
             );
@@ -8784,7 +8830,15 @@ mod tests {
         ] {
             let f = vec![bad_path.to_owned()];
             let diff = make_diff(&f, 2, 1);
-            let res = evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff, &dispatch);
+            let res = evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                &fleet,
+                Some(&pr),
+                &diff,
+                &dispatch,
+            );
             assert!(
                 matches!(
                     res,
@@ -8797,19 +8851,35 @@ mod tests {
         // 4. Size limits: >40 changed lines or >2 changed files or truncated/binary/unverified.
         let diff_41 = make_diff(&files_xs, 21, 20);
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_41, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                &fleet,
+                Some(&pr),
+                &diff_41,
+                &dispatch
+            ),
             Tier0Decision::Skip("too_many_lines")
         );
         let files_3 = vec!["a.rs".into(), "b.rs".into(), "c.rs".into()];
         let diff_3 = make_diff(&files_3, 3, 0);
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_3, &dispatch),
+            evaluate_tier0_review_fast_path(&d, &repos, &[], &fleet, Some(&pr), &diff_3, &dispatch),
             Tier0Decision::Skip("too_many_files")
         );
         let mut diff_trunc = make_diff(&files_xs, 2, 1);
         diff_trunc.files_truncated = true;
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_trunc, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                &fleet,
+                Some(&pr),
+                &diff_trunc,
+                &dispatch
+            ),
             Tier0Decision::Skip("diff_truncated_or_unverified")
         );
         let mut diff_unverified = make_diff(&files_xs, 2, 1);
@@ -8819,6 +8889,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
+                &fleet,
                 Some(&pr),
                 &diff_unverified,
                 &dispatch
@@ -8828,7 +8899,15 @@ mod tests {
         let mut diff_bin = make_diff(&files_xs, 2, 1);
         diff_bin.line_counts = None;
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, &[], Some(&pr), &diff_bin, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                &fleet,
+                Some(&pr),
+                &diff_bin,
+                &dispatch
+            ),
             Tier0Decision::Skip("diff_empty_or_binary")
         );
 
@@ -8840,6 +8919,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
+                &fleet,
                 Some(&pr_no_checks),
                 &diff_xs,
                 &dispatch
@@ -8853,6 +8933,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
+                &fleet,
                 Some(&pr_pending),
                 &diff_xs,
                 &dispatch
@@ -8872,6 +8953,7 @@ mod tests {
                     &d,
                     &repos,
                     &[],
+                    &fleet,
                     Some(&pr_bad),
                     &diff_xs,
                     &dispatch
@@ -8890,6 +8972,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
+                &fleet,
                 Some(&pr_draft_blocked),
                 &diff_xs,
                 &dispatch
@@ -8903,6 +8986,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
+                &fleet,
                 Some(&pr_req_rev),
                 &diff_xs,
                 &dispatch
@@ -8924,6 +9008,7 @@ mod tests {
                 &d_pr_none,
                 &repos,
                 &[],
+                &fleet,
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -8944,6 +9029,7 @@ mod tests {
                 &d_finding,
                 &repos,
                 &[],
+                &fleet,
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -8960,14 +9046,30 @@ mod tests {
             "2026-12-25T10:00:00Z",
         ));
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d_fail, &repos, &[], Some(&pr), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d_fail,
+                &repos,
+                &[],
+                &fleet,
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Skip("prior_fail_or_finding")
         );
 
         let mut d_after = base_detail();
         d_after.task.acceptance = "after merge: check service health".to_owned();
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d_after, &repos, &[], Some(&pr), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d_after,
+                &repos,
+                &[],
+                &fleet,
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Skip("after_merge_check")
         );
 
@@ -8980,7 +9082,15 @@ mod tests {
             let mut d_rc = base_detail();
             d_rc.task.title = title.to_owned();
             assert_eq!(
-                evaluate_tier0_review_fast_path(&d_rc, &repos, &[], Some(&pr), &diff_xs, &dispatch),
+                evaluate_tier0_review_fast_path(
+                    &d_rc,
+                    &repos,
+                    &[],
+                    &fleet,
+                    Some(&pr),
+                    &diff_xs,
+                    &dispatch
+                ),
                 Tier0Decision::Skip("revisit_or_climb"),
                 "title {title:?} must fail Tier 0"
             );
@@ -8988,13 +9098,13 @@ mod tests {
 
         for acc in [
             "Run ssh check on host",
-            "Confirm service runs on sai",
-            "Restart daemon on svps",
+            "Confirm service runs on board-server",
+            "Restart daemon on worker-host",
             "Deploy updated binary",
             "Install CLI tool locally",
             "Verify on staging host",
-            "Smoke test on Pro",
-            "Smoke test on Air",
+            "Check plist on Pro",
+            "Check plist on Air",
         ] {
             let mut d_live = base_detail();
             d_live.task.acceptance = acc.to_owned();
@@ -9003,6 +9113,7 @@ mod tests {
                     &d_live,
                     &repos,
                     &[],
+                    &fleet,
                     Some(&pr),
                     &diff_xs,
                     &dispatch
@@ -9020,6 +9131,7 @@ mod tests {
                 &d_safe_words,
                 &repos,
                 &[],
+                &fleet,
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9031,7 +9143,15 @@ mod tests {
         let mut d_small = base_detail();
         d_small.task.size = Some(TaskSize::S);
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d_small, &repos, &[], Some(&pr), &diff_xs, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d_small,
+                &repos,
+                &[],
+                &fleet,
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
             Tier0Decision::Skip("not_xs_or_docs_only")
         );
 
@@ -9043,6 +9163,7 @@ mod tests {
                 &d,
                 &repos,
                 &board_device_req,
+                &fleet,
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9055,6 +9176,7 @@ mod tests {
                 &d,
                 &repos,
                 &board_mixed_req,
+                &fleet,
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9067,6 +9189,7 @@ mod tests {
                 &d,
                 &repos,
                 &board_non_device_req,
+                &fleet,
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9080,6 +9203,7 @@ mod tests {
                 &d_task_device,
                 &repos,
                 &[],
+                &fleet,
                 Some(&pr),
                 &diff_xs,
                 &dispatch

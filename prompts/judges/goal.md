@@ -21,14 +21,14 @@ ready is `auto` and nothing is in progress.
    inspect only entries that still hurt the goal: if mistaken drop, bundle crossfire, or
    missing detail is confirmed in live code, rescue it by filing an atomic proposal citing
    the prior task and exact `file:line` evidence.
-4. **Day-0 archetype bootstrap check** (skip inbox boards like `board-feedback` and
-   `governance: owner-paced` boards like `riemann` or repos with
+4. **Day-0 archetype bootstrap check** (skip inbox/feedback boards and
+   `governance: owner-paced` boards or repos with
    `no_autonomous_proposals = true`): on active project boards with a repo checkout, verify
    with targeted file checks that the repo has its archetype's `$0` oracle (`AGENTS.md` /
    `GEMINI.md`), SHA-pinned PR CI (`.github/workflows/*.yml`), and `climb.json` /
    `ui-climb.json` (UI/game/eval) or valid portable `research.toml` (`[lab.loop] home`
    unset, research). If missing and uncovered by open/done tasks, file a `p2` bootstrap
-   proposal (`factory init <archetype>`) citing exact missing files (counts toward max 3).
+   proposal citing the exact missing files (counts toward max 3).
 5. File at most three atomic proposals toward the goal, each with verified evidence
    (`file:line`, DDL, or targeted cmd), observable acceptance checks, and no open/done
    duplicate (`board ls --board <slug> --search` only if unsure). File with

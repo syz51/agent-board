@@ -7201,7 +7201,8 @@ async fn follow_heartbeats_stay_online_during_hung_archive_and_slow_reconcile() 
     let archive_cfg = ArchiveConfig {
         enabled: true,
         command: Some(vec!["sh".into(), "-c".into(), script]),
-        uri_prefix: Some("cloud:archive/runs".into()),
+        fetch_command: None,
+        uri_prefix: Some("s3://archive-bucket/runs".into()),
         timeout_secs: Some(30),
     };
     let cfg = Config {

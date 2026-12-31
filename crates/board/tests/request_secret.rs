@@ -6,7 +6,7 @@
 //! - Short-timeout detach past sync wait + asynchronous `InteractiveHost::wake` delivery.
 //! - Tailscale Web fallback card through `board-server` (`POST /v1/secrets`, `submit`,
 //!   `decline`) delivering over `device_rpc("secret.deliver")` to `board watch` without storing
-//!   a single secret byte in `sai` SQLite, plus standalone `/wait` fallback when daemon is offline.
+//!   a single secret byte in `board-server` SQLite, plus standalone `/wait` fallback when daemon is offline.
 
 use std::collections::BTreeMap;
 #[cfg(unix)]
@@ -548,7 +548,7 @@ async fn headless_uds_falls_back_to_tailscale_web_and_daemon_delivers_without_sq
         secret_plaintext
     );
 
-    // 2. Verify ZERO secret bytes exist anywhere in `sai` SQLite (neither WAL nor main DB)!
+    // 2. Verify ZERO secret bytes exist anywhere in `board-server` SQLite (neither WAL nor main DB)!
     let raw_db = std::fs::read(&db_path).unwrap();
     assert!(
         !raw_db

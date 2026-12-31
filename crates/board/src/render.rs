@@ -2883,8 +2883,8 @@ mod tests {
         let now: Timestamp = "2026-11-21T12:00:00Z".parse().unwrap();
         let until: Timestamp = "2026-11-22T01:02:00Z".parse().unwrap();
         let mut board: Board = serde_json::from_value(json!({
-            "slug": "guwen",
-            "title": "Guwen",
+            "slug": "classics",
+            "title": "Classics",
             "goal": "",
             "status": "active",
             "repos": [],

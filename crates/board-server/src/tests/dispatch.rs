@@ -20595,7 +20595,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     t.register(DISPATCH_MAC, Some(DOTS_REPO), None).await;
     autopilot_board(&t, "dots", &[DOTS_REPO], 4).await;
 
-    let sai_tok = create_device(&t, "sai").await;
+    let server_tok = create_device(&t, "board-server").await;
     let pro_tok = create_device(&t, "laptop-pro").await;
     let air_tok = create_device(&t, "laptop-air").await;
 
@@ -20628,8 +20628,8 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     send_hb(&pro_tok, "laptop-pro", true).await;
     t.advance(TimeDelta::seconds(120));
     // Air never heartbeats yet -> Offline.
-    // Sai heartbeats now -> Online!
-    send_hb(&sai_tok, "sai", false).await;
+    // board-server heartbeats now -> Online!
+    send_hb(&server_tok, "board-server", false).await;
 
     let mk_after_merge_task = |title: &str, pass_note: &str, pr_num: u32| {
         let t_ref = &t;
@@ -20699,10 +20699,10 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
         })
     };
 
-    // 1. While Pro is stale/asleep and Air is offline, sai claims ONLY the generic after-merge
+    // 1. While Pro is stale/asleep and Air is offline, board-server claims ONLY the generic after-merge
     //    task (`t_generic`); both device-targeted tasks (`t_pro`, `t_both`) are deferred with
     //    a `requires` hold naming the offline/asleep devices.
-    let (s1, r1) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    let (s1, r1) = claim_as(&t, &server_tok, claim_review("board-server")).await;
     assert_eq!(s1, 200, "{r1}");
     let claimed1 = r1["claimed"].as_array().unwrap();
     assert_eq!(claimed1.len(), 1, "only generic task should claim: {r1}");
@@ -20722,7 +20722,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     assert_eq!(
         send_as(
             &t,
-            &sai_tok,
+            &server_tok,
             "PATCH",
             &format!("/v1/runs/{r_gen_id}"),
             None,
@@ -20745,8 +20745,8 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     )
     .await;
 
-    // 2. With only t_pro and t_both remaining, sai claims NOTHING while Pro & Air are offline.
-    let (s2, r2) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    // 2. With only t_pro and t_both remaining, board-server claims NOTHING while Pro & Air are offline.
+    let (s2, r2) = claim_as(&t, &server_tok, claim_review("board-server")).await;
     assert_eq!(s2, 200, "{r2}");
     assert!(
         r2["claimed"].as_array().unwrap().is_empty(),
@@ -20756,7 +20756,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     // 3. Pro wakes up (heartbeat -> Online): t_pro claims immediately, while t_both STILL waits
     //    because Air is still offline!
     send_hb(&pro_tok, "laptop-pro", true).await;
-    let (s3, r3) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    let (s3, r3) = claim_as(&t, &server_tok, claim_review("board-server")).await;
     assert_eq!(s3, 200, "{r3}");
     let claimed3 = r3["claimed"].as_array().unwrap();
     assert_eq!(
@@ -20769,7 +20769,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     assert_eq!(
         send_as(
             &t,
-            &sai_tok,
+            &server_tok,
             "PATCH",
             &format!("/v1/runs/{r_pro_id}"),
             None,
@@ -20790,7 +20790,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
     )
     .await;
 
-    let (s3b, r3b) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    let (s3b, r3b) = claim_as(&t, &server_tok, claim_review("board-server")).await;
     assert_eq!(s3b, 200, "{r3b}");
     assert!(
         r3b["claimed"].as_array().unwrap().is_empty(),
@@ -20799,7 +20799,7 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
 
     // 4. Air wakes up (heartbeat -> Online): now both Pro and Air are online, so t_both claims!
     send_hb(&air_tok, "laptop-air", true).await;
-    let (s4, r4) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    let (s4, r4) = claim_as(&t, &server_tok, claim_review("board-server")).await;
     assert_eq!(s4, 200, "{r4}");
     let claimed4 = r4["claimed"].as_array().unwrap();
     assert_eq!(
@@ -25881,7 +25881,7 @@ async fn housekeeping_answers_gone_review_judge_ask_on_blocked_task_and_skips_pa
     // 1. Task owned by ended worker, passed pre-merge with after-merge checks, merged,
     //    then blocked by an after-merge review judge via ask_user before that judge ended.
     let task_am = t
-        .task(owner, "dotfiles", "Apply dotfiles on roy-macbook-pro")
+        .task(owner, "dotfiles", "Apply dotfiles on laptop-pro")
         .await;
     assert_eq!(t.claim(owner, &task_am).await.0, 200);
     assert_eq!(
@@ -25916,7 +25916,7 @@ async fn housekeeping_answers_gone_review_judge_ask_on_blocked_task_and_skips_pa
         Some(json!({
             "agent": pre_reviewer,
             "kind": "decision",
-            "text": "review: pass. PR looks good.\npr: https://github.com/org/repo/pull/572\nafter merge: apply dotfiles on roy-macbook-pro"
+            "text": "review: pass. PR looks good.\npr: https://github.com/org/repo/pull/572\nafter merge: apply dotfiles on laptop-pro"
         })),
     )
     .await;
@@ -25956,7 +25956,7 @@ async fn housekeeping_answers_gone_review_judge_ask_on_blocked_task_and_skips_pa
         Some(json!({
             "agent": "dispatch:mac-hk",
             "kind": "note",
-            "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/org/repo/pull/572\ncommit: deadbeef\nbase: main\nleft: apply dotfiles on roy-macbook-pro"
+            "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/org/repo/pull/572\ncommit: deadbeef\nbase: main\nleft: apply dotfiles on laptop-pro"
         })),
     )
     .await;
@@ -25990,8 +25990,8 @@ async fn housekeeping_answers_gone_review_judge_ask_on_blocked_task_and_skips_pa
                 "board": "dotfiles",
                 "task": task_am,
                 "kind": "decision",
-                "question": "Reason: only-me — roy-macbook-pro is offline; bring it online?",
-                "options": ["Bring roy-macbook-pro online and apply", "Skip for now"]
+                "question": "Reason: only-me — laptop-pro is offline; bring it online?",
+                "options": ["Bring laptop-pro online and apply", "Skip for now"]
             })),
         )
         .await["id"]
@@ -26003,7 +26003,7 @@ async fn housekeeping_answers_gone_review_judge_ask_on_blocked_task_and_skips_pa
             &task_am,
             json!({
                 "status": "blocked",
-                "blocked_reason": format!("waiting on ask #{ask_am}: roy-macbook-pro offline")
+                "blocked_reason": format!("waiting on ask #{ask_am}: laptop-pro offline")
             })
         )
         .await
@@ -26033,7 +26033,7 @@ async fn housekeeping_answers_gone_review_judge_ask_on_blocked_task_and_skips_pa
         .as_user(
             "POST",
             &format!("/v1/asks/{ask_am}/answer"),
-            Some(json!({ "answer": "Bring roy-macbook-pro online and apply" })),
+            Some(json!({ "answer": "Bring laptop-pro online and apply" })),
         )
         .await;
     assert_eq!(s.as_u16(), 200);
@@ -26171,7 +26171,7 @@ async fn housekeeping_answers_gone_review_judge_ask_on_blocked_task_and_skips_pa
 #[tokio::test]
 async fn dispatch_claim_enforces_board_requires_alongside_task_requires() {
     let t = T::new();
-    let linux_tok = create_device(&t, "intel-mbp").await;
+    let linux_tok = create_device(&t, "worker-linux").await;
     let mac_tok = create_device(&t, "mac-air").await;
     let mac_xcode_tok = create_device(&t, "mac-pro").await;
 
@@ -26240,7 +26240,7 @@ async fn dispatch_claim_enforces_board_requires_alongside_task_requires() {
         &t,
         &linux_tok,
         "PUT",
-        "/v1/devices/intel-mbp/heartbeat",
+        "/v1/devices/worker-linux/heartbeat",
         None,
         Some(json!({
             "capacity": { "max_runs": 4, "weight_units": 8 },
@@ -26259,7 +26259,7 @@ async fn dispatch_claim_enforces_board_requires_alongside_task_requires() {
         &t,
         &linux_tok,
         json!({
-            "device": "intel-mbp",
+            "device": "worker-linux",
             "free_units": 8,
             "runners": ["acp", "deterministic"],
             "capabilities": ["os:linux", "arch:x86_64"],
@@ -26289,7 +26289,7 @@ async fn dispatch_claim_enforces_board_requires_alongside_task_requires() {
         &t,
         &linux_tok,
         json!({
-            "device": "intel-mbp",
+            "device": "worker-linux",
             "free_units": 8,
             "runners": ["acp", "deterministic"],
             "capabilities": ["os:linux", "arch:x86_64"],
@@ -26322,7 +26322,7 @@ async fn dispatch_claim_enforces_board_requires_alongside_task_requires() {
         &t,
         &linux_tok,
         "PUT",
-        "/v1/devices/intel-mbp/heartbeat",
+        "/v1/devices/worker-linux/heartbeat",
         None,
         Some(json!({
             "capacity": { "max_runs": 4, "weight_units": 8 },
@@ -27900,12 +27900,12 @@ async fn release_away_owner_fast_releases_terminal_non_resumable_managed_workers
 #[tokio::test]
 async fn scheduler_and_pathology_match_bare_owner_repo_against_canonical_device_repo() {
     let t = T::new();
-    const CANON_REPO: &str = "github.com/acme/kb-rag";
-    const BARE_REPO: &str = "acme/kb-rag";
+    const CANON_REPO: &str = "github.com/acme/docs-search";
+    const BARE_REPO: &str = "acme/docs-search";
 
     let runner_tok = create_device(&t, "runner-1").await;
     t.register(WORKER, Some(CANON_REPO), None).await;
-    autopilot_board(&t, "kb-rag", &[CANON_REPO], 2).await;
+    autopilot_board(&t, "docs-search", &[CANON_REPO], 2).await;
 
     let hb_body = || {
         json!({
@@ -27939,7 +27939,7 @@ async fn scheduler_and_pathology_match_bare_owner_repo_against_canonical_device_
             "/v1/tasks",
             Some(WORKER),
             Some(json!({
-                "board": "kb-rag",
+                "board": "docs-search",
                 "agent": WORKER,
                 "title": "Legacy stored bare owner/repo task",
                 "auto": true,
@@ -27969,7 +27969,7 @@ async fn scheduler_and_pathology_match_bare_owner_repo_against_canonical_device_
             "/v1/tasks",
             Some(WORKER),
             Some(json!({
-                "board": "kb-rag",
+                "board": "docs-search",
                 "agent": WORKER,
                 "title": "API bare owner/repo task",
                 "repo": BARE_REPO,

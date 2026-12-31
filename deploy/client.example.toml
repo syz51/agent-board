@@ -26,11 +26,11 @@ runners = ["t3", "acp", "deterministic"]
 
 # Optional lossless transcript archival (uploads raw JSONL verbatim with SHA-256
 # so `board logs <run-id> --transcript` can read completed runs across devices).
-# Under launchd/systemd where STORAGE_CATALOG / STORAGE_MACHINE are not inherited
-# from your login shell, pass `--catalog` and `--machine` explicitly in `command`.
-[archive]
-enabled = true
-uri_prefix = "cloud:archive/agent-board/runs"
-command = ["storagectl", "put", "{file}", "{uri}"]
-# Optional per-invocation timeout in seconds (default: 120).
-# timeout_secs = 120
+# Placeholders: `{file}`, `{uri}`, `{run_id}` (and `{board}` for upload `command`).
+# [archive]
+# enabled = true
+# uri_prefix = "s3://my-bucket/agent-board/runs"
+# command = ["aws", "s3", "cp", "{file}", "{uri}"]
+# fetch_command = ["aws", "s3", "cp", "{uri}", "{file}"]
+# # Optional per-invocation timeout in seconds (default: 120 for upload, 60 for fetch).
+# # timeout_secs = 120

@@ -639,9 +639,9 @@ mod tests {
     fn targeted_devices_in_checks_matches_names_aliases_and_avoids_false_positives() {
         let pro: DeviceName = "laptop-pro".parse().unwrap();
         let air: DeviceName = "laptop-air".parse().unwrap();
-        let sai: DeviceName = "sai".parse().unwrap();
-        let svps: DeviceName = "svps".parse().unwrap();
-        let fleet = vec![pro.clone(), air.clone(), sai.clone(), svps.clone()];
+        let hub: DeviceName = "hub".parse().unwrap();
+        let worker_host: DeviceName = "worker-host".parse().unwrap();
+        let fleet = vec![pro.clone(), air.clone(), hub.clone(), worker_host.clone()];
 
         // Full registered device names (with punctuation/backticks/device: prefix).
         assert_eq!(
@@ -671,10 +671,10 @@ mod tests {
             vec![pro.clone(), air.clone()]
         );
 
-        // Short exact device name (`sai`) with cue or colon.
+        // Short exact device name (`hub`) with cue or colon.
         assert_eq!(
-            targeted_devices_in_checks(&["check systemd timer on sai"], &fleet),
-            vec![sai.clone()]
+            targeted_devices_in_checks(&["check systemd timer on hub"], &fleet),
+            vec![hub.clone()]
         );
 
         // Non-device prose must NOT falsely trigger device targeting.

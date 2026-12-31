@@ -25,7 +25,7 @@ Authoritative configuration templates, scripts, and CLI options live in `deploy/
   3. Once verified (`board approved ...`), revoke the old `--user` device token via `DELETE /v1/admin/devices/<old-user-device>` if nothing else on that device requires full user privileges.
 - Note: `board install claude --write` merges `mcpServers.board` directly into `~/.claude.json`; when dotfiles manage your agent settings, run `--check` instead of `--write` and mirror the required entries in dotfiles.
 - For interactive workstations, lower `runs_at_once` in `$BOARD_HOME/config.toml` to leave headroom, align `feedback_board` across devices, and consider a dedicated T3 provider instance with `ENABLE_CLAUDEAI_MCP_SERVERS=false` to strip external connectors from autonomous workers.
-- For cross-device ACP transcript readback (`board logs <run-id> --transcript [--entry N | --raw]`), enable `[archive]` in `$BOARD_HOME/config.toml` (see `deploy/client.example.toml`) so completed runs upload verbatim JSONL with `transcript_sha256` to shared object storage (`storagectl put {file} {uri}`).
+- For cross-device ACP transcript readback (`board logs <run-id> --transcript [--entry N | --raw]`), configure `[archive]` (`command` for uploads, `fetch_command` for downloads) in `$BOARD_HOME/config.toml` (see `deploy/client.example.toml`) so completed runs upload verbatim JSONL with `transcript_sha256` to shared object storage.
 
 ## 3. Backups & disaster recovery
 

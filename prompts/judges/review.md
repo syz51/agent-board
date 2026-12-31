@@ -47,6 +47,6 @@
 
 - File on pass for tuned values, recurring feedback fixes, new prose/`$0` guard rules, or
   user requests: `auto` sub-task (`Revisit: …`), same priority, `not_before` ~14d, body
-  `Revisit:` (deploy time, watches, values, bar, cmd e.g. `factory evolve --evaluate`).
+  `Revisit:` (deploy time, watches, values, bar, evaluation cmd if any).
   Max 1/fix, 3 open/board; past 3, append watch to soonest revisit and note its id.
   Shipped tweaks get a new revisit; 2nd tweak goes to `ask_user`.

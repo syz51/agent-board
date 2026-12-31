@@ -2617,7 +2617,7 @@ fi
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let configured_repo = dir.path().join("haishitown");
+        let configured_repo = dir.path().join("acme-app");
         let orca_only_repo = dir.path().join("orca-plugins");
         std::fs::create_dir_all(configured_repo.join(".git")).unwrap();
         std::fs::write(
@@ -2630,17 +2630,17 @@ fi
 
         let mut cfg = Config::default();
         cfg.projects
-            .insert("github.com/acme/haishitown".into(), configured_repo.clone());
+            .insert("github.com/acme/acme-app".into(), configured_repo.clone());
         cfg.project_base_branches
-            .insert("github.com/acme/haishitown".into(), "fork".into());
+            .insert("github.com/acme/acme-app".into(), "fork".into());
 
-        // Host reports both `haishitown` (with a trailing slash / non-canonical path) and
+        // Host reports both `acme-app` (with a trailing slash / non-canonical path) and
         // `orca-plugins` (not present in `config.toml`).
         let host = CatalogHost {
             projects: vec![
                 HostProject {
                     id: "orca-dup-id".into(),
-                    name: "haishitown".into(),
+                    name: "acme-app".into(),
                     path: configured_repo.join("."),
                 },
                 HostProject {
@@ -2653,7 +2653,7 @@ fi
             launched: std::sync::Mutex::new(Vec::new()),
         };
 
-        // 1. `host.projects.list` merges both, deduplicates `haishitown` preserving config.toml
+        // 1. `host.projects.list` merges both, deduplicates `acme-app` preserving config.toml
         //    key + base branch, and includes `orca-plugins` with detected default branch.
         let listed = handle_call(
             Some(&host),
@@ -2672,8 +2672,8 @@ fi
             .unwrap()
             .clone();
         assert_eq!(projs.len(), 2, "{projs:?}");
-        assert_eq!(projs[0]["name"], "haishitown");
-        assert_eq!(projs[0]["id"], "github.com/acme/haishitown");
+        assert_eq!(projs[0]["name"], "acme-app");
+        assert_eq!(projs[0]["id"], "github.com/acme/acme-app");
         assert_eq!(projs[0]["default_branch"], "fork");
         assert_eq!(projs[1]["name"], "orca-plugins");
         assert_eq!(projs[1]["id"], "github.com/acme/orca-plugins");
@@ -2750,10 +2750,10 @@ fi
         };
         let offline_projs = handle_projects_list(&offline, &cfg).await;
         assert!(offline_projs.is_err());
-        let (cfg_label, cfg_path) = resolve_project_with_host(&offline, &cfg, "haishitown")
+        let (cfg_label, cfg_path) = resolve_project_with_host(&offline, &cfg, "acme-app")
             .await
             .unwrap();
-        assert_eq!(cfg_label, "haishitown");
+        assert_eq!(cfg_label, "acme-app");
         assert_eq!(cfg_path, configured_repo);
         let (abs_label, abs_path) =
             resolve_project_with_host(&offline, &cfg, orca_only_repo.to_str().unwrap())

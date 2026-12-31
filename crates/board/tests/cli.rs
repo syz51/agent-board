@@ -9045,7 +9045,7 @@ fn add_and_update_accept_blocker_and_blockers_aliases_and_forms() {
 #[test]
 fn add_rejects_cross_board_parent_before_request_via_board_or_repo() {
     let e = env();
-    let other_board = board_fixture("guwen", &["github.com/o/guwen"]);
+    let other_board = board_fixture("classics", &["github.com/o/classics"]);
     e.stub
         .on("GET /v1/boards", serde_json::json!([other_board]));
 
@@ -9054,7 +9054,7 @@ fn add_rejects_cross_board_parent_before_request_via_board_or_repo() {
         "add",
         "Cross-board child",
         "--board",
-        "guwen",
+        "classics",
         "--parent",
         "research-factory-712",
     ]);
@@ -9063,7 +9063,7 @@ fn add_rejects_cross_board_parent_before_request_via_board_or_repo() {
     assert!(
         err.contains("research-factory-712")
             && err.contains("research-factory")
-            && err.contains("guwen")
+            && err.contains("classics")
             && err.contains("same board")
             && err.contains("body")
             && err.contains("blockers"),
@@ -9076,7 +9076,7 @@ fn add_rejects_cross_board_parent_before_request_via_board_or_repo() {
         "add",
         "Cross-board repo child",
         "--repo",
-        "github.com/o/guwen",
+        "github.com/o/classics",
         "--parent",
         "research-factory-712",
     ]);
@@ -9085,7 +9085,7 @@ fn add_rejects_cross_board_parent_before_request_via_board_or_repo() {
     assert!(
         err.contains("research-factory-712")
             && err.contains("research-factory")
-            && err.contains("guwen")
+            && err.contains("classics")
             && err.contains("same board"),
         "{err}"
     );

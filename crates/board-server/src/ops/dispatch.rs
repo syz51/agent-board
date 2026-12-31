@@ -5541,7 +5541,7 @@ fn enumerate_candidates(
     // 2 & 3. Review & Merge: tasks in `review` on active boards (both autopilot and off-autopilot).
     // Collect `awaiting_after_merge` deploy-eligible tasks by `(board, repo)` so sibling merges
     // in a wave ride ONE batched Deploy Train (zero-LLM for standard `deploy/upgrade.sh`, or a
-    // single serialized `after-merge` review train for repos like `t3code`, `vps`, `email-agent`).
+    // single serialized `after-merge` review train for repos with host-specific deploys).
     struct DeployTrainEntry<'a> {
         task: &'a Task,
         eff_prio: Priority,
@@ -11200,7 +11200,7 @@ mod path_token_tests {
         // Non-Rust extensions (.blood, .lean, .ctmpl, .jsonl) and root files (README.md, Cargo.toml).
         let extracted = extract_task_text_paths(
             "Update src/main.blood and README.md",
-            "Also touch lean/HilbertPolya.lean, infra/sai/env.ctmpl, research/trial.jsonl, Cargo.toml, and ignore random.txt-like words.",
+            "Also touch lean/ExampleProof.lean, infra/board-server/env.ctmpl, research/trial.jsonl, Cargo.toml, and ignore random.txt-like words.",
             "package.blood builds",
             32,
         );
@@ -11210,11 +11210,11 @@ mod path_token_tests {
         );
         assert!(extracted.contains(&"README.md".to_owned()), "{extracted:?}");
         assert!(
-            extracted.contains(&"lean/HilbertPolya.lean".to_owned()),
+            extracted.contains(&"lean/ExampleProof.lean".to_owned()),
             "{extracted:?}"
         );
         assert!(
-            extracted.contains(&"infra/sai/env.ctmpl".to_owned()),
+            extracted.contains(&"infra/board-server/env.ctmpl".to_owned()),
             "{extracted:?}"
         );
         assert!(
@@ -11242,7 +11242,7 @@ mod path_token_tests {
             effect: TaintEffect::PreferNoSchedule,
         }];
 
-        // 1. Generic board, standard task: primary tier (Air == intel-mbp, pref=20) > Pro (pref=5).
+        // 1. Generic board, standard task: primary tier (Air == laptop-mbp, pref=20) > Pro (pref=5).
         let air_std = candidate_tier(
             &air,
             20,
@@ -11258,7 +11258,7 @@ mod path_token_tests {
         assert!(air_std > pro_std);
         assert_eq!(format!("{pro_std}"), "tier(home=false, pref=5)");
 
-        // 2. Pro-pinned board (`home_devices = [pro]`): Pro outranks Air/intel-mbp.
+        // 2. Pro-pinned board (`home_devices = [pro]`): Pro outranks Air/laptop-mbp.
         let home_pro = vec![pro.clone()];
         let air_home = candidate_tier(
             &air,

@@ -2881,7 +2881,7 @@ async fn submit_secret(
     )?);
 
     // Primary path: deliver directly over Tailscale to the target host's `board watch` daemon
-    // via in-memory `device_rpc`, so secrets never touch `sai` SQLite and work even after the
+    // via in-memory `device_rpc`, so secrets never touch `board-server` SQLite and work even after the
     // originating MCP call detached past 45s.
     if state.device_rpc().has_active_poller(&meta.device) {
         let rpc_params = serde_json::json!({

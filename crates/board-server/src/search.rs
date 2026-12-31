@@ -411,12 +411,16 @@ mod tests {
             Some("{title_han body_han notes_han} : \"石 经\"")
         );
         assert_eq!(
-            search_query(&["guwen".into(), "石經".into()], false).as_deref(),
-            Some("{title body notes} : \"guwen\"* AND {title_han body_han notes_han} : \"石 经\"")
+            search_query(&["classics".into(), "石經".into()], false).as_deref(),
+            Some(
+                "{title body notes} : \"classics\"* AND {title_han body_han notes_han} : \"石 经\""
+            )
         );
         assert_eq!(
-            search_query(&["guwen".into(), "石經".into()], true).as_deref(),
-            Some("{title body notes} : \"guwen\"* OR {title_han body_han notes_han} : \"石 经\"")
+            search_query(&["classics".into(), "石經".into()], true).as_deref(),
+            Some(
+                "{title body notes} : \"classics\"* OR {title_han body_han notes_han} : \"石 经\""
+            )
         );
         assert_eq!(
             search_query(&["「石經」".into()], false).as_deref(),
