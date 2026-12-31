@@ -4014,22 +4014,31 @@ fn check_handover(
         };
     if !allowed {
         return Err(match &task.owner {
-            Some(owner) => forbidden(
-                format!(
-                    "only the owner {owner}, the board's coordinator or the user may hand \
-                     {id} over, and a stand-in once the owner's session is idle (delegating \
-                     parent) or ended: {}",
-                    owner_session_desc(cx, owner)?
-                ),
-                if task.owner_stale {
-                    format!(
-                        "the owner is stale: take it first ({}), then hand it over",
-                        take_hint(id)
-                    )
+            Some(owner) => {
+                let live_managed = has_live_managed_run(cx, task, owner)?;
+                let reason_desc = if live_managed {
+                    "a managed run is still active on it".to_owned()
                 } else {
-                    format!("ask the owner in a note (task_note {id}); {STAND_IN_RULE}")
-                },
-            ),
+                    owner_session_desc(cx, owner)?
+                };
+                forbidden(
+                    format!(
+                        "only the owner {owner}, the board's coordinator or the user may hand \
+                         {id} over, and a stand-in once the owner's session is idle (delegating \
+                         parent) or ended: {reason_desc}"
+                    ),
+                    if task.owner_stale {
+                        format!(
+                            "the owner is stale: take it first ({}), then hand it over",
+                            take_hint(id)
+                        )
+                    } else if live_managed {
+                        format!("wait for the active managed run on {id} to finish, then try again")
+                    } else {
+                        format!("ask the owner in a note (task_note {id}); {STAND_IN_RULE}")
+                    },
+                )
+            }
             None => forbidden(
                 format!(
                     "nobody owns {id}; only the board's coordinator or the user may give it to an agent"

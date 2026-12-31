@@ -10081,6 +10081,119 @@ async fn interactive_agent_recovers_ended_and_idle_owners_while_protecting_activ
 }
 
 #[tokio::test]
+async fn handover_refusal_names_active_managed_run_for_idle_or_ended_owner() {
+    let t = setup_with(|c| c.defaults.max_doing_per_agent = 4).await;
+    let creator = "t3:handover-creator";
+    let owner = "t3:handover-owner";
+    let caller = "t3:handover-caller";
+    for agent in [creator, owner, caller] {
+        t.register(agent, Some(REPO), Some("main")).await;
+    }
+
+    let task_id = t
+        .task(creator, "factory", "Handover guarded by managed run")
+        .await;
+    let other_task_id = t
+        .task(creator, "factory", "Owner's other managed task")
+        .await;
+    assert!(t.claim(owner, &task_id).await.0.is_success());
+
+    // 1. Owner session is ended, while a live managed run is active on the task itself.
+    end_session(&t, owner).await;
+    let task_run_id = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_id,
+                "kind": "review",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "t3",
+                "state": "running",
+                "lease_ttl_secs": 300,
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, v) = patch_as(&t, caller, false, &task_id, json!({ "owner": caller })).await;
+    assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+    let msg = v["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("may hand") && msg.contains("a managed run is still active on it"),
+        "{v}"
+    );
+    assert!(!msg.contains("its session has ended"), "{v}");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("wait for the active managed run"),
+        "{v}"
+    );
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{task_run_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+
+    // 2. Owner session is idle, while a live managed run is active on the owner (on another task).
+    t.register(owner, Some(REPO), Some("main")).await;
+    idle_session(&t, owner).await;
+    let owner_run_id = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": other_task_id,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "t3",
+                "agent_id": owner,
+                "state": "running",
+                "lease_ttl_secs": 300,
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, v) = patch_as(&t, caller, false, &task_id, json!({ "owner": caller })).await;
+    assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+    let msg = v["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("may hand") && msg.contains("a managed run is still active on it"),
+        "{v}"
+    );
+    assert!(!msg.contains("its session is idle"), "{v}");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("wait for the active managed run"),
+        "{v}"
+    );
+
+    // 3. Once the live managed run finishes, the idle owner's task can be handed over.
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{owner_run_id}"),
+        None,
+        Some(json!({ "state": "cancelled" })),
+    )
+    .await;
+    let (s, v) = patch_as(&t, caller, false, &task_id, json!({ "owner": caller })).await;
+    assert_eq!((s, v["owner"].as_str()), (200, Some(caller)), "{v}");
+}
+
+#[tokio::test]
 async fn take_unowned_open_task_delegates_to_claim() {
     let t = setup().await;
     t.register(B, Some(REPO), None).await;
