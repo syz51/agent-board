@@ -6176,6 +6176,96 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
     );
     assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
     assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // `board approved device-update` updates governance metadata using the user/approver
+    // login (ignoring `BOARD_TOKEN`), and refuses an empty update before making a request.
+    let updated_device = json!({
+        "name": "laptop-pro",
+        "role": "runner",
+        "status": "online",
+        "drain": false,
+        "sleepable": true,
+        "taints": [],
+        "preference": 5,
+        "capabilities": [],
+        "runners": [],
+        "repos": [],
+        "protocol_features": [],
+    });
+    e.stub.on(
+        "POST /v1/admin/devices/laptop-pro/approved-update",
+        &updated_device,
+    );
+    let empty_err = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "device-update",
+            "laptop-pro",
+            "--said",
+            "Nothing specified.",
+        ],
+        "",
+    );
+    assert!(!empty_err.status.success());
+    assert!(
+        stderr(&empty_err).contains("no device fields specified"),
+        "{}",
+        stderr(&empty_err)
+    );
+    assert!(
+        e.stub
+            .requests_to("POST /v1/admin/devices/laptop-pro/approved-update")
+            .is_empty()
+    );
+
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+            ("BOARD_TOKEN", "session-device-token-must-be-ignored"),
+        ],
+        &[
+            "approved",
+            "device-update",
+            "laptop-pro",
+            "--preference",
+            "5",
+            "--sleepable",
+            "true",
+            "--clear-taints",
+            "--said",
+            "Set laptop-pro preference to 5.",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/admin/devices/laptop-pro/approved-update")[0];
+    assert_eq!(
+        sent.body,
+        json!({
+            "said": "Set laptop-pro preference to 5.",
+            "preference": 5,
+            "sleepable": true,
+            "taints": [],
+        })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
 }
 
 #[test]

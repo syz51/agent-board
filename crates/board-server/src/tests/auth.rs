@@ -1064,6 +1064,7 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
         "POST /v1/tasks/{id}/approved-expedite",
         "POST /v1/tasks/{id}/approved-drop",
         "POST /v1/admin/devices/{name}/approved-drain",
+        "POST /v1/admin/devices/{name}/approved-update",
     ];
     let mut checked = 0usize;
     for &route in board_proto::CLIENT_ERROR_ROUTES
@@ -1270,6 +1271,19 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
     assert_eq!(drained["name"], "mac");
     assert_eq!(drained["drain"], true);
 
+    // 5h-2. POST /v1/admin/devices/{name}/approved-update
+    let (s, updated) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-update",
+            &approver_headers,
+            Some(json!({ "said": "set mac preference to 20", "preference": 20 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{updated}");
+    assert_eq!(updated["name"], "mac");
+    assert_eq!(updated["preference"], 20);
+
     // 5i. POST /v1/tasks/{id}/approved-drop (including origin=user tasks)
     let user_task = t
         .ok(
@@ -1337,6 +1351,19 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
     assert_eq!(drain_ev["payload"]["drain"], true);
     assert_eq!(drain_ev["payload"]["drain_from"], false);
     assert_eq!(drain_ev["payload"]["fields"], json!(["drain"]));
+    let update_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "device_updated" && e["payload"]["said"] == "set mac preference to 20"
+        })
+        .expect("approved update device_updated event");
+    assert_eq!(update_ev["actor"], A);
+    assert_eq!(update_ev["payload"]["device"], "mac");
+    assert_eq!(update_ev["payload"]["approver_device"], "mac-approver");
+    assert_eq!(update_ev["payload"]["approved"], "said");
+    assert_eq!(update_ev["payload"]["preference"], 20);
+    assert_eq!(update_ev["payload"]["preference_from"], 0);
+    assert_eq!(update_ev["payload"]["fields"], json!(["preference"]));
     let drop_ev = events
         .iter()
         .find(|e| e["type"] == "task_updated" && e["payload"]["said"] == "drop that user task")

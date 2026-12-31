@@ -534,14 +534,40 @@ export class DevState {
     if (drain !== undefined && typeof drain !== "boolean") {
       throw new DevApiError(400, "invalid", "drain must be true or false", 'send {"drain": true}');
     }
+    const preference = isRecord(body) ? body.preference : undefined;
+    if (
+      preference !== undefined &&
+      (typeof preference !== "number" ||
+        !Number.isInteger(preference) ||
+        preference < -1000 ||
+        preference > 1000)
+    ) {
+      throw new DevApiError(
+        400,
+        "invalid",
+        "preference must be an integer between -1000 and 1000",
+        'send {"preference": 20}',
+      );
+    }
+    const fields: string[] = [];
+    const payload: Record<string, unknown> = { device: name, fields };
     if (drain !== undefined && device.drain !== drain) {
       device.drain = drain;
+      fields.push("drain");
+      payload.drain = drain;
+    }
+    if (preference !== undefined && device.preference !== preference) {
+      device.preference = preference;
+      fields.push("preference");
+      payload.preference = preference;
+    }
+    if (fields.length > 0) {
       this.emit({
         board: null,
         actor: "user",
         type: "device_updated",
         task: null,
-        payload: { device: name, fields: ["drain"], drain },
+        payload,
       });
     }
     return { ...device };
