@@ -2473,37 +2473,79 @@ impl Daemon {
         use crate::worktree::{ReviewBase, ReviewTarget};
         let task = &detail.task.id;
         let no_code = judges::noted_pr_none(detail, &board.repos);
-        let pr_candidates = if no_code {
-            Vec::new()
+        let (has_pr, pr_ref, pr_view, fallback_reason) = if no_code {
+            (
+                false,
+                None,
+                None,
+                Some("task notes declare pr: none".to_owned()),
+            )
         } else {
-            judges::noted_pr_candidates(detail, &board.repos)
-        };
-        let (has_pr, pr_ref, pr_view) = match judges::resolve_task_pr(
-            &*self.gh,
-            project,
-            task,
-            &pr_candidates,
-        )
-        .await
-        {
-            // Deterministic $0 pre-review gate on open PRs:
-            // 1. Explicit CONFLICTING/DIRTY -> bounce to open for conflict rework.
-            // 2. Checks::Failed -> bounce to open with Trail Rule note naming failed
-            //    checks and headRefOid (evaluated before MergeState::Behind so red CI
-            //    bounces immediately instead of looping on update-branch; billing-skipped
-            //    Actions jobs are already filtered out of `pr.checks` in `gh.rs`).
-            // 3. Explicit BEHIND -> call `gh pr update-branch` deterministically
-            //    (bouncing on conflict, else deferring for fresh CI).
-            // 4. Checks::Pending within bounded CI wait cap -> defer without LLM.
-            judges::ResolvedTaskPr::Found { url, pr } if pr.state == PrState::Open => {
-                if pr.merge_state == crate::gh::MergeState::Conflict {
-                    return Ok(ReviewPrep::ConflictingPr {
-                        url,
-                        pr: Box::new(pr),
-                    });
-                }
-                if let crate::gh::Checks::Failed(ref failed_checks) = pr.checks {
-                    if pr.only_billing_refused_failures() {
+            let pr_candidates = judges::noted_pr_candidates(detail, &board.repos);
+            match judges::resolve_task_pr(&*self.gh, project, task, &pr_candidates).await {
+                // Deterministic $0 pre-review gate on open PRs:
+                // 1. Explicit CONFLICTING/DIRTY -> bounce to open for conflict rework.
+                // 2. Checks::Failed -> bounce to open with Trail Rule note naming failed
+                //    checks and headRefOid (evaluated before MergeState::Behind so red CI
+                //    bounces immediately instead of looping on update-branch; billing-skipped
+                //    Actions jobs are already filtered out of `pr.checks` in `gh.rs`).
+                // 3. Explicit BEHIND -> call `gh pr update-branch` deterministically
+                //    (bouncing on conflict, else deferring for fresh CI).
+                // 4. Checks::Pending within bounded CI wait cap -> defer without LLM.
+                judges::ResolvedTaskPr::Found { url, pr } if pr.state == PrState::Open => {
+                    if pr.merge_state == crate::gh::MergeState::Conflict {
+                        return Ok(ReviewPrep::ConflictingPr {
+                            url,
+                            pr: Box::new(pr),
+                        });
+                    }
+                    if let crate::gh::Checks::Failed(ref failed_checks) = pr.checks {
+                        if pr.only_billing_refused_failures() {
+                            let cap = self.ctx.config.review_ci_wait();
+                            let anchor = judges::review_ci_wait_anchor(detail, cap);
+                            if judges::within_ci_wait(anchor, now, cap) {
+                                return Ok(ReviewPrep::WaitForCi {
+                                    url,
+                                    pr: Box::new(pr),
+                                    wait_until: anchor + cap,
+                                });
+                            }
+                            tracing::info!(
+                                "{task}: billing-refused CI wait cap ({}s from {}) expired for {url}; proceeding without spurious CI bounce",
+                                cap.num_seconds(),
+                                anchor.to_rfc3339()
+                            );
+                        } else {
+                            let failed_checks = failed_checks.clone();
+                            return Ok(ReviewPrep::FailedChecks {
+                                url,
+                                pr: Box::new(pr),
+                                failed_checks,
+                            });
+                        }
+                    }
+                    if pr.merge_state == crate::gh::MergeState::Behind {
+                        match self.gh.update_branch(project, &url).await {
+                            Ok(crate::gh::Updated::Done) => {
+                                return Ok(ReviewPrep::BranchUpdated {
+                                    url,
+                                    pr: Box::new(pr),
+                                });
+                            }
+                            Ok(crate::gh::Updated::Conflict) => {
+                                return Ok(ReviewPrep::ConflictingPr {
+                                    url,
+                                    pr: Box::new(pr),
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "{task}: gh pr update-branch failed for behind PR {url}: {err:#}; continuing pre-review checks"
+                                );
+                            }
+                        }
+                    }
+                    if pr.checks == crate::gh::Checks::Pending {
                         let cap = self.ctx.config.review_ci_wait();
                         let anchor = judges::review_ci_wait_anchor(detail, cap);
                         if judges::within_ci_wait(anchor, now, cap) {
@@ -2514,75 +2556,75 @@ impl Daemon {
                             });
                         }
                         tracing::info!(
-                            "{task}: billing-refused CI wait cap ({}s from {}) expired for {url}; proceeding without spurious CI bounce",
+                            "{task}: pending CI wait cap ({}s from {}) expired for {url}; proceeding with LLM review",
                             cap.num_seconds(),
                             anchor.to_rfc3339()
                         );
+                    }
+                    if !pr.cross_repository {
+                        if !pr.head_ref.is_empty() {
+                            let ref_name = pr.head_ref.clone();
+                            (true, Some(ref_name), Some(pr), None)
+                        } else {
+                            (
+                                true,
+                                None,
+                                Some(pr),
+                                Some(format!("pull request {url} has no head branch")),
+                            )
+                        }
                     } else {
-                        let failed_checks = failed_checks.clone();
-                        return Ok(ReviewPrep::FailedChecks {
-                            url,
-                            pr: Box::new(pr),
-                            failed_checks,
-                        });
+                        (
+                            true,
+                            None,
+                            Some(pr),
+                            Some(format!(
+                                "pull request {url} is from a fork and not on origin"
+                            )),
+                        )
                     }
                 }
-                if pr.merge_state == crate::gh::MergeState::Behind {
-                    match self.gh.update_branch(project, &url).await {
-                        Ok(crate::gh::Updated::Done) => {
-                            return Ok(ReviewPrep::BranchUpdated {
-                                url,
-                                pr: Box::new(pr),
-                            });
+                judges::ResolvedTaskPr::Found { url, pr } => {
+                    if pr.state == PrState::Merged {
+                        if !pr.base_ref.is_empty() {
+                            let ref_name = pr.base_ref.clone();
+                            (true, Some(ref_name), Some(pr), None)
+                        } else {
+                            (
+                                true,
+                                None,
+                                Some(pr),
+                                Some(format!("merged pull request {url} has no base branch")),
+                            )
                         }
-                        Ok(crate::gh::Updated::Conflict) => {
-                            return Ok(ReviewPrep::ConflictingPr {
-                                url,
-                                pr: Box::new(pr),
-                            });
+                    } else if !pr.cross_repository {
+                        if !pr.head_ref.is_empty() {
+                            let ref_name = pr.head_ref.clone();
+                            (true, Some(ref_name), Some(pr), None)
+                        } else {
+                            (
+                                true,
+                                None,
+                                Some(pr),
+                                Some(format!("pull request {url} has no head branch")),
+                            )
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                "{task}: gh pr update-branch failed for behind PR {url}: {err:#}; continuing pre-review checks"
-                            );
-                        }
+                    } else {
+                        (
+                            true,
+                            None,
+                            Some(pr),
+                            Some(format!(
+                                "pull request {url} is from a fork and not on origin"
+                            )),
+                        )
                     }
                 }
-                if pr.checks == crate::gh::Checks::Pending {
-                    let cap = self.ctx.config.review_ci_wait();
-                    let anchor = judges::review_ci_wait_anchor(detail, cap);
-                    if judges::within_ci_wait(anchor, now, cap) {
-                        return Ok(ReviewPrep::WaitForCi {
-                            url,
-                            pr: Box::new(pr),
-                            wait_until: anchor + cap,
-                        });
-                    }
-                    tracing::info!(
-                        "{task}: pending CI wait cap ({}s from {}) expired for {url}; proceeding with LLM review",
-                        cap.num_seconds(),
-                        anchor.to_rfc3339()
-                    );
+                judges::ResolvedTaskPr::ReadError { url, error } => {
+                    (true, None, None, Some(format!("reading {url}: {error}")))
                 }
-                let ref_name = if !pr.cross_repository && !pr.head_ref.is_empty() {
-                    Some(pr.head_ref.clone())
-                } else {
-                    None
-                };
-                (true, ref_name, Some(pr))
+                judges::ResolvedTaskPr::None => (false, None, None, None),
             }
-            judges::ResolvedTaskPr::Found { pr, .. } => {
-                let ref_name = if pr.state == PrState::Merged && !pr.base_ref.is_empty() {
-                    Some(pr.base_ref.clone())
-                } else if !pr.cross_repository && !pr.head_ref.is_empty() {
-                    Some(pr.head_ref.clone())
-                } else {
-                    None
-                };
-                (true, ref_name, Some(pr))
-            }
-            judges::ResolvedTaskPr::ReadError { .. } => (true, None, None),
-            judges::ResolvedTaskPr::None => (false, None, None),
         };
         let worker_branch = if !has_pr && !no_code {
             match judges::noted_worker_branch(detail) {
@@ -2628,6 +2670,14 @@ impl Daemon {
                     {
                         return Ok(ReviewPrep::WaitForPr(parked_at + judges::REVIEW_PR_WAIT));
                     }
+                    let reason = prepared
+                        .fetch_error
+                        .or(fallback_reason)
+                        .unwrap_or_else(|| "no PR or worker branch resolved".to_owned());
+                    tracing::warn!(
+                        "review of {task}: {reason}; starting from {}",
+                        prepared.worktree.base
+                    );
                     let note =
                         crate::brief::review_default_base_note(&prepared.worktree.base, no_code);
                     ReviewPrep::Ready(Some(prepared.worktree), Some(note), pr_view)
