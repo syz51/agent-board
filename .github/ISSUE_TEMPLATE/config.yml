@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Discussions (Q&A and ideas)
+    url: https://github.com/syz51/agent-board/discussions
+    about: Ask questions, share setups, or discuss ideas before opening an issue.
   - name: Security vulnerability
     url: https://github.com/syz51/agent-board/security/advisories/new
     about: Report it privately, not in an issue.
