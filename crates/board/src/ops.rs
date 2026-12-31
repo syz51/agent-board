@@ -258,7 +258,7 @@ impl Ctx {
 /// Resolves the [`Runtime`] used when auto-registering an unknown agent via
 /// [`Ctx::ensure_registered`]. For `t3:*` agents, reads the thread's provider from local
 /// T3 Code `statev2.sqlite` (falling back to [`Runtime::Claude`] when unavailable).
-fn resolve_registration_runtime(config: &Config, agent: &AgentId) -> Runtime {
+pub(crate) fn resolve_registration_runtime(config: &Config, agent: &AgentId) -> Runtime {
     match agent.source() {
         AgentSource::Codex => Runtime::Codex,
         AgentSource::Opencode => Runtime::Opencode,

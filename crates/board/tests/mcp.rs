@@ -212,7 +212,16 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
             "board_join",
             "pr_watch",
             "request_secret",
+            "host_projects_list",
+            "host_sessions_list",
+            "host_session_read",
+            "host_session_launch",
+            "host_session_send",
         ]
+    );
+    assert!(
+        !names.iter().any(|n| n.starts_with("t3_")),
+        "stdio board mcp must expose only canonical host_* tools, not legacy t3_* aliases"
     );
     for tool in tools {
         // task_claim also states the doing limit, the resume path, the pending-proposal
@@ -1300,7 +1309,7 @@ fn an_unknown_argument_is_refused_before_anything_is_sent() {
 
     let listed = mcp.request(2, "tools/list", json!({}));
     let tools = listed["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 26);
     for (n, tool) in (3..).zip(tools) {
         let name = tool["name"].as_str().unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
@@ -3813,4 +3822,121 @@ fn mcp_lease_paths_infers_repo_from_task_and_feedback_accepts_verify_activity() 
         stub.requests_to("POST /v1/feedback")[0].body["activity"],
         "verify"
     );
+}
+
+#[test]
+fn stdio_mcp_host_tools_enforce_managed_worker_gate_and_missing_host_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("acp:worker-1")),
+        agent_fixture("acp:worker-1", DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        "POST /v1/tasks/factory-12/notes",
+        Note {
+            id: 42,
+            task: "factory-12".parse().unwrap(),
+            agent: "acp:worker-1".parse().unwrap(),
+            kind: NoteKind::Note,
+            text: "recorded".into(),
+            at: at(),
+        },
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    // Explicitly disable local interactive host so read-only host_projects_list returns the
+    // actionable no_interactive_host error rather than probing the developer machine.
+    let cfg_path = home.join("config.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("\n[interactive_host]\nkind = \"none\"\n");
+    std::fs::write(&cfg_path, cfg).unwrap();
+
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_board"));
+    let mut child = command
+        .arg("mcp")
+        .current_dir(&cwd)
+        .env("BOARD_HOME", &home)
+        .env("BOARD_TOKEN", TOKEN)
+        .env("BOARD_KEYCHAIN", "0")
+        .env("BOARD_AGENT", "acp:worker-1")
+        .env("BOARD_MANAGED", "1")
+        .env("BOARD_TASK", "factory-12")
+        .env_remove("T3CODE_THREAD_ID")
+        .env_remove("ORCA_AGENT_SESSION_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("OPENCODE_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, lines) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut mcp = Mcp {
+        child,
+        stdin,
+        lines,
+    };
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // 1. Managed worker calling host_session_launch is refused in-process with Trail Rule
+    //    file + note on BOARD_TASK.
+    let launch_res = mcp.call(
+        2,
+        "host_session_launch",
+        json!({"project": "agent-board", "prompt": "Spawn peer"}),
+    );
+    assert_eq!(launch_res["isError"], true, "{launch_res}");
+    let launch_txt = text(&launch_res);
+    assert!(launch_txt.contains("BOARD_MANAGED=1"), "{launch_txt}");
+    assert!(launch_txt.contains("invoke_subagent"), "{launch_txt}");
+    assert!(launch_txt.contains("task_add"), "{launch_txt}");
+    assert!(
+        launch_txt.contains("Note #42 on factory-12"),
+        "{launch_txt}"
+    );
+
+    // 2. Managed worker calling host_session_send is also refused with Trail Rule record.
+    let send_res = mcp.call(
+        3,
+        "host_session_send",
+        json!({"session_id": "sess-1", "message": "Wake"}),
+    );
+    assert_eq!(send_res["isError"], true, "{send_res}");
+    let send_txt = text(&send_res);
+    assert!(send_txt.contains("BOARD_MANAGED=1"), "{send_txt}");
+    assert!(send_txt.contains("invoke_subagent"), "{send_txt}");
+
+    let notes = stub.requests_to("POST /v1/tasks/factory-12/notes");
+    assert_eq!(notes.len(), 2, "{notes:?}");
+
+    // 3. Read-only host_projects_list is NOT blocked by BOARD_MANAGED=1 — it proceeds to
+    //    local host resolution and reports the actionable missing-host error.
+    let projs_res = mcp.call(4, "host_projects_list", json!({}));
+    assert_eq!(projs_res["isError"], true, "{projs_res}");
+    let projs_txt = text(&projs_res);
+    assert!(
+        projs_txt.contains("no_interactive_host") && projs_txt.contains("[interactive_host]"),
+        "{projs_txt}"
+    );
+    assert!(!projs_txt.contains("BOARD_MANAGED"), "{projs_txt}");
 }
