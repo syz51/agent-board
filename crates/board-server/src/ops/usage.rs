@@ -574,10 +574,11 @@ pub(crate) fn set_bucket_reserve(
         };
     if (lowers_now || extends_below_baseline) && !by_user {
         let next = format!(
-            "a lower reserve lets agents spend more of the user's weekly usage; ask the user \
-             (ask_user) to change it, or when the user already approved this change in their own \
-             words, run `board approved usage --provider {provider} --account {account} \
-             --reserve <n|off> --said \"<their words>\"`"
+            "a lower reserve lets agents spend more of the user's weekly usage; as the user, \
+             run the command with your own user token (the `--user` login, via `BOARD_HOME` or \
+             `BOARD_TOKEN`); as an agent, ask the user (ask_user) to change it, or when the user \
+             already approved this change in their own words, run `board approved usage \
+             --provider {provider} --account {account} --reserve <n|off> --said \"<their words>\"`"
         );
         return Err(forbidden(
             "only the user may lower the usage reserve or turn it off",

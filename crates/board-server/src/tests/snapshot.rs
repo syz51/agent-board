@@ -3963,3 +3963,213 @@ async fn idle_notice_for_uses_explicit_wakeable_flag_instead_of_t3_source() {
         "wakeable non-T3 owner should alert coordinator at 2x:\n{snap_2x}"
     );
 }
+
+#[tokio::test]
+async fn primary_board_prefers_live_rights_and_supports_explicit_board_override() {
+    let t = T::new();
+    // Two boards share REPO; "alpha" sorts ahead of "beta", so repo/joined order alone picks
+    // "alpha". "triage" has no repo (like board-feedback run from another repo's checkout).
+    t.board("alpha", &[REPO]).await;
+    t.board("beta", &[REPO]).await;
+    t.board("triage", &[]).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/beta",
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    assert!(s.is_success(), "{s} {v}");
+
+    const DISPATCH: &str = "dispatch:mac";
+    const COORD: &str = "t3:coord-beta";
+    const JUDGE: &str = "t3:judge-beta";
+    const RUN_AGENT: &str = "acp:verdict-beta";
+    const TRIAGE_AGENT: &str = "acp:triage-run";
+    const PLAIN: &str = "t3:plain-worker";
+
+    t.register(DISPATCH, None, None).await;
+    for agent in [COORD, JUDGE, RUN_AGENT, TRIAGE_AGENT, PLAIN] {
+        t.register(agent, Some(REPO), Some("main")).await;
+    }
+
+    // Without rights or a doing task, plain agent gets alphabetically first shared-repo board.
+    let plain_snap = text(&snapshot(&t, PLAIN, "kind=full").await).to_owned();
+    assert!(
+        plain_snap.contains("board=\"alpha\""),
+        "plain agent should default to alpha:\n{plain_snap}"
+    );
+
+    // 1. Live coordinator lease on beta -> gets beta when no doing task.
+    t.ok(
+        "POST",
+        "/v1/boards/beta/coordinator",
+        Some(COORD),
+        Some(json!({ "agent": COORD, "device": "mac", "ttl_secs": 3600 })),
+    )
+    .await;
+    let coord_snap = text(&snapshot(&t, COORD, "kind=full").await).to_owned();
+    assert!(
+        coord_snap.contains("board=\"beta\""),
+        "live coordinator on beta should see beta:\n{coord_snap}"
+    );
+
+    // 2. Live registered judge on beta -> gets beta when no doing task.
+    t.ok(
+        "POST",
+        "/v1/boards/beta/judges",
+        Some(COORD),
+        Some(json!({ "agent": JUDGE, "kind": "goal" })),
+    )
+    .await;
+    let judge_snap = text(&snapshot(&t, JUDGE, "kind=full").await).to_owned();
+    assert!(
+        judge_snap.contains("board=\"beta\""),
+        "live registered judge on beta should see beta:\n{judge_snap}"
+    );
+
+    // 3. Live managed verdict run on beta -> gets beta when no doing task.
+    let run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH),
+            Some(json!({
+                "board": "beta",
+                "kind": "verdict",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": RUN_AGENT,
+            })),
+        )
+        .await;
+    let run_id = run["id"].as_str().unwrap().to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run_id}"),
+        Some(DISPATCH),
+        Some(json!({ "state": "running" })),
+    )
+    .await;
+    let run_snap = text(&snapshot(&t, RUN_AGENT, "kind=full").await).to_owned();
+    assert!(
+        run_snap.contains("board=\"beta\""),
+        "live managed verdict run on beta should see beta:\n{run_snap}"
+    );
+
+    // 4. Live managed triage run on a board with no repo still beats the agent's repo board.
+    let triage_run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH),
+            Some(json!({
+                "board": "triage",
+                "kind": "triage",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": TRIAGE_AGENT,
+            })),
+        )
+        .await;
+    let triage_run_id = triage_run["id"].as_str().unwrap().to_owned();
+    let triage_snap = text(&snapshot(&t, TRIAGE_AGENT, "kind=full").await).to_owned();
+    assert!(
+        triage_snap.contains("board=\"triage\""),
+        "live managed triage run should see triage over repo board alpha:\n{triage_snap}"
+    );
+
+    // When an agent holds rights on multiple boards, prefer one covering its current repo.
+    let beta_run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH),
+            Some(json!({
+                "board": "beta",
+                "kind": "review",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": TRIAGE_AGENT,
+            })),
+        )
+        .await;
+    let beta_run_id = beta_run["id"].as_str().unwrap().to_owned();
+    let multi_rights_snap = text(&snapshot(&t, TRIAGE_AGENT, "kind=full").await).to_owned();
+    assert!(
+        multi_rights_snap.contains("board=\"beta\""),
+        "multiple rights boards should prefer the one matching agent.repo:\n{multi_rights_snap}"
+    );
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{beta_run_id}"),
+        Some(DISPATCH),
+        Some(json!({ "state": "cancelled" })),
+    )
+    .await;
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{triage_run_id}"),
+        Some(DISPATCH),
+        Some(json!({ "state": "cancelled" })),
+    )
+    .await;
+
+    // 5. An agent with a doing task still gets that task's board, even while holding rights
+    //    on another board; an explicit ?board= override still selects the requested board.
+    let alpha_task = t.task(PLAIN, "alpha", "Alpha work").await;
+    for agent in [COORD, JUDGE, RUN_AGENT] {
+        assert!(t.claim(agent, &alpha_task).await.0.is_success());
+        let doing_snap = text(&snapshot(&t, agent, "kind=full").await).to_owned();
+        assert!(
+            doing_snap.contains("board=\"alpha\""),
+            "{agent} with doing task on alpha must see alpha:\n{doing_snap}"
+        );
+        let override_snap = text(&snapshot(&t, agent, "kind=full&board=beta").await).to_owned();
+        assert!(
+            override_snap.contains("board=\"beta\""),
+            "{agent} with explicit board=beta must see beta:\n{override_snap}"
+        );
+        t.ok(
+            "POST",
+            &format!("/v1/tasks/{alpha_task}/release"),
+            Some(agent),
+            Some(json!({ "agent": agent })),
+        )
+        .await;
+    }
+
+    // 6. Unknown explicit board returns 404 not_found with an actionable hint.
+    let (status, code, body) = t
+        .fail("GET", "/v1/snapshot?board=missing", Some(PLAIN), None)
+        .await;
+    assert_eq!((status, code.as_str()), (404, "not_found"), "{body}");
+    assert!(
+        !body["next"].as_str().unwrap_or("").is_empty(),
+        "404 error must carry actionable next hint: {body}"
+    );
+
+    // 7. Once managed run succeeds and coordinator/judge leases expire, snapshots fall back
+    //    to the default shared-repo board ("alpha").
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run_id}"),
+        Some(DISPATCH),
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    let ended_run_snap = text(&snapshot(&t, RUN_AGENT, "kind=full").await).to_owned();
+    assert!(
+        ended_run_snap.contains("board=\"alpha\""),
+        "ended run should fall back to alpha:\n{ended_run_snap}"
+    );
+
+    t.advance(TimeDelta::hours(2));
+    for agent in [COORD, JUDGE] {
+        let expired_snap = text(&snapshot(&t, agent, "kind=full").await).to_owned();
+        assert!(
+            expired_snap.contains("board=\"alpha\""),
+            "expired rights for {agent} should fall back to alpha:\n{expired_snap}"
+        );
+    }
+}

@@ -541,6 +541,7 @@ pub async fn snapshot(
     kind: SnapshotKind,
     format: SnapshotFormat,
     since: Option<i64>,
+    board: Option<BoardSlug>,
 ) -> Result<Output> {
     let snap = ctx
         .client
@@ -549,9 +550,10 @@ pub async fn snapshot(
             kind,
             since,
             format,
+            board: board.clone(),
         })
         .await?;
-    if kind == SnapshotKind::Full {
+    if kind == SnapshotKind::Full && board.is_none() {
         // Best effort: the cache only serves the offline fallback.
         let _ = crate::state::save_cached_snapshot(&ctx.home, ctx.agent()?, &snap);
     }

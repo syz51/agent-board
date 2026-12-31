@@ -4476,6 +4476,7 @@ impl Hook<'_> {
                 kind,
                 since,
                 format: SnapshotFormat::Lines,
+                board: None,
             })
             .await
     }

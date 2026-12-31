@@ -162,6 +162,7 @@ async fn a_snapshot_rendered_before_the_agents_cursor_moved_is_rendered_again() 
         kind: board_proto::SnapshotKind::Delta,
         since: None,
         format: board_proto::SnapshotFormat::default(),
+        board: None,
     };
     let render = || {
         db.read(t.state.now(), t.state.settings(), |cx| {

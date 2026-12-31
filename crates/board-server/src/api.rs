@@ -1790,6 +1790,7 @@ struct SnapshotQuery {
     kind: Option<SnapshotKind>,
     since: Option<i64>,
     format: Option<SnapshotFormat>,
+    board: Option<BoardSlug>,
 }
 
 async fn show_snapshot(
@@ -1818,6 +1819,7 @@ async fn show_snapshot(
         kind: q.kind.unwrap_or(SnapshotKind::Full),
         since: q.since,
         format: q.format.unwrap_or_default(),
+        board: q.board,
     };
     let snapshot = if advance {
         // Rendered on a read connection, so snapshots of many agents render at once and
