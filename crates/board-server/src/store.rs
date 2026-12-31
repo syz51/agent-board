@@ -245,16 +245,197 @@ fn found_task_row(r: &Row<'_>, han_terms: &[Vec<char>]) -> rusqlite::Result<Task
 /// column sets a step (a `bm25` of columns that hold no word is 0, of others below 0), far
 /// larger than any score, and the score orders the tasks of one step.
 ///
+/// Whole-word matches sit in higher tiers (`-8M/-7M/-6M` when every search word matches
+/// whole, `-5M/-4M/-3M` when some words of a multi-word search match whole) above
+/// prefix-only matches (`-2M/-1M/0`), preserving id/title > body > notes within each tier.
+///
 /// Columns: `id, title, body, notes, title_han, body_han, notes_han`.
-pub(crate) const SEARCH_RANK: &str = "(CASE \
-     WHEN bm25(task_search, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) < 0 THEN -2000000.0 \
-     WHEN bm25(task_search, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0) < 0 THEN -1000000.0 \
-     ELSE 0.0 END \
-     + bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0))";
+macro_rules! search_rank_tier {
+    ($title:literal, $body:literal, $notes:literal) => {
+        concat!(
+            "(CASE ",
+            "WHEN bm25(task_search, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) < 0 THEN ",
+            $title,
+            " ",
+            "WHEN bm25(task_search, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0) < 0 THEN ",
+            $body,
+            " ",
+            "ELSE ",
+            $notes,
+            " END ",
+            "+ bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0))"
+        )
+    };
+}
+
+const SEARCH_RANK_PREFIX: &str = search_rank_tier!("-2000000.0", "-1000000.0", "0.0");
+const SEARCH_RANK_EXACT_SOME: &str = search_rank_tier!("-5000000.0", "-4000000.0", "-3000000.0");
+const SEARCH_RANK_EXACT_EVERY: &str = search_rank_tier!("-8000000.0", "-7000000.0", "-6000000.0");
+
+const SEARCH_RANK_COALESCE_EVERY: &str = concat!(
+    "COALESCE(exact_every.r, ",
+    search_rank_tier!("-2000000.0", "-1000000.0", "0.0"),
+    ")"
+);
+const SEARCH_RANK_COALESCE_EVERY_AND_SOME: &str = concat!(
+    "COALESCE(exact_every.r, exact_any.r, ",
+    search_rank_tier!("-2000000.0", "-1000000.0", "0.0"),
+    ")"
+);
 
 /// The rank among tasks that hold only some of the words: the words a task holds, rare
-/// ones above all, count before the column they are in, so there is no step.
-pub(crate) const SEARCH_RANK_ANY: &str = "bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0)";
+/// ones above all, count before the column they are in, so there is no step. Whole-word
+/// hits sit one step (`-1000000.0`) ahead of prefix-only hits.
+const SEARCH_RANK_ANY: &str = "bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0)";
+const SEARCH_RANK_ANY_EXACT_BONUS: &str =
+    "(-1000000.0 + bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0))";
+const SEARCH_RANK_ANY_WITH_EXACT: &str =
+    "(COALESCE(exact_any.r, 0.0) + bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0))";
+
+const CTE_EXACT_EVERY: &str = concat!(
+    "WITH exact_every AS MATERIALIZED (",
+    "SELECT rowid AS doc, ",
+    search_rank_tier!("-8000000.0", "-7000000.0", "-6000000.0"),
+    " AS r FROM task_search WHERE task_search MATCH :match_exact_every) "
+);
+const CTE_EXACT_EVERY_AND_SOME: &str = concat!(
+    "WITH exact_every AS MATERIALIZED (",
+    "SELECT rowid AS doc, ",
+    search_rank_tier!("-8000000.0", "-7000000.0", "-6000000.0"),
+    " AS r FROM task_search WHERE task_search MATCH :match_exact_every), ",
+    "exact_any AS MATERIALIZED (",
+    "SELECT rowid AS doc, ",
+    search_rank_tier!("-5000000.0", "-4000000.0", "-3000000.0"),
+    " AS r FROM task_search WHERE task_search MATCH :match_exact_any) "
+);
+const CTE_ANY_EXACT: &str = "WITH exact_any AS MATERIALIZED (\
+     SELECT rowid AS doc, \
+            (-1000000.0 + bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0)) AS r \
+     FROM task_search WHERE task_search MATCH :match_exact_any) ";
+
+const JOIN_EXACT_EVERY: &str = "LEFT JOIN exact_every ON exact_every.doc = task_search.rowid ";
+const JOIN_EXACT_EVERY_AND_SOME: &str = "LEFT JOIN exact_every ON exact_every.doc = task_search.rowid \
+     LEFT JOIN exact_any ON exact_any.doc = task_search.rowid ";
+const JOIN_EXACT_ANY: &str = "LEFT JOIN exact_any ON exact_any.doc = task_search.rowid ";
+
+/// Whole-word FTS5 queries used to lift exact word matches above prefix-only hits.
+pub(crate) struct ExactMatch<'a> {
+    /// Matches tasks holding every search word as a whole word.
+    pub(crate) every: &'a str,
+    /// For multi-word queries, matches tasks holding at least one search word as a whole
+    /// word (distinct from `every`).
+    pub(crate) any: Option<&'a str>,
+}
+
+/// How a search matches and ranks documents in `task_search`.
+pub(crate) enum SearchSpec<'a> {
+    Every {
+        query: &'a str,
+        exact: Option<ExactMatch<'a>>,
+    },
+    Any {
+        query: &'a str,
+        exact_any: Option<&'a str>,
+    },
+}
+
+impl<'a> SearchSpec<'a> {
+    /// SQL rank expression evaluated in both `ORDER BY` and `after` cursor predicates.
+    pub(crate) fn rank_expr(&self) -> &'static str {
+        match self {
+            Self::Every { exact: None, .. } => SEARCH_RANK_PREFIX,
+            Self::Every {
+                exact: Some(ExactMatch { any: None, .. }),
+                ..
+            } => SEARCH_RANK_COALESCE_EVERY,
+            Self::Every {
+                exact: Some(ExactMatch { any: Some(_), .. }),
+                ..
+            } => SEARCH_RANK_COALESCE_EVERY_AND_SOME,
+            Self::Any {
+                exact_any: None, ..
+            } => SEARCH_RANK_ANY,
+            Self::Any {
+                exact_any: Some(_), ..
+            } => SEARCH_RANK_ANY_WITH_EXACT,
+        }
+    }
+
+    fn cte_and_joins(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Every { exact: None, .. }
+            | Self::Any {
+                exact_any: None, ..
+            } => ("", ""),
+            Self::Every {
+                exact: Some(ExactMatch { any: None, .. }),
+                ..
+            } => (CTE_EXACT_EVERY, JOIN_EXACT_EVERY),
+            Self::Every {
+                exact: Some(ExactMatch { any: Some(_), .. }),
+                ..
+            } => (CTE_EXACT_EVERY_AND_SOME, JOIN_EXACT_EVERY_AND_SOME),
+            Self::Any {
+                exact_any: Some(_), ..
+            } => (CTE_ANY_EXACT, JOIN_EXACT_ANY),
+        }
+    }
+}
+
+/// Computes a single task's search rank under `spec`, returning `None` when the task does
+/// not match the search. Produces the exact `f64` value used by [`load_tasks_found`] so
+/// `after` pagination stays aligned across whole-word and prefix tiers.
+pub(crate) fn search_task_rank(
+    cx: &Ctx<'_>,
+    spec: &SearchSpec<'_>,
+    task_id: &str,
+) -> Result<Option<f64>> {
+    let Some(doc): Option<i64> = cx
+        .db
+        .prepare_cached("SELECT doc FROM task_search_docs WHERE task = ?1")?
+        .query_row([task_id], |r| r.get(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let rank_for = |rank_sql: &str, query: &str| -> Result<Option<f64>> {
+        let sql =
+            format!("SELECT {rank_sql} FROM task_search WHERE task_search MATCH ?1 AND rowid = ?2");
+        Ok(cx
+            .db
+            .prepare_cached(&sql)?
+            .query_row(params![query, doc], |r| r.get(0))
+            .optional()?)
+    };
+    match spec {
+        SearchSpec::Every { query, exact } => {
+            let Some(prefix_rank) = rank_for(SEARCH_RANK_PREFIX, query)? else {
+                return Ok(None);
+            };
+            if let Some(exact) = exact {
+                if let Some(r) = rank_for(SEARCH_RANK_EXACT_EVERY, exact.every)? {
+                    return Ok(Some(r));
+                }
+                if let Some(any) = exact.any
+                    && let Some(r) = rank_for(SEARCH_RANK_EXACT_SOME, any)?
+                {
+                    return Ok(Some(r));
+                }
+            }
+            Ok(Some(prefix_rank))
+        }
+        SearchSpec::Any { query, exact_any } => {
+            let Some(prefix_rank) = rank_for(SEARCH_RANK_ANY, query)? else {
+                return Ok(None);
+            };
+            let bonus = match exact_any {
+                Some(q) => rank_for(SEARCH_RANK_ANY_EXACT_BONUS, q)?.unwrap_or(0.0),
+                None => 0.0,
+            };
+            Ok(Some(bonus + prefix_rank))
+        }
+    }
+}
 
 /// Loads tasks matching `filter` (SQL over alias `t`, may use `:now` and `:cutoff`), in
 /// list order ([`LIST_ORDER`]).
@@ -276,32 +457,53 @@ pub(crate) fn load_tasks_up_to(
     query_tasks(cx, &sql, filter, extra, limit, task_row)
 }
 
-/// The tasks matching `filter` whose search document matches the FTS5 query bound as
-/// `:match`, best match by `rank` first and then in list order, each with its snippet.
+/// The tasks matching `filter` whose search document matches `spec`, best match first and
+/// then in list order, each with its snippet.
 pub(crate) fn load_tasks_found(
     cx: &Ctx<'_>,
-    rank: &str,
+    spec: &SearchSpec<'_>,
     filter: &str,
     extra: &NamedParams<'_>,
     limit: usize,
     han_terms: &[Vec<char>],
 ) -> Result<Vec<Task>> {
+    let (cte, joins) = spec.cte_and_joins();
+    let rank = spec.rank_expr();
     let raw_cols = if han_terms.is_empty() {
         ""
     } else {
         ", task_search.body, task_search.notes"
     };
     let sql = format!(
-        "SELECT {TASK_COLUMNS}, \
+        "{cte}SELECT {TASK_COLUMNS}, \
                 snippet(task_search, 2, char(1), char(2), '…', 12), \
                 snippet(task_search, 3, char(1), char(2), '…', 12){raw_cols} \
          FROM task_search \
          JOIN task_search_docs d ON d.doc = task_search.rowid \
          JOIN tasks t ON t.id = d.task \
-         WHERE task_search MATCH :match AND {filter} \
+         {joins}WHERE task_search MATCH :match AND {filter} \
          ORDER BY {rank}, {LIST_ORDER} LIMIT :limit"
     );
-    query_tasks(cx, &sql, filter, extra, Some(limit), |r| {
+    let mut params: NamedParams<'_> = Vec::with_capacity(extra.len() + 3);
+    params.extend(extra.iter().copied());
+    match spec {
+        SearchSpec::Every { query, exact } => {
+            params.push((":match", query));
+            if let Some(exact) = exact {
+                params.push((":match_exact_every", &exact.every));
+                if let Some(any) = &exact.any {
+                    params.push((":match_exact_any", any));
+                }
+            }
+        }
+        SearchSpec::Any { query, exact_any } => {
+            params.push((":match", query));
+            if let Some(any) = exact_any {
+                params.push((":match_exact_any", any));
+            }
+        }
+    }
+    query_tasks(cx, &sql, filter, &params, Some(limit), |r| {
         found_task_row(r, han_terms)
     })
 }

@@ -20,8 +20,8 @@ use crate::ops::devices::check_token;
 use crate::ops::feedback::{DUPLICATE_DEPTH_MAX, LIVE_ITEMS};
 use crate::ops::{join_board, note_agent_seen, touch_agent};
 use crate::store::{
-    NamedParams, SEARCH_RANK, SEARCH_RANK_ANY, count_partial_matches, find_agent,
-    get_board_uncounted, get_task, handle_of, is_live, load_tasks_found, load_tasks_up_to, seen,
+    ExactMatch, NamedParams, SearchSpec, count_partial_matches, find_agent, get_board_uncounted,
+    get_task, handle_of, is_live, load_tasks_found, load_tasks_up_to, search_task_rank, seen,
 };
 use crate::text::{ago, canonicalize_task_repo, check_line, check_text, normalize_repo};
 
@@ -1743,9 +1743,22 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
     ) else {
         return Ok(Vec::new());
     };
+    let exact_every = crate::search::exact_search_query(&filter.words, false);
+    let exact_any = crate::search::exact_search_query(&filter.words, true);
+    let every_spec = SearchSpec::Every {
+        query: &every,
+        exact: exact_every.as_deref().map(|ee| ExactMatch {
+            every: ee,
+            any: exact_any.as_deref().filter(|ea| *ea != ee),
+        }),
+    };
+    let any_spec = SearchSpec::Any {
+        query: &any,
+        exact_any: exact_any.as_deref(),
+    };
     let han_terms = crate::search::han_highlight_terms(&filter.words);
-    let found = |query: &str, rank: &str, after: Option<&str>, limit: usize| {
-        found_page(cx, &clauses, &params, query, rank, after, limit, &han_terms)
+    let found = |spec: &SearchSpec<'_>, after: Option<&str>, limit: usize| {
+        found_page(cx, &clauses, &params, spec, after, limit, &han_terms)
     };
     let not_listed = || {
         invalid(
@@ -1758,7 +1771,7 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
         )
     };
     if filter.any_word && every != any {
-        let mut some = found(&any, SEARCH_RANK_ANY, after, filter.limit)?.ok_or_else(not_listed)?;
+        let mut some = found(&any_spec, after, filter.limit)?.ok_or_else(not_listed)?;
         for task in &mut some {
             task.any_word = true;
             if !filter.dropped_words.is_empty() {
@@ -1767,7 +1780,7 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
         }
         return Ok(some);
     }
-    let page = found(&every, SEARCH_RANK, after, filter.limit)?;
+    let page = found(&every_spec, after, filter.limit)?;
     // One word: both searches are the same.
     if every == any || page.as_ref().is_some_and(|tasks| !tasks.is_empty()) {
         let mut tasks = page.ok_or_else(not_listed)?;
@@ -1788,12 +1801,10 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
         return Ok(tasks);
     }
     // An empty page after a cursor is the end of a list that has tasks with every word.
-    if after.is_some()
-        && found(&every, SEARCH_RANK, None, 1)?.is_some_and(|tasks| !tasks.is_empty())
-    {
+    if after.is_some() && found(&every_spec, None, 1)?.is_some_and(|tasks| !tasks.is_empty()) {
         return page.ok_or_else(not_listed);
     }
-    let mut some = found(&any, SEARCH_RANK_ANY, after, filter.limit)?.ok_or_else(not_listed)?;
+    let mut some = found(&any_spec, after, filter.limit)?.ok_or_else(not_listed)?;
     for task in &mut some {
         task.any_word = true;
         if !filter.dropped_words.is_empty() {
@@ -1808,54 +1819,35 @@ const AFTER_IN_LIST_ORDER: &str = "(t.priority, t.rank IS NULL, COALESCE(t.rank,
      (SELECT c.priority, c.rank IS NULL, COALESCE(c.rank, 0), c.number, c.board \
       FROM tasks c WHERE c.id = :after)";
 
-/// One page of a search with the FTS5 query `query`, after the task `after` when given.
-/// None when the search does not list that task: its place is its rank by `rank_sql`.
-#[allow(clippy::too_many_arguments)]
+/// One page of a search matching `spec`, after the task `after` when given.
+/// None when the search does not list that task: its place is its rank under `spec`.
 fn found_page(
     cx: &Ctx<'_>,
     clauses: &[&str],
     params: &NamedParams<'_>,
-    query: &str,
-    rank_sql: &str,
+    spec: &SearchSpec<'_>,
     after: Option<&str>,
     limit: usize,
     han_terms: &[Vec<char>],
 ) -> Result<Option<Vec<Task>>> {
     let mut clauses = clauses.to_vec();
     let mut params = params.clone();
-    params.push((":match", &query));
-    let rank: Option<f64> = match after {
-        Some(after) => {
-            let rank = cx
-                .db
-                .prepare_cached(&format!(
-                    "SELECT {rank_sql} FROM task_search WHERE task_search MATCH ?1 \
-                     AND rowid = (SELECT doc FROM task_search_docs WHERE task = ?2)"
-                ))?
-                .query_row(params![query, after], |r| r.get(0))
-                .optional()?;
-            if rank.is_none() {
-                return Ok(None);
-            }
-            rank
-        }
+    let rank = match after {
+        Some(after) => match search_task_rank(cx, spec, after)? {
+            Some(r) => Some(r),
+            None => return Ok(None),
+        },
         None => None,
     };
-    let cursor = format!("({rank_sql} > :rank OR ({rank_sql} = :rank AND {AFTER_IN_LIST_ORDER}))");
+    let rank_expr = spec.rank_expr();
+    let cursor =
+        format!("({rank_expr} > :rank OR ({rank_expr} = :rank AND {AFTER_IN_LIST_ORDER}))");
     if let (Some(rank), Some(after)) = (&rank, &after) {
         clauses.push(&cursor);
         params.push((":rank", rank));
         params.push((":after", after));
     }
-    load_tasks_found(
-        cx,
-        rank_sql,
-        &clauses.join(" AND "),
-        &params,
-        limit,
-        han_terms,
-    )
-    .map(Some)
+    load_tasks_found(cx, spec, &clauses.join(" AND "), &params, limit, han_terms).map(Some)
 }
 
 /// The tasks the agent has in `doing`, other than `except` and any ancestor of a task under

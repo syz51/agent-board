@@ -343,3 +343,307 @@ async fn migration_0049_makes_preexisting_cjk_tasks_searchable_via_http() {
         assert_eq!(listed(&found), vec!["classics-1"], "query={q}: {found}");
     }
 }
+
+#[tokio::test]
+async fn q_ranks_whole_word_matches_above_prefix_matches_and_keeps_prefix_search() {
+    let t = setup().await;
+    // Create prefix-only tasks first so list-order tie-breakers would favor them.
+    let prompt_in_title = t
+        .task_with(
+            A,
+            json!({
+                "board": "classics",
+                "title": "Use the production verify schema in prompt evaluation",
+                "body": "prompt review prompt check"
+            }),
+        )
+        .await;
+    let proposal_in_body = t
+        .task_with(
+            A,
+            json!({
+                "board": "classics",
+                "title": "Clean up old schema",
+                "body": "see proposal for providerInstanceId filtering"
+            }),
+        )
+        .await;
+    let prompt_in_notes = t.task(A, "classics", "Unrelated note holder").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prompt_in_notes}/notes"),
+        Some(A),
+        Some(json!({ "agent": A, "kind": "note", "text": "check prompt output" })),
+    )
+    .await;
+
+    // Whole-word tasks created later, covering notes, body (with prefix word in title!),
+    // hyphenated/possessive forms, and plain title word.
+    let pro_in_notes = t.task(A, "classics", "Another note holder").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{pro_in_notes}/notes"),
+        Some(A),
+        Some(json!({ "agent": A, "kind": "note", "text": "reproduced on the Pro" })),
+    )
+    .await;
+    let pro_in_body_with_proposal_title = t
+        .task_with(
+            A,
+            json!({
+                "board": "classics",
+                "title": "Proposal: Prune stale dirs",
+                "body": "active session on laptop-pro"
+            }),
+        )
+        .await;
+    let pro_possessive_in_title = t
+        .task_with(
+            A,
+            json!({
+                "board": "classics",
+                "title": "Proposal: Move Pro's repos",
+                "body": "protected directory move"
+            }),
+        )
+        .await;
+    let pro_in_title = t
+        .task_with(
+            A,
+            json!({
+                "board": "classics",
+                "title": "Update boards for no Claude on the Pro",
+                "body": "proposes cleanup on revoke. Remove the Pro"
+            }),
+        )
+        .await;
+
+    let whole = listed(&search(&t, "Pro").await);
+    assert_eq!(whole.len(), 7, "{whole:?}");
+    // All 6 tiers in strict order:
+    // 1. whole-word in title (positions 0..2)
+    // 2. whole-word in body (position 2; prefix 'Proposal' in title must not promote it)
+    // 3. whole-word in notes (position 3)
+    // 4. prefix-only in title (position 4)
+    // 5. prefix-only in body (position 5)
+    // 6. prefix-only in notes (position 6)
+    let title_exact: Vec<&String> = whole[..2].iter().collect();
+    assert!(
+        title_exact.contains(&&pro_in_title) && title_exact.contains(&&pro_possessive_in_title),
+        "expected whole-word title hits first: {whole:?}"
+    );
+    assert_eq!(
+        whole[2], pro_in_body_with_proposal_title,
+        "prefix 'Proposal' in title must not promote body-only whole-word 'pro' into title tier: {whole:?}"
+    );
+    assert_eq!(
+        whole[3], pro_in_notes,
+        "whole-word hit in notes must outrank prefix-only hits in title: {whole:?}"
+    );
+    assert_eq!(whole[4], prompt_in_title, "{whole:?}");
+    assert_eq!(whole[5], proposal_in_body, "{whole:?}");
+    assert_eq!(whole[6], prompt_in_notes, "{whole:?}");
+
+    // Cursor pagination across exact and prefix tiers produces the exact same sequence.
+    let mut paged = Vec::new();
+    while paged.len() < whole.len() {
+        let after = paged
+            .last()
+            .map(|id| format!("&after={id}"))
+            .unwrap_or_default();
+        let page = listed(
+            &t.ok(
+                "GET",
+                &format!("/v1/tasks?q=Pro&limit=2{after}"),
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(!page.is_empty(), "{paged:?}");
+        paged.extend(page);
+    }
+    assert_eq!(paged, whole);
+
+    // Prefix matching stays intact when no task has the whole word, and still lifts a
+    // whole-word hit above a prefix hit when both exist.
+    let snapshot_only = t.task(A, "classics", "Take a snapshot before deploy").await;
+    assert_eq!(
+        listed(&search(&t, "snap").await),
+        vec![snapshot_only.clone()]
+    );
+    let snap_exact = t.task(A, "classics", "Run snap check").await;
+    assert_eq!(
+        listed(&search(&t, "snap").await),
+        vec![snap_exact, snapshot_only]
+    );
+
+    // Mixed Han + trailing non-Han ranks exact suffix above prefix while keeping both.
+    let han_prefix = t.task(A, "classics", "校勘石經v20").await;
+    let han_exact = t.task(A, "classics", "校勘石經v2").await;
+    assert_eq!(
+        listed(&search(&t, "石經v2").await),
+        vec![han_exact, han_prefix]
+    );
+}
+
+#[tokio::test]
+async fn q_multi_word_and_any_word_prefer_whole_word_matches_with_pagination() {
+    let t = setup().await;
+    let prefix_both = t.task(A, "classics", "Proposal: Claudette migration").await;
+    let one_exact = t
+        .task(A, "classics", "Proposal: keep Claude off host")
+        .await;
+    let both_exact = t.task(A, "classics", "Keep Claude off the Pro").await;
+
+    // Multi-word AND: all-whole-word > some-whole-word > prefix-only.
+    let whole = listed(&search(&t, "Pro Claude").await);
+    assert_eq!(
+        whole,
+        vec![both_exact.clone(), one_exact.clone(), prefix_both.clone()]
+    );
+    // Paginate 1 item at a time across all three exact/some/prefix tiers.
+    let mut paged = Vec::new();
+    while paged.len() < whole.len() {
+        let after = paged
+            .last()
+            .map(|id| format!("&after={id}"))
+            .unwrap_or_default();
+        let page = listed(
+            &t.ok(
+                "GET",
+                &format!("/v1/tasks?q=Pro+Claude&limit=1{after}"),
+                None,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(page.len(), 1, "{paged:?}");
+        paged.extend(page);
+    }
+    assert_eq!(paged, whole);
+
+    // Multi-word where one term matches only as prefix ("snap" -> "snapshot"):
+    // whole-word "Pro" + "snapshot" still outranks prefix "Proposal" + "snapshot".
+    let prop_snap = t.task(A, "classics", "Proposal: snapshot runner").await;
+    let pro_snap = t.task(A, "classics", "Pro snapshot runner").await;
+    assert_eq!(
+        listed(&search(&t, "Pro snap").await),
+        vec![pro_snap.clone(), prop_snap.clone()]
+    );
+
+    // Automatic any-word fallback and explicit `any_word=true` both rank whole-word
+    // hits above prefix-only hits and paginate cleanly.
+    let fallback = search(&t, "Pro nonexistent").await;
+    let fallback_ids = listed(&fallback);
+    assert!(
+        fallback
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["any_word"] == true)
+    );
+    let exact_set = [&both_exact, &pro_snap];
+    let prefix_set = [&prefix_both, &one_exact, &prop_snap];
+    let max_exact_pos = exact_set
+        .iter()
+        .map(|id| fallback_ids.iter().position(|x| x == *id).unwrap())
+        .max()
+        .unwrap();
+    let min_prefix_pos = prefix_set
+        .iter()
+        .map(|id| fallback_ids.iter().position(|x| x == *id).unwrap())
+        .min()
+        .unwrap();
+    assert!(
+        max_exact_pos < min_prefix_pos,
+        "whole-word hits must precede prefix-only hits in any_word fallback: {fallback_ids:?}"
+    );
+
+    // Paginate through explicit `any_word=true` with `limit=2`.
+    let explicit = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?q=Pro+nonexistent&any_word=true",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(explicit, fallback_ids);
+    let mut any_paged = Vec::new();
+    while any_paged.len() < explicit.len() {
+        let after = any_paged
+            .last()
+            .map(|id| format!("&after={id}"))
+            .unwrap_or_default();
+        let page = listed(
+            &t.ok(
+                "GET",
+                &format!("/v1/tasks?q=Pro+nonexistent&any_word=true&limit=2{after}"),
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(!page.is_empty(), "{any_paged:?}");
+        any_paged.extend(page);
+    }
+    assert_eq!(any_paged, explicit);
+}
+
+#[tokio::test]
+async fn q_whole_word_ranking_composes_with_live_feedback_filter() {
+    let t = setup().await;
+    t.ok(
+        "POST",
+        "/v1/boards",
+        None,
+        Some(json!({"slug": "board-feedback", "title": "Board Feedback"})),
+    )
+    .await;
+    let prefix_fb = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "about": "board",
+                "activity": "explore",
+                "text": "prompt evaluation fails"
+            })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let exact_fb = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "about": "board",
+                "activity": "explore",
+                "text": "issue on the Pro"
+            })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // `live=true` injects a nested `WITH RECURSIVE` subquery; verify it composes cleanly
+    // with the outer `WITH exact_every AS MATERIALIZED` CTE.
+    let found = t
+        .ok(
+            "GET",
+            "/v1/tasks?board=board-feedback&live=true&q=Pro",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(listed(&found), vec![exact_fb, prefix_fb]);
+}
