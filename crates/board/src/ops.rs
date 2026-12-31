@@ -1241,11 +1241,15 @@ pub async fn tasks_show(
     ))
 }
 
-/// A `since` filter of the task list as the server takes it: an event sequence number as
-/// it is, and a time, date or duration back from `now` ([`parse_since`]) as a time.
+/// A `since` filter of the task list or event log as the server takes it: an event
+/// sequence number as it is, and a time, date or duration back from `now`
+/// ([`parse_since`]) as a time.
 pub fn list_since(value: &str, now: Timestamp) -> Result<String> {
     let value = value.trim();
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+    if !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && value.parse::<i64>().is_ok()
+    {
         return Ok(value.to_owned());
     }
     parse_since(value, now)
@@ -3620,14 +3624,15 @@ pub async fn board_delete(ctx: &Ctx, slug: &BoardSlug) -> Result<Output> {
 
 pub async fn log(
     ctx: &Ctx,
-    since: Option<i64>,
+    since: Option<&str>,
     board: Option<&BoardSlug>,
     types: &[EventType],
     limit: Option<u32>,
 ) -> Result<Output> {
+    let latest = since.is_none();
     let mut page = ctx
         .client
-        .events_filtered(since, board, types, limit)
+        .events_log(since, board, types, limit, latest)
         .await?;
     // Older servers ignore the `type` query parameter; filter client-side as well so
     // `board log --type` always returns only the requested event types.
@@ -4767,6 +4772,25 @@ mod tests {
         }
         for bad in ["", "d", "14w", "-3d", "none", "yesterday", "100000000d"] {
             assert!(parse_since(bad, now).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn list_since_takes_seq_or_time_and_rejects_overflow() {
+        let now: Timestamp = "2026-11-08T12:00:00Z".parse().unwrap();
+        assert_eq!(list_since(" 9500 ", now).unwrap(), "9500");
+        assert_eq!(list_since("0", now).unwrap(), "0");
+        assert_eq!(list_since("2h", now).unwrap(), "2026-11-08T10:00:00.000Z");
+        assert_eq!(
+            list_since("2026-11-07T22:00:00Z", now).unwrap(),
+            "2026-11-07T22:00:00.000Z"
+        );
+        assert_eq!(
+            list_since("2026-11-07", now).unwrap(),
+            "2026-11-07T00:00:00.000Z"
+        );
+        for bad in ["", "-1", "999999999999999999999999", "bogus"] {
+            assert!(list_since(bad, now).is_err(), "{bad}");
         }
     }
 

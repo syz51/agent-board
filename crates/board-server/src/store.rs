@@ -1204,6 +1204,26 @@ pub(crate) fn load_events(
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// Events with `at >= since_ms` matching `filter`, oldest first, at most `limit`.
+pub(crate) fn load_events_since_at(
+    cx: &Ctx<'_>,
+    filter: &str,
+    extra: &NamedParams<'_>,
+    since_ms: i64,
+    limit: u32,
+) -> Result<Vec<Event>> {
+    let mut params: NamedParams<'_> = vec![(":since_ms", &since_ms), (":limit", &limit)];
+    params.extend(extra.iter().copied());
+    Ok(cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS} FROM events \
+             WHERE at >= :since_ms AND {filter} ORDER BY seq LIMIT :limit"
+        ))?
+        .query_map(params.as_slice(), event_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// The newest `limit` events matching `filter` with `seq > since`, newest first.
 pub(crate) fn latest_events(
     cx: &Ctx<'_>,
@@ -1217,6 +1237,26 @@ pub(crate) fn latest_events(
     Ok(cx
         .db
         .prepare_cached(&latest_events_sql(filter))?
+        .query_map(params.as_slice(), event_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The newest `limit` events matching `filter` with `at >= since_ms`, newest first.
+pub(crate) fn latest_events_since_at(
+    cx: &Ctx<'_>,
+    filter: &str,
+    extra: &NamedParams<'_>,
+    since_ms: i64,
+    limit: u32,
+) -> Result<Vec<Event>> {
+    let mut params: NamedParams<'_> = vec![(":since_ms", &since_ms), (":limit", &limit)];
+    params.extend(extra.iter().copied());
+    Ok(cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS} FROM events \
+             WHERE at >= :since_ms AND {filter} ORDER BY seq DESC LIMIT :limit"
+        ))?
         .query_map(params.as_slice(), event_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }

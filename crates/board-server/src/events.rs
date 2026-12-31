@@ -14,8 +14,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::db::{Ctx, enum_str};
 use crate::error::Result;
 use crate::ops::runs;
+use crate::ops::tasks::Since;
 use crate::state::AppState;
-use crate::store::{NamedParams, load_events};
+use crate::store::{
+    NamedParams, latest_events, latest_events_since_at, load_events, load_events_since_at,
+};
 
 /// Events per page when the request names no limit, and the most it may ask for.
 pub(crate) const DEFAULT_LIMIT: u32 = 100;
@@ -27,6 +30,17 @@ pub(crate) fn page(
     board: Option<&BoardSlug>,
     types: &[EventType],
     limit: u32,
+) -> Result<EventsPage> {
+    page_query(cx, Some(Since::Seq(since)), board, types, limit, false)
+}
+
+pub(crate) fn page_query(
+    cx: &Ctx<'_>,
+    since: Option<Since>,
+    board: Option<&BoardSlug>,
+    types: &[EventType],
+    limit: u32,
+    latest: bool,
 ) -> Result<EventsPage> {
     let type_names: Vec<String> = types.iter().map(enum_str).collect();
     let type_param_names: Vec<String> =
@@ -49,8 +63,37 @@ pub(crate) fn page(
     } else {
         clauses.join(" AND ")
     };
-    let events = load_events(cx, &filter, &params, since, limit)?;
-    let next_since = events.last().map_or(since, |e| e.seq);
+    let events = match (since, latest) {
+        (None, false) => load_events(cx, &filter, &params, 0, limit)?,
+        (Some(Since::Seq(seq)), false) => load_events(cx, &filter, &params, seq, limit)?,
+        (Some(Since::At(at)), false) => {
+            load_events_since_at(cx, &filter, &params, at.timestamp_millis(), limit)?
+        }
+        (None, true) => {
+            let mut ev = latest_events(cx, &filter, &params, 0, limit)?;
+            ev.reverse();
+            ev
+        }
+        (Some(Since::Seq(seq)), true) => {
+            let mut ev = latest_events(cx, &filter, &params, seq, limit)?;
+            ev.reverse();
+            ev
+        }
+        (Some(Since::At(at)), true) => {
+            let mut ev =
+                latest_events_since_at(cx, &filter, &params, at.timestamp_millis(), limit)?;
+            ev.reverse();
+            ev
+        }
+    };
+    let next_since = match events.last() {
+        Some(last) => last.seq,
+        None => match (since, latest) {
+            (None, false) => 0,
+            (Some(Since::Seq(seq)), _) => seq,
+            (Some(Since::At(_)), _) | (None, true) => cx.max_seq()?,
+        },
+    };
     Ok(EventsPage { events, next_since })
 }
 
