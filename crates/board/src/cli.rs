@@ -1649,10 +1649,15 @@ pub struct LsArgs {
     /// Only tasks whose id, title, body, acceptance checks or notes hold every one of
     /// these words (uses the first 8 words and drops the rest with a notice; at most 200
     /// characters), in any letter case, best match first: `--search "usage cap"`. When no
-    /// task holds every word, lists those with any.
+    /// task holds every word, lists those with any; pass `--any-word` to include partial
+    /// matches even when all-words matches exist.
     /// Use it instead of listing a whole board as JSON to filter it.
     #[arg(long, visible_alias = "grep", allow_hyphen_values = true)]
     search: Option<String>,
+    /// With `--search`, list tasks holding any of the search words instead of requiring
+    /// every word first.
+    #[arg(long, requires = "search")]
+    any_word: bool,
     /// Only tasks changed after this point: an event sequence number (the snapshot's
     /// `seq`), an RFC 3339 time, a date, or a duration back from now (`30m`, `12h`, `2d`).
     #[arg(long)]
@@ -3124,6 +3129,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 closed: a.open.then_some(false),
                 icebox: a.icebox.then_some(true),
                 q: a.search,
+                any_word: a.any_word.then_some(true),
                 since: a
                     .since
                     .map(|s| ops::list_since(&s, chrono::Utc::now()))

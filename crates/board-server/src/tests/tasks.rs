@@ -5928,6 +5928,191 @@ async fn q_without_a_task_of_every_word_lists_the_tasks_of_any_word() {
 }
 
 #[tokio::test]
+async fn q_reports_partial_matches_with_boards_and_supports_explicit_any_word() {
+    let t = setup().await;
+    t.ok(
+        "POST",
+        "/v1/boards",
+        None,
+        Some(json!({"slug": "board-feedback", "title": "Board Feedback"})),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/boards",
+        None,
+        Some(json!({"slug": "vps", "title": "VPS"})),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/boards",
+        None,
+        Some(json!({"slug": "docs", "title": "Docs"})),
+    )
+    .await;
+    // Reproduction of the multi-word cross-board search scenario: two board-feedback items
+    // hold every word, while two vps tasks hold only some of the words.
+    let fb1 = t
+        .task_with(
+            A,
+            json!({
+                "board": "board-feedback",
+                "title": "syncctl put trailing slash creates up subfolder",
+                "body": "report one"
+            }),
+        )
+        .await;
+    let fb2 = t
+        .task_with(
+            A,
+            json!({
+                "board": "board-feedback",
+                "title": "Another syncctl put report",
+                "body": "trailing slash ended up in a subfolder"
+            }),
+        )
+        .await;
+    let vps1 = t
+        .task_with(
+            A,
+            json!({
+                "board": "vps",
+                "title": "syncctl put trailing slash semantics",
+                "body": "normalize remote directory targets"
+            }),
+        )
+        .await;
+    let vps2 = t
+        .task_with(
+            A,
+            json!({
+                "board": "vps",
+                "title": "syncctl put subfolder behavior",
+                "body": "handle remote prefix cleanly"
+            }),
+        )
+        .await;
+    t.task(A, "docs", "Unrelated documentation cleanup").await;
+
+    // All-boards search returns the all-words hits and surfaces partial matches on vps.
+    let q = "syncctl+put+trailing+slash+up+subfolder";
+    let found = t.ok("GET", &format!("/v1/tasks?q={q}"), None, None).await;
+    let ids = listed(&found);
+    assert_eq!(ids.len(), 2, "{found}");
+    assert!(ids.contains(&fb1) && ids.contains(&fb2), "{ids:?}");
+    for task in found.as_array().unwrap() {
+        assert_eq!(task.get("any_word"), None, "{task}");
+        assert_eq!(task["partial_matches"], json!(2), "{task}");
+        assert_eq!(task["partial_match_boards"], json!(["vps"]), "{task}");
+    }
+
+    // Explicit `any_word=true` returns both all-words and partial-match tasks, ranked best
+    // first, with `any_word: true` and no `partial_matches` fields.
+    let all = t
+        .ok("GET", &format!("/v1/tasks?q={q}&any_word=true"), None, None)
+        .await;
+    let all_ids = listed(&all);
+    assert_eq!(all_ids.len(), 4, "{all}");
+    assert!(
+        all_ids.contains(&fb1)
+            && all_ids.contains(&fb2)
+            && all_ids.contains(&vps1)
+            && all_ids.contains(&vps2),
+        "{all_ids:?}"
+    );
+    for task in all.as_array().unwrap() {
+        assert_eq!(task["any_word"], json!(true), "{task}");
+        assert_eq!(task.get("partial_matches"), None, "{task}");
+        assert_eq!(task.get("partial_match_boards"), None, "{task}");
+    }
+
+    // Pagination works with explicit `any_word=true`.
+    let page1 = t
+        .ok(
+            "GET",
+            &format!("/v1/tasks?q={q}&any_word=true&limit=2"),
+            None,
+            None,
+        )
+        .await;
+    let page1_ids = listed(&page1);
+    assert_eq!(page1_ids.len(), 2);
+    let page2 = t
+        .ok(
+            "GET",
+            &format!(
+                "/v1/tasks?q={q}&any_word=true&limit=2&after={}",
+                page1_ids[1]
+            ),
+            None,
+            None,
+        )
+        .await;
+    let mut combined = page1_ids;
+    combined.extend(listed(&page2));
+    assert_eq!(combined, all_ids);
+
+    // Narrowing to `board=board-feedback` filters partial matches to that board (none there).
+    let narrowed = t
+        .ok(
+            "GET",
+            &format!("/v1/tasks?board=board-feedback&q={q}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(listed(&narrowed).len(), 2);
+    for task in narrowed.as_array().unwrap() {
+        assert_eq!(task.get("partial_matches"), None, "{task}");
+        assert_eq!(task.get("partial_match_boards"), None, "{task}");
+    }
+
+    // Other filters (such as `closed=false`) apply to `partial_matches` too.
+    let claimed = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{vps2}/claim"),
+            Some(A),
+            Some(json!({"agent": A})),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{vps2}/done"),
+        Some(A),
+        Some(json!({
+            "agent": A,
+            "version": claimed["version"],
+            "evidence": [{"kind": "check", "value": "ok", "exit_code": 0}]
+        })),
+    )
+    .await;
+    let open_only = t
+        .ok("GET", &format!("/v1/tasks?q={q}&closed=false"), None, None)
+        .await;
+    assert_eq!(open_only[0]["partial_matches"], json!(1), "{open_only}");
+    assert_eq!(
+        open_only[0]["partial_match_boards"],
+        json!(["vps"]),
+        "{open_only}"
+    );
+
+    // Single-word search has no partial matches.
+    let single = t.ok("GET", "/v1/tasks?q=syncctl", None, None).await;
+    assert_eq!(listed(&single).len(), 4);
+    for task in single.as_array().unwrap() {
+        assert_eq!(task.get("partial_matches"), None, "{task}");
+        assert_eq!(task.get("partial_match_boards"), None, "{task}");
+    }
+
+    // `any_word=true` without `q` is refused with `400 invalid`.
+    let (status, code, body) = t.fail("GET", "/v1/tasks?any_word=true", None, None).await;
+    assert_eq!((status, code.as_str()), (400, "invalid"), "{body}");
+    assert!(body["next"].as_str().unwrap_or("").contains("q="), "{body}");
+}
+
+#[tokio::test]
 async fn the_search_follows_every_write() {
     let t = setup().await;
     let task = t.task(A, "factory", "Plain").await;

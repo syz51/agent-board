@@ -20,8 +20,8 @@ use crate::ops::devices::check_token;
 use crate::ops::feedback::{DUPLICATE_DEPTH_MAX, LIVE_ITEMS};
 use crate::ops::{join_board, note_agent_seen, touch_agent};
 use crate::store::{
-    NamedParams, SEARCH_RANK, SEARCH_RANK_ANY, find_agent, get_board_uncounted, get_task,
-    handle_of, is_live, load_tasks_found, load_tasks_up_to, seen,
+    NamedParams, SEARCH_RANK, SEARCH_RANK_ANY, count_partial_matches, find_agent,
+    get_board_uncounted, get_task, handle_of, is_live, load_tasks_found, load_tasks_up_to, seen,
 };
 use crate::text::{ago, canonicalize_task_repo, check_line, check_text, normalize_repo};
 
@@ -1506,6 +1506,8 @@ pub(crate) struct TaskFilter {
     pub words: Vec<String>,
     /// Words past [`TASKS_Q_WORDS_MAX`] dropped from `q` so the search ran on the first 8.
     pub dropped_words: Vec<String>,
+    /// Match tasks holding any word of `words` directly instead of requiring every word first.
+    pub any_word: bool,
     /// Only tasks with an event after this point.
     pub since: Option<Since>,
     /// Only the tasks that follow this one in list order: the cursor of a cut list.
@@ -1731,8 +1733,10 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
         return load_tasks_up_to(cx, &clauses.join(" AND "), &params, Some(filter.limit));
     }
 
-    // A search lists the best match first. No task with every word: list the tasks with
-    // any of them, and mark each so the reader knows.
+    // A search lists the best match first. With `any_word=true`, match tasks holding any
+    // word directly. Otherwise, match tasks holding every word first; when at least one
+    // matches, count how many other tasks hold some of the words so callers know partial
+    // matches exist; when none holds every word, fall back to tasks holding any word.
     let (Some(every), Some(any)) = (
         search_query(&filter.words, false),
         search_query(&filter.words, true),
@@ -1753,10 +1757,29 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
              filters",
         )
     };
+    if filter.any_word && every != any {
+        let mut some = found(&any, SEARCH_RANK_ANY, after, filter.limit)?.ok_or_else(not_listed)?;
+        for task in &mut some {
+            task.any_word = true;
+            if !filter.dropped_words.is_empty() {
+                task.dropped_words = filter.dropped_words.clone();
+            }
+        }
+        return Ok(some);
+    }
     let page = found(&every, SEARCH_RANK, after, filter.limit)?;
     // One word: both searches are the same.
     if every == any || page.as_ref().is_some_and(|tasks| !tasks.is_empty()) {
         let mut tasks = page.ok_or_else(not_listed)?;
+        if every != any && !tasks.is_empty() {
+            let partial = count_partial_matches(cx, &clauses.join(" AND "), &params, &every, &any)?;
+            if partial.count > 0 {
+                for task in &mut tasks {
+                    task.partial_matches = partial.count;
+                    task.partial_match_boards = partial.boards.clone();
+                }
+            }
+        }
         if !filter.dropped_words.is_empty() {
             for task in &mut tasks {
                 task.dropped_words = filter.dropped_words.clone();

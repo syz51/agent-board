@@ -38,7 +38,7 @@ fn ls_all_boards_queries_every_board_and_refuses_board_conflict() {
         .collect();
     assert_eq!(boards, vec!["factory", "docs"]);
 
-    // Text mode with `--all-boards` also lists multiple boards and prints the board notice.
+    // Text mode with `--all-boards --search` states the searched scope apart from matched boards.
     let text_out = board(
         &home,
         &cwd,
@@ -48,7 +48,9 @@ fn ls_all_boards_queries_every_board_and_refuses_board_conflict() {
     );
     assert!(text_out.status.success(), "{}", stderr(&text_out));
     assert!(
-        stdout(&text_out).contains("boards listed: docs, factory; name a board to narrow it"),
+        stdout(&text_out).contains(
+            "searched: all boards; matched boards: docs, factory; name a board to narrow it"
+        ),
         "{}",
         stdout(&text_out)
     );

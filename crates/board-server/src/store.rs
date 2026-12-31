@@ -129,6 +129,8 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         snippet: None,
         any_word: false,
         dropped_words: Vec::new(),
+        partial_matches: 0,
+        partial_match_boards: Vec::new(),
         repo: r.get(19)?,
         weight: r
             .get::<_, Option<String>>(20)?
@@ -302,6 +304,66 @@ pub(crate) fn load_tasks_found(
     query_tasks(cx, &sql, filter, extra, Some(limit), |r| {
         found_task_row(r, han_terms)
     })
+}
+
+/// Summary of tasks that match some (but not all) words of a multi-word search.
+pub(crate) struct PartialMatchSummary {
+    pub count: u32,
+    pub boards: Vec<BoardSlug>,
+}
+
+/// Counts tasks matching `filter` and `:match_any` that do NOT match `:match_every`,
+/// grouped by board so callers learn both the total count and the distinct boards holding
+/// partial matches in one query.
+pub(crate) fn count_partial_matches(
+    cx: &Ctx<'_>,
+    filter: &str,
+    extra: &NamedParams<'_>,
+    match_every: &str,
+    match_any: &str,
+) -> Result<PartialMatchSummary> {
+    let now = cx.now_ms();
+    let cutoff = cx.stale_cutoff();
+    let mut params: NamedParams<'_> = Vec::with_capacity(extra.len() + 4);
+    params.push((":match_any", &match_any));
+    params.push((":match_every", &match_every));
+    if filter.contains(":now") {
+        params.push((":now", &now));
+    }
+    if filter.contains(":cutoff") {
+        params.push((":cutoff", &cutoff));
+    }
+    params.extend(extra.iter().copied());
+    let sql = format!(
+        "SELECT t.board, COUNT(*) \
+         FROM task_search \
+         JOIN task_search_docs d ON d.doc = task_search.rowid \
+         JOIN tasks t ON t.id = d.task \
+         WHERE task_search MATCH :match_any AND {filter} \
+           AND d.doc NOT IN ( \
+               SELECT rowid FROM task_search WHERE task_search MATCH :match_every \
+           ) \
+         GROUP BY t.board \
+         ORDER BY t.board"
+    );
+    let mut stmt = cx.db.prepare_cached(&sql)?;
+    let rows = stmt
+        .query_map(params.as_slice(), |r| {
+            let slug: BoardSlug = parse_id(&r.get::<_, String>(0)?)?;
+            let n: i64 = r.get(1)?;
+            Ok((slug, n))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut count: u32 = 0;
+    let mut boards = Vec::with_capacity(rows.len());
+    for (slug, n) in rows {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        if n > 0 {
+            count = count.saturating_add(n);
+            boards.push(slug);
+        }
+    }
+    Ok(PartialMatchSummary { count, boards })
 }
 
 fn query_tasks(
