@@ -1290,3 +1290,299 @@ fn relay_temp_base_falls_back_to_tmp_when_socket_would_exceed_sun_len() {
     drop(dir);
     assert!(!root.exists(), "relay tempdir must be removed on drop");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relay_does_not_retry_post_after_mid_request_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let e = env();
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let touch_attempts = std::sync::Arc::new(AtomicUsize::new(0));
+    let note_attempts = std::sync::Arc::new(AtomicUsize::new(0));
+    let touch_bg = std::sync::Arc::clone(&touch_attempts);
+    let note_bg = std::sync::Arc::clone(&note_attempts);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = proxy.accept().await else {
+                break;
+            };
+            let touch_bg = std::sync::Arc::clone(&touch_bg);
+            let note_bg = std::sync::Arc::clone(&note_bg);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = inbound.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("GET /healthz") {
+                    let _ = inbound
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}",
+                        )
+                        .await;
+                    return;
+                }
+                if head.starts_with("POST /v1/touches") {
+                    touch_bg.fetch_add(1, Ordering::SeqCst);
+                    // Drop the connection after receiving the POST (simulating a mid-request
+                    // disconnect where the server may already have applied the write).
+                    drop(inbound);
+                    return;
+                }
+                if head.starts_with("POST /v1/tasks/agent-board-1/notes") {
+                    note_bg.fetch_add(1, Ordering::SeqCst);
+                    drop(inbound);
+                }
+            });
+        }
+    });
+
+    let config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
+    std::fs::write(
+        e.home.join("config.toml"),
+        config.replace(&e.stub.url, &proxy_url),
+    )
+    .unwrap();
+    let relay = relay::start(&e.home(), &proxy_url, DAEMON_TOKEN.to_owned()).unwrap();
+    wait_for_relay(relay.path(), &proxy_url).await;
+
+    let http = http(relay.path());
+    let resp = http
+        .post(url("/v1/touches"))
+        .header("x-board-agent", AGENT)
+        .json(&json!({"agent": AGENT, "repo": "github.com/syz51/agent-board", "paths": ["src/lib.rs"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert_eq!(resp.headers()[relay::RELAY_HEADER], "unreachable");
+    assert_eq!(
+        touch_attempts.load(Ordering::SeqCst),
+        1,
+        "relay must not resend POST /v1/touches after a mid-request disconnect"
+    );
+
+    let resp = http
+        .post(url("/v1/tasks/agent-board-1/notes"))
+        .header("x-board-agent", AGENT)
+        .json(&json!({"agent": AGENT, "kind": "note", "text": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert_eq!(resp.headers()[relay::RELAY_HEADER], "unreachable");
+    assert_eq!(
+        note_attempts.load(Ordering::SeqCst),
+        1,
+        "relay must not resend POST /v1/tasks/{{id}}/notes after a mid-request disconnect"
+    );
+    proxy_task.abort();
+}
+
+/// Stands in for a relay that answers `GET /relay` cleanly and refuses every `/v1/*`
+/// request with `403` + `x-board-relay: refused`.
+async fn refusing_relay(
+    listener: tokio::net::UnixListener,
+    server: String,
+    refusals: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::Ordering;
+
+    let status = serde_json::to_string(&json!({
+        "version": board_proto::VERSION,
+        "commit": board::COMMIT,
+        "server": server,
+    }))
+    .unwrap();
+    let refused_body = "the hook relay forwards only the requests hooks make for their own agent; call the server directly";
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let status = status.clone();
+        let refusals = std::sync::Arc::clone(&refusals);
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            loop {
+                let mut chunk = [0u8; 4096];
+                let Ok(n) = stream.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = end + 4;
+                while buf.len() < body_start + content_len {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                buf.drain(..body_start + content_len);
+                let answer = if head.starts_with("GET /relay ") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{status}",
+                        status.len()
+                    )
+                } else {
+                    refusals.fetch_add(1, Ordering::SeqCst);
+                    format!(
+                        "HTTP/1.1 403 Forbidden\r\n{}: refused\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n{refused_body}",
+                        relay::RELAY_HEADER,
+                        refused_body.len()
+                    )
+                };
+                if stream.write_all(answer.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_relay_refuses_falls_back_directly_or_leaves_a_trail_record() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let e = env();
+    let path = e.run_dir().join("hook.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let refusals = std::sync::Arc::new(AtomicUsize::new(0));
+    let relay_task = tokio::spawn(refusing_relay(
+        listener,
+        e.stub.url.clone(),
+        std::sync::Arc::clone(&refusals),
+    ));
+    wait_for_relay(&path, &e.stub.url).await;
+
+    // 1. With a device token file on disk, the hook falls back directly to the server when
+    //    the relay refuses a request and delivers the answer cleanly.
+    let token_path = e.home.join("token");
+    std::fs::write(&token_path, format!("{TOKEN}\n")).unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let text = e.hook("user-prompt-submit", e.prompt(), "").await;
+    assert!(
+        text.contains("alerts: x"),
+        "hook must fall back directly on relay refusal: {text}\n{}",
+        e.ran()
+    );
+    assert!(
+        refusals.load(Ordering::SeqCst) >= 1,
+        "hook must have tried the relay first"
+    );
+    assert_eq!(
+        e.tokens(),
+        vec![format!("Bearer {TOKEN}"); 3],
+        "fallback requests must reach the server directly with the device token"
+    );
+    assert_eq!(e.breaker(), None);
+    let trail_path = e.home.join("state/relay-refusals.jsonl");
+    assert!(
+        !trail_path.exists(),
+        "no drop record needed when direct fallback succeeded"
+    );
+
+    // 2. Without a device token for direct fallback, the hook leaves a durable Trail Rule
+    //    record in `$BOARD_HOME/state/relay-refusals.jsonl` without tripping the breaker.
+    std::fs::remove_file(&token_path).unwrap();
+    e.stub.clear();
+    let before_refusals = refusals.load(Ordering::SeqCst);
+    let text = e.hook("user-prompt-submit", e.prompt(), "").await;
+    assert_eq!(text, "", "{}", e.ran());
+    assert!(
+        refusals.load(Ordering::SeqCst) > before_refusals,
+        "second hook must also hit the refusing relay"
+    );
+    assert!(e.stub.requests().is_empty());
+    assert_eq!(e.breaker(), None);
+    let lines: Vec<Value> = std::fs::read_to_string(&trail_path)
+        .unwrap_or_else(|err| panic!("missing {}: {err}\n{}", trail_path.display(), e.ran()))
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let rec = &lines[0];
+    assert_eq!(rec["kind"], "hook_relay_refused");
+    assert_eq!(rec["event"], "UserPromptSubmit");
+    assert_eq!(rec["agent"], AGENT);
+    assert!(rec["at"].is_string(), "{rec}");
+    assert!(
+        rec["fallback_error"]
+            .as_str()
+            .unwrap()
+            .contains("no device token"),
+        "{rec}"
+    );
+    assert_eq!(rec["input"]["prompt"], "continue");
+
+    relay_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relays_503_refusal_text_matches_its_per_request_reload_behaviour() {
+    let e = env();
+    let relay = e.relay().await;
+    let http = http(relay.path());
+
+    // Break `config.toml` so `Login::load` fails on the next request.
+    let original_config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
+    std::fs::write(e.home.join("config.toml"), "not = [valid toml").unwrap();
+
+    let resp = http.get(url("/relay")).send().await.unwrap();
+    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.headers()[relay::RELAY_HEADER], "refused");
+    let body = resp.text().await.unwrap();
+    assert!(
+        !body.contains("until board watch is restarted"),
+        "503 refusal text must not claim board watch needs a restart: {body:?}"
+    );
+    assert!(
+        body.contains("until the login can be loaded again"),
+        "503 refusal text should match per-request reload behaviour: {body:?}"
+    );
+
+    // Fix `config.toml` (changing length so coarse-mtime filesystems also detect the edit)
+    // and supply a token file WITHOUT restarting the relay: the very next `GET /relay`
+    // reloads the login and answers 200, and forwarded requests use the reloaded token.
+    let token_path = e.home.join("token");
+    std::fs::write(&token_path, format!("{TOKEN}\n")).unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(e.home.join("config.toml"), format!("{original_config}\n")).unwrap();
+
+    let resp = http.get(url("/relay")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let status: relay::Status = resp.json().await.unwrap();
+    assert_eq!(status.server, e.stub.url);
+
+    let resp = http
+        .get(url("/v1/snapshot?kind=alerts"))
+        .header("x-board-agent", AGENT)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    assert_eq!(e.tokens(), vec![format!("Bearer {TOKEN}")]);
+}

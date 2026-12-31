@@ -811,6 +811,13 @@ pub fn append_halted_notification<T: Serialize>(home: &Home, record: &T) -> Resu
     append_line(home, "halted-notifications.jsonl", record)
 }
 
+/// Adds `record` as one line to `relay-refusals.jsonl` in the state directory, and gives
+/// its path: the Trail Rule record of any hook request the local relay refused that could
+/// not be delivered directly to the server. Nothing prunes it.
+pub fn append_relay_refusal<T: Serialize>(home: &Home, record: &T) -> Result<PathBuf> {
+    append_line(home, "relay-refusals.jsonl", record)
+}
+
 /// Whether `unchecked-launches.jsonl` has a launch of `session` at or after `since`.
 pub fn unchecked_launch_since(home: &Home, session: &str, since: Timestamp) -> bool {
     let path = home.state_dir().join("unchecked-launches.jsonl");
@@ -1149,12 +1156,28 @@ pub fn load_named<T: DeserializeOwned + Default>(home: &Home, name: &str) -> T {
 }
 
 /// Like [`load_named`], for state that must not vanish unnoticed: a file that exists but
-/// cannot be read is copied to `<name>.json.unreadable-<time>` with a warning, and the
-/// state starts fresh.
+/// cannot be read is copied to `<name>.json.unreadable-<time>`, recorded in
+/// `$BOARD_HOME/state/daemon-drops.jsonl` naming the copy (Trail Rule), and the state
+/// starts fresh.
 #[allow(clippy::disallowed_methods)] // unreadable-file backup timestamp wall-clock boundary
 pub fn load_named_keeping_unreadable<T: DeserializeOwned + Default>(home: &Home, name: &str) -> T {
+    load_named_keeping_unreadable_at(home, name, chrono::Utc::now())
+}
+
+/// Testable implementation of [`load_named_keeping_unreadable`] using an injected `now`
+/// timestamp for both the backup filename and the Trail Rule record.
+pub fn load_named_keeping_unreadable_at<T: DeserializeOwned + Default>(
+    home: &Home,
+    name: &str,
+    now: Timestamp,
+) -> T {
     let path = home.state_dir().join(format!("{name}.json"));
-    let read = std::fs::read(&path)
+    let raw = std::fs::read(&path);
+    let bytes_len = match &raw {
+        Ok(bytes) => Some(bytes.len() as u64),
+        Err(_) => std::fs::metadata(&path).ok().map(|m| m.len()),
+    };
+    let read = raw
         .map_err(anyhow::Error::from)
         .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?));
     match read {
@@ -1167,18 +1190,56 @@ pub fn load_named_keeping_unreadable<T: DeserializeOwned + Default>(home: &Home,
             T::default()
         }
         Err(err) => {
-            let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+            let stamp = now.format("%Y%m%dT%H%M%SZ");
             let copy = path.with_extension(format!("json.unreadable-{stamp}"));
-            match std::fs::copy(&path, &copy) {
-                Ok(_) => tracing::warn!(
-                    "{}: cannot read it ({err:#}); starting fresh, with a copy in {}",
+            let (copied, copy_error) = match std::fs::copy(&path, &copy) {
+                Ok(_) => {
+                    tracing::warn!(
+                        "{}: cannot read it ({err:#}); starting fresh, with a copy in {}",
+                        path.display(),
+                        copy.display()
+                    );
+                    (Some(copy.clone()), None)
+                }
+                Err(copy_err) => {
+                    tracing::warn!(
+                        "{}: cannot read it ({err:#}) or copy it ({copy_err}); starting fresh",
+                        path.display()
+                    );
+                    (None, Some(copy_err.to_string()))
+                }
+            };
+            let cause = match (&copied, &copy_error) {
+                (Some(saved), _) => format!(
+                    "{}: unreadable state file ({err:#}); set aside copy at {} and restarted from default",
+                    path.display(),
+                    saved.display()
+                ),
+                (None, Some(copy_err)) => format!(
+                    "{}: unreadable state file ({err:#}); copying to {} failed ({copy_err}); restarted from default",
                     path.display(),
                     copy.display()
                 ),
-                Err(copy_err) => tracing::warn!(
-                    "{}: cannot read it ({err:#}) or copy it ({copy_err}); starting fresh",
+                (None, None) => format!(
+                    "{}: unreadable state file ({err:#}); restarted from default",
                     path.display()
                 ),
+            };
+            let record = serde_json::json!({
+                "at": now,
+                "kind": "unreadable_state_file",
+                "cause": cause,
+                "subject": {
+                    "name": name,
+                    "path": path,
+                    "copy": copied,
+                    "bytes": bytes_len,
+                    "error": format!("{err:#}"),
+                    "copy_error": copy_error,
+                },
+            });
+            if let Err(rec_err) = append_daemon_drop(home, &record) {
+                tracing::warn!("recording unreadable state file trail for {name}: {rec_err:#}");
             }
             T::default()
         }
@@ -1859,6 +1920,55 @@ mod tests {
                 session_id: "conv-keep".into(),
                 step_idx: 15,
             }]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_state_file_is_copied_aside_and_recorded_in_daemon_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        std::fs::create_dir_all(home.state_dir()).unwrap();
+        let original = home.state_dir().join("worktrees.json");
+        let corrupt = "{not valid json";
+        std::fs::write(&original, corrupt).unwrap();
+
+        let at: Timestamp = "2030-06-15T12:34:56Z".parse().unwrap();
+        let loaded: BTreeMap<String, String> =
+            load_named_keeping_unreadable_at(&home, "worktrees", at);
+        assert!(loaded.is_empty());
+
+        let expected_copy = home
+            .state_dir()
+            .join("worktrees.json.unreadable-20300615T123456Z");
+        assert!(expected_copy.exists(), "unreadable copy must be saved");
+        assert_eq!(std::fs::read_to_string(&expected_copy).unwrap(), corrupt);
+
+        let trail_path = home.state_dir().join("daemon-drops.jsonl");
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trail_path)
+            .expect("daemon-drops.jsonl trail record must be written")
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let rec = &lines[0];
+        assert_eq!(rec["at"], "2030-06-15T12:34:56Z");
+        assert_eq!(rec["kind"], "unreadable_state_file");
+        assert_eq!(rec["subject"]["name"], "worktrees");
+        assert_eq!(
+            rec["subject"]["path"].as_str(),
+            Some(original.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            rec["subject"]["copy"].as_str(),
+            Some(expected_copy.to_string_lossy().as_ref())
+        );
+        assert_eq!(rec["subject"]["bytes"], corrupt.len() as u64);
+        assert!(
+            rec["cause"]
+                .as_str()
+                .unwrap()
+                .contains(expected_copy.to_string_lossy().as_ref()),
+            "cause must name the copy: {rec}"
         );
     }
 }
