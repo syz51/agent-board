@@ -60,6 +60,24 @@
       "views": ["desktop-light"]
     },
     {
+      "id": "runs",
+      "title": "Runs",
+      "path": "/runs",
+      "views": ["desktop-light", "desktop-dark", "phone-light"]
+    },
+    {
+      "id": "health",
+      "title": "Health",
+      "path": "/health",
+      "views": ["desktop-light", "desktop-dark", "phone-light"]
+    },
+    {
+      "id": "schedules",
+      "title": "Schedules",
+      "path": "/schedules",
+      "views": ["desktop-light", "phone-light"]
+    },
+    {
       "id": "empty",
       "title": "Empty board",
       "path": "/boards/sandbox",
@@ -138,6 +156,21 @@
         "id": "ask-answer-flow",
         "screen": "ask",
         "assertion": "The ask question, selectable options, reply input, and primary Send button are visually unambiguous alongside the related task and handoff context."
+      },
+      {
+        "id": "runs-ledger-scan",
+        "screen": "runs",
+        "assertion": "Active and recent managed/interactive runs scan cleanly with clear status, device, board, and filter controls across desktop and phone viewports."
+      },
+      {
+        "id": "health-overview-clarity",
+        "screen": "health",
+        "assertion": "Fleet posture, device status/capacity, usage buckets, and scheduler health read cleanly without clipped metrics or color-only indicators."
+      },
+      {
+        "id": "schedules-inventory-scan",
+        "screen": "schedules",
+        "assertion": "Scheduled jobs, grouping/filters, status indicators, and cadence metadata scan cleanly across desktop and phone viewports."
       },
       {
         "id": "outage-vs-empty-distinction",

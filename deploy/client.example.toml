@@ -4,7 +4,10 @@ server = "https://board-host.your-tailnet.ts.net"
 device = "my-workstation"
 dispatch_mode = "auto"
 runs_at_once = 4
-runners = ["t3", "acp", "deterministic"]
+# Runner preference order for managed workers; add "t3" if using T3 Code as a runner.
+runners = ["acp", "deterministic"]
+# Adapt judge reasoning effort by risk/kind/diff (default true; set false to keep models fixed).
+# adaptive_review_effort = true
 
 [projects]
 "github.com/org/repo" = "/path/to/repo"
@@ -19,18 +22,87 @@ runners = ["t3", "acp", "deterministic"]
 # goal = "Do not file per-PR deploy proposals."
 
 # Optional headless ACP runner for single-shot judges and autonomous workers.
+# Prefer `permission_policy = "allow"` over `--dangerously-skip-permissions` so
+# every permission decision is recorded per the Trail Rule.
 # [acp_runner]
 # bin = "/usr/local/bin/agy"
-# args = ["acp", "--dangerously-skip-permissions"]
+# args = ["acp"]
 # model = "gemini-4-neon"
+# permission_policy = "allow"      # "allow" | "deny"
+# idle_timeout_secs = 1800
+# turn_timeout_secs = 0            # 0 = unbounded (guarded by idle_timeout_secs)
+# cancel_grace_secs = 15
+#
+# Optional Linux `systemd-run --user --scope` cgroup isolation for ACP runs:
+# [acp_runner.cgroup]
+# enabled = true
+# memory_max = "4G"
+# cpu_quota = "200%"
+# tasks_max = 256
+# slice = "agent-board-runs.slice"
 
-# Optional lossless transcript archival (uploads raw JSONL verbatim with SHA-256
-# so `board logs <run-id> --transcript` can read completed runs across devices).
-# Under launchd/systemd where STORAGE_CATALOG / STORAGE_MACHINE are not inherited
-# from your login shell, pass `--catalog` and `--machine` explicitly in `command`.
-[archive]
-enabled = true
-uri_prefix = "cloud:archive/agent-board/runs"
-command = ["storagectl", "put", "{file}", "{uri}"]
-# Optional per-invocation timeout in seconds (default: 120).
+# Optional Layer-3 interactive host plugin (`board host`, `board pr`, ask surfacing).
+# [interactive_host]
+# kind = "auto"                    # "auto" | "orca" | "herdr" | "t3" | "none"
+# auto_surface_ask_reasons = []    # e.g. ["design", "intent"]
+# orca_bin = "/Applications/Orca.app/Contents/Resources/bin/orca"
+# environment = "local"
+# agent = "antigravity"
+
+# Optional per-kind judge model overrides (unset kinds fall back to [judge_model] -> [thread_model]).
+# [judge_models.review]
+# provider = "antigravity"
+# model = "gemini-4-neon"
+# options = { thought_level = "high" }
+# [judge_models.review_light]
+# provider = "antigravity"
+# model = "gemini-4-neon"
+# options = { thought_level = "medium" }
+
+# Optional Layer-4 PR watch reactor (`board pr watch`).
+# [pr_watch]
+# enabled = true
+# poll_interval_secs = 60
+# max_cycles = 3
+# ignored_bots = []
+
+# Optional quota-reset auto-resume for local rate-limited interactive sessions.
+# [usage_pace]
+# auto_resume_limited_sessions = true
+
+# Optional CoW Rust build-cache retention under $BOARD_HOME/worktrees/.build-cache.
+# [build_cache]
+# max_per_repo = 2
+# ttl_hours = 4
+
+# Optional host health telemetry reporting (`board report-host` and periodic `board watch`).
+# [telemetry]
+# enabled = false
+# interval_secs = 60
+# ttl_secs = 300
+# collector = "host"
+# resources = true
+# tailscale = true
+# docker = false
+# systemd_services = []
+# systemd_user_services = []
+# launchd_services = []
+# sleepable = false                # set true on laptops expected to sleep offline
+
+# Optional cross-machine scheduled-job reporting (`board report-host` / `/schedules`).
+# [schedules]
+# enabled = false
+# launchd = false
+# systemd_timers = false
+# systemd_user_timers = false
+# crontab = false
+# categories = { "backup" = "backup" }
+
+# Optional lossless transcript archival (disabled by default; uploads raw JSONL with
+# SHA-256 so `board logs <run-id> --transcript` can read completed runs across devices).
+# `command` executes directly (no shell) and expands {file}, {run_id}, {board}, {uri}.
+# [archive]
+# enabled = false
+# uri_prefix = "s3://your-archive-bucket/agent-board/runs"
+# command = ["aws", "s3", "cp", "{file}", "{uri}"]
 # timeout_secs = 120

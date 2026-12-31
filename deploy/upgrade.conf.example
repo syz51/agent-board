@@ -1,0 +1,28 @@
+# Copy to ~/.config/agent-board/upgrade.conf (or pass --config FILE to deploy/upgrade.sh).
+# One host per line; blank lines and `#` comments are ignored.
+#
+# Syntax (see deploy/upgrade.sh --help and docs/DEPLOY.md):
+#   server <ssh-target> [clone=/opt/agent-board] [db=/var/lib/agent-board/board.db] [port=7377] [identity=FILE]
+#   device local [watch=yes|no]
+#   device <ssh-target> [identity=FILE] [watch=yes|no] [install=cargo|image] [bin=/usr/local/bin/board] [pull=auto|yes|no] [mirror=HOST]
+#
+# Notes:
+# - Pre-populate ~/.ssh/known_hosts and use key-only auth (upgrade.sh runs with BatchMode=yes).
+# - `watch=no` installs `board` without restarting a `board watch` daemon.
+# - `install=image` copies `/usr/local/bin/board` from the verified server container image
+#   instead of compiling with `cargo` (supports `bin=`, `pull=auto|yes|no`, and `mirror=HOST`).
+
+# Exactly one server line (reached over SSH, never `local`):
+server root@board-host.your-tailnet.ts.net clone=/opt/agent-board db=/var/lib/agent-board/board.db port=7377 identity=~/.ssh/id_ed25519
+
+# This workstation (builds/signs locally and restarts launchd/systemd `board watch`):
+device local
+
+# Another macOS/Linux runner built via cargo:
+# device alice@laptop-b.your-tailnet.ts.net identity=~/.ssh/id_ed25519
+
+# A Linux server/runner installing the static binary directly from the verified container image:
+# device runner@linux-runner.your-tailnet.ts.net install=image bin=/usr/local/bin/board pull=auto
+
+# A control/service host that runs `board report-host` without `board watch`:
+# device ops@service-host.your-tailnet.ts.net install=image watch=no
