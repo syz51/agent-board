@@ -3475,7 +3475,7 @@ fn timed_env(
 // Debug builds of the hook give the server exactly the share in `SHARE_ENV`, from just
 // before its first request, however long the local steps and the client build take, so a
 // test of the breaker does not depend on the runner's speed.
-use board::hook::SHARE_ENV;
+use board::hook::{SHARE_ENV, T3_BUDGET_ENV};
 /// A fair share: enough to judge the server.
 const FAIR_SHARE: [(&str, &str); 1] = [(SHARE_ENV, "1000")];
 /// The share of a T3 thread's hooks. Before its server share, a T3 hook reads the process
@@ -3483,6 +3483,9 @@ const FAIR_SHARE: [(&str, &str); 1] = [(SHARE_ENV, "1000")];
 /// budget, so the hook registered nothing. With a share set, debug builds
 /// give the local steps a limit no machine's load reaches.
 const T3_SHARE: (&str, &str) = (SHARE_ENV, "1500");
+/// Debug-build T3 lookup budget for non-timeout `fake_t3(..., false)` tests so parallel
+/// `cargo test --workspace` shell-spawn latency does not exceed `T3_BUDGET` (400 ms).
+const T3_FAST_BUDGET: (&str, &str) = (T3_BUDGET_ENV, "5000");
 /// What a hook whose local steps took most of the budget leaves the server: too little to
 /// judge it.
 const SHORT_SHARE: [(&str, &str); 1] = [(SHARE_ENV, "300")];
@@ -4916,6 +4919,7 @@ fn antigravity_t3_thread_launch_recovers_parent_from_transcript_and_delayed_flus
         &[
             ("T3CODE_THREAD_ID", PARENT),
             ("T3CODE_CLI_PATH", t3.as_str()),
+            T3_FAST_BUDGET,
         ],
     );
 
@@ -4943,6 +4947,7 @@ fn antigravity_t3_thread_launch_recovers_parent_from_transcript_and_delayed_flus
         &[
             ("T3CODE_THREAD_ID", PARENT),
             ("T3CODE_CLI_PATH", t3.as_str()),
+            T3_FAST_BUDGET,
         ],
     );
 
@@ -4981,6 +4986,7 @@ fn antigravity_t3_thread_launch_recovers_parent_from_transcript_and_delayed_flus
         &[
             ("T3CODE_THREAD_ID", PARENT),
             ("T3CODE_CLI_PATH", t3.as_str()),
+            T3_FAST_BUDGET,
         ],
     );
 
@@ -5005,6 +5011,7 @@ fn antigravity_t3_thread_launch_recovers_parent_from_transcript_and_delayed_flus
             &[
                 ("T3CODE_THREAD_ID", child),
                 ("T3CODE_CLI_PATH", t3.as_str()),
+                T3_FAST_BUDGET,
             ],
         );
         assert_eq!(
@@ -5031,6 +5038,7 @@ fn antigravity_t3_thread_launch_recovers_parent_from_transcript_and_delayed_flus
         &[
             ("T3CODE_THREAD_ID", CHILD_IGNORED),
             ("T3CODE_CLI_PATH", t3.as_str()),
+            T3_FAST_BUDGET,
         ],
     );
     assert!(
@@ -5121,6 +5129,7 @@ fn antigravity_stale_pending_launch_steps_do_not_flush_across_sessions() {
     let t3_env = [
         ("T3CODE_THREAD_ID", PARENT),
         ("T3CODE_CLI_PATH", t3.as_str()),
+        T3_FAST_BUDGET,
     ];
     e.hook_env(
         "session-start",
@@ -5188,6 +5197,7 @@ fn antigravity_stale_pending_launch_steps_do_not_flush_across_sessions() {
         ("T3CODE_THREAD_ID", PARENT),
         ("T3CODE_CLI_PATH", t3.as_str()),
         ("BOARD_MANAGED", "1"),
+        T3_FAST_BUDGET,
     ];
     e.hook_env(
         "post-tool-use",
@@ -9091,7 +9101,11 @@ fn snapshot_not_found_before_state_registers_with_t3_identity_and_retries_once()
         "user-prompt-submit",
         "claude",
         prompt.clone(),
-        &[("T3CODE_THREAD_ID", thread), ("T3CODE_CLI_PATH", &t3)],
+        &[
+            ("T3CODE_THREAD_ID", thread),
+            ("T3CODE_CLI_PATH", &t3),
+            T3_FAST_BUDGET,
+        ],
     );
     assert!(context(&reply, "UserPromptSubmit").contains("alerts: ok"));
 
@@ -9133,7 +9147,11 @@ fn snapshot_not_found_before_state_registers_with_t3_identity_and_retries_once()
         "user-prompt-submit",
         "claude",
         prompt,
-        &[("T3CODE_THREAD_ID", thread), ("T3CODE_CLI_PATH", &t3)],
+        &[
+            ("T3CODE_THREAD_ID", thread),
+            ("T3CODE_CLI_PATH", &t3),
+            T3_FAST_BUDGET,
+        ],
     );
     assert!(context(&reply, "UserPromptSubmit").contains("alerts: ok"));
     let routes: Vec<String> = e
@@ -9155,6 +9173,113 @@ fn snapshot_not_found_before_state_registers_with_t3_identity_and_retries_once()
     assert_eq!(reg["id"], agent);
     assert_eq!(reg["title"], "Delegated child");
     assert_eq!(reg["native_ids"]["t3_parent"], "parent-1");
+}
+
+#[cfg(unix)]
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds ignore the T3 budget override"
+)]
+fn t3_budget_override_lets_delayed_fake_t3_register_synchronously_without_affecting_default_timeout()
+ {
+    let thread = "thread:delegated-task:command%3Amcp%3Aparent-1%3Adelegate-task%3Achild-override";
+    let agent = format!("t3:{thread}");
+    let agent_state_path = format!("POST /v1/agents/{}/state", enc(&agent));
+    let t3_payload = json!({
+        "thread": {
+            "threadId": thread,
+            "title": "Delayed child",
+            "link": "https://app.example.test/threads/env/child-override",
+            "parentThreadId": "parent-1",
+            "relationshipToParent": "delegate",
+        }
+    })
+    .to_string();
+
+    // 1. Without `T3_BUDGET_ENV`, the 0.7s slow `fake_t3` exceeds the default 400ms
+    //    `T3_BUDGET` and falls back to `Late` (null title) before spawning a background read.
+    let e_default = env();
+    e_default.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&agent, DEVICE, AgentState::Running),
+    );
+    e_default.stub.on(
+        &agent_state_path,
+        agent_fixture(&agent, DEVICE, AgentState::Running),
+    );
+    e_default.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Delta, "<board>\nalerts: ok\n</board>", 30),
+    );
+    let (slow_t3, _, answer) = fake_t3(&e_default.home, true);
+    std::fs::write(&answer, &t3_payload).unwrap();
+    let prompt = e_default.with(
+        "UserPromptSubmit",
+        json!({"prompt": "Background task completed."}),
+    );
+    let _ = e_default.hook_env(
+        "user-prompt-submit",
+        "claude",
+        prompt,
+        &[("T3CODE_THREAD_ID", thread), ("T3CODE_CLI_PATH", &slow_t3)],
+    );
+    let reg = e_default.first_registered();
+    assert!(
+        reg["title"].is_null(),
+        "default T3_BUDGET must still time out 0.7s slow fake_t3: {reg}\n{}",
+        e_default.ran()
+    );
+
+    // 2. With `T3_FAST_BUDGET` (`BOARD_HOOK_T3_BUDGET_MS=5000`), the exact same 0.7s
+    //    `fake_t3` completes synchronously in `ensure_t3_for_register` (UserPromptSubmit)
+    //    and in `thread_at_start` (SessionStart).
+    for (event, payload) in [
+        (
+            "user-prompt-submit",
+            json!({"prompt": "Background task completed."}),
+        ),
+        ("session-start", json!({"source": "startup"})),
+    ] {
+        let e = env();
+        e.stub.on(
+            "POST /v1/agents",
+            agent_fixture(&agent, DEVICE, AgentState::Running),
+        );
+        e.stub.on(
+            &agent_state_path,
+            agent_fixture(&agent, DEVICE, AgentState::Running),
+        );
+        e.stub.on(
+            "GET /v1/snapshot",
+            snapshot_fixture(SnapshotKind::Full, SNAPSHOT, 31),
+        );
+        let (slow_t3, _, answer) = fake_t3(&e.home, true);
+        std::fs::write(&answer, &t3_payload).unwrap();
+        let hook_name = if event == "session-start" {
+            "SessionStart"
+        } else {
+            "UserPromptSubmit"
+        };
+        let _ = e.hook_env(
+            event,
+            "claude",
+            e.with(hook_name, payload),
+            &[
+                ("T3CODE_THREAD_ID", thread),
+                ("T3CODE_CLI_PATH", &slow_t3),
+                T3_FAST_BUDGET,
+            ],
+        );
+        let reg = e.first_registered();
+        assert_eq!(reg["title"], "Delayed child", "{event}: {}", e.ran());
+        assert_eq!(
+            reg["native_ids"]["t3_parent"],
+            "parent-1",
+            "{event}: {}",
+            e.ran()
+        );
+    }
 }
 
 #[tokio::test]
@@ -9345,6 +9470,7 @@ fn antigravity_native_subagent_never_clobbers_parent_session_or_state() {
     let t3_env = [
         ("T3CODE_THREAD_ID", parent_thread),
         ("T3CODE_CLI_PATH", t3.as_str()),
+        T3_FAST_BUDGET,
     ];
 
     // 1. Parent runs SessionStart, PreInvocation, PostToolUse (invoke_subagent with prose
@@ -9566,6 +9692,7 @@ fn antigravity_native_subagent_never_clobbers_parent_session_or_state() {
         ("T3CODE_THREAD_ID", parent_thread),
         ("T3CODE_CLI_PATH", t3.as_str()),
         ("ANTIGRAVITY_APP_DATA_DIR", app_data_str.as_str()),
+        T3_FAST_BUDGET,
     ];
     let (reply, _) = e.hook_env(
         "user-prompt-submit",
@@ -10976,7 +11103,7 @@ fn post_tool_use_t3_thread_interrupt_uses_t3_bin_fallback_when_configured() {
         agent_fixture(&child_agent, DEVICE, AgentState::Idle),
     );
 
-    let parent_env = [("T3CODE_THREAD_ID", parent_tid)];
+    let parent_env = [("T3CODE_THREAD_ID", parent_tid), T3_FAST_BUDGET];
 
     // 1. Fake `t3` reports child is still busy -> no POST /state call.
     std::fs::write(
@@ -11070,6 +11197,11 @@ fn board_and_nested_hook_helpers_clear_managed_hook_env_by_default() {
         env_entry(&clean, "BOARD_MANAGED"),
         Some(None),
         "board_command must clear inherited BOARD_MANAGED"
+    );
+    assert_eq!(
+        env_entry(&clean, T3_BUDGET_ENV),
+        Some(None),
+        "board_command must clear inherited T3_BUDGET_ENV"
     );
 
     let overridden = board_command(
