@@ -68,8 +68,9 @@ or marked truncated.
    that bust 200k+ KV caches.
 6. File what remains: the scope your task still needs as sub-tasks (`--parent` on the same
    board only; across boards mention the task in `--body` or use `--blocker`), work you find
-   outside your task as proposals (below). Follow any per-board release rules in
-   `## Assignment`.
+   outside your task as proposals (below). Do not split one-off post-deploy commands into
+   `auto=false` child tasks when the board's `after-merge` review handles them. Follow any
+   per-board release rules in `## Assignment`.
 7. Do not spawn an internal `diff-review` subagent: the board's independent review judge
    reviews your pull request after you park the task.
 8. Open PRs as draft (`gh pr create --draft` or `draft: true`) so auto-merge skips them;
@@ -80,7 +81,10 @@ or marked truncated.
    open PRs. Do not turn on auto-merge and do not merge it: the review judge decides.
    Never wait for CI.
 9. Park your task in `review` (`board update` / `task_update`) with a note naming the PR
-   (or result file/note/report if no PR). When your PR also does another task, park yours
+   (or result file/note/report if no PR). For no-PR live host/board config tasks, back up
+   the config before editing, validate with a dry-run/reload check, add a `board note`
+   with `pr: none` on its own line, and park via `board update <id> --status review
+   --skip-git-check`. When your PR also does another task, park yours
    in `review` first, then park it in `review` (claims open tasks) and note the same PR URL
    and every task id it serves on each task (and in the PR body): a blocker in review that
    is its ancestor or yours does not hold it.
