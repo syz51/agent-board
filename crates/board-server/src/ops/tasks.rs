@@ -4402,7 +4402,50 @@ fn update_inner(
     }
     let actor = actor_agent.map_or("user", AgentId::as_str);
     let from = task.status;
-    let to = req.status.unwrap_or(from);
+    // Clearing `wait_for_device` on a blocked task without specifying `status` auto-resumes it
+    // to its stored `wait_resume_status` (`review` when still owned, else `open`) when no
+    // `blocked_reason`, undone blocker, or open ask remains — matching device-online unparking.
+    let mut prechecked_blockers: Option<Vec<TaskId>> = None;
+    let mut auto_resumed_from_device_wait = false;
+    let mut open_ask_blocking_device_clear: Option<i64> = None;
+    let to = if req.status.is_none()
+        && from == TaskStatus::Blocked
+        && matches!(req.wait_for_device, Some(None))
+        && task.wait_for_device.is_some()
+        && req.blocked_reason.is_none()
+        && task.blocked_reason.is_none()
+    {
+        let effective_blockers = match &req.blockers {
+            Some(new) => {
+                let checked = check_blockers(cx, Some(id), new)?;
+                prechecked_blockers.insert(checked).as_slice()
+            }
+            None => task.blockers.as_slice(),
+        };
+        if undone_blockers(cx, effective_blockers)?.is_empty() {
+            if let Some(ask_id) = open_ask(cx, id)? {
+                open_ask_blocking_device_clear = Some(ask_id);
+                TaskStatus::Blocked
+            } else {
+                let stored_resume: Option<String> = cx
+                    .db
+                    .prepare_cached("SELECT wait_resume_status FROM tasks WHERE id = ?1")?
+                    .query_row([id.as_str()], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten();
+                auto_resumed_from_device_wait = true;
+                if stored_resume.as_deref() == Some("review") && task.owner.is_some() {
+                    TaskStatus::Review
+                } else {
+                    TaskStatus::Open
+                }
+            }
+        } else {
+            TaskStatus::Blocked
+        }
+    } else {
+        req.status.unwrap_or(from)
+    };
     let was_proposal = task.is_proposal.unwrap_or(false);
     let effective_is_proposal = req.proposal.unwrap_or(was_proposal);
     let effective_auto = if req.proposal == Some(true) && !was_proposal {
@@ -4592,7 +4635,10 @@ fn update_inner(
 
     let blockers = match &req.blockers {
         Some(new) => {
-            let new = check_blockers(cx, Some(id), new)?;
+            let new = match prechecked_blockers {
+                Some(checked) => checked,
+                None => check_blockers(cx, Some(id), new)?,
+            };
             // The same set in another order is no change.
             let as_set = |list: &[TaskId]| list.iter().cloned().collect::<HashSet<TaskId>>();
             if as_set(&new) != as_set(&task.blockers) {
@@ -4658,7 +4704,10 @@ fn update_inner(
         let reason = req
             .blocked_reason
             .clone()
-            .or_else(|| task.blocked_reason.clone());
+            .or_else(|| task.blocked_reason.clone())
+            .or_else(|| {
+                open_ask_blocking_device_clear.map(|ask_id| format!("waiting on ask #{ask_id}"))
+            });
         if reason.is_none()
             && wait_for_device.is_none()
             && undone_blockers(cx, &blockers)?.is_empty()
@@ -5096,6 +5145,16 @@ fn update_inner(
     }
     if fields.contains(&"wait_for_device") {
         payload["wait_for_device"] = serde_json::json!(wait_for_device);
+        if let Some(ref prev_dev) = task.wait_for_device {
+            payload["previous_wait_for_device"] = serde_json::json!(prev_dev);
+        }
+    }
+    if auto_resumed_from_device_wait {
+        payload["cause"] = serde_json::json!("wait_for_device_cleared");
+    }
+    if let Some(ask_id) = open_ask_blocking_device_clear {
+        payload["open_ask"] = serde_json::json!(ask_id);
+        payload["blocked_reason"] = serde_json::json!(blocked_reason);
     }
     if fields.contains(&"owner") {
         payload["owner"] = serde_json::json!(owner);
