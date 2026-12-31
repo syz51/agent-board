@@ -7607,6 +7607,16 @@ async fn daemon_memory_gate_startup_reservation_hysteresis_trail_and_determinist
     assert_eq!(mem.avail_gib, Some(7.5));
     assert_eq!(mem.startup_reserved_gib, Some(2.0));
     assert!(!mem.gate_tripped);
+    assert!(daemon.memory_limits_units(4, now));
+    assert!(!daemon.memory_limits_units(3, now));
+    let (_, cap_load) = daemon.weighted_load_at(4, now);
+    assert!(
+        cap_load.contains("capped by memory_gate")
+            && cap_load.contains("effective_free=3, mem_free_cap=3")
+            && cap_load.contains("avail=7.50GiB")
+            && cap_load.contains("startup_reserved=2.00GiB"),
+        "expected mem_free_cap details in weighted_load: {cap_load}"
+    );
 
     // After 95s (> 90s startup window), startup reservation expires -> mem_free = floor((7.5-2.5)/1.0) = 5.
     let later = now + TimeDelta::seconds(75);
@@ -7637,6 +7647,16 @@ async fn daemon_memory_gate_startup_reservation_hysteresis_trail_and_determinist
     assert!(daemon.memory_gate_tripped());
     assert!(daemon.weighted_full(1));
     assert!(!daemon.weighted_full(0));
+    assert!(daemon.memory_limits_units(2, later));
+    let (_, tripped_load) = daemon.weighted_load_at(2, later);
+    assert!(
+        tripped_load.contains("memory_gate tripped")
+            && tripped_load.contains("effective_free=0, mem_free_cap=0")
+            && tripped_load.contains("avail=2.10GiB")
+            && tripped_load.contains("free_pct=17.0%")
+            && tripped_load.contains("pressure_level=2"),
+        "expected tripped memory_gate details in weighted_load: {tripped_load}"
+    );
     let hb_tripped = daemon.build_heartbeat_at(later);
     assert_eq!(hb_tripped.free_units, Some(0));
     assert!(hb_tripped.memory.as_ref().unwrap().gate_tripped);

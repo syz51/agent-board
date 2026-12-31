@@ -502,7 +502,7 @@ impl Daemon {
             let flat_limit = device::worker_limit(daemon_limit);
             let needed_units = device::cost_units_for_task(&task);
             let weighted_mode = self.ctx.config.weight_units.is_some();
-            let weighted_held = self.weighted_full(needed_units);
+            let weighted_held = self.weighted_full_at(needed_units, now);
             let flat_held =
                 !weighted_mode && (self.worker_runs() >= flat_limit || self.runs() >= daemon_limit);
             if self.load_unknown().is_some()
@@ -510,16 +510,27 @@ impl Daemon {
                 || weighted_held
                 || self.worker_turns.another_first(slug, waited)
             {
-                let (limit, load) = if weighted_mode || (!flat_held && weighted_held) {
-                    self.weighted_load(needed_units)
+                let use_weighted = weighted_mode || (!flat_held && weighted_held);
+                let (limit, load) = if use_weighted {
+                    self.weighted_load_at(needed_units, now)
                 } else {
                     (flat_limit, self.load())
                 };
+                let memory_capped = use_weighted
+                    && self.load_unknown().is_none()
+                    && self.memory_limits_units(needed_units, now);
                 if self.worker_turns.wait(slug, waited, now) {
-                    tracing::info!(
-                        "{slug}: {} waits for one of the {limit} worker slots of this device; {load}",
-                        task.id
-                    );
+                    if memory_capped {
+                        tracing::info!(
+                            "{slug}: {} waits for memory-gate headroom (limit {limit} worker slots of this device); {load}",
+                            task.id
+                        );
+                    } else {
+                        tracing::info!(
+                            "{slug}: {} waits for one of the {limit} worker slots of this device; {load}",
+                            task.id
+                        );
+                    }
                 }
                 // Each task the limit holds gets its record, not only the one that
                 // started the board's wait.
@@ -553,13 +564,21 @@ impl Daemon {
             };
             let task = detail.task.clone();
             let fresh_units = device::cost_units_for_task(&task);
-            if fresh_units > needed_units && self.weighted_full(fresh_units) {
-                let (limit, load) = self.weighted_load(fresh_units);
+            if fresh_units > needed_units && self.weighted_full_at(fresh_units, now) {
+                let (limit, load) = self.weighted_load_at(fresh_units, now);
+                let memory_capped = self.memory_limits_units(fresh_units, now);
                 if self.worker_turns.wait(slug, waited, now) {
-                    tracing::info!(
-                        "{slug}: {} waits for one of the {limit} worker slots of this device; {load}",
-                        task.id
-                    );
+                    if memory_capped {
+                        tracing::info!(
+                            "{slug}: {} waits for memory-gate headroom (limit {limit} worker slots of this device); {load}",
+                            task.id
+                        );
+                    } else {
+                        tracing::info!(
+                            "{slug}: {} waits for one of the {limit} worker slots of this device; {load}",
+                            task.id
+                        );
+                    }
                 }
                 self.record_hold("worker", slug, task.id.as_str(), limit, &load, now);
                 self.note_held(&task.id, &agent, limit, &load, now).await;
