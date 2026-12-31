@@ -455,43 +455,7 @@ impl RemoteInteractiveHost {
                 true,
             )
             .await?;
-        let projects = val["projects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|p| {
-                let name = p["name"].as_str().unwrap_or("?").to_owned();
-                let key = p["key"].as_str().unwrap_or("").to_owned();
-                let id = p["id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        if key.is_empty() {
-                            name.clone()
-                        } else {
-                            key.clone()
-                        }
-                    });
-                let path = p["root_path"]
-                    .as_str()
-                    .or_else(|| p["path"].as_str())
-                    .unwrap_or("?")
-                    .to_owned();
-                RemoteProject {
-                    id,
-                    name,
-                    key,
-                    path,
-                    exists: p["exists"].as_bool() != Some(false),
-                    default_branch: p["default_branch"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
-                }
-            })
-            .collect();
-        Ok(RemoteProjectsList { device, projects })
+        Ok(parse_projects_list(device, &val))
     }
 
     pub async fn list_sessions(&self, req: RemoteSessionsRequest) -> Result<RemoteSessionsList> {
@@ -525,54 +489,7 @@ impl RemoteInteractiveHost {
                 prefer_order,
             )
             .await?;
-        let unread_projects = val["unread_projects"].as_u64().unwrap_or(0);
-        let raw_items = val["sessions"]
-            .as_array()
-            .or_else(|| val["threads"].as_array());
-        let sessions: Vec<RemoteSessionItem> = raw_items
-            .into_iter()
-            .flatten()
-            .map(|t| RemoteSessionItem {
-                session_id: t["session_id"]
-                    .as_str()
-                    .or_else(|| t["thread_id"].as_str())
-                    .unwrap_or("?")
-                    .to_owned(),
-                agent_id: t["agent_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                host_kind: t["host_kind"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                title: t["title"].as_str().unwrap_or("").to_owned(),
-                status: t["status"].as_str().unwrap_or("?").to_owned(),
-                project: t["project"].as_str().unwrap_or("?").to_owned(),
-                cwd: t["cwd"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                updated_at: t["updated_at"].as_str().unwrap_or("").to_owned(),
-                deep_link: t["deep_link"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                last_message: t["last_message"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                settled: t["settled"].as_bool() == Some(true),
-                open_prs: t["open_prs"].as_u64().unwrap_or(0),
-            })
-            .collect();
-        let total = val["total"].as_u64().unwrap_or(sessions.len() as u64);
-        Ok(RemoteSessionsList {
-            device,
-            sessions,
-            total,
-            unread_projects,
-        })
+        Ok(parse_sessions_list(device, &val))
     }
 
     pub async fn read_session(&self, req: RemoteSessionReadRequest) -> Result<RemoteSessionRead> {
@@ -597,60 +514,7 @@ impl RemoteInteractiveHost {
                 false,
             )
             .await?;
-        let messages = val["messages"].as_array().cloned().unwrap_or_default();
-        let last_message = val["last_message"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                messages
-                    .last()
-                    .and_then(|m| m["text"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
-        Ok(RemoteSessionRead {
-            device,
-            session_id: val["session_id"]
-                .as_str()
-                .or_else(|| val["thread_id"].as_str())
-                .unwrap_or("?")
-                .to_owned(),
-            agent_id: val["agent_id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            host_kind: val["host_kind"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            project: val["project"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            cwd: val["cwd"]
-                .as_str()
-                .or_else(|| val["worktree"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            status: val["status"].as_str().unwrap_or("?").to_owned(),
-            title: val["title"].as_str().unwrap_or("").to_owned(),
-            run_count: val["run_count"].as_u64(),
-            branch: val["branch"].as_str().map(str::to_owned),
-            deep_link: val["deep_link"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            updated_at: val["updated_at"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            last_message,
-            settled: val["settled"].as_bool() == Some(true),
-            archived: val["archived"].as_bool() == Some(true),
-            messages,
-            omitted_messages: val["omitted_messages"].as_u64().unwrap_or(0),
-        })
+        Ok(parse_session_read(device, &val))
     }
 
     pub async fn launch_session(
@@ -709,44 +573,7 @@ impl RemoteInteractiveHost {
                 timeout_secs,
             )
             .await?;
-        Ok(RemoteSessionLaunch {
-            device,
-            session_id: val["session_id"]
-                .as_str()
-                .or_else(|| val["thread_id"].as_str())
-                .unwrap_or("?")
-                .to_owned(),
-            agent_id: val["agent_id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            host_kind: val["host_kind"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            project: val["project"].as_str().unwrap_or("?").to_owned(),
-            cwd: val["cwd"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            title: val["title"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            deep_link: val["deep_link"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            updated_at: val["updated_at"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            status: val["status"].as_str().unwrap_or("starting").to_owned(),
-            reply: val["reply"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        })
+        Ok(parse_session_launch(device, &val))
     }
 
     pub async fn send_message(&self, req: RemoteSessionSendRequest) -> Result<RemoteSessionSend> {
@@ -778,38 +605,7 @@ impl RemoteInteractiveHost {
                 timeout_secs,
             )
             .await?;
-        let reply = val["reply"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let last_message = val["last_message"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| reply.clone());
-        Ok(RemoteSessionSend {
-            device,
-            session_id: val["session_id"]
-                .as_str()
-                .or_else(|| val["thread_id"].as_str())
-                .unwrap_or("?")
-                .to_owned(),
-            host_kind: val["host_kind"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            delivered: val["delivered"]
-                .as_bool()
-                .or_else(|| val["sent"].as_bool())
-                .unwrap_or(true),
-            status: val["status"].as_str().unwrap_or("queued").to_owned(),
-            title: val["title"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            last_message,
-            reply,
-        })
+        Ok(parse_session_send(device, &val))
     }
 
     pub async fn interrupt_session(
@@ -858,4 +654,238 @@ fn is_fallback_err(err: &anyhow::Error) -> bool {
     msg.contains("not found")
         || msg.contains("unknown project")
         || msg.contains(NO_INTERACTIVE_HOST_MARKER)
+}
+
+/// Parses a `host.projects.list` / `device_rpc::handle_projects_list` JSON payload into
+/// a typed [`RemoteProjectsList`].
+pub(crate) fn parse_projects_list(device: DeviceName, val: &Value) -> RemoteProjectsList {
+    let projects = val["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let name = p["name"].as_str().unwrap_or("?").to_owned();
+            let key = p["key"].as_str().unwrap_or("").to_owned();
+            let id = p["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if key.is_empty() {
+                        name.clone()
+                    } else {
+                        key.clone()
+                    }
+                });
+            let path = p["root_path"]
+                .as_str()
+                .or_else(|| p["path"].as_str())
+                .unwrap_or("?")
+                .to_owned();
+            RemoteProject {
+                id,
+                name,
+                key,
+                path,
+                exists: p["exists"].as_bool() != Some(false),
+                default_branch: p["default_branch"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            }
+        })
+        .collect();
+    RemoteProjectsList { device, projects }
+}
+
+/// Parses a `host.sessions.list` / `device_rpc::handle_sessions_list` JSON payload into
+/// a typed [`RemoteSessionsList`].
+pub(crate) fn parse_sessions_list(device: DeviceName, val: &Value) -> RemoteSessionsList {
+    let unread_projects = val["unread_projects"].as_u64().unwrap_or(0);
+    let raw_items = val["sessions"]
+        .as_array()
+        .or_else(|| val["threads"].as_array());
+    let sessions: Vec<RemoteSessionItem> = raw_items
+        .into_iter()
+        .flatten()
+        .map(|t| RemoteSessionItem {
+            session_id: t["session_id"]
+                .as_str()
+                .or_else(|| t["thread_id"].as_str())
+                .unwrap_or("?")
+                .to_owned(),
+            agent_id: t["agent_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            host_kind: t["host_kind"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            title: t["title"].as_str().unwrap_or("").to_owned(),
+            status: t["status"].as_str().unwrap_or("?").to_owned(),
+            project: t["project"].as_str().unwrap_or("?").to_owned(),
+            cwd: t["cwd"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            updated_at: t["updated_at"].as_str().unwrap_or("").to_owned(),
+            deep_link: t["deep_link"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            last_message: t["last_message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            settled: t["settled"].as_bool() == Some(true),
+            open_prs: t["open_prs"].as_u64().unwrap_or(0),
+        })
+        .collect();
+    let total = val["total"].as_u64().unwrap_or(sessions.len() as u64);
+    RemoteSessionsList {
+        device,
+        sessions,
+        total,
+        unread_projects,
+    }
+}
+
+/// Parses a `host.session.read` / `device_rpc::handle_session_read` JSON payload into
+/// a typed [`RemoteSessionRead`].
+pub(crate) fn parse_session_read(device: DeviceName, val: &Value) -> RemoteSessionRead {
+    let messages = val["messages"].as_array().cloned().unwrap_or_default();
+    let last_message = val["last_message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            messages
+                .last()
+                .and_then(|m| m["text"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    RemoteSessionRead {
+        device,
+        session_id: val["session_id"]
+            .as_str()
+            .or_else(|| val["thread_id"].as_str())
+            .unwrap_or("?")
+            .to_owned(),
+        agent_id: val["agent_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        host_kind: val["host_kind"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        project: val["project"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        cwd: val["cwd"]
+            .as_str()
+            .or_else(|| val["worktree"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        status: val["status"].as_str().unwrap_or("?").to_owned(),
+        title: val["title"].as_str().unwrap_or("").to_owned(),
+        run_count: val["run_count"].as_u64(),
+        branch: val["branch"].as_str().map(str::to_owned),
+        deep_link: val["deep_link"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        updated_at: val["updated_at"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        last_message,
+        settled: val["settled"].as_bool() == Some(true),
+        archived: val["archived"].as_bool() == Some(true),
+        messages,
+        omitted_messages: val["omitted_messages"].as_u64().unwrap_or(0),
+    }
+}
+
+/// Parses a `host.session.launch` / `device_rpc::handle_session_launch` JSON payload into
+/// a typed [`RemoteSessionLaunch`].
+pub(crate) fn parse_session_launch(device: DeviceName, val: &Value) -> RemoteSessionLaunch {
+    RemoteSessionLaunch {
+        device,
+        session_id: val["session_id"]
+            .as_str()
+            .or_else(|| val["thread_id"].as_str())
+            .unwrap_or("?")
+            .to_owned(),
+        agent_id: val["agent_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        host_kind: val["host_kind"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        project: val["project"].as_str().unwrap_or("?").to_owned(),
+        cwd: val["cwd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        title: val["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        deep_link: val["deep_link"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        updated_at: val["updated_at"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        status: val["status"].as_str().unwrap_or("starting").to_owned(),
+        reply: val["reply"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    }
+}
+
+/// Parses a `host.session.send` / `device_rpc::handle_session_send` JSON payload into
+/// a typed [`RemoteSessionSend`].
+pub(crate) fn parse_session_send(device: DeviceName, val: &Value) -> RemoteSessionSend {
+    let reply = val["reply"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let last_message = val["last_message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| reply.clone());
+    RemoteSessionSend {
+        device,
+        session_id: val["session_id"]
+            .as_str()
+            .or_else(|| val["thread_id"].as_str())
+            .unwrap_or("?")
+            .to_owned(),
+        host_kind: val["host_kind"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        delivered: val["delivered"]
+            .as_bool()
+            .or_else(|| val["sent"].as_bool())
+            .unwrap_or(true),
+        status: val["status"].as_str().unwrap_or("queued").to_owned(),
+        title: val["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        last_message,
+        reply,
+    }
 }

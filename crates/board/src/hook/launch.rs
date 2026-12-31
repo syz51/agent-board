@@ -38,8 +38,13 @@ use crate::daemon::device;
 use crate::identity::{RepoInfo, T3_THREAD_ENV, resolve_agent};
 use crate::state;
 
-/// The T3 tools that start a thread, as their MCP server names them.
-const T3_LAUNCH_TOOLS: [&str; 3] = ["delegate_task", "t3_thread_launch", "create_threads"];
+/// The interactive-host / T3 tools that start a session/thread, as their MCP servers name them.
+const T3_LAUNCH_TOOLS: [&str; 4] = [
+    "delegate_task",
+    "t3_thread_launch",
+    "create_threads",
+    "host_session_launch",
+];
 
 /// Subagent launch tools (Claude Code `Agent`, Antigravity `invoke_subagent`). Refused on a
 /// paused board; never counted against the T3 device run limit.
@@ -64,14 +69,17 @@ const COUNT_BUDGET: Duration = device::COUNT_BUDGET;
 const UNCHECKED_NOTE_EVERY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 
 /// How long the server has to take the note of a refusal; later, the file is the record.
-const NOTE_BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const NOTE_BUDGET: Duration = Duration::from_secs(2);
 
-/// Strips an MCP server prefix (`mcp__<server>__<tool>` or `mcp_t3-code_<tool>`) when present.
+/// Strips an MCP server prefix (`mcp__<server>__<tool>`, `mcp_t3-code_<tool>`,
+/// `mcp_board_<tool>`, or `mcp_copilot_<tool>`) when present.
 fn strip_mcp_prefix(tool: &str) -> Option<&str> {
     tool.strip_prefix("mcp__")
         .and_then(|t| t.rsplit_once("__"))
         .map(|(_, name)| name)
         .or_else(|| tool.strip_prefix("mcp_t3-code_"))
+        .or_else(|| tool.strip_prefix("mcp_board_"))
+        .or_else(|| tool.strip_prefix("mcp_copilot_"))
 }
 
 /// Parses `val` as a JSON object when it is already an object or a JSON-stringified object.
@@ -198,7 +206,7 @@ fn local_environment(home: &Home, runtime: Runtime, session: Option<&str>) -> Op
 
 /// The name of the record of a refused call: the same call of the same session has the
 /// same name, so that its repeats add to one record.
-fn record_name(session: Option<&str>, tool: &str, call: &Value) -> String {
+pub(crate) fn record_name(session: Option<&str>, tool: &str, call: &Value) -> String {
     use sha2::{Digest as _, Sha256};
     let mut hash = Sha256::new();
     for part in [session.unwrap_or_default(), tool, &call.to_string()] {
@@ -278,9 +286,29 @@ struct PauseAgain<'a> {
     tool_use: Option<&'a str>,
 }
 
-/// Decides the launch of `input`: refuses it on a paused board (for T3 threads and
-/// subagents) or past the device run limit (for T3 threads), writing its Trail Rule record
-/// before refusing.
+/// Shared inputs for paused-board and device-run-limit launch guardrails, used by both
+/// `PreToolUse` hooks (`hook/launch.rs`) and in-process stdio `board mcp` (`host_tools.rs`).
+pub(crate) struct LaunchGuardContext<'a> {
+    pub home: &'a Home,
+    pub config: &'a Config,
+    pub device_name: &'a str,
+    pub client: Option<&'a Client>,
+    pub agent: Option<&'a AgentId>,
+    pub at: Timestamp,
+    pub thread: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub tool: &'a str,
+    pub tool_use: Option<&'a str>,
+    pub raw_input: &'a Value,
+    pub call_args: &'a Value,
+    pub cwd: &'a Path,
+    pub target_project: Option<&'a str>,
+    pub target_project_path: Option<&'a Path>,
+}
+
+/// Decides the launch of `input`: refuses it on a paused board (for T3/host sessions and
+/// subagents) or past the device run limit (for local T3/host sessions), writing its
+/// Trail Rule record before refusing.
 pub(super) async fn check(
     home: &Home,
     runtime: Runtime,
@@ -303,46 +331,95 @@ pub(super) async fn check(
     let call_args = unwrapped_t3
         .as_ref()
         .map_or(&input["tool_input"], |(_, args)| args);
-
-    if let Some(reply) = check_paused(
+    let nested = nested_session(
         home,
-        &config,
-        server,
-        device_name.as_str(),
+        HookEvent::PreToolUse,
         runtime,
+        session,
         explicit_agent,
-        input,
-        call_args,
+    )
+    .await?;
+    let env = |name: &str| std::env::var(name).ok();
+    let agent = resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), nested)?;
+    let client = client_opt(home, server, agent.as_ref()).await?;
+    let cwd = super::input_cwd(input);
+    let target_project = unwrapped_t3.as_ref().and_then(|(name, args)| {
+        (name == "host_session_launch")
+            .then(|| {
+                args["project"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten()
+    });
+    let guard = LaunchGuardContext {
+        home,
+        config: &config,
+        device_name: device_name.as_str(),
+        client: client.as_ref(),
+        agent: agent.as_ref(),
         at,
         thread,
         session,
         tool,
         tool_use,
-    )
-    .await?
-    {
-        return Ok(reply);
+        raw_input: &input["tool_input"],
+        call_args,
+        cwd: &cwd,
+        target_project,
+        target_project_path: None,
+    };
+
+    if let Some(msg) = check_paused_launch(&guard).await? {
+        return Ok(Reply::Deny(msg));
     }
 
     // Subagents (`Agent`, `invoke_subagent`) run inside this session and are subject to the
-    // paused-board check only, not the T3 device run limit.
-    if unwrapped_t3.is_none() {
+    // paused-board check only, not the device run limit.
+    let Some((launch_name, _)) = unwrapped_t3.as_ref() else {
         return Ok(Reply::Nothing);
-    }
+    };
 
-    let limit = device::effective_run_limit(&config);
-    let local = local_environment(home, runtime, session);
-    let asked = threads_asked(call_args, local.as_deref());
-    if asked == 0 {
-        return Ok(Reply::Nothing);
+    let asked = if launch_name == "host_session_launch" {
+        let target_device = call_args["device"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        usize::from(target_device.is_none_or(|d| d == device_name.as_str()))
+    } else {
+        let local = local_environment(home, runtime, session);
+        threads_asked(call_args, local.as_deref())
+    };
+    if let Some(msg) = check_device_run_limit(&guard, asked).await? {
+        return Ok(Reply::Deny(msg));
     }
-    let counted = tokio::time::timeout(COUNT_BUDGET, device::active_runs(home, &config, at)).await;
+    Ok(Reply::Nothing)
+}
+
+/// Checks the local device run limit (reading local `$BOARD_HOME/state/daemon.db`'s
+/// `resource_ledger`/`local_runs` or optional T3 fallback), writing a Trail Rule refusal
+/// record under `$BOARD_HOME/state/refused-launches/` and a note on the caller's `doing`
+/// task before returning `Some(refusal_message)`.
+pub(crate) async fn check_device_run_limit(
+    ctx: &LaunchGuardContext<'_>,
+    asked: usize,
+) -> Result<Option<String>> {
+    if asked == 0 {
+        return Ok(None);
+    }
+    let limit = device::effective_run_limit(ctx.config);
+    let counted = tokio::time::timeout(
+        COUNT_BUDGET,
+        device::active_runs(ctx.home, ctx.config, ctx.at),
+    )
+    .await;
     // What could not be counted: everything when the check timed out, else an unreadable
     // `daemon.db` or T3 projects that could not be listed.
     let (running, unknown) = match counted {
         Ok(load) => (load.running, load.unknown),
         Err(_) => {
-            let cause = if crate::local_db::LocalDb::path_for(home).exists() {
+            let cause = if crate::local_db::LocalDb::path_for(ctx.home).exists() {
                 format!("reading local daemon.db timed out within {COUNT_BUDGET:?}")
             } else {
                 format!("T3 listed no threads within {COUNT_BUDGET:?}")
@@ -352,43 +429,40 @@ pub(super) async fn check(
     };
     if device::fits(running.len(), asked, limit) {
         let Some(cause) = unknown else {
-            return Ok(Reply::Nothing);
+            return Ok(None);
         };
-        // The launch runs: the threads T3 did count leave it room. Its record comes first.
-        let title = title(call_args);
+        // The launch runs: the turns counted leave it room. Its record comes first.
+        let title = title(ctx.call_args);
         let record = Unchecked {
-            at,
+            at: ctx.at,
             cause: &cause,
-            device: device_name.as_str(),
+            device: ctx.device_name,
             limit,
             running: &running,
             asked,
-            thread,
-            session,
-            tool,
-            tool_use,
+            thread: ctx.thread,
+            session: ctx.session,
+            tool: ctx.tool,
+            tool_use: ctx.tool_use,
             title: &title,
         };
         // A note in the last hour names the file already: this launch adds its line only.
-        let noted = session.is_some_and(|session| {
-            state::unchecked_launch_since(home, session, at - UNCHECKED_NOTE_EVERY)
+        let noted = ctx.session.is_some_and(|session| {
+            state::unchecked_launch_since(ctx.home, session, ctx.at - UNCHECKED_NOTE_EVERY)
         });
-        let file = match state::append_unchecked_launch(home, &record) {
+        let file = match state::append_unchecked_launch(ctx.home, &record) {
             Ok(file) => file,
             Err(err) => {
                 tracing::warn!("launch check: no record of an unchecked launch ({cause}): {err:#}");
-                return Ok(Reply::Nothing);
+                return Ok(None);
             }
         };
         if noted {
-            return Ok(Reply::Nothing);
+            return Ok(None);
         }
-        let text = unchecked_note(&cause, tool, title, thread, &file);
-        let noted = tokio::time::timeout(
-            NOTE_BUDGET,
-            note(home, server, runtime, explicit_agent, input, text),
-        )
-        .await;
+        let text = unchecked_note(&cause, ctx.tool, title, ctx.thread, &file);
+        let noted =
+            tokio::time::timeout(NOTE_BUDGET, note_doing_task(ctx.client, ctx.agent, text)).await;
         match noted {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
@@ -398,9 +472,9 @@ pub(super) async fn check(
                 tracing::debug!("launch check: no note of the unchecked launch in {NOTE_BUDGET:?}");
             }
         }
-        return Ok(Reply::Nothing);
+        return Ok(None);
     }
-    let mut load = load(device_name.as_str(), limit, running.len(), asked);
+    let mut load = load(ctx.device_name, limit, running.len(), asked);
     // A count that is not whole says so: more turns may run than it names.
     if let Some(unknown) = &unknown {
         load.push_str(&format!(
@@ -409,17 +483,17 @@ pub(super) async fn check(
         ));
     }
     let advice = advice(asked, limit);
-    let name = record_name(session, tool, &input["tool_input"]);
+    let name = record_name(ctx.session, ctx.tool, ctx.raw_input);
     // The same call, refused before: its record takes this refusal too, and the task has
     // its note already.
     let again = Again {
-        at,
+        at: ctx.at,
         cause: &load,
         running: &running,
-        tool_use,
+        tool_use: ctx.tool_use,
     };
-    if let Some(file) = state::repeat_refused_launch(home, &name, &again)? {
-        return Ok(Reply::Deny(format!(
+    if let Some(file) = state::repeat_refused_launch(ctx.home, &name, &again)? {
+        return Ok(Some(format!(
             "The device limit refused this launch again: {load}. Nothing is lost: the whole \
              call is kept in {}, and this refusal is added to it. {advice} Do not start the \
              thread another way.",
@@ -427,26 +501,23 @@ pub(super) async fn check(
         )));
     }
     let record = Refused {
-        at,
+        at: ctx.at,
         cause: &load,
-        device: device_name.as_str(),
+        device: ctx.device_name,
         limit,
         running: running.iter().map(String::as_str).collect(),
         asked,
-        thread,
-        session,
-        tool,
-        tool_use,
-        input: &input["tool_input"],
+        thread: ctx.thread,
+        session: ctx.session,
+        tool: ctx.tool,
+        tool_use: ctx.tool_use,
+        input: ctx.raw_input,
     };
     // Before the refusal: a call that is not kept is not refused.
-    let file = state::save_refused_launch(home, &name, &record)?;
-    let text = note_text(&load, tool, title(call_args), thread, &file);
-    let noted = tokio::time::timeout(
-        NOTE_BUDGET,
-        note(home, server, runtime, explicit_agent, input, text),
-    )
-    .await;
+    let file = state::save_refused_launch(ctx.home, &name, &record)?;
+    let text = note_text(&load, ctx.tool, title(ctx.call_args), ctx.thread, &file);
+    let noted =
+        tokio::time::timeout(NOTE_BUDGET, note_doing_task(ctx.client, ctx.agent, text)).await;
     let noted = match noted {
         Ok(Ok(noted)) => noted,
         Ok(Err(err)) => {
@@ -458,7 +529,7 @@ pub(super) async fn check(
             None
         }
     };
-    Ok(Reply::Deny(refusal(&load, &file, noted.as_ref(), &advice)))
+    Ok(Some(refusal(&load, &file, noted.as_ref(), &advice)))
 }
 
 /// What the agent of a refused launch does next. The device runs `limit` turns at most and
@@ -499,53 +570,28 @@ fn load(device: &str, limit: usize, running: usize, asked: usize) -> String {
     format!("device {device} has {running} of {limit} agent turns running and {asks}")
 }
 
-/// Checks whether a paused board holds this launcher, refusing the launch with a Trail Rule
-/// file under `$BOARD_HOME/state/refused-launches/` and a note on the launcher's `doing` task.
-/// Fails open if the server is unreachable or times out.
-#[allow(clippy::too_many_arguments)]
-async fn check_paused(
-    home: &Home,
-    config: &Config,
-    server: &str,
-    device_name: &str,
-    runtime: Runtime,
-    explicit_agent: Option<&str>,
-    input: &Value,
-    call_args: &Value,
-    at: Timestamp,
-    thread: Option<&str>,
-    session: Option<&str>,
-    tool: &str,
-    tool_use: Option<&str>,
-) -> Result<Option<Reply>> {
-    let nested = nested_session(
-        home,
-        HookEvent::PreToolUse,
-        runtime,
-        session,
-        explicit_agent,
-    )
-    .await?;
-    let env = |name: &str| std::env::var(name).ok();
-    let agent = resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), nested)?;
-    let local_agent = agent.as_ref().map(|a| state::load_agent(home, a));
+/// Checks whether a paused board holds this launcher (or the target project), refusing
+/// the launch with a Trail Rule file under `$BOARD_HOME/state/refused-launches/` and a
+/// note on the launcher's `doing` task. Fails open if the server is unreachable or times out.
+pub(crate) async fn check_paused_launch(ctx: &LaunchGuardContext<'_>) -> Result<Option<String>> {
+    let local_agent = ctx.agent.map(|a| state::load_agent(ctx.home, a));
     // T3 scheduled-task threads are exempt from board pause holds (`docs/DESIGN.md`).
     let scheduled = local_agent.as_ref().is_some_and(|l| l.scheduled_thread)
-        || thread
+        || ctx
+            .thread
             .map(str::to_owned)
             .or_else(|| {
-                agent
-                    .as_ref()
+                ctx.agent
                     .and_then(|a| a.as_str().strip_prefix("t3:").map(str::to_owned))
             })
-            .zip(super::t3_state_db_path(config))
+            .zip(super::t3_state_db_path(ctx.config))
             .is_some_and(|(tid, db)| {
                 crate::interactive_host::t3::is_t3_scheduled_thread(&db, &tid)
             });
     if scheduled {
         return Ok(None);
     }
-    let Some(client) = client_opt(home, server, agent.as_ref()).await? else {
+    let Some(client) = ctx.client else {
         return Ok(None);
     };
     let boards = match tokio::time::timeout(PAUSE_CHECK_BUDGET, client.boards()).await {
@@ -568,7 +614,7 @@ async fn check_paused(
     if paused_boards.is_empty() {
         return Ok(None);
     }
-    let doing = match &agent {
+    let doing = match ctx.agent {
         Some(agent) => match tokio::time::timeout(
             PAUSE_CHECK_BUDGET,
             client.tasks(&TaskQuery {
@@ -584,15 +630,8 @@ async fn check_paused(
         },
         None => Vec::new(),
     };
-    let paused = find_paused_board(
-        &boards,
-        &paused_boards,
-        agent.as_ref(),
-        local_agent.as_ref(),
-        &doing,
-        input,
-    )
-    .await;
+    let paused =
+        find_paused_board(&boards, &paused_boards, ctx, local_agent.as_ref(), &doing).await;
     let Some(paused) = paused else {
         return Ok(None);
     };
@@ -601,15 +640,15 @@ async fn check_paused(
         .map(|t| format!(" since {}", t.format("%Y-%m-%d %H:%MZ")))
         .unwrap_or_default();
     let cause = format!("board {} is paused{since}", paused.slug);
-    let name = record_name(session, tool, &input["tool_input"]);
+    let name = record_name(ctx.session, ctx.tool, ctx.raw_input);
     let again = PauseAgain {
-        at,
+        at: ctx.at,
         cause: &cause,
         board: paused.slug.as_str(),
-        tool_use,
+        tool_use: ctx.tool_use,
     };
-    if let Some(file) = state::repeat_refused_launch(home, &name, &again)? {
-        return Ok(Some(Reply::Deny(format!(
+    if let Some(file) = state::repeat_refused_launch(ctx.home, &name, &again)? {
+        return Ok(Some(format!(
             "Board {} is paused, so this launch was refused again: {cause}. Nothing is lost: the \
              whole call is kept in {}, and this refusal is added to it. Wait until the board \
              resumes (`board resume {}`) and make the same call again. Do not start the thread \
@@ -617,29 +656,29 @@ async fn check_paused(
             paused.slug,
             file.display(),
             paused.slug
-        ))));
+        )));
     }
     let record = PauseRefused {
-        at,
+        at: ctx.at,
         cause: &cause,
         board: paused.slug.as_str(),
-        device: device_name,
-        thread,
-        session,
-        tool,
-        tool_use,
-        input: &input["tool_input"],
+        device: ctx.device_name,
+        thread: ctx.thread,
+        session: ctx.session,
+        tool: ctx.tool,
+        tool_use: ctx.tool_use,
+        input: ctx.raw_input,
     };
     // Before the refusal: a call that is not kept is not refused.
-    let file = state::save_refused_launch(home, &name, &record)?;
+    let file = state::save_refused_launch(ctx.home, &name, &record)?;
     let note_task = doing
         .iter()
         .find(|t| t.board == paused.slug)
         .or_else(|| doing.first());
-    let noted = if let (Some(agent), Some(task)) = (agent, note_task) {
-        let text = pause_note_text(&cause, tool, title(call_args), thread, &file);
+    let noted = if let (Some(agent), Some(task)) = (ctx.agent, note_task) {
+        let text = pause_note_text(&cause, ctx.tool, title(ctx.call_args), ctx.thread, &file);
         let body = AddNote {
-            agent,
+            agent: agent.clone(),
             kind: NoteKind::Note,
             text,
         };
@@ -659,33 +698,33 @@ async fn check_paused(
     } else {
         None
     };
-    Ok(Some(Reply::Deny(pause_refusal(
+    Ok(Some(pause_refusal(
         &paused.slug,
         &cause,
         &file,
         noted.as_ref(),
-    ))))
+    )))
 }
 
 /// Identifies the paused board holding this launcher, if any:
 /// 1. the board of a task the agent currently has in `doing`,
 /// 2. a paused board the agent coordinates,
 /// 3. a paused board that held the agent on its latest snapshot (covering delegated children),
-/// 4. a paused board covering the caller's git repository (when no active board covers it).
+/// 4. a paused board resolved from an explicit target project (board slug, repo key, or path),
+/// 5. a paused board covering the caller's git repository (when no active board covers it).
 async fn find_paused_board<'a>(
     all_boards: &'a [Board],
     paused_boards: &[&'a Board],
-    agent: Option<&AgentId>,
+    ctx: &LaunchGuardContext<'_>,
     local_agent: Option<&state::AgentLocal>,
     doing: &[board_proto::Task],
-    input: &Value,
 ) -> Option<&'a Board> {
     for task in doing {
         if let Some(&board) = paused_boards.iter().find(|b| b.slug == task.board) {
             return Some(board);
         }
     }
-    if let Some(agent) = agent
+    if let Some(agent) = ctx.agent
         && let Some(&board) = paused_boards
             .iter()
             .find(|b| b.coordinator.as_ref() == Some(agent))
@@ -699,10 +738,71 @@ async fn find_paused_board<'a>(
             }
         }
     }
-    let cwd = super::input_cwd(input);
+    if let Some(project) = ctx.target_project.map(str::trim).filter(|s| !s.is_empty()) {
+        // Direct board slug match (for board_projects or slug queries).
+        if let Some(board) = all_boards
+            .iter()
+            .find(|b| b.slug.as_str().eq_ignore_ascii_case(project))
+            && board.status == BoardStatus::Paused
+        {
+            return Some(board);
+        }
+        // Repo key match from config.projects or board.repos (exact or short repo name).
+        let mut candidate_repo: Option<String> = ctx
+            .config
+            .projects
+            .iter()
+            .find(|(k, p)| {
+                k.eq_ignore_ascii_case(project)
+                    || k.rsplit('/')
+                        .next()
+                        .is_some_and(|short| short.eq_ignore_ascii_case(project))
+                    || (Path::new(project).is_absolute() && p.as_path() == Path::new(project))
+            })
+            .map(|(k, _)| k.clone());
+        if candidate_repo.is_none() {
+            candidate_repo = all_boards
+                .iter()
+                .flat_map(|b| b.repos.iter())
+                .find(|r| {
+                    r.eq_ignore_ascii_case(project)
+                        || r.rsplit('/')
+                            .next()
+                            .is_some_and(|short| short.eq_ignore_ascii_case(project))
+                })
+                .cloned();
+        }
+        if candidate_repo.is_none() {
+            let local_path = ctx.target_project_path.map(Path::to_path_buf).or_else(|| {
+                let p = Path::new(project);
+                (p.is_absolute() && p.is_dir()).then(|| p.to_path_buf())
+            });
+            if let Some(path) = local_path {
+                candidate_repo = tokio::time::timeout(
+                    REPO_CHECK_BUDGET,
+                    tokio::task::spawn_blocking(move || RepoInfo::detect(&path).key),
+                )
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .flatten();
+            }
+        }
+        if let Some(key) = candidate_repo {
+            let has_active = all_boards
+                .iter()
+                .any(|b| b.status == BoardStatus::Active && b.repos.contains(&key));
+            if !has_active
+                && let Some(&board) = paused_boards.iter().find(|b| b.repos.contains(&key))
+            {
+                return Some(board);
+            }
+        }
+    }
+    let cwd_owned = ctx.cwd.to_path_buf();
     let repo_key = tokio::time::timeout(
         REPO_CHECK_BUDGET,
-        tokio::task::spawn_blocking(move || RepoInfo::detect(&cwd).key),
+        tokio::task::spawn_blocking(move || RepoInfo::detect(&cwd_owned).key),
     )
     .await
     .ok()
@@ -824,32 +924,14 @@ fn refusal(load: &str, file: &Path, noted: Option<&(TaskId, i64)>, advice: &str)
     )
 }
 
-/// Records the refusal as a note on the task the agent works on, when it has one, and
-/// gives the task and the note's id.
-async fn note(
-    home: &Home,
-    server: &str,
-    runtime: Runtime,
-    explicit_agent: Option<&str>,
-    input: &Value,
+/// Records a refusal or unchecked-launch note on the task `agent` currently has in `doing`,
+/// when available, and returns `(task_id, note_id)`.
+async fn note_doing_task(
+    client: Option<&Client>,
+    agent: Option<&AgentId>,
     text: String,
 ) -> Result<Option<(TaskId, i64)>> {
-    let session = input["session_id"].as_str().filter(|s| !s.is_empty());
-    let nested = nested_session(
-        home,
-        HookEvent::PreToolUse,
-        runtime,
-        session,
-        explicit_agent,
-    )
-    .await?;
-    let env = |name: &str| std::env::var(name).ok();
-    let Some(agent) = resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), nested)?
-    else {
-        return Ok(None);
-    };
-    let client = client(home, server, &agent).await?;
-    let Some(client) = client else {
+    let (Some(client), Some(agent)) = (client, agent) else {
         return Ok(None);
     };
     let doing = client
@@ -863,7 +945,7 @@ async fn note(
         return Ok(None);
     };
     let body = AddNote {
-        agent,
+        agent: agent.clone(),
         kind: NoteKind::Note,
         text,
     };
@@ -890,10 +972,6 @@ async fn client_opt(home: &Home, server: &str, agent: Option<&AgentId>) -> Resul
     let connects = std::sync::Arc::default();
     let client = direct_client(server, token, agent.cloned(), &connects)?;
     Ok(Some(client.with_timeout(NOTE_BUDGET)))
-}
-
-async fn client(home: &Home, server: &str, agent: &AgentId) -> Result<Option<Client>> {
-    client_opt(home, server, Some(agent)).await
 }
 
 #[cfg(test)]
@@ -1129,5 +1207,84 @@ mod tests {
             title(&json!({"threads": [{"title": "a"}, {"title": "b"}]})),
             "a; b"
         );
+    }
+
+    #[test]
+    fn host_session_launch_recognized_and_unwrapped_across_all_prefixes() {
+        let call = |tool: &str, input: Value| json!({"tool_name": tool, "tool_input": input});
+
+        for tool in [
+            "mcp__board__host_session_launch",
+            "mcp__copilot__host_session_launch",
+            "mcp_board_host_session_launch",
+            "mcp_copilot_host_session_launch",
+        ] {
+            let input = call(tool, json!({"project": "agent-board", "title": "Fix"}));
+            assert!(is_t3_launch(&input), "{tool}");
+            assert!(is_launch(&input), "{tool}");
+            let (inner, args) = unwrap_t3_launch(&input).expect("unwrapped");
+            assert_eq!(inner, "host_session_launch");
+            assert_eq!(args["project"], "agent-board");
+            assert_eq!(title(&args), "Fix");
+        }
+
+        // `call_mcp_tool` and `tool_call` wrappers for `host_session_launch`.
+        for wrapper in [
+            call(
+                "call_mcp_tool",
+                json!({
+                    "ServerName": "board",
+                    "ToolName": "host_session_launch",
+                    "Arguments": {"project": "agent-board", "title": "Wrapped board"}
+                }),
+            ),
+            call(
+                "call_mcp_tool",
+                json!({
+                    "ServerName": "copilot",
+                    "ToolName": "mcp_copilot_host_session_launch",
+                    "Arguments": "{\"project\":\"agent-board\",\"title\":\"Wrapped copilot\"}"
+                }),
+            ),
+            call(
+                "mcp_board_tool_call",
+                json!({
+                    "name": "host_session_launch",
+                    "arguments": {"project": "agent-board", "title": "Board tool_call"}
+                }),
+            ),
+            call(
+                "mcp_copilot_tool_call",
+                json!({
+                    "name": "host_session_launch",
+                    "arguments": {"project": "agent-board", "title": "Copilot tool_call"}
+                }),
+            ),
+            call(
+                "call_mcp_tool",
+                json!({
+                    "ToolName": "tool_call",
+                    "Arguments": {"name": "mcp_board_host_session_launch", "arguments": {"project": "agent-board", "title": "Nested"}}
+                }),
+            ),
+        ] {
+            assert!(is_t3_launch(&wrapper), "{wrapper}");
+            let (inner, args) = unwrap_t3_launch(&wrapper).expect("unwrapped");
+            assert_eq!(inner, "host_session_launch");
+            assert!(!title(&args).is_empty(), "{wrapper}");
+        }
+
+        // Bare unprefixed `host_session_launch` and non-launch host_* tools are NOT launches.
+        assert!(!is_launch(&call("host_session_launch", json!({}))));
+        for non_launch in [
+            "mcp__board__host_session_send",
+            "mcp__board__host_sessions_list",
+            "mcp_board_host_session_send",
+            "mcp_board_host_session_read",
+            "mcp_copilot_host_projects_list",
+            "mcp_copilot_host_session_send",
+        ] {
+            assert!(!is_launch(&call(non_launch, json!({}))), "{non_launch}");
+        }
     }
 }

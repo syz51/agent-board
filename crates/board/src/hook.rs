@@ -45,7 +45,7 @@ use crate::state::{
 };
 use crate::t3::{T3Cli, ThreadFacts, is_notification_prompt};
 
-mod launch;
+pub(crate) mod launch;
 
 /// T3 thread ids of threads T3 started for a parent thread's `delegate_task`.
 const DELEGATED_THREAD: &str = "thread:delegated-task:";
@@ -2013,9 +2013,10 @@ fn parse_json_or_embedded_object(text: &str) -> Option<Value> {
     None
 }
 
-/// T3 MCP tools that launch top-level child threads whose `t3 thread show` output omits
-/// `parentThreadId` and `delegatedFrom` on local launches.
-const THREAD_LAUNCH_TOOLS: [&str; 2] = ["t3_thread_launch", "create_threads"];
+/// Interactive host / T3 MCP tools that launch top-level child sessions/threads whose
+/// host state omits parent linkage on local launches.
+const THREAD_LAUNCH_TOOLS: [&str; 3] =
+    ["t3_thread_launch", "create_threads", "host_session_launch"];
 /// Maximum deferred Antigravity `step_index` entries kept while waiting for transcript flush.
 const PENDING_LAUNCH_STEPS_MAX: usize = 16;
 /// Maximum tail bytes read from an Antigravity JSONL transcript when resolving launch results.
@@ -2488,7 +2489,11 @@ fn is_thread_launch_tool_name_and_args(tool: &str, args: &Value) -> bool {
                 .is_some_and(|n| THREAD_LAUNCH_TOOLS.contains(&unwrap_tool_name(n)));
         }
     }
-    if let Some(rest) = tool.strip_prefix("mcp_t3-code_") {
+    if let Some(rest) = tool
+        .strip_prefix("mcp_t3-code_")
+        .or_else(|| tool.strip_prefix("mcp_board_"))
+        .or_else(|| tool.strip_prefix("mcp_copilot_"))
+    {
         if THREAD_LAUNCH_TOOLS.contains(&rest) {
             return true;
         }
@@ -2574,7 +2579,7 @@ fn extract_launched_thread_ids(value: &Value, depth: u8, out: &mut Vec<String>) 
             if map.get("isError").and_then(Value::as_bool) == Some(true) {
                 return;
             }
-            if let Some(v) = map.get("threadId") {
+            if let Some(v) = map.get("threadId").or_else(|| map.get("session_id")) {
                 push_unique_thread_id(v, out);
             }
             if let Some(thread) = map.get("thread") {
@@ -2621,6 +2626,7 @@ fn save_launched_t3_threads(
         if child != parent {
             let record = state::LaunchedThread {
                 parent: parent.to_owned(),
+                parent_agent: format!("t3:{parent}").parse::<AgentId>().ok(),
                 at: now,
             };
             match state::save_launched_thread(home, child, &record) {
@@ -3659,7 +3665,8 @@ fn registered_parent(cached: &SessionLocal, thread: &str) -> Option<String> {
 }
 
 /// The parent T3 thread recorded locally when a parent launched `child` via
-/// `t3_thread_launch` or `create_threads`, if still fresh and not self-referencing.
+/// `t3_thread_launch`, `create_threads`, or `host_session_launch`, if still fresh and
+/// not self-referencing.
 fn launched_thread_parent(home: &Home, child: &str, now: Timestamp) -> Option<String> {
     let record = state::load_launched_thread(home, child)?;
     let max_age = chrono::TimeDelta::from_std(AGENT_FILE_AGE).ok()?;
@@ -3667,6 +3674,30 @@ fn launched_thread_parent(home: &Home, child: &str, now: Timestamp) -> Option<St
         return None;
     }
     valid_thread_id(&record.parent).filter(|p| p != child)
+}
+
+/// The canonical `parent_agent` recorded locally when any parent launched `child` via
+/// `host_session_launch`, `t3_thread_launch`, or `create_threads`, if still fresh.
+fn launched_thread_parent_agent(
+    home: &Home,
+    child: &str,
+    self_agent: &AgentId,
+    now: Timestamp,
+) -> Option<AgentId> {
+    let record = state::load_launched_thread(home, child)?;
+    let max_age = chrono::TimeDelta::from_std(AGENT_FILE_AGE).ok()?;
+    if now.signed_duration_since(record.at) > max_age {
+        return None;
+    }
+    record
+        .parent_agent
+        .or_else(|| {
+            (self_agent.source() == AgentSource::T3)
+                .then(|| valid_thread_id(&record.parent))
+                .flatten()
+                .and_then(|p| format!("t3:{p}").parse::<AgentId>().ok())
+        })
+        .filter(|p| p != self_agent)
 }
 
 /// Resolves `t3_parent` for `thread_id` from T3's reported `facts` or a local
@@ -4737,6 +4768,18 @@ impl Hook<'_> {
         let parent_agent = parent
             .as_deref()
             .and_then(|p| format!("t3:{p}").parse::<board_proto::AgentId>().ok())
+            .or_else(|| {
+                (self.subagent.is_none())
+                    .then(|| {
+                        launched_thread_parent_agent(
+                            &self.home,
+                            self.agent.native(),
+                            &self.agent,
+                            self.now,
+                        )
+                    })
+                    .flatten()
+            })
             .or_else(|| crate::identity::resolve_parent_agent(|k| std::env::var(k).ok()))
             .filter(|p| p != &self.agent);
         if let Some(link) = facts.and_then(|f| f.link.clone()) {
@@ -8017,6 +8060,7 @@ mod tests {
             local_child,
             &state::LaunchedThread {
                 parent: "parent-local".into(),
+                parent_agent: None,
                 at: now,
             },
         )
@@ -8032,6 +8076,7 @@ mod tests {
             "self-child",
             &state::LaunchedThread {
                 parent: "self-child".into(),
+                parent_agent: None,
                 at: now,
             },
         )
@@ -8045,6 +8090,7 @@ mod tests {
             "expired-child",
             &state::LaunchedThread {
                 parent: "parent-old".into(),
+                parent_agent: None,
                 at: now - chrono::TimeDelta::days(8),
             },
         )

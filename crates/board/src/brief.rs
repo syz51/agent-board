@@ -450,6 +450,135 @@ const REVIEW_PR_WORKTREE: &str = "You run in a worktree on the head of its pull 
 /// The default worktree sentence in an after-merge review judge's brief.
 const AFTER_MERGE_DEFAULT_WORKTREE: &str = "You run in a worktree on the merged pull request's base branch (or the repository's default base when there was no pull request).";
 
+/// Default working branch named in a verdict judge's brief when neither repository config
+/// nor `origin/HEAD` specifies one.
+pub const DEFAULT_WORKING_BRANCH: &str = "main";
+
+/// The working-branch sentence in a verdict judge's `## Assignment` section, naming the
+/// board's working branch (without a leading `origin/`) or [`DEFAULT_WORKING_BRANCH`]
+/// when unset.
+pub fn verdict_working_branch_note(branch: Option<&str>) -> String {
+    let name = branch
+        .map(str::trim)
+        .map(|s| s.strip_prefix("origin/").unwrap_or(s).trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_WORKING_BRANCH);
+    format!("Working branch: `{name}` (fetch and read cited code at `origin/{name}`).")
+}
+
+/// Resolves a board's working branch name (without a leading `origin/`) for a verdict
+/// judge brief:
+/// 1. Configured `[project_base_branches]` override (`repo_key` when set, else `board.repos`,
+///    then `board.slug`).
+/// 2. The local repository's `origin/HEAD` symbolic ref (handling regular `.git/`
+///    directories and linked worktrees via `commondir`).
+/// 3. Existing `origin/main` / `origin/master` remote-tracking refs (loose or in
+///    `packed-refs`), or local `HEAD` branch.
+///
+/// Returns `None` when none resolve; callers fall back to [`DEFAULT_WORKING_BRANCH`].
+pub fn resolve_working_branch(
+    config: &crate::config::Config,
+    board: &BoardSlug,
+    repos: &[String],
+    repo_key: Option<&str>,
+    project: &std::path::Path,
+) -> Option<String> {
+    let configured = match repo_key {
+        Some(repo) => config.base_branch(board, Some(repo)),
+        None => repos
+            .iter()
+            .find_map(|repo| config.base_branch(board, Some(repo.as_str())))
+            .or_else(|| config.base_branch(board, None)),
+    };
+    if let Some(branch) = configured {
+        return Some(branch.to_owned());
+    }
+    detect_repo_default_branch(project)
+}
+
+/// Detects a local git checkout's default branch name (without a leading `origin/`) from
+/// `origin/HEAD`, falling back to `origin/main`, `origin/master`, or local `HEAD`.
+pub(crate) fn detect_repo_default_branch(project: &std::path::Path) -> Option<String> {
+    let git_dir = resolve_git_dir(project)?;
+    let common_dir = resolve_common_dir(&git_dir);
+    if let Ok(raw) = std::fs::read_to_string(common_dir.join("refs/remotes/origin/HEAD"))
+        && let Some(branch) = raw
+            .trim()
+            .strip_prefix("ref: refs/remotes/origin/")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && crate::worktree::valid_branch_name(s))
+    {
+        return Some(branch.to_owned());
+    }
+    for candidate in ["main", "master"] {
+        if has_git_ref(&common_dir, &format!("refs/remotes/origin/{candidate}")) {
+            return Some(candidate.to_owned());
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(git_dir.join("HEAD"))
+        && let Some(branch) = raw
+            .trim()
+            .strip_prefix("ref: refs/heads/")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && crate::worktree::valid_branch_name(s))
+    {
+        return Some(branch.to_owned());
+    }
+    None
+}
+
+fn resolve_git_dir(project: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dot_git = project.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let rel = raw.trim().strip_prefix("gitdir:")?.trim();
+        if rel.is_empty() {
+            return None;
+        }
+        let target = std::path::PathBuf::from(rel);
+        return Some(if target.is_absolute() {
+            target
+        } else {
+            project.join(target)
+        });
+    }
+    None
+}
+
+fn resolve_common_dir(git_dir: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(raw) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let rel = raw.trim();
+        if !rel.is_empty() {
+            let target = std::path::PathBuf::from(rel);
+            return if target.is_absolute() {
+                target
+            } else {
+                git_dir.join(target)
+            };
+        }
+    }
+    git_dir.to_path_buf()
+}
+
+fn has_git_ref(common_dir: &std::path::Path, full_ref: &str) -> bool {
+    if common_dir.join(full_ref).is_file() {
+        return true;
+    }
+    if let Ok(packed) = std::fs::read_to_string(common_dir.join("packed-refs")) {
+        return packed.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with('^')
+                && trimmed.split_whitespace().nth(1) == Some(full_ref)
+        });
+    }
+    false
+}
+
 /// The worktree sentence for an after-merge review judge started on `base` (fetched from
 /// `origin`), naming the merged pull request and commit when recorded. When `fallback` is
 /// `Some((expected_base, reason))`, warns that `expected_base` could not be fetched and
@@ -572,6 +701,19 @@ pub fn judge_brief_with_options(
     worktree: Option<&str>,
     include_t3_settle: bool,
 ) -> String {
+    judge_brief_for_branch(kind, board, tasks, worktree, None, include_t3_settle)
+}
+
+/// Like [`judge_brief_with_options`], naming `working_branch` in `## Assignment` for
+/// [`JudgeKind::Verdict`] (falling back to [`DEFAULT_WORKING_BRANCH`] when `None`).
+pub fn judge_brief_for_branch(
+    kind: JudgeKind,
+    board: &BoardSlug,
+    tasks: &[TaskId],
+    worktree: Option<&str>,
+    working_branch: Option<&str>,
+    include_t3_settle: bool,
+) -> String {
     let mut out = String::with_capacity(JUDGE_SHARED_PROMPT.len() + kind.section().len() + 384);
     out.push_str(JUDGE_SHARED_PROMPT);
     if include_t3_settle {
@@ -598,6 +740,9 @@ pub fn judge_brief_with_options(
             _ => REVIEW_PR_WORKTREE,
         };
         out.push_str(worktree.unwrap_or(default_worktree));
+        out.push('\n');
+    } else if kind == JudgeKind::Verdict {
+        out.push_str(&verdict_working_branch_note(working_branch));
         out.push('\n');
     }
     out
@@ -1784,5 +1929,195 @@ mod tests {
         ] {
             assert!(worker.contains(rule), "worker missing {rule:?}: {worker}");
         }
+    }
+
+    #[test]
+    fn verdict_brief_names_working_branch_and_no_judge_prompt_hardcodes_main() {
+        let has_main_word = |text: &str| {
+            text.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w.eq_ignore_ascii_case("main"))
+        };
+
+        // 1. No judge prompt in `prompts/judges/` hard-codes "main" as the branch to read.
+        for (name, prompt) in [
+            ("shared", JUDGE_SHARED_PROMPT),
+            ("review", REVIEW_PROMPT),
+            ("after-merge", AFTER_MERGE_PROMPT),
+            ("verdict", VERDICT_PROMPT),
+            ("goal", GOAL_PROMPT),
+            ("curate", CURATE_PROMPT),
+            ("triage", TRIAGE_JUDGE_PROMPT),
+        ] {
+            assert!(
+                !has_main_word(prompt),
+                "judge prompt {name} must not hard-code \"main\": {prompt}"
+            );
+        }
+
+        // 2. Non-main working branch (e.g. a fork board's `fork`) names that branch and never
+        //    "main", tells the judge to fetch and read cited code at `origin/fork`, and preserves
+        //    the static KV prefix.
+        let fork_board: BoardSlug = "fork-app".parse().unwrap();
+        let fork_task = TaskId::new(&fork_board, 42);
+        let fork_brief = judge_brief_for_branch(
+            JudgeKind::Verdict,
+            &fork_board,
+            std::slice::from_ref(&fork_task),
+            None,
+            Some("fork"),
+            false,
+        );
+        assert!(
+            fork_brief.chars().count() < JUDGE_BRIEF_CHARS_MAX,
+            "fork verdict brief exceeded budget: {}",
+            fork_brief.chars().count()
+        );
+        let fork_flat = flat(&fork_brief);
+        assert!(
+            fork_flat
+                .contains("Working branch: `fork` (fetch and read cited code at `origin/fork`)."),
+            "missing fork working branch instruction: {fork_flat}"
+        );
+        assert!(
+            fork_flat.contains(
+                "Fetch first and verify cited code at the `## Assignment` working branch"
+            ),
+            "missing fetch-first step in verdict prompt: {fork_flat}"
+        );
+        assert!(
+            !has_main_word(&fork_brief),
+            "fork verdict brief must not mention \"main\": {fork_brief}"
+        );
+
+        // Leading `origin/` is normalized cleanly.
+        let origin_fork = judge_brief_for_branch(
+            JudgeKind::Verdict,
+            &fork_board,
+            std::slice::from_ref(&fork_task),
+            None,
+            Some("origin/fork"),
+            false,
+        );
+        assert_eq!(origin_fork, fork_brief);
+
+        // 3. No named working branch still renders the default branch (`main`) and tells the
+        //    judge to fetch and read at `origin/main`, with byte-for-byte identical static prefix.
+        let default_brief = judge_brief_for_branch(
+            JudgeKind::Verdict,
+            &fork_board,
+            std::slice::from_ref(&fork_task),
+            None,
+            None,
+            false,
+        );
+        let default_flat = flat(&default_brief);
+        assert!(
+            default_flat
+                .contains("Working branch: `main` (fetch and read cited code at `origin/main`)."),
+            "missing default working branch instruction: {default_flat}"
+        );
+        let marker = "\n## Assignment\n";
+        let (p_fork, _) = fork_brief.split_once(marker).expect("fork assignment");
+        let (p_default, _) = default_brief
+            .split_once(marker)
+            .expect("default assignment");
+        assert_eq!(
+            p_fork, p_default,
+            "verdict static KV prefix must be identical across working branches"
+        );
+
+        // 4. `resolve_working_branch` prefers `[project_base_branches]`, else `origin/HEAD`
+        //    (including linked worktrees via `commondir`), else `origin/main`/`origin/master`
+        //    (including `packed-refs`), else local `HEAD`.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git/refs/remotes/origin")).unwrap();
+        std::fs::write(
+            repo.join(".git/refs/remotes/origin/HEAD"),
+            "ref: refs/remotes/origin/trunk\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature\n").unwrap();
+
+        let repos = vec!["github.com/example/fork-app".to_owned()];
+
+        // Without config override -> uses `origin/HEAD` (`trunk`), not local checked-out `feature`.
+        let empty_cfg = crate::config::Config::default();
+        assert_eq!(
+            resolve_working_branch(
+                &empty_cfg,
+                &fork_board,
+                &repos,
+                Some("github.com/example/fork-app"),
+                &repo,
+            )
+            .as_deref(),
+            Some("trunk")
+        );
+
+        // With `[project_base_branches]` override -> returns `fork` even though `origin/HEAD` is `trunk`.
+        let mut fork_cfg = crate::config::Config::default();
+        fork_cfg
+            .project_base_branches
+            .insert("github.com/example/fork-app".to_owned(), "fork".to_owned());
+        assert_eq!(
+            resolve_working_branch(
+                &fork_cfg,
+                &fork_board,
+                &repos,
+                Some("github.com/example/fork-app"),
+                &repo,
+            )
+            .as_deref(),
+            Some("fork")
+        );
+        // Also resolves via `board.repos` when `repo_key` is `None`.
+        assert_eq!(
+            resolve_working_branch(&fork_cfg, &fork_board, &repos, None, &repo).as_deref(),
+            Some("fork")
+        );
+
+        // Linked worktree (`.git` file + `commondir`) resolves `origin/HEAD` from common dir.
+        let wt_git = repo.join(".git/worktrees/wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/task-1\n").unwrap();
+        let wt_dir = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_working_branch(&empty_cfg, &fork_board, &repos, None, &wt_dir).as_deref(),
+            Some("trunk")
+        );
+
+        // Packed-refs fallback when `origin/HEAD` is absent.
+        let packed_repo = tmp.path().join("packed");
+        std::fs::create_dir_all(packed_repo.join(".git")).unwrap();
+        std::fs::write(
+            packed_repo.join(".git/packed-refs"),
+            "# pack-refs\n0123456789abcdef0123456789abcdef01234567 refs/remotes/origin/master\n",
+        )
+        .unwrap();
+        std::fs::write(
+            packed_repo.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_working_branch(&empty_cfg, &fork_board, &repos, None, &packed_repo).as_deref(),
+            Some("master")
+        );
+
+        // Non-git directory returns `None` so brief falls back to `DEFAULT_WORKING_BRANCH`.
+        let plain_dir = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        assert_eq!(
+            resolve_working_branch(&empty_cfg, &fork_board, &repos, None, &plain_dir),
+            None
+        );
     }
 }

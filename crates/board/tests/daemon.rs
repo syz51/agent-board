@@ -13479,3 +13479,230 @@ async fn reconcile_local_antigravity_agents_ends_exited_standalone_sessions_with
     assert!(load_antigravity_pid_agent(&home, 1006).is_some());
     assert_eq!(load_antigravity_pid_agent(&home, 1007), None);
 }
+
+#[tokio::test]
+async fn verdict_judge_brief_names_configured_fork_branch_and_default_origin_head() {
+    use board::config::DispatchMode;
+    use board::runner::FakeRunner;
+    use board_proto::{
+        ClaimedRun, DispatchClaimResponse, Run, RunId, RunKind, RunOrigin, RunState, ScoreBreakdown,
+    };
+
+    // Helper: creates a real cloned git repo with `origin/HEAD -> origin/<initial_branch>`,
+    // plus an optional `fork` branch on `origin`.
+    let make_repo = |dir: &Path, initial_branch: &str| -> PathBuf {
+        let origin = dir.join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        git(
+            &origin,
+            &[
+                "init",
+                "--quiet",
+                &format!("--initial-branch={initial_branch}"),
+            ],
+        );
+        std::fs::write(origin.join("README.md"), "base\n").unwrap();
+        git(&origin, &["add", "README.md"]);
+        git(&origin, &["commit", "--quiet", "-m", "init"]);
+        git(&origin, &["checkout", "--quiet", "-b", "fork"]);
+        std::fs::write(origin.join("fork.txt"), "fork-only\n").unwrap();
+        git(&origin, &["add", "fork.txt"]);
+        git(&origin, &["commit", "--quiet", "-m", "fork commit"]);
+        git(&origin, &["checkout", "--quiet", initial_branch]);
+        git(dir, &["clone", "--quiet", "origin", "repo"]);
+        dir.join("repo")
+    };
+
+    let run_pull_verdict = |initial_branch: &str, configured_base: Option<&str>| {
+        let initial_branch = initial_branch.to_owned();
+        let configured_base = configured_base.map(str::to_owned);
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = make_repo(dir.path(), &initial_branch);
+            let stub = Stub::start();
+            let t3 = FakeT3::default();
+            let home = Home::at(dir.path().join("home"));
+            let mut config = Config {
+                server: Some(stub.url.clone()),
+                device: Some(DEVICE.parse().unwrap()),
+                projects: [(REPO.to_owned(), repo.clone())].into(),
+                dispatch_mode: DispatchMode::Pull,
+                ..Config::default()
+            };
+            if let Some(base) = configured_base {
+                config.project_base_branches.insert(REPO.to_owned(), base);
+            }
+            let fake = FakeRunner::new("acp")
+                .with_home(home)
+                .with_clock(std::sync::Arc::new(at));
+            let mut daemon =
+                daemon_configured(dir.path(), &stub, &t3, None, config).with_runner(fake.clone());
+            daemon.set_dispatch_claim_supported(true);
+
+            let board = daemon_board(None);
+            let task = proposal("factory-55", None, 0);
+            stub.on("GET /v1/boards", [&board]);
+            stub.on(&format!("GET /v1/devices/{DEVICE}/wakes"), json!([]));
+            stub.on("GET /v1/tasks", std::slice::from_ref(&task));
+            let mut d = detail("factory-55", false, &[]);
+            d.task = task.clone();
+            stub.on("GET /v1/tasks/factory-55", d);
+
+            let run_id: RunId = "run-verdict-55".parse().unwrap();
+            let leased_run = Run {
+                id: run_id.clone(),
+                board: Some(factory()),
+                task_id: Some(task.id.clone()),
+                origin: RunOrigin::Managed,
+                kind: RunKind::Verdict,
+                state: RunState::Leased,
+                device: DEVICE.parse().unwrap(),
+                runner: "acp".to_owned(),
+                agent_id: None,
+                worktree_branch: None,
+                cwd: None,
+                title: Some("verdict factory-55".to_owned()),
+                attach_hint: None,
+                cost_units: 1,
+                outcome: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                reason: None,
+                conflict_locks: vec![],
+                policy_version: None,
+                lease_expires_at: Some(at() + chrono::Duration::minutes(3)),
+                created_at: at(),
+                started_at: None,
+                updated_at: at(),
+                ended_at: None,
+            };
+            let claimed = ClaimedRun {
+                run: leased_run.clone(),
+                board: factory(),
+                task_id: Some(task.id.clone()),
+                tasks: vec![task.id.clone()],
+                score: 1.0,
+                score_breakdown: ScoreBreakdown::default(),
+                conflict_keys: vec![],
+                housekeeping_action: None,
+                repo: Some(REPO.to_owned()),
+            };
+            stub.once(
+                "POST /v1/dispatch/claim",
+                DispatchClaimResponse {
+                    claimed: vec![claimed],
+                    holds_summary: vec![],
+                },
+            );
+            stub.on(
+                "POST /v1/dispatch/claim",
+                DispatchClaimResponse {
+                    claimed: vec![],
+                    holds_summary: vec![],
+                },
+            );
+            let mut running_run = leased_run;
+            running_run.state = RunState::Running;
+            stub.on("PATCH /v1/runs/run-verdict-55", running_run);
+
+            daemon.reconcile(at()).await.unwrap();
+            let spawns = fake.spawns();
+            assert_eq!(spawns.len(), 1, "expected one ACP verdict spawn");
+            spawns[0].spec.prompt.clone()
+        }
+    };
+
+    let has_main_word = |text: &str| {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("main"))
+    };
+
+    // 1. Pull dispatch on a fork repo (`origin/HEAD -> main`, `[project_base_branches] = "fork"`):
+    //    brief names `fork` / `origin/fork`, tells judge to fetch, and never names "main".
+    let fork_prompt = run_pull_verdict("main", Some("fork")).await;
+    let (fork_before_prepack, _) = fork_prompt
+        .split_once("\n\n## Pre-packed board context")
+        .unwrap_or((&fork_prompt, ""));
+    assert!(
+        fork_before_prepack
+            .contains("Working branch: `fork` (fetch and read cited code at `origin/fork`)."),
+        "expected fork working branch in pull verdict brief: {fork_before_prepack}"
+    );
+    assert!(
+        !has_main_word(fork_before_prepack),
+        "fork verdict brief must not mention \"main\": {fork_before_prepack}"
+    );
+
+    // 2. Pull dispatch with no configured working branch: uses `origin/HEAD` (`trunk` here,
+    //    and `main` on standard repos).
+    let trunk_prompt = run_pull_verdict("trunk", None).await;
+    let (trunk_before_prepack, _) = trunk_prompt
+        .split_once("\n\n## Pre-packed board context")
+        .unwrap_or((&trunk_prompt, ""));
+    assert!(
+        trunk_before_prepack
+            .contains("Working branch: `trunk` (fetch and read cited code at `origin/trunk`)."),
+        "expected origin/HEAD default branch `trunk` in pull verdict brief: {trunk_before_prepack}"
+    );
+    assert!(
+        !has_main_word(trunk_before_prepack),
+        "trunk default verdict brief must not mention \"main\": {trunk_before_prepack}"
+    );
+
+    let main_prompt = run_pull_verdict("main", None).await;
+    assert!(
+        main_prompt
+            .contains("Working branch: `main` (fetch and read cited code at `origin/main`)."),
+        "expected default branch `main` in pull verdict brief: {main_prompt}"
+    );
+
+    // 3. Legacy push dispatch (`judges.rs::start_judge`) also resolves `[project_base_branches]`.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = make_repo(dir.path(), "main");
+    let stub = Stub::start();
+    let t3 = FakeT3::default();
+    let mut config = Config {
+        server: Some(stub.url.clone()),
+        device: Some(DEVICE.parse().unwrap()),
+        projects: [(REPO.to_owned(), repo)].into(),
+        ..Config::default()
+    };
+    config
+        .project_base_branches
+        .insert(REPO.to_owned(), "fork".to_owned());
+    let daemon = daemon_configured(dir.path(), &stub, &t3, None, config);
+    let mut e = Env {
+        _dir: tempfile::tempdir().unwrap(),
+        stub,
+        t3,
+        daemon,
+    };
+    let task = proposal("factory-56", None, 0);
+    e.stub.on("GET /v1/boards", [daemon_board(None)]);
+    e.stub.on(
+        "POST /v1/boards/factory/coordinator",
+        daemon_board(Some(DISPATCH)),
+    );
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
+    );
+    e.stub.on("GET /v1/tasks", std::slice::from_ref(&task));
+    judges_at_work(&e, &[]);
+    e.t3.ids.lock().unwrap().push_back(J1.to_owned());
+    e.daemon.reconcile(at()).await.unwrap();
+    let starts = worker_starts(&e.t3);
+    assert_eq!(starts.len(), 1, "expected one push-mode verdict start");
+    assert!(
+        starts[0]
+            .1
+            .contains("Working branch: `fork` (fetch and read cited code at `origin/fork`)."),
+        "expected fork working branch in push verdict brief: {}",
+        starts[0].1
+    );
+    assert!(
+        !has_main_word(&starts[0].1),
+        "push fork verdict brief must not mention \"main\": {}",
+        starts[0].1
+    );
+}

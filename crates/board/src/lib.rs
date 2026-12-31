@@ -16,6 +16,7 @@ pub mod gh;
 pub mod hook;
 pub mod host_cli;
 pub mod host_report;
+pub mod host_tools;
 pub mod identity;
 pub mod install;
 pub mod interactive_host;

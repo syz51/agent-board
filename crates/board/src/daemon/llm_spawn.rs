@@ -1291,11 +1291,23 @@ impl Daemon {
                 } else {
                     claimed.tasks.clone()
                 };
-                let mut brief = crate::brief::judge_brief_with_options(
+                let working_branch = (brief_kind == crate::brief::JudgeKind::Verdict)
+                    .then(|| {
+                        crate::brief::resolve_working_branch(
+                            &self.ctx.config,
+                            &board.slug,
+                            &board.repos,
+                            repo_key.as_deref(),
+                            &project,
+                        )
+                    })
+                    .flatten();
+                let mut brief = crate::brief::judge_brief_for_branch(
                     brief_kind,
                     &board.slug,
                     &target_tasks,
                     None,
+                    working_branch.as_deref(),
                     include_t3_settle,
                 );
                 crate::brief::append_judge_board_deploy_rules(
