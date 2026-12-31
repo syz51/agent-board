@@ -649,6 +649,34 @@ export class DevState {
         fields.push("repo");
       }
     }
+    if (body.wait_for_device === null) {
+      if (task.wait_for_device !== null) {
+        task.wait_for_device = null;
+        fields.push("wait_for_device");
+      }
+    } else if (typeof body.wait_for_device === "string") {
+      const trimmed = body.wait_for_device.trim();
+      if (!trimmed) {
+        throw new DevApiError(
+          400,
+          "invalid",
+          "wait_for_device is empty",
+          "send null to clear wait_for_device or a device name",
+        );
+      }
+      if (nextStatus === "done" || nextStatus === "dropped") {
+        throw new DevApiError(
+          400,
+          "invalid",
+          `closed tasks cannot wait for a device (${task.id})`,
+          `reopen ${task.id} first`,
+        );
+      }
+      if (task.wait_for_device !== trimmed) {
+        task.wait_for_device = trimmed;
+        fields.push("wait_for_device");
+      }
+    }
     if (typeof body.expedited === "boolean") {
       if (body.expedited && (nextStatus === "done" || nextStatus === "dropped")) {
         throw new DevApiError(
@@ -691,6 +719,7 @@ export class DevState {
       task.status = body.status;
       if (body.status === "done" || body.status === "dropped") {
         task.expedited = false;
+        task.wait_for_device = null;
       }
       fields.push("status");
     }
@@ -1064,6 +1093,7 @@ export class DevState {
         task.status === "open" &&
         task.cooled_at === null &&
         !proposal &&
+        task.wait_for_device === null &&
         task.blockers.every(done) &&
         !this.ownerLive(task.owner) &&
         (task.not_before === null || Date.parse(task.not_before) <= this.now()),
