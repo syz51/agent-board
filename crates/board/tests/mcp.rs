@@ -29,6 +29,16 @@ impl Mcp {
         args: &[&str],
         t3_thread: Option<&str>,
     ) -> Self {
+        Self::spawn_with_token(home, cwd, args, t3_thread, TOKEN)
+    }
+
+    fn spawn_with_token(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        args: &[&str],
+        t3_thread: Option<&str>,
+        token: &str,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_board"));
         command.args(args).arg("mcp");
         match t3_thread {
@@ -38,7 +48,7 @@ impl Mcp {
         let mut child = command
             .current_dir(cwd)
             .env("BOARD_HOME", home)
-            .env("BOARD_TOKEN", TOKEN)
+            .env("BOARD_TOKEN", token)
             .env("BOARD_KEYCHAIN", "0")
             .env_remove("ORCA_AGENT_SESSION_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -4154,4 +4164,171 @@ fn board_snapshot_accepts_optional_board_slug() {
     let res3 = mcp.call(5, "board_snapshot", json!({"board": "NOT A SLUG!"}));
     assert_eq!(res3["isError"], true, "{res3}");
     assert_eq!(stub.requests_to("GET /v1/snapshot").len(), 2);
+}
+
+#[test]
+fn mcp_task_update_sets_clears_preserves_and_refuses_parent_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let device: board_proto::DeviceName = DEVICE.parse().unwrap();
+    let token = board_server::create_device(&db_path, &device, true).unwrap();
+    let srv_cfg = board_server::ServerConfig::new(&db_path);
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(at()));
+    let state = board_server::AppState::new(db, &srv_cfg, clock);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (addr, handle)
+    });
+
+    let url = format!("http://{addr}");
+    rt.block_on(async {
+        let client = board::client::Client::new(&url, token.clone(), None, None).unwrap();
+        for slug in ["factory", "other"] {
+            client
+                .create_board(&board_proto::CreateBoard {
+                    slug: slug.parse().unwrap(),
+                    title: slug.to_owned(),
+                    goal: String::new(),
+                    repos: Vec::new(),
+                    autopilot: true,
+                    home_devices: Vec::new(),
+                    temporary: false,
+                })
+                .await
+                .unwrap();
+        }
+    });
+
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!("server = \"{url}\"\ndevice = \"{DEVICE}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(home.join("token"), &token).unwrap();
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut mcp = Mcp::spawn_with_token(&home, &cwd, &[], Some("mcp-parent"), &token);
+    let _init = mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let listed_tools = mcp.request(2, "tools/list", json!({}));
+    let tools = listed_tools["tools"].as_array().unwrap();
+    let update_schema = tools
+        .iter()
+        .find(|t| t["name"] == "task_update")
+        .unwrap()["inputSchema"]["properties"]["parent"]
+        .clone();
+    assert_eq!(update_schema["type"], json!(["string", "null"]));
+
+    for (req_id, board, title) in [
+        (10, "factory", "Root"),
+        (11, "factory", "Child"),
+        (12, "factory", "Grandchild"),
+        (13, "other", "Elsewhere"),
+    ] {
+        let resp = mcp.call(req_id, "task_add", json!({"board": board, "title": title}));
+        assert_ne!(resp["isError"], true, "{resp}");
+    }
+
+    // Set parent via task_update, verify task_list parent=<id> shows it.
+    let resp = mcp.call(
+        14,
+        "task_update",
+        json!({"id": "factory-2", "parent": "factory-1"}),
+    );
+    assert_ne!(resp["isError"], true, "{resp}");
+    let listed = mcp.call(15, "task_list", json!({"parent": "factory-1"}));
+    assert_ne!(listed["isError"], true, "{listed}");
+    assert!(text(&listed).contains("factory-2"), "{listed}");
+
+    // Link factory-3 under factory-2 for descendant cycle check.
+    let resp = mcp.call(
+        16,
+        "task_update",
+        json!({"id": "factory-3", "parent": "factory-2"}),
+    );
+    assert_ne!(resp["isError"], true, "{resp}");
+
+    // Update without parent leaves parent unchanged.
+    let resp = mcp.call(
+        17,
+        "task_update",
+        json!({"id": "factory-2", "title": "Child updated"}),
+    );
+    assert_ne!(resp["isError"], true, "{resp}");
+    let shown = mcp.call(18, "task_show", json!({"id": "factory-2"}));
+    assert!(text(&shown).contains("parent factory-1"), "{shown}");
+
+    // Refusals: cross-board, self, descendant cycle.
+    for (req_id, target, bad_parent, expected) in [
+        (19, "factory-2", "other-1", "another board"),
+        (20, "factory-2", "factory-2", "own parent"),
+        (21, "factory-1", "factory-3", "cycle"),
+    ] {
+        let resp = mcp.call(
+            req_id,
+            "task_update",
+            json!({"id": target, "parent": bad_parent}),
+        );
+        assert_eq!(resp["isError"], true, "{target} -> {bad_parent}: {resp}");
+        assert!(
+            text(&resp).contains(expected),
+            "{target} -> {bad_parent}: {resp}"
+        );
+    }
+
+    // Clear parent via `parent: null` and verify task_list parent=<id> no longer shows it.
+    let resp = mcp.call(
+        22,
+        "task_update",
+        json!({"id": "factory-2", "parent": null}),
+    );
+    assert_ne!(resp["isError"], true, "{resp}");
+    let listed = mcp.call(23, "task_list", json!({"parent": "factory-1"}));
+    assert_ne!(listed["isError"], true, "{listed}");
+    assert!(!text(&listed).contains("factory-2"), "{listed}");
+
+    // Verify history event recorded parent changes via server detail API.
+    rt.block_on(async {
+        let client = board::client::Client::new(&url, token, None, None).unwrap();
+        let detail = client.task(&"factory-2".parse().unwrap()).await.unwrap();
+        assert_eq!(detail.task.parent, None);
+        let parent_events: Vec<_> = detail
+            .history
+            .iter()
+            .filter(|e| {
+                e.event_type == board_proto::EventType::TaskUpdated
+                    && e.payload["fields"]
+                        .as_array()
+                        .is_some_and(|f| f.iter().any(|v| v == "parent"))
+            })
+            .collect();
+        assert_eq!(parent_events.len(), 2, "{:?}", detail.history);
+        assert_eq!(parent_events[0].payload["parent"], json!("factory-1"));
+        assert_eq!(parent_events[0].payload["previous_parent"], json!(null));
+        assert_eq!(parent_events[1].payload["parent"], json!(null));
+        assert_eq!(
+            parent_events[1].payload["previous_parent"],
+            json!("factory-1")
+        );
+    });
+
+    server_handle.abort();
 }

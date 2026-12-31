@@ -3908,6 +3908,7 @@ fn reopen_task_patch(version: i64) -> board_proto::UpdateTask {
         expedited: None,
         wait_for_device: None,
         proposal: None,
+        parent: None,
     }
 }
 

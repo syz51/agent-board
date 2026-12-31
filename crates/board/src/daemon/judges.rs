@@ -4699,6 +4699,7 @@ impl Daemon {
                         expedited: None,
                         wait_for_device: None,
                         proposal: None,
+                        parent: None,
                     },
                 )
                 .await
@@ -6423,6 +6424,7 @@ async fn ask_for_human_review(
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -6542,6 +6544,7 @@ pub(crate) async fn ask_for_unclear_pr(
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -6648,6 +6651,7 @@ pub(crate) async fn handle_dispatch_ask_answer(
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -10119,6 +10123,7 @@ mod tests {
                     expedited: None,
                     wait_for_device: None,
                     proposal: None,
+                    parent: None,
                 },
             )
             .await
@@ -10489,6 +10494,7 @@ mod tests {
                             expedited: None,
                             wait_for_device: None,
                             proposal: None,
+                            parent: None,
                         },
                     )
                     .await
@@ -10784,6 +10790,7 @@ mod tests {
             expedited: None,
             wait_for_device: None,
             proposal: None,
+            parent: None,
         };
 
         // Merging task A: in review with standing `review: pass` on PR #321.

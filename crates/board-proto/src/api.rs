@@ -919,6 +919,14 @@ pub struct UpdateTask {
     /// unaccepted proposal (`auto = false`). Absent leaves it unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<bool>,
+    /// Parent task on the same board. Absent leaves it unchanged; `null` clears it; a task id
+    /// moves the task under that parent (must exist on the same board and not form a cycle).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub parent: Option<Option<TaskId>>,
 }
 
 /// Deserializes a field that is present (`null` included) as `Some`; with `default`, an
@@ -3086,6 +3094,38 @@ mod tests {
         assert_eq!(cleared.affinity, Some(None));
         assert_eq!(cleared.preferred_runner, Some(None));
         assert_eq!(cleared.requires, Some(Vec::new()));
+    }
+
+    #[test]
+    fn update_task_tells_an_absent_parent_from_null() {
+        let base = serde_json::json!({ "agent": "t3:a", "version": 1 });
+        let absent: UpdateTask = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(absent.parent, None);
+        assert!(
+            serde_json::to_value(&absent)
+                .unwrap()
+                .get("parent")
+                .is_none(),
+            "absent parent must be omitted on the wire"
+        );
+
+        let mut cleared = base.clone();
+        cleared["parent"] = serde_json::Value::Null;
+        let cleared: UpdateTask = serde_json::from_value(cleared).unwrap();
+        assert_eq!(cleared.parent, Some(None));
+        assert_eq!(
+            serde_json::to_value(&cleared).unwrap().get("parent"),
+            Some(&serde_json::Value::Null)
+        );
+
+        let mut set = base;
+        set["parent"] = serde_json::json!("factory-7");
+        let set: UpdateTask = serde_json::from_value(set).unwrap();
+        assert_eq!(set.parent, Some(Some("factory-7".parse().unwrap())));
+        assert_eq!(
+            serde_json::to_value(&set).unwrap()["parent"],
+            serde_json::json!("factory-7")
+        );
     }
 
     #[test]

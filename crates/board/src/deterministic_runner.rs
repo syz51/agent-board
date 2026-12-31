@@ -168,6 +168,7 @@ pub(crate) async fn resume_review_after_gone_judge_ask(
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -3239,6 +3240,7 @@ impl DeterministicRunner {
                                 expedited: None,
                                 wait_for_device: None,
                                 proposal: None,
+                                parent: None,
                             },
                         )
                         .await
@@ -3626,6 +3628,7 @@ impl DeterministicRunner {
                         expedited: None,
                         wait_for_device: None,
                         proposal: None,
+                        parent: None,
                     },
                 )
                 .await
@@ -4035,6 +4038,7 @@ mod tests {
                             expedited: None,
                             wait_for_device: None,
                             proposal: None,
+                            parent: None,
                         },
                     )
                     .await
@@ -5076,6 +5080,7 @@ mod tests {
                             expedited: None,
                             wait_for_device: None,
                             proposal: None,
+                            parent: None,
                         },
                     )
                     .await
@@ -5659,6 +5664,7 @@ mod tests {
                             expedited: None,
                             wait_for_device: None,
                             proposal: None,
+                            parent: None,
                         },
                     )
                     .await
@@ -6216,6 +6222,7 @@ mod tests {
                             expedited: None,
                             wait_for_device: None,
                             proposal: None,
+                            parent: None,
                         },
                     )
                     .await
@@ -6919,6 +6926,7 @@ mod tests {
                             expedited: None,
                             wait_for_device: None,
                             proposal: None,
+                            parent: None,
                         },
                     )
                     .await
@@ -7514,6 +7522,7 @@ mod tests {
                             expedited: None,
                             wait_for_device: None,
                             proposal: None,
+                            parent: None,
                         },
                     )
                     .await
