@@ -239,12 +239,10 @@ impl Ctx {
             .collect();
         match active.as_slice() {
             [only] => Ok(only.slug.clone()),
-            [] => match self.repo.key.as_deref() {
-                Some(key) => {
-                    bail!("no board for this repo ({key}): pass a board (see `board boards`)")
-                }
-                None => bail!("no board for this repo: pass a board (see `board boards`)"),
-            },
+            [] => bail!(
+                "{}",
+                no_board_for_repo_error(self.repo.key.as_deref(), &boards)
+            ),
             many => {
                 let names: Vec<&str> = many.iter().map(|b| b.slug.as_str()).collect();
                 bail!(
@@ -253,6 +251,51 @@ impl Ctx {
                 )
             }
         }
+    }
+}
+
+/// Formats active boards (sorted by slug) with the repositories each covers, for board
+/// resolution errors.
+fn format_active_boards(boards: &[Board]) -> String {
+    use std::fmt::Write as _;
+
+    let mut active: Vec<&Board> = boards
+        .iter()
+        .filter(|b| b.status == BoardStatus::Active)
+        .collect();
+    if active.is_empty() {
+        return "no active boards exist (see `board boards`)".to_owned();
+    }
+    active.sort_by(|a, b| a.slug.as_str().cmp(b.slug.as_str()));
+    let mut out = String::from("active boards:");
+    for board in active {
+        let repos = if board.repos.is_empty() {
+            "(no repos)".to_owned()
+        } else {
+            board.repos.join(", ")
+        };
+        let _ = write!(out, "\n  {}: {repos}", board.slug);
+    }
+    out
+}
+
+/// Builds the error message when [`Ctx::resolve_board`] finds no active board covering
+/// `repo_key`: names the active boards and their repos, and tells callers in a repo with
+/// no remote to pass `board`.
+fn no_board_for_repo_error(repo_key: Option<&str>, boards: &[Board]) -> String {
+    let summary = format_active_boards(boards);
+    let header = match repo_key {
+        Some(key) if board_proto::is_local_repo_key(key) => format!(
+            "no board for this repo ({key}, no git remote): a repo with no remote must pass \
+             `board` (or add `{key}` to a board's repos)"
+        ),
+        Some(key) => format!("no board for this repo ({key}): pass `board`"),
+        None => "no board for this repo: a repo with no remote must pass `board`".to_owned(),
+    };
+    if summary.contains('\n') {
+        format!("{header}\n{summary}")
+    } else {
+        format!("{header}; {summary}")
     }
 }
 
@@ -1625,7 +1668,14 @@ async fn board_of_repo(ctx: &Ctx, raw: &str) -> Result<(BoardSlug, String)> {
         .collect();
     match covering.as_slice() {
         [(only, key)] => Ok((only.slug.clone(), key.clone())),
-        [] => bail!("no active board covers {fallback_key}: pass a board (see `board boards`)"),
+        [] => {
+            let summary = format_active_boards(&boards);
+            let header = format!("no active board covers {fallback_key}: pass `board`");
+            if summary.contains('\n') {
+                bail!("{header}\n{summary}");
+            }
+            bail!("{header}; {summary}");
+        }
         many => {
             let names: Vec<&str> = many.iter().map(|(b, _)| b.slug.as_str()).collect();
             bail!(
@@ -6339,5 +6389,105 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    fn test_board(slug: &str, status: BoardStatus, repos: &[&str]) -> Board {
+        let ts: Timestamp = "2026-11-01T00:00:00Z".parse().unwrap();
+        Board {
+            slug: slug.parse().unwrap(),
+            title: slug.to_owned(),
+            goal: String::new(),
+            status,
+            temporary: false,
+            repos: repos.iter().map(|r| (*r).to_owned()).collect(),
+            autopilot: false,
+            parallel_tasks: 1,
+            parallel_tasks_until: None,
+            parallel_tasks_prev: None,
+            usage_stop_at: board_proto::USAGE_STOP_AT_DEFAULT,
+            usage_stop_at_until: None,
+            usage_stop_at_prev: None,
+            reserve_exempt: false,
+            verdict_judges: true,
+            goal_review_every_secs: None,
+            kind: BoardKind::Project,
+            curate_every_secs: None,
+            deploy_mode: board_proto::DeployMode::Auto,
+            requires: Vec::new(),
+            coordinator: None,
+            dispatch: Default::default(),
+            home_devices: Vec::new(),
+            counts: board_proto::StatusCounts::default(),
+            open_asks: 0,
+            paused_at: None,
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    #[test]
+    fn no_board_for_repo_error_lists_active_boards_and_no_remote_hint() {
+        let boards = vec![
+            test_board(
+                "research-factory",
+                BoardStatus::Active,
+                &["github.com/acme/research-factory", "local://notes"],
+            ),
+            test_board("paused-proj", BoardStatus::Paused, &["github.com/acme/old"]),
+            test_board("closed-proj", BoardStatus::Closed, &["github.com/acme/end"]),
+            test_board("agent-board", BoardStatus::Active, &["github.com/acme/ab"]),
+            test_board("feedback", BoardStatus::Active, &[]),
+        ];
+
+        // Origin-less checkout (`local://<name>` not listed on any active board).
+        let local_err = no_board_for_repo_error(Some("local://masters"), &boards);
+        assert_eq!(
+            local_err,
+            "no board for this repo (local://masters, no git remote): a repo with no remote must \
+             pass `board` (or add `local://masters` to a board's repos)\n\
+             active boards:\n  \
+             agent-board: github.com/acme/ab\n  \
+             feedback: (no repos)\n  \
+             research-factory: github.com/acme/research-factory, local://notes"
+        );
+        assert!(!local_err.contains("paused-proj"), "{local_err}");
+        assert!(!local_err.contains("closed-proj"), "{local_err}");
+
+        // Directory with no repo key at all (e.g. outside git or unparseable folder name).
+        let none_err = no_board_for_repo_error(None, &boards);
+        assert!(
+            none_err.starts_with(
+                "no board for this repo: a repo with no remote must pass `board`\nactive boards:"
+            ),
+            "{none_err}"
+        );
+        assert!(none_err.contains("agent-board: github.com/acme/ab"));
+        assert!(none_err.contains("feedback: (no repos)"));
+
+        // Checkout with an origin remote not covered by any active board.
+        let remote_err = no_board_for_repo_error(Some("github.com/acme/other"), &boards);
+        assert!(
+            remote_err.starts_with(
+                "no board for this repo (github.com/acme/other): pass `board`\nactive boards:"
+            ),
+            "{remote_err}"
+        );
+        assert!(
+            remote_err
+                .contains("research-factory: github.com/acme/research-factory, local://notes")
+        );
+
+        // When no active boards exist at all, say so without a dangling header.
+        let inactive_only = vec![test_board(
+            "paused-proj",
+            BoardStatus::Paused,
+            &["github.com/acme/old"],
+        )];
+        let empty_err = no_board_for_repo_error(None, &inactive_only);
+        assert_eq!(
+            empty_err,
+            "no board for this repo: a repo with no remote must pass `board`; no active boards \
+             exist (see `board boards`)"
+        );
     }
 }

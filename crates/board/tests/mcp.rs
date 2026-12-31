@@ -1137,6 +1137,62 @@ fn task_add_without_board_resolves_local_repo_key_in_originless_checkout() {
 }
 
 #[test]
+fn task_add_without_matching_board_in_originless_checkout_lists_active_boards() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let mut paused = board_fixture("paused-board", &["github.com/acme/paused"]);
+    paused.status = board_proto::BoardStatus::Paused;
+    stub.on(
+        "GET /v1/boards",
+        [
+            board_fixture("factory", &["github.com/acme/factory"]),
+            board_fixture("research", &["github.com/acme/research"]),
+            board_fixture("inbox", &[]),
+            paused,
+        ],
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    let masters = dir.path().join("masters");
+    std::fs::create_dir_all(&masters).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&masters)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut mcp = Mcp::start(&home, &masters);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let failed = mcp.call(2, "task_add", json!({"title": "Coursework task"}));
+    assert_eq!(failed["isError"], true, "{failed}");
+    let msg = text(&failed);
+    assert!(msg.contains("local://masters"), "{msg}");
+    assert!(
+        msg.contains("a repo with no remote must pass `board`"),
+        "{msg}"
+    );
+    assert!(msg.contains("factory: github.com/acme/factory"), "{msg}");
+    assert!(msg.contains("inbox: (no repos)"), "{msg}");
+    assert!(msg.contains("research: github.com/acme/research"), "{msg}");
+    assert!(!msg.contains("paused-board"), "{msg}");
+    assert!(stub.requests_to("POST /v1/tasks").is_empty());
+}
+
+#[test]
 fn a_server_on_another_build_adds_one_warning_to_a_tool_result() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
