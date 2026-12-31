@@ -145,7 +145,7 @@ fn strings(description: &str, max: usize) -> Value {
 
 /// Wire spellings of a unit-variant enum, minus any `#[serde(other)]` catch-all variant
 /// and any `hidden` values kept out of MCP schemas on purpose.
-fn enum_schema_values<T>(hidden: &[&str]) -> Vec<&'static str>
+pub(crate) fn enum_schema_values<T>(hidden: &[&str]) -> Vec<&'static str>
 where
     T: DeserializeOwned + PartialEq,
 {
@@ -184,16 +184,19 @@ where
     filtered
 }
 
-fn one_of_values(values: &[&str], description: &str) -> Value {
+pub(crate) fn one_of_values(values: &[&str], description: &str) -> Value {
     let max = values.iter().map(|v| v.len()).max().unwrap_or(0);
     json!({"type": "string", "enum": values, "maxLength": max, "description": description})
 }
 
-fn one_of<T: DeserializeOwned + PartialEq>(description: &str) -> Value {
+pub(crate) fn one_of<T: DeserializeOwned + PartialEq>(description: &str) -> Value {
     one_of_hiding::<T>(&[], description)
 }
 
-fn one_of_hiding<T: DeserializeOwned + PartialEq>(hidden: &[&str], description: &str) -> Value {
+pub(crate) fn one_of_hiding<T: DeserializeOwned + PartialEq>(
+    hidden: &[&str],
+    description: &str,
+) -> Value {
     let values = enum_schema_values::<T>(hidden);
     one_of_values(&values, description)
 }
@@ -2347,7 +2350,7 @@ struct AskIdArgs {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum PrWatchAction {
+pub(crate) enum PrWatchAction {
     #[default]
     Watch,
     Unwatch,
