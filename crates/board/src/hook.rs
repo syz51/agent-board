@@ -8956,7 +8956,7 @@ mod tests {
             Some(("my dir/*.md".to_owned(), "my dir/search*".to_owned()))
         );
         let with_branch = format!(
-            "! t3:e00e leased research/**/search* for guwen-33 (branch task/guwen-33) 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> {LEASE_OVERLAP_ACTION}"
+            "! t3:e00e leased research/**/search* for docs-33 (branch task/docs-33) 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> {LEASE_OVERLAP_ACTION}"
         );
         assert_eq!(
             parse_lease_overlap_globs(&with_branch),
