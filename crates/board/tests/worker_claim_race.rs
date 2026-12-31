@@ -352,6 +352,7 @@ async fn concurrent_claim_during_managed_worker_leased_and_starting_is_refused_a
         .dispatch_claim(&DispatchClaimRequest {
             device: daemon_dev.clone(),
             free_units: 4,
+            memory: None,
             runners: vec!["t3".to_owned()],
             capabilities: Vec::new(),
             repos: vec![REPO.to_owned()],

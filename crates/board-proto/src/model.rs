@@ -851,9 +851,54 @@ pub struct TaskAffinity {
     pub preferred_devices: Vec<DeviceName>,
 }
 
+/// Live OS memory and pressure telemetry reported by `board watch` on device heartbeats
+/// (`PUT /v1/devices/{name}/heartbeat`) and pull-dispatch claims (`POST /v1/dispatch/claim`),
+/// and persisted/exposed on [`DeviceEntry`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceMemorySnapshot {
+    /// Total physical host RAM in GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_gib: Option<f64>,
+    /// Reclaim-aware available RAM in GiB (macOS: `hw.memsize - (anon + wired + compressed)`;
+    /// Linux: `/proc/meminfo` `MemAvailable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avail_gib: Option<f64>,
+    /// Available memory percentage (`0.0..=100.0`; macOS: `kern.memorystatus_level`;
+    /// Linux: `avail_gib / total_gib * 100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_pct: Option<f64>,
+    /// macOS `kern.memorystatus_vm_pressure_level` (`1` = normal, `2` = warn, `4` = critical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_level: Option<u8>,
+    /// Swap space currently in use, in GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_used_gib: Option<f64>,
+    /// Linux `/proc/pressure/memory` `some avg10` percentage (`0.0..=100.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psi_some_avg10: Option<f64>,
+    /// Linux `/proc/pressure/memory` `full avg10` percentage (`0.0..=100.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psi_full_avg10: Option<f64>,
+    /// Whether this device's hard OS memory pressure gate is currently tripped.
+    #[serde(default)]
+    pub gate_tripped: bool,
+    /// In-flight startup memory reservation (GiB) currently held for recently started
+    /// managed runs within the blind ramp-up window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_reserved_gib: Option<f64>,
+}
+
+impl DeviceMemorySnapshot {
+    /// Whether this snapshot indicates active memory pressure (`gate_tripped` or
+    /// `pressure_level >= 2`) requiring immediate saturation/spillover on the scheduler.
+    pub fn is_pressured(&self) -> bool {
+        self.gate_tripped || self.pressure_level.is_some_and(|p| p >= 2)
+    }
+}
+
 /// A non-revoked device in the fleet registry (`GET /v1/devices`,
 /// `PUT /v1/devices/{name}/heartbeat`, `PATCH /v1/admin/devices/{name}`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceEntry {
     pub name: DeviceName,
     #[serde(default)]
@@ -875,6 +920,8 @@ pub struct DeviceEntry {
     pub capacity: Option<DeviceCapacity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_units: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<DeviceMemorySnapshot>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
