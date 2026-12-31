@@ -5040,6 +5040,14 @@ pub(crate) async fn advance_pr(
     }
 }
 
+/// Formats the Trail Rule `decision` note written when the dispatcher withdraws a
+/// standing `review: pass` and reopens the task for a new worker.
+pub(crate) fn reopen_passed_task_note(why: &str) -> String {
+    clip_note(format!(
+        "decision: review: void. The dispatcher set this task open for a new worker: {why}. Then park the task in review again."
+    ))
+}
+
 /// Withdraws the pass of `task` and sets it `open`, so a new worker starts.
 pub(crate) async fn reopen_passed_task(
     agent: &AgentId,
@@ -5047,9 +5055,7 @@ pub(crate) async fn reopen_passed_task(
     task: &Task,
     why: &str,
 ) -> Result<()> {
-    let text = clip_note(format!(
-        "decision: review: void. The dispatcher set this task open for a new worker: {why}. Then park the task in review again."
-    ));
+    let text = reopen_passed_task_note(why);
     add_note(client, &task.id, agent, NoteKind::Decision, text).await?;
     client
         .task_action(&task.id, "release")
@@ -11437,5 +11443,612 @@ mod tests {
             "unexpected error: {msg}"
         );
         assert_eq!(gh_err.view_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Extracts every inline backticked span (`` `...` ``) from `text`, preserving order.
+    fn prompt_backtick_spans(text: &str) -> Vec<&str> {
+        let mut spans = Vec::new();
+        let mut rest = text;
+        while let Some((_, after_open)) = rest.split_once('`') {
+            let Some((span, after_close)) = after_open.split_once('`') else {
+                break;
+            };
+            spans.push(span);
+            rest = after_close;
+        }
+        spans
+    }
+
+    /// Replaces every `<placeholder>` in a prompt format template with a concrete example
+    /// value matching the placeholder's name.
+    fn instantiate_prompt_template(template: &str) -> std::result::Result<String, String> {
+        let mut out = String::with_capacity(template.len() + 32);
+        let mut rest = template;
+        while let Some((before, after_lt)) = rest.split_once('<') {
+            out.push_str(before);
+            let Some((placeholder, after_gt)) = after_lt.split_once('>') else {
+                return Err(format!("unclosed `<` in prompt template `{template}`"));
+            };
+            let value = match placeholder.trim().to_ascii_lowercase().as_str() {
+                "cmd" | "command" => "cargo test --workspace",
+                "exit" | "code" | "exit code" => "0",
+                "check" => "deploy/upgrade.sh --yes",
+                "headrefoid" | "sha" | "commit" | "head" => {
+                    "deadbeef1234567890abcdef1234567890abcdef"
+                }
+                "pr url" | "url" => "https://github.com/o/r/pull/42",
+                "id" | "task id" => "factory-9",
+                other => {
+                    return Err(format!(
+                        "unrecognized placeholder `<{other}>` in prompt template `{template}`"
+                    ));
+                }
+            };
+            out.push_str(value);
+            rest = after_gt;
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
+    /// Returns the slice of `text` starting after `start_marker` and stopping before
+    /// `end_marker` (if `Some` and present).
+    fn prompt_section<'a>(
+        text: &'a str,
+        start_marker: &str,
+        end_marker: Option<&str>,
+    ) -> std::result::Result<&'a str, String> {
+        let (_, after) = text
+            .split_once(start_marker)
+            .ok_or_else(|| format!("missing section `{start_marker}`"))?;
+        let slice = match end_marker {
+            Some(end) => after.split_once(end).map_or(after, |(before, _)| before),
+            None => after,
+        };
+        Ok(slice)
+    }
+
+    /// Extracts the note-format example lines directly from `REVIEW_PROMPT`
+    /// (`prompts/judges/review.md`) and validates every one against `daemon/judges.rs`'s
+    /// parsers (`review_verdict`, `decision_review_verdict`, `reviewed`, `passed_checks`,
+    /// `after_merge_checks`, `passed_head`, `tagged`, `tagged_pr`, `passed_pr`,
+    /// `has_pr_none`, `noted_pr_none`, `noted_pr_candidates`, `passed_summary`).
+    fn validate_review_prompt_formats(prompt: &str) -> std::result::Result<(), String> {
+        let on_pass = prompt_section(prompt, "**On pass**:", Some("**On fail**:"))?;
+        let on_pass_first_bullet = on_pass
+            .split_once("\n- ")
+            .map(|(_, rest)| rest.split_once("\n- ").map_or(rest, |(first, _)| first))
+            .ok_or_else(|| "missing first bullet in **On pass**:".to_owned())?;
+        let on_fail = prompt_section(prompt, "**On fail**:", Some("\n## "))?;
+
+        let mut pass_verdict_line: Option<String> = None;
+        let mut check_line: Option<String> = None;
+        let mut after_merge_line: Option<String> = None;
+        let mut head_line: Option<String> = None;
+        let mut pr_url_line: Option<String> = None;
+        let mut pr_none_line: Option<String> = None;
+
+        for span in prompt_backtick_spans(on_pass_first_bullet) {
+            if !span.contains(':') {
+                continue;
+            }
+            let inst = instantiate_prompt_template(span)?;
+            let probe_note = note(
+                1,
+                "t3:judge",
+                NoteKind::Decision,
+                &inst,
+                "2026-11-08T12:00:00Z",
+            );
+            if review_verdict(&inst) == Some(ReviewVerdict::Pass) {
+                pass_verdict_line = Some(inst);
+            } else if !passed_checks(&inst).is_empty() {
+                check_line = Some(inst);
+            } else if !after_merge_checks(&inst).is_empty() {
+                after_merge_line = Some(inst);
+            } else if passed_head(&probe_note).is_some() {
+                head_line = Some(inst);
+            } else if tagged(&inst, "pr").and_then(pull_request_url).is_some() {
+                pr_url_line = Some(inst);
+            } else if has_pr_none(&inst) {
+                pr_none_line = Some(inst);
+            } else {
+                return Err(format!(
+                    "unparsed pass-note format in REVIEW_PROMPT: `{span}` -> `{inst}`"
+                ));
+            }
+        }
+
+        let pass_verdict = pass_verdict_line.ok_or_else(|| {
+            "REVIEW_PROMPT **On pass** missing parseable `review: pass`".to_owned()
+        })?;
+        let check = check_line.ok_or_else(|| {
+            "REVIEW_PROMPT **On pass** missing parseable `check: <cmd> => <exit>`".to_owned()
+        })?;
+        let after_merge = after_merge_line.ok_or_else(|| {
+            "REVIEW_PROMPT **On pass** missing parseable `after merge: <check>`".to_owned()
+        })?;
+        let head = head_line.ok_or_else(|| {
+            "REVIEW_PROMPT **On pass** missing parseable `head: <headRefOid>`".to_owned()
+        })?;
+        let pr_url = pr_url_line.ok_or_else(|| {
+            "REVIEW_PROMPT **On pass** missing parseable `pr: <PR URL>`".to_owned()
+        })?;
+        let pr_none = pr_none_line
+            .ok_or_else(|| "REVIEW_PROMPT **On pass** missing parseable `pr: none`".to_owned())?;
+
+        // Every colon-tagged span in **On fail** (and every `review:` span anywhere in
+        // REVIEW_PROMPT) must parse with `review_verdict`.
+        let mut fail_verdict_line: Option<String> = None;
+        for span in prompt_backtick_spans(on_fail) {
+            if !span.contains(':') {
+                continue;
+            }
+            let inst = instantiate_prompt_template(span)?;
+            match review_verdict(&inst) {
+                Some(ReviewVerdict::Fail) => fail_verdict_line = Some(inst),
+                Some(ReviewVerdict::Pass | ReviewVerdict::Void) => {}
+                None => {
+                    return Err(format!(
+                        "unparsed fail-note format in REVIEW_PROMPT: `{span}` -> `{inst}`"
+                    ));
+                }
+            }
+        }
+        let fail_verdict = fail_verdict_line.ok_or_else(|| {
+            "REVIEW_PROMPT **On fail** missing parseable `review: fail`".to_owned()
+        })?;
+
+        for span in prompt_backtick_spans(prompt) {
+            if span
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("review:")
+                && review_verdict(span).is_none()
+            {
+                return Err(format!(
+                    "unparsed `review:` format in REVIEW_PROMPT: `{span}`"
+                ));
+            }
+        }
+
+        // End-to-end check on full notes assembled strictly from the prompt-extracted lines.
+        let dispatcher: AgentId = "dispatch:mac".parse().unwrap();
+        let repos = ["github.com/o/r".to_owned()];
+        let before = serde_json::json!([parked("2026-11-08T11:00:00Z")]);
+        let worker_note = note(
+            1,
+            "t3:worker",
+            NoteKind::Note,
+            "Earlier draft PR https://github.com/o/r/pull/11",
+            "2026-11-08T11:05:00Z",
+        );
+        let judge_started = note(
+            2,
+            "dispatch:mac",
+            NoteKind::Note,
+            &format!("{JUDGE_NOTE} thread j1 (agent t3:judge)"),
+            "2026-11-08T11:10:00Z",
+        );
+
+        let full_pass_text = format!(
+            "{pass_verdict}. All acceptance checks verified.\n{check}\n{after_merge}\n{head}\n{pr_url}"
+        );
+        let full_pass = note(
+            3,
+            "t3:judge",
+            NoteKind::Decision,
+            &full_pass_text,
+            "2026-11-08T12:00:00Z",
+        );
+        let full_detail = detail(
+            vec![
+                worker_note.clone(),
+                judge_started.clone(),
+                full_pass.clone(),
+            ],
+            before.clone(),
+        );
+        if decision_review_verdict(&full_pass) != Some(ReviewVerdict::Pass) {
+            return Err(format!(
+                "decision_review_verdict failed on `{full_pass_text}`"
+            ));
+        }
+        if !matches!(reviewed(&full_detail, &dispatcher), Reviewed::Passed(n) if n.id == 3) {
+            return Err(
+                "reviewed() did not return Reviewed::Passed for prompt-derived pass".into(),
+            );
+        }
+        let checks = passed_checks(&full_pass_text);
+        if checks.len() != 1
+            || checks[0].value != "cargo test --workspace"
+            || checks[0].exit_code != Some(0)
+        {
+            return Err(format!("passed_checks mismatch: {checks:?}"));
+        }
+        if after_merge_checks(&full_pass_text) != vec!["deploy/upgrade.sh --yes".to_owned()] {
+            return Err(format!(
+                "after_merge_checks mismatch: {:?}",
+                after_merge_checks(&full_pass_text)
+            ));
+        }
+        if passed_head(&full_pass).as_deref() != Some("deadbeef1234567890abcdef1234567890abcdef") {
+            return Err(format!(
+                "passed_head mismatch: {:?}",
+                passed_head(&full_pass)
+            ));
+        }
+        if tagged(&pr_url, "pr") != Some("https://github.com/o/r/pull/42")
+            || tagged_pr(&pr_url) != Some("https://github.com/o/r/pull/42")
+        {
+            return Err(format!("tagged_pr mismatch on `{pr_url}`"));
+        }
+        if passed_pr(&full_detail, &full_pass, &repos)
+            != PassedPr::Url("https://github.com/o/r/pull/42".to_owned())
+        {
+            return Err(format!(
+                "passed_pr did not resolve prompt PR URL: {:?}",
+                passed_pr(&full_detail, &full_pass, &repos)
+            ));
+        }
+        let candidates = noted_pr_candidates(&full_detail, &repos);
+        if candidates.first()
+            != Some(&NotedPrCandidate {
+                url: "https://github.com/o/r/pull/42".to_owned(),
+                source: NotedPrSource::Explicit,
+            })
+        {
+            return Err(format!(
+                "noted_pr_candidates did not mark prompt PR line Explicit: {candidates:?}"
+            ));
+        }
+        if passed_summary(&full_pass_text) != "All acceptance checks verified." {
+            return Err(format!(
+                "passed_summary failed to strip prompt-derived tags: {:?}",
+                passed_summary(&full_pass_text)
+            ));
+        }
+
+        // `pr: none` extracted from REVIEW_PROMPT overrides earlier worker PR links.
+        let none_pass_text =
+            format!("{pass_verdict}. No-code report verified.\n{check}\n{pr_none}");
+        let none_pass = note(
+            3,
+            "t3:judge",
+            NoteKind::Decision,
+            &none_pass_text,
+            "2026-11-08T12:00:00Z",
+        );
+        let none_detail = detail(
+            vec![
+                worker_note.clone(),
+                judge_started.clone(),
+                none_pass.clone(),
+            ],
+            before.clone(),
+        );
+        if passed_pr(&none_detail, &none_pass, &repos) != PassedPr::None {
+            return Err(format!(
+                "passed_pr did not treat prompt `{pr_none}` as PassedPr::None"
+            ));
+        }
+        if !has_pr_none(&none_pass_text) {
+            return Err(format!("has_pr_none rejected prompt `{pr_none}`"));
+        }
+        if passed_summary(&none_pass_text) != "No-code report verified." {
+            return Err(format!(
+                "passed_summary failed to strip prompt `{pr_none}`: {:?}",
+                passed_summary(&none_pass_text)
+            ));
+        }
+
+        // `review: fail` extracted from REVIEW_PROMPT invalidates a standing pass.
+        let fail_note = note(
+            4,
+            "t3:judge",
+            NoteKind::Decision,
+            &format!("{fail_verdict}: missing test"),
+            "2026-11-08T12:05:00Z",
+        );
+        if decision_review_verdict(&fail_note) != Some(ReviewVerdict::Fail) {
+            return Err(format!(
+                "decision_review_verdict failed on `{fail_verdict}`"
+            ));
+        }
+        let failed_detail = detail(
+            vec![worker_note, judge_started, full_pass, fail_note],
+            before,
+        );
+        if reviewed(&failed_detail, &dispatcher) != Reviewed::Waits {
+            return Err("prompt-derived review: fail did not clear standing pass".into());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn review_prompt_note_formats_parse_with_daemon_parsers() {
+        // 1. Live `REVIEW_PROMPT` (`prompts/judges/review.md`) parses end-to-end.
+        validate_review_prompt_formats(crate::brief::REVIEW_PROMPT).unwrap();
+
+        // 2. Dispatcher-authored `review: void` emitters (never written by review judges)
+        //    also parse with `review_verdict`, `decision_review_verdict`, `is_rereview_void_note`,
+        //    and `reviewed`.
+        let dispatcher: AgentId = "dispatch:mac".parse().unwrap();
+        let before = serde_json::json!([parked("2026-11-08T11:00:00Z")]);
+        let judge_started = note(
+            1,
+            "dispatch:mac",
+            NoteKind::Note,
+            &format!("{JUDGE_NOTE} thread j1 (agent t3:judge)"),
+            "2026-11-08T11:10:00Z",
+        );
+        let pass = note(
+            2,
+            "t3:judge",
+            NoteKind::Decision,
+            "review: pass. Verified.\npr: none",
+            "2026-11-08T12:00:00Z",
+        );
+
+        let reopen_void_text = reopen_passed_task_note("checks failed");
+        assert_eq!(review_verdict(&reopen_void_text), Some(ReviewVerdict::Void));
+        let reopen_void_dispatch = note(
+            3,
+            "dispatch:mac",
+            NoteKind::Decision,
+            &reopen_void_text,
+            "2026-11-08T12:10:00Z",
+        );
+        assert_eq!(
+            decision_review_verdict(&reopen_void_dispatch),
+            Some(ReviewVerdict::Void)
+        );
+        assert!(!is_rereview_void_note(&reopen_void_dispatch));
+        assert_eq!(
+            reviewed(
+                &detail(
+                    vec![judge_started.clone(), pass.clone(), reopen_void_dispatch],
+                    before.clone(),
+                ),
+                &dispatcher,
+            ),
+            Reviewed::Withdrawn
+        );
+        // Non-dispatcher authorship of `review: void` is ignored.
+        let reopen_void_judge = note(
+            3,
+            "t3:judge",
+            NoteKind::Decision,
+            &reopen_void_text,
+            "2026-11-08T12:10:00Z",
+        );
+        assert_eq!(decision_review_verdict(&reopen_void_judge), None);
+
+        let rereview_void_text = format!("{REVIEW_VOID_REREVIEW_PREFIX} PR head moved.");
+        assert_eq!(
+            review_verdict(&rereview_void_text),
+            Some(ReviewVerdict::Void)
+        );
+        let rereview_void = note(
+            3,
+            "dispatch:mac",
+            NoteKind::Decision,
+            &rereview_void_text,
+            "2026-11-08T12:10:00Z",
+        );
+        assert_eq!(
+            decision_review_verdict(&rereview_void),
+            Some(ReviewVerdict::Void)
+        );
+        assert!(is_rereview_void_note(&rereview_void));
+        assert_eq!(
+            reviewed(
+                &detail(vec![judge_started, pass, rereview_void], before),
+                &dispatcher,
+            ),
+            Reviewed::Waits
+        );
+
+        // 3. Guard against vacuous passes: mutating any format in `REVIEW_PROMPT` must fail.
+        for (old, broken) in [
+            ("`review: pass`", "`review: approved`"),
+            ("`review: fail`", "`review: rejected`"),
+            ("`check: <cmd> => <exit>`", "`check: <cmd> -> <exit>`"),
+            ("`check: <cmd> => <exit>`", "`checks: <cmd> => <exit>`"),
+            ("`after merge: <check>`", "`post merge: <check>`"),
+            ("`head: <headRefOid>`", "`sha: <headRefOid>`"),
+            ("`pr: <PR URL>`", "`pull: <PR URL>`"),
+            ("`pr: none`", "`pr: n/a`"),
+        ] {
+            let mutated = crate::brief::REVIEW_PROMPT.replace(old, broken);
+            assert_ne!(
+                mutated,
+                crate::brief::REVIEW_PROMPT,
+                "mutation target {old} missing from REVIEW_PROMPT"
+            );
+            assert!(
+                validate_review_prompt_formats(&mutated).is_err(),
+                "mutating {old} -> {broken} should fail format validation"
+            );
+        }
+    }
+
+    #[test]
+    fn other_judge_and_worker_prompt_note_formats_parse_with_daemon_parsers() {
+        let repos = ["github.com/o/r".to_owned()];
+
+        // 1. `AFTER_MERGE_PROMPT` (`prompts/judges/after-merge.md`): every pass/fail note
+        //    format parses with `daemon/judges.rs`'s parsers.
+        let am_pass = prompt_section(
+            crate::brief::AFTER_MERGE_PROMPT,
+            "**On pass**:",
+            Some("**On fail**:"),
+        )
+        .unwrap();
+        let am_fail =
+            prompt_section(crate::brief::AFTER_MERGE_PROMPT, "**On fail**:", None).unwrap();
+
+        let mut am_pass_verdict = None;
+        let mut am_check = None;
+        let mut am_pr_url = None;
+        let mut am_pr_none = None;
+        let mut am_after_merge_tag = None;
+        for span in prompt_backtick_spans(am_pass) {
+            if !span.contains(':') {
+                continue;
+            }
+            let inst = instantiate_prompt_template(span).unwrap();
+            if review_verdict(&inst) == Some(ReviewVerdict::Pass) {
+                am_pass_verdict = Some(inst);
+            } else if !passed_checks(&inst).is_empty() {
+                am_check = Some(inst);
+            } else if tagged(&inst, "pr").and_then(pull_request_url).is_some() {
+                am_pr_url = Some(inst);
+            } else if has_pr_none(&inst) {
+                am_pr_none = Some(inst);
+            } else if !after_merge_checks(&format!("{inst} deploy/upgrade.sh --yes")).is_empty() {
+                am_after_merge_tag = Some(inst);
+            } else {
+                panic!("unparsed pass-note format in AFTER_MERGE_PROMPT: `{span}` -> `{inst}`");
+            }
+        }
+        let am_pass_verdict = am_pass_verdict.expect("AFTER_MERGE_PROMPT missing `review: pass`");
+        let am_check =
+            am_check.expect("AFTER_MERGE_PROMPT missing `check: <command> => <exit code>`");
+        let am_pr_url = am_pr_url.expect("AFTER_MERGE_PROMPT missing `pr: <PR URL>`");
+        let am_pr_none = am_pr_none.expect("AFTER_MERGE_PROMPT missing `pr: none`");
+        assert!(
+            am_after_merge_tag.is_some(),
+            "AFTER_MERGE_PROMPT missing `after merge:` tag"
+        );
+
+        let am_note_text = format!("{am_pass_verdict}. Deployed.\n{am_check}\n{am_pr_url}");
+        let am_note = note(
+            5,
+            "t3:judge2",
+            NoteKind::Decision,
+            &am_note_text,
+            "2026-11-08T12:20:00Z",
+        );
+        assert_eq!(review_verdict(&am_note_text), Some(ReviewVerdict::Pass));
+        assert_eq!(passed_checks(&am_note_text).len(), 1);
+        assert_eq!(
+            passed_pr(
+                &detail(vec![am_note.clone()], serde_json::json!([])),
+                &am_note,
+                &repos
+            ),
+            PassedPr::Url("https://github.com/o/r/pull/42".to_owned())
+        );
+        assert_eq!(passed_summary(&am_note_text), "Deployed.");
+        assert!(has_pr_none(&am_pr_none));
+
+        let am_fail_verdicts: Vec<_> = prompt_backtick_spans(am_fail)
+            .into_iter()
+            .filter(|s| s.trim_start().to_ascii_lowercase().starts_with("review:"))
+            .map(|s| {
+                review_verdict(s)
+                    .unwrap_or_else(|| panic!("unparsed `review:` in AFTER_MERGE_PROMPT: `{s}`"))
+            })
+            .collect();
+        assert!(
+            am_fail_verdicts.contains(&ReviewVerdict::Fail),
+            "AFTER_MERGE_PROMPT **On fail** missing parseable `review: fail`"
+        );
+
+        // 2. `VERDICT_PROMPT` & `CURATE_PROMPT` (`verdict:` and tentative decline/cut formats).
+        for (name, prompt) in [
+            ("VERDICT_PROMPT", crate::brief::VERDICT_PROMPT),
+            ("CURATE_PROMPT", crate::brief::CURATE_PROMPT),
+        ] {
+            let prefix = prompt_backtick_spans(prompt)
+                .into_iter()
+                .find(|s| s.eq_ignore_ascii_case("verdict:"))
+                .unwrap_or_else(|| panic!("{name} missing `verdict:` tag"));
+            let accept_note = note(
+                1,
+                "t3:judge",
+                NoteKind::Decision,
+                &format!("{prefix} accept — verified"),
+                "2026-11-08T12:00:00Z",
+            );
+            assert_eq!(legacy_verdict_vote(&accept_note), Some(true), "{name}");
+            assert!(is_non_work_decision_note(&accept_note), "{name}");
+            for negative in ["decline — duplicate", "merge factory-1"] {
+                let neg_note = note(
+                    2,
+                    "t3:judge",
+                    NoteKind::Decision,
+                    &format!("{prefix} {negative}"),
+                    "2026-11-08T12:01:00Z",
+                );
+                assert_eq!(
+                    legacy_verdict_vote(&neg_note),
+                    Some(false),
+                    "{name}: {negative}"
+                );
+                assert!(is_non_work_decision_note(&neg_note), "{name}: {negative}");
+            }
+        }
+        let tentative_decline = prompt_backtick_spans(crate::brief::VERDICT_PROMPT)
+            .into_iter()
+            .find(|s| s.to_ascii_lowercase().starts_with("verdict: tentative"))
+            .expect("VERDICT_PROMPT missing `verdict: tentative decline`");
+        let td_note = note(
+            3,
+            "t3:judge",
+            NoteKind::Decision,
+            tentative_decline,
+            "2026-11-08T12:02:00Z",
+        );
+        assert_eq!(legacy_verdict_vote(&td_note), Some(false));
+        assert!(is_non_work_decision_note(&td_note));
+
+        let tentative_cut = prompt_backtick_spans(crate::brief::VERDICT_PROMPT)
+            .into_iter()
+            .find(|s| s.eq_ignore_ascii_case("tentative cut"))
+            .expect("VERDICT_PROMPT missing `tentative cut`");
+        let tc_note = note(
+            4,
+            "t3:judge",
+            NoteKind::Decision,
+            &format!("verdict: {tentative_cut}"),
+            "2026-11-08T12:03:00Z",
+        );
+        assert_eq!(legacy_verdict_vote(&tc_note), Some(false));
+        assert!(is_non_work_decision_note(&tc_note));
+
+        // 3. `GOAL_PROMPT` (`goal review:` is a non-work decision note and never a review verdict).
+        let goal_prefix = prompt_backtick_spans(crate::brief::GOAL_PROMPT)
+            .into_iter()
+            .find(|s| s.eq_ignore_ascii_case("goal review:"))
+            .expect("GOAL_PROMPT missing `goal review:` tag");
+        let goal_note = note(
+            1,
+            "t3:judge",
+            NoteKind::Decision,
+            &format!("{goal_prefix} pass — nothing remains"),
+            "2026-11-08T12:00:00Z",
+        );
+        assert!(is_non_work_decision_note(&goal_note));
+        assert_eq!(review_verdict(&goal_note.text), None);
+
+        // 4. `WORKER_PROMPT` (`pr: none` parses with `has_pr_none` and `noted_pr_none`).
+        let worker_pr_none = prompt_backtick_spans(crate::brief::WORKER_PROMPT)
+            .into_iter()
+            .find(|s| has_pr_none(s))
+            .expect("WORKER_PROMPT missing parseable `pr: none`");
+        let worker_note = note(
+            1,
+            "t3:worker",
+            NoteKind::Note,
+            &format!("Config updated and verified.\n{worker_pr_none}"),
+            "2026-11-08T12:00:00Z",
+        );
+        assert!(noted_pr_none(
+            &detail(vec![worker_note], serde_json::json!([])),
+            &repos
+        ));
     }
 }
