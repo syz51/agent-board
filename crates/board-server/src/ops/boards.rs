@@ -349,6 +349,21 @@ pub(crate) fn update(
     apply(cx, actor, slug, req, by_user, None)
 }
 
+fn check_status_transition(slug: &BoardSlug, from: BoardStatus, to: BoardStatus) -> Result<()> {
+    match (from, to) {
+        (BoardStatus::Active, BoardStatus::Active | BoardStatus::Paused | BoardStatus::Closed)
+        | (BoardStatus::Paused, BoardStatus::Active | BoardStatus::Paused | BoardStatus::Closed)
+        | (BoardStatus::Closed, BoardStatus::Active | BoardStatus::Closed) => Ok(()),
+        (BoardStatus::Closed, BoardStatus::Paused) => Err(bad_transition(
+            format!("cannot pause closed board {slug}"),
+            format!(
+                "reopen board {slug} first (board board update {slug} --status active), \
+                 or leave it closed"
+            ),
+        )),
+    }
+}
+
 fn apply(
     cx: &mut Ctx<'_>,
     actor: &str,
@@ -358,6 +373,9 @@ fn apply(
     approval: Option<Approval<'_>>,
 ) -> Result<Board> {
     let before = get_board(cx, slug)?;
+    if let Some(status) = req.status {
+        check_status_transition(slug, before.status, status)?;
+    }
     // The user keeps the feedback board on whatever other boards do, so triage never stops.
     // A pause of it is dropped, not refused, so an older client's `board pause` of every
     // board goes on to the rest. Closing it, to retire or delete it, is a separate act.
