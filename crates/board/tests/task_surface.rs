@@ -345,6 +345,7 @@ async fn surface_task_end_to_end_with_t3_host_worktree_ask_handoff_transcript_an
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await

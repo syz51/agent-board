@@ -4304,21 +4304,30 @@ pub(crate) fn release(
     get_task(cx, id)
 }
 
+struct ReadyCheck<'a> {
+    id: &'a TaskId,
+    parent: Option<&'a TaskId>,
+    blockers: &'a [TaskId],
+    not_before: Option<Timestamp>,
+    wait_for_device: Option<&'a DeviceName>,
+    owner: &'a AgentId,
+    target_status: TaskStatus,
+}
+
 /// Refuses a `PATCH` into `doing` (or claiming an `open` task directly into `review`) for
 /// `owner` while `blockers` (the list the request leaves) has one that holds it
 /// ([`holding_blockers`]), `not_before` is still ahead, or `wait_for_device` is set, as a
 /// claim would.
-fn check_ready_to_start(
-    cx: &Ctx<'_>,
-    task: &Task,
-    parent: Option<&TaskId>,
-    blockers: &[TaskId],
-    not_before: Option<Timestamp>,
-    wait_for_device: Option<&DeviceName>,
-    owner: &AgentId,
-    target_status: TaskStatus,
-) -> Result<()> {
-    let id = &task.id;
+fn check_ready_to_start(cx: &Ctx<'_>, check: ReadyCheck<'_>) -> Result<()> {
+    let ReadyCheck {
+        id,
+        parent,
+        blockers,
+        not_before,
+        wait_for_device,
+        owner,
+        target_status,
+    } = check;
     let waiting = holding_blockers(cx, parent, blockers, owner)?;
     // All waits at once, so one refusal names everything that holds the task.
     let mut waits: Vec<String> = Vec::new();
@@ -4999,13 +5008,15 @@ fn update_inner(
         if let Some(starter) = owner.as_ref().or(actor_agent) {
             check_ready_to_start(
                 cx,
-                &task,
-                parent.as_ref(),
-                &blockers,
-                not_before,
-                wait_for_device.as_ref(),
-                starter,
-                to,
+                ReadyCheck {
+                    id: &task.id,
+                    parent: parent.as_ref(),
+                    blockers: &blockers,
+                    not_before,
+                    wait_for_device: wait_for_device.as_ref(),
+                    owner: starter,
+                    target_status: to,
+                },
             )?;
             if claimed_into_review && !by_user {
                 check_active_managed_worker_run(cx, id, starter, "claim")?;
