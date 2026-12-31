@@ -1730,3 +1730,465 @@ async fn approved_drain_toggles_drain_with_audit_trail_guards_and_unparks_waitin
     assert_eq!(drain_events[3]["payload"]["said"], "drain via tailscale");
     assert!(drain_events[3]["payload"].get("approver_device").is_none());
 }
+
+#[tokio::test]
+async fn patch_clearing_wait_for_device_auto_resumes_blocked_tasks_and_preserves_other_holds() {
+    const OTHER: &str = "t3:other";
+
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    t.register(OTHER, Some(REPO), None).await;
+    t.board("dev-clear", &[REPO]).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/dev-clear",
+            Some(json!({ "autopilot": true, "parallel_tasks": 4 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    t.as_user(
+        "POST",
+        "/v1/admin/devices",
+        Some(json!({ "name": "laptop-pro" })),
+    )
+    .await;
+
+    // 1. Owned task parked `doing -> blocked` with `wait_for_device` and an active lease:
+    //    manual PATCH `{ wait_for_device: null }` (without `status`) auto-resumes to `open`,
+    //    clears `owner` and `doing_since`, releases leases, and records a Trail Rule event.
+    let t_from_doing = t.task(ME, "dev-clear", "Parked from doing").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_from_doing}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    let lease = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(ME),
+            Some(json!({
+                "agent": ME,
+                "repo": REPO,
+                "task": t_from_doing,
+                "globs": ["src/doing.rs"]
+            })),
+        )
+        .await;
+    assert_eq!(lease["leases"][0]["task"], t_from_doing, "{lease}");
+    let (s, parked_doing) = t
+        .patch(
+            ME,
+            &t_from_doing,
+            json!({ "status": "blocked", "wait_for_device": "laptop-pro" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{parked_doing}");
+    assert_eq!(parked_doing["status"], "blocked");
+    assert_eq!(parked_doing["owner"], ME);
+    assert_eq!(parked_doing["wait_for_device"], "laptop-pro");
+
+    // Another active non-owner agent cannot auto-resume someone else's owned blocked task.
+    let ver = parked_doing["version"].as_i64().unwrap();
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/tasks/{t_from_doing}"),
+            Some(OTHER),
+            Some(json!({
+                "agent": OTHER,
+                "version": ver,
+                "wait_for_device": null
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+    let still_parked = t.get_task(&t_from_doing).await;
+    assert_eq!(still_parked["status"], "blocked");
+    assert_eq!(still_parked["wait_for_device"], "laptop-pro");
+
+    // Operator clears `wait_for_device` via user session (Web UI 'Clear device wait' path).
+    let (s, resumed_doing) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{t_from_doing}"),
+            Some(json!({ "version": ver, "wait_for_device": null })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{resumed_doing}");
+    assert_eq!(resumed_doing["status"], "open");
+    assert_eq!(resumed_doing["owner"], Value::Null);
+    assert!(resumed_doing.get("wait_for_device").is_none());
+    assert_eq!(resumed_doing["ready"], true);
+    assert_eq!(resumed_doing["auto"], true);
+
+    let active_leases = t.ok("GET", "/v1/leases", None, None).await;
+    assert!(
+        active_leases
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["task"] != t_from_doing),
+        "resuming to open must release task leases: {active_leases}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM tasks WHERE id = '{t_from_doing}' AND doing_since IS NULL AND wait_resume_status IS NULL"
+        )),
+        1,
+        "resuming to open must clear doing_since and wait_resume_status"
+    );
+
+    // 2. Unowned task parked `open -> blocked` with `wait_for_device`:
+    //    manual PATCH `{ wait_for_device: null }` auto-resumes to `open`.
+    let t_from_open = t.task(ME, "dev-clear", "Parked from open").await;
+    let (s, _) = t
+        .patch(
+            ME,
+            &t_from_open,
+            json!({ "status": "blocked", "wait_for_device": "laptop-pro" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let (s, resumed_open) = t
+        .patch(ME, &t_from_open, json!({ "wait_for_device": null }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{resumed_open}");
+    assert_eq!(resumed_open["status"], "open");
+    assert_eq!(resumed_open["owner"], Value::Null);
+    assert!(resumed_open.get("wait_for_device").is_none());
+    assert_eq!(resumed_open["ready"], true);
+
+    // 3. Owned task parked `review -> blocked` with `wait_for_device`:
+    //    manual PATCH `{ wait_for_device: null }` auto-resumes to `review`, preserving owner
+    //    and active leases.
+    let t_from_review = t.task(ME, "dev-clear", "Parked from review").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_from_review}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    t.patch(ME, &t_from_review, json!({ "status": "review" }))
+        .await;
+    let rev_lease = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(ME),
+            Some(json!({
+                "agent": ME,
+                "repo": REPO,
+                "task": t_from_review,
+                "globs": ["src/review.rs"]
+            })),
+        )
+        .await;
+    assert_eq!(rev_lease["leases"][0]["task"], t_from_review, "{rev_lease}");
+    let (s, parked_rev) = t
+        .patch(
+            ME,
+            &t_from_review,
+            json!({ "status": "blocked", "wait_for_device": "laptop-pro" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{parked_rev}");
+    assert_eq!(parked_rev["status"], "blocked");
+    assert_eq!(parked_rev["owner"], ME);
+
+    let (s, resumed_rev) = t
+        .patch(ME, &t_from_review, json!({ "wait_for_device": null }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{resumed_rev}");
+    assert_eq!(resumed_rev["status"], "review");
+    assert_eq!(resumed_rev["owner"], ME);
+    assert!(resumed_rev.get("wait_for_device").is_none());
+
+    let leases_after_rev = t.ok("GET", "/v1/leases", None, None).await;
+    assert!(
+        leases_after_rev
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["task"] == t_from_review),
+        "resuming to review must preserve leases: {leases_after_rev}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM tasks WHERE id = '{t_from_review}' AND doing_since IS NOT NULL AND wait_resume_status IS NULL"
+        )),
+        1,
+        "resuming to review must preserve doing_since and clear wait_resume_status"
+    );
+
+    // 4. Blocked task with a remaining `blocked_reason` stays `blocked` when clearing
+    //    `wait_for_device`.
+    let t_with_reason = t.task(ME, "dev-clear", "Blocked with reason").await;
+    t.patch(
+        ME,
+        &t_with_reason,
+        json!({
+            "status": "blocked",
+            "blocked_reason": "waiting on manual signoff",
+            "wait_for_device": "laptop-pro"
+        }),
+    )
+    .await;
+    let (s, after_reason) = t
+        .patch(ME, &t_with_reason, json!({ "wait_for_device": null }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{after_reason}");
+    assert_eq!(after_reason["status"], "blocked");
+    assert_eq!(after_reason["blocked_reason"], "waiting on manual signoff");
+    assert!(after_reason.get("wait_for_device").is_none());
+
+    // Passing a new `blocked_reason` in the same PATCH that clears `wait_for_device` also
+    // keeps the task `blocked`.
+    let t_new_reason = t.task(ME, "dev-clear", "Blocked replaced by reason").await;
+    t.patch(
+        ME,
+        &t_new_reason,
+        json!({ "status": "blocked", "wait_for_device": "laptop-pro" }),
+    )
+    .await;
+    let (s, after_new_reason) = t
+        .patch(
+            ME,
+            &t_new_reason,
+            json!({ "wait_for_device": null, "blocked_reason": "manual hold" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{after_new_reason}");
+    assert_eq!(after_new_reason["status"], "blocked");
+    assert_eq!(after_new_reason["blocked_reason"], "manual hold");
+    assert!(after_new_reason.get("wait_for_device").is_none());
+
+    // 5. Blocked task with an undone (or dropped) blocker stays `blocked` when clearing
+    //    `wait_for_device`, whereas one whose blockers are all `done` auto-resumes.
+    let undone_blocker = t.task(ME, "dev-clear", "Undone blocker").await;
+    let t_with_undone = t.task(ME, "dev-clear", "Blocked by undone blocker").await;
+    t.patch(
+        ME,
+        &t_with_undone,
+        json!({
+            "status": "blocked",
+            "blockers": [undone_blocker],
+            "wait_for_device": "laptop-pro"
+        }),
+    )
+    .await;
+    let (s, after_undone) = t
+        .patch(ME, &t_with_undone, json!({ "wait_for_device": null }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{after_undone}");
+    assert_eq!(after_undone["status"], "blocked");
+    assert!(after_undone.get("wait_for_device").is_none());
+
+    let dropped_blocker = t.task(ME, "dev-clear", "Dropped blocker").await;
+    t.patch(
+        ME,
+        &dropped_blocker,
+        json!({ "status": "dropped", "reason": "obsolete" }),
+    )
+    .await;
+    let t_with_dropped = t.task(ME, "dev-clear", "Blocked by dropped blocker").await;
+    t.patch(
+        ME,
+        &t_with_dropped,
+        json!({
+            "status": "blocked",
+            "blockers": [dropped_blocker],
+            "wait_for_device": "laptop-pro"
+        }),
+    )
+    .await;
+    let (s, after_dropped) = t
+        .patch(ME, &t_with_dropped, json!({ "wait_for_device": null }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{after_dropped}");
+    assert_eq!(after_dropped["status"], "blocked");
+    assert!(after_dropped.get("wait_for_device").is_none());
+
+    let done_blocker = t.task(ME, "dev-clear", "Done blocker").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{done_blocker}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    let done_ver = t.get_task(&done_blocker).await["version"].as_i64().unwrap();
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{done_blocker}/done"),
+        Some(ME),
+        Some(json!({
+            "agent": ME,
+            "version": done_ver,
+            "evidence": [{ "kind": "check", "value": "cargo test", "exit_code": 0 }]
+        })),
+    )
+    .await;
+    let t_with_done = t
+        .task(ME, "dev-clear", "Blocked only by done blocker")
+        .await;
+    t.patch(
+        ME,
+        &t_with_done,
+        json!({
+            "status": "blocked",
+            "blockers": [done_blocker],
+            "wait_for_device": "laptop-pro"
+        }),
+    )
+    .await;
+    let (s, after_done) = t
+        .patch(ME, &t_with_done, json!({ "wait_for_device": null }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{after_done}");
+    assert_eq!(after_done["status"], "open");
+    assert!(after_done.get("wait_for_device").is_none());
+
+    // 6. Blocked task with an open `ask_user` stays `blocked` when clearing `wait_for_device`
+    //    and records `waiting on ask #<id>` as `blocked_reason`.
+    let t_with_ask = t.task(ME, "dev-clear", "Blocked by open ask").await;
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(ME),
+            Some(json!({
+                "board": "dev-clear",
+                "task": t_with_ask,
+                "agent": ME,
+                "kind": "decision",
+                "question": "Proceed without laptop?",
+                "options": ["Yes", "No"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    t.patch(
+        ME,
+        &t_with_ask,
+        json!({ "status": "blocked", "wait_for_device": "laptop-pro" }),
+    )
+    .await;
+    let (s, after_ask) = t
+        .patch(ME, &t_with_ask, json!({ "wait_for_device": null }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{after_ask}");
+    assert_eq!(after_ask["status"], "blocked");
+    assert_eq!(
+        after_ask["blocked_reason"],
+        format!("waiting on ask #{ask_id}")
+    );
+    assert!(after_ask.get("wait_for_device").is_none());
+
+    // 7. Explicitly sending `status: "blocked"` with `wait_for_device: null` and no remaining
+    //    reason or blocker is still refused with 400 invalid.
+    let t_explicit = t.task(ME, "dev-clear", "Explicit blocked").await;
+    let (s, parked_explicit) = t
+        .patch(
+            ME,
+            &t_explicit,
+            json!({ "status": "blocked", "wait_for_device": "laptop-pro" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{parked_explicit}");
+    let exp_ver = parked_explicit["version"].as_i64().unwrap();
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/tasks/{t_explicit}"),
+            Some(ME),
+            Some(json!({
+                "agent": ME,
+                "version": exp_ver,
+                "status": "blocked",
+                "wait_for_device": null
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid"), "{v}");
+
+    // Verify Trail Rule `task_updated` events for auto-resumed tasks and open-ask hold.
+    let events = t
+        .ok(
+            "GET",
+            "/v1/events?board=dev-clear&since=0&limit=200",
+            None,
+            None,
+        )
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+
+    let doing_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "task_updated" && e["task"] == t_from_doing && e["payload"]["to"] == "open"
+        })
+        .expect("Trail Rule task_updated event for doing->blocked->open auto-resume");
+    assert_eq!(doing_ev["actor"], "user");
+    assert_eq!(doing_ev["payload"]["from"], "blocked");
+    assert_eq!(doing_ev["payload"]["to"], "open");
+    assert_eq!(doing_ev["payload"]["wait_for_device"], Value::Null);
+    assert_eq!(
+        doing_ev["payload"]["previous_wait_for_device"],
+        "laptop-pro"
+    );
+    assert_eq!(doing_ev["payload"]["cause"], "wait_for_device_cleared");
+    let doing_fields: Vec<&str> = doing_ev["payload"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(doing_fields.contains(&"status"), "{doing_ev}");
+    assert!(doing_fields.contains(&"owner"), "{doing_ev}");
+    assert!(doing_fields.contains(&"wait_for_device"), "{doing_ev}");
+
+    let rev_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "task_updated"
+                && e["task"] == t_from_review
+                && e["payload"]["from"] == "blocked"
+                && e["payload"]["to"] == "review"
+        })
+        .expect("Trail Rule task_updated event for review->blocked->review auto-resume");
+    assert_eq!(rev_ev["payload"]["wait_for_device"], Value::Null);
+    assert_eq!(rev_ev["payload"]["previous_wait_for_device"], "laptop-pro");
+    assert_eq!(rev_ev["payload"]["cause"], "wait_for_device_cleared");
+    let rev_fields: Vec<&str> = rev_ev["payload"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(rev_fields.contains(&"status"), "{rev_ev}");
+    assert!(rev_fields.contains(&"wait_for_device"), "{rev_ev}");
+
+    let ask_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "task_updated"
+                && e["task"] == t_with_ask
+                && e["payload"]["open_ask"] == ask_id
+        })
+        .expect("Trail Rule task_updated event for open-ask hold on wait_for_device clear");
+    assert_eq!(ask_ev["payload"]["wait_for_device"], Value::Null);
+    assert_eq!(ask_ev["payload"]["previous_wait_for_device"], "laptop-pro");
+    assert_eq!(
+        ask_ev["payload"]["blocked_reason"],
+        format!("waiting on ask #{ask_id}")
+    );
+}
