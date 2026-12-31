@@ -1018,6 +1018,7 @@ struct TasksQuery {
     closed: Option<bool>,
     icebox: Option<bool>,
     q: Option<String>,
+    any_word: Option<bool>,
     since: Option<String>,
     after: Option<TaskId>,
     limit: Option<usize>,
@@ -1041,6 +1042,13 @@ async fn list_tasks(
         q.owner
     };
     let search = tasks::search_words(q.q.as_deref())?;
+    let any_word = q.any_word.unwrap_or(false);
+    if any_word && search.words.is_empty() {
+        return Err(invalid(
+            "any_word=true requires a non-empty q search",
+            "send q=<words> with any_word=true, or omit any_word",
+        ));
+    }
     let (statuses, ready) = tasks::parse_status_filter(q.status.as_deref(), q.ready)?;
     let filter = TaskFilter {
         board: q.board,
@@ -1054,6 +1062,7 @@ async fn list_tasks(
         icebox: q.icebox,
         words: search.words,
         dropped_words: search.dropped_words,
+        any_word,
         since: tasks::parse_since(q.since.as_deref())?,
         after: q.after,
         limit: q

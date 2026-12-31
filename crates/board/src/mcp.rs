@@ -252,11 +252,12 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "q",
                     s(
-                        "Search id/title/body/acceptance/notes; first 8 words used, rest dropped.",
+                        "Search text/notes; first 8 words used, rest dropped.",
                         board_proto::TASKS_Q_CHARS_MAX,
                     ),
                     false,
                 ),
+                ("any_word", b("Match any word of q."), false),
                 (
                     "since",
                     s(
@@ -1552,6 +1553,11 @@ impl BoardMcp {
                 if a.all_boards && a.board.is_some() {
                     anyhow::bail!("board and all_boards name different lists: send one of them");
                 }
+                if a.any_word && a.q.as_deref().is_none_or(|q| q.trim().is_empty()) {
+                    anyhow::bail!(
+                        "any_word=true requires a non-empty q search; send q with any_word=true, or omit any_word"
+                    );
+                }
                 // The default list is this repo's open work. A filter that names its own
                 // scope keeps it: the caller's tasks and a parent's children are on any
                 // board, feedback items on the feedback board, and a status, a parent,
@@ -1581,6 +1587,7 @@ impl BoardMcp {
                     closed: open.then_some(false),
                     icebox: a.icebox.then_some(true),
                     q: a.q,
+                    any_word: a.any_word.then_some(true),
                     since: a
                         .since
                         .map(|s| ops::list_since(&s, chrono::Utc::now()))
@@ -2063,6 +2070,8 @@ struct ListArgs {
     #[serde(default)]
     live: bool,
     q: Option<String>,
+    #[serde(default)]
+    any_word: bool,
     since: Option<String>,
     after: Option<TaskId>,
     limit: Option<u32>,

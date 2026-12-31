@@ -1700,6 +1700,119 @@ fn task_list_reports_dropped_words_and_documents_first_8_words_in_schema() {
     );
 }
 
+#[test]
+fn task_list_search_reports_scope_partial_matches_and_any_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut fb = task_fixture(
+        "board-feedback-996",
+        "syncctl put trailing slash up subfolder",
+    );
+    fb.board = "board-feedback".parse().unwrap();
+    fb.body = "details from peer".into();
+    fb.partial_matches = 2;
+    fb.partial_match_boards = vec!["vps".parse().unwrap()];
+    stub.on("GET /v1/tasks", [fb.clone()]);
+
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Tool schema exposes `any_word`.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let task_list = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "task_list")
+        .unwrap();
+    assert_eq!(
+        task_list["inputSchema"]["properties"]["any_word"]["type"],
+        "boolean"
+    );
+
+    let query = "syncctl put trailing slash up subfolder";
+    let res = mcp.call(
+        3,
+        "task_list",
+        json!({
+            "all_boards": true,
+            "q": query,
+            "include_closed": true,
+            "detailed": true
+        }),
+    );
+    assert_ne!(res["isError"], true, "{res}");
+    let out = text(&res);
+    let partial_pos = out
+        .find("2 more hold some of the words (on vps): list them with any_word=true (CLI: --any-word)")
+        .expect(out);
+    let scope_pos = out
+        .find("searched: all boards; matched boards: board-feedback; name a board to narrow it")
+        .expect(out);
+    if let Some(peers) = out.find("written by other agents") {
+        assert!(partial_pos < peers && scope_pos < peers, "{out}");
+    }
+
+    // Explicit `any_word=true` sends `any_word=true` and lists partial hits across boards.
+    let mut fb_any = fb;
+    fb_any.any_word = true;
+    fb_any.partial_matches = 0;
+    fb_any.partial_match_boards.clear();
+    let mut vps_any = task_fixture("vps-172", "syncctl put trailing slash");
+    vps_any.board = "vps".parse().unwrap();
+    vps_any.any_word = true;
+    stub.on("GET /v1/tasks", [fb_any, vps_any]);
+    let any_res = mcp.call(
+        4,
+        "task_list",
+        json!({
+            "all_boards": true,
+            "q": query,
+            "include_closed": true,
+            "any_word": true
+        }),
+    );
+    assert_ne!(any_res["isError"], true, "{any_res}");
+    let last_req = stub.requests_to("GET /v1/tasks").pop().unwrap();
+    assert_eq!(
+        last_req.query_pairs().get("any_word").map(String::as_str),
+        Some("true")
+    );
+    let any_out = text(&any_res);
+    assert!(
+        any_out.contains("showing tasks holding any word of the search"),
+        "{any_out}"
+    );
+    assert!(!any_out.contains("no task holds every word"), "{any_out}");
+    assert!(
+        any_out.contains(
+            "searched: all boards; matched boards: board-feedback, vps; name a board to narrow it"
+        ),
+        "{any_out}"
+    );
+
+    // `any_word=true` without `q` is refused.
+    let bad = mcp.call(5, "task_list", json!({"any_word": true}));
+    assert_eq!(bad["isError"], true, "{bad}");
+    assert!(
+        text(&bad).contains("requires a non-empty q search"),
+        "{bad}"
+    );
+}
+
 /// A plain `task_list` is this repo's open work; a filter that names its own scope, or an
 /// explicit argument, gives the wider list back.
 #[test]

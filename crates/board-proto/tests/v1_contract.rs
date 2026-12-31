@@ -916,6 +916,54 @@ fn task_dropped_words_is_strictly_additive() {
 }
 
 #[test]
+fn task_partial_matches_is_strictly_additive() {
+    let ts = "2026-11-06T12:00:00Z";
+    let legacy_task: Task = serde_json::from_value(json!({
+        "id": "app-1",
+        "board": "app",
+        "parent": null,
+        "title": "Legacy",
+        "body": "",
+        "acceptance": "",
+        "status": "open",
+        "priority": "p2",
+        "blocked_reason": null,
+        "owner": null,
+        "owner_stale": false,
+        "blockers": [],
+        "ready": true,
+        "auto": true,
+        "created_by": "t3:a",
+        "version": 1,
+        "created_at": ts,
+        "updated_at": ts,
+    }))
+    .expect("legacy Task without partial_matches must deserialize");
+    assert_eq!(legacy_task.partial_matches, 0);
+    assert!(legacy_task.partial_match_boards.is_empty());
+    let legacy_encoded = serde_json::to_value(&legacy_task).unwrap();
+    assert!(
+        legacy_encoded.get("partial_matches").is_none(),
+        "zero partial_matches must be omitted"
+    );
+    assert!(
+        legacy_encoded.get("partial_match_boards").is_none(),
+        "empty partial_match_boards must be omitted"
+    );
+
+    let mut partial_task = legacy_task;
+    partial_task.partial_matches = 2;
+    partial_task.partial_match_boards = vec!["vps".parse().unwrap()];
+    let encoded = serde_json::to_value(&partial_task).unwrap();
+    assert_eq!(encoded["partial_matches"], json!(2));
+    assert_eq!(encoded["partial_match_boards"], json!(["vps"]));
+    assert_eq!(
+        serde_json::from_value::<Task>(encoded).unwrap(),
+        partial_task
+    );
+}
+
+#[test]
 fn approved_task_expedite_wire_contract() {
     let req = ApprovedTaskExpedite {
         said: "Expedite those.".to_owned(),
