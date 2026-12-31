@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Headroom reserved inside `reconcile_budget` to cancel a stalled pre-spawn run and
+/// finish `reconcile_pull` housekeeping before `reconcile_logged` drops the future.
+const SPAWN_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
+
 /// Completion summary returned by a background deterministic `after-merge-deploy` task.
 #[derive(Debug, Clone)]
 pub(super) struct BgMergeResult {
@@ -910,10 +914,6 @@ impl Daemon {
         reconcile_deadline: Option<tokio::time::Instant>,
         merge_deferred_this_tick: &mut BTreeMap<TaskId, Option<(Timestamp, i64)>>,
     ) -> ClaimedExecution {
-        /// Headroom reserved inside `reconcile_budget` to cancel a stalled pre-spawn run and
-        /// finish `reconcile_pull` housekeeping before `reconcile_logged` drops the future.
-        const SPAWN_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
-
         let run_id = claimed.run.id.clone();
         let run_id_str = run_id.as_str().to_owned();
         let resource_entry_id = format!("run:{run_id}");
@@ -1047,7 +1047,6 @@ impl Daemon {
                             observed_task_stamp,
                             &mut spawn_progress,
                             reconcile_deadline,
-                            SPAWN_CLEANUP_MARGIN,
                             now,
                         )
                         .await
@@ -1858,7 +1857,6 @@ impl Daemon {
         self.state.managed_runs.remove(run_id);
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn cleanup_timed_out_llm_spawn(
         &mut self,
         claimed: &ClaimedRun,
@@ -1866,7 +1864,6 @@ impl Daemon {
         observed_task_stamp: Option<(Timestamp, i64)>,
         spawn_progress: &mut SpawnProgress,
         reconcile_deadline: Option<tokio::time::Instant>,
-        cleanup_margin: Duration,
         now: Timestamp,
     ) -> ClaimedExecution {
         let run_id = &claimed.run.id;
@@ -1881,7 +1878,7 @@ impl Daemon {
             run_kind_str(claimed.run.kind),
             claimed.run.runner,
             self.timing.reconcile_budget.as_secs(),
-            cleanup_margin.as_secs(),
+            SPAWN_CLEANUP_MARGIN.as_secs(),
         );
         tracing::warn!("{}: {reason}", claimed.board);
         // Trail Rule: record before tearing down local runner/worktree or cancelling server state.
