@@ -806,7 +806,7 @@ async fn pr_watch_cycle_cap_bot_filter_human_takeover_and_merge_on_mock_host() {
 }
 
 #[tokio::test]
-async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
+async fn pr_watch_works_against_t3_host_and_server_webhooks_and_device_rpc() {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::at(dir.path().to_path_buf());
     let db = LocalDb::open_for_home(&home).unwrap();

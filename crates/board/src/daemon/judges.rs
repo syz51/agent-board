@@ -5359,7 +5359,7 @@ pub(crate) fn evaluate_tier0_review_fast_path(
     detail: &TaskDetail,
     board_repos: &[String],
     board_requires: &[String],
-    fleet_devices: &[DeviceName],
+    fleet_devices: Option<&[DeviceName]>,
     pr: Option<&PullRequest>,
     diff: &Tier0DiffSummary<'_>,
     dispatch_agent: &AgentId,
@@ -5418,8 +5418,23 @@ pub(crate) fn evaluate_tier0_review_fast_path(
     if is_revisit_or_climb_task(&detail.task) {
         return Tier0Decision::Skip("revisit_or_climb");
     }
-    if has_live_host_or_deploy_acceptance(&detail.task.acceptance, fleet_devices) {
-        return Tier0Decision::Skip("live_host_acceptance");
+    if !detail.task.acceptance.trim().is_empty() {
+        match fleet_devices {
+            Some(devices) => {
+                if has_live_host_or_deploy_acceptance(&detail.task.acceptance, devices) {
+                    return Tier0Decision::Skip("live_host_acceptance");
+                }
+            }
+            None => {
+                return Tier0Decision::Skip(
+                    if has_live_host_or_deploy_acceptance(&detail.task.acceptance, &[]) {
+                        "live_host_acceptance"
+                    } else {
+                        "fleet_devices_unavailable"
+                    },
+                );
+            }
+        }
     }
     if detail.task.wait_for_device.is_some()
         || board_requires
@@ -8761,7 +8776,7 @@ mod tests {
             &d,
             &repos,
             &[],
-            &fleet,
+            Some(&fleet),
             Some(&pr),
             &diff_xs,
             &dispatch,
@@ -8787,7 +8802,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&draft_ok),
                 &diff_xs,
                 &dispatch
@@ -8805,7 +8820,7 @@ mod tests {
             &d_docs,
             &repos,
             &[],
-            &fleet,
+            Some(&fleet),
             Some(&pr),
             &diff_docs,
             &dispatch,
@@ -8830,7 +8845,7 @@ mod tests {
                     &d,
                     &repos,
                     &[],
-                    &fleet,
+                    Some(&fleet),
                     Some(&pr),
                     &diff,
                     &dispatch
@@ -8863,7 +8878,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff,
                 &dispatch,
@@ -8884,7 +8899,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_41,
                 &dispatch
@@ -8894,7 +8909,15 @@ mod tests {
         let files_3 = vec!["a.rs".into(), "b.rs".into(), "c.rs".into()];
         let diff_3 = make_diff(&files_3, 3, 0);
         assert_eq!(
-            evaluate_tier0_review_fast_path(&d, &repos, &[], &fleet, Some(&pr), &diff_3, &dispatch),
+            evaluate_tier0_review_fast_path(
+                &d,
+                &repos,
+                &[],
+                Some(&fleet),
+                Some(&pr),
+                &diff_3,
+                &dispatch,
+            ),
             Tier0Decision::Skip("too_many_files")
         );
         let mut diff_trunc = make_diff(&files_xs, 2, 1);
@@ -8904,7 +8927,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_trunc,
                 &dispatch
@@ -8918,7 +8941,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_unverified,
                 &dispatch
@@ -8932,7 +8955,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_bin,
                 &dispatch
@@ -8948,7 +8971,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr_no_checks),
                 &diff_xs,
                 &dispatch
@@ -8962,7 +8985,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr_pending),
                 &diff_xs,
                 &dispatch
@@ -8982,7 +9005,7 @@ mod tests {
                     &d,
                     &repos,
                     &[],
-                    &fleet,
+                    Some(&fleet),
                     Some(&pr_bad),
                     &diff_xs,
                     &dispatch
@@ -9001,7 +9024,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr_draft_blocked),
                 &diff_xs,
                 &dispatch
@@ -9015,7 +9038,7 @@ mod tests {
                 &d,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr_req_rev),
                 &diff_xs,
                 &dispatch
@@ -9037,7 +9060,7 @@ mod tests {
                 &d_pr_none,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9058,7 +9081,7 @@ mod tests {
                 &d_finding,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9079,7 +9102,7 @@ mod tests {
                 &d_fail,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9094,7 +9117,7 @@ mod tests {
                 &d_after,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9115,7 +9138,7 @@ mod tests {
                     &d_rc,
                     &repos,
                     &[],
-                    &fleet,
+                    Some(&fleet),
                     Some(&pr),
                     &diff_xs,
                     &dispatch
@@ -9142,7 +9165,7 @@ mod tests {
                     &d_live,
                     &repos,
                     &[],
-                    &fleet,
+                    Some(&fleet),
                     Some(&pr),
                     &diff_xs,
                     &dispatch
@@ -9160,7 +9183,52 @@ mod tests {
                 &d_safe_words,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
+            Tier0Decision::Pass(_)
+        ));
+
+        // 6b. Transient list_devices() failure (`fleet_devices: None`) must fail closed whenever
+        // acceptance is non-empty, while empty acceptance still allows Tier 0 pass.
+        let mut d_fleet_acc = base_detail();
+        d_fleet_acc.task.acceptance = "Check plist on Pro".to_owned();
+        assert_eq!(
+            evaluate_tier0_review_fast_path(
+                &d_fleet_acc,
+                &repos,
+                &[],
+                None,
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
+            Tier0Decision::Skip("fleet_devices_unavailable")
+        );
+        let mut d_kw_acc = base_detail();
+        d_kw_acc.task.acceptance = "Run ssh check on host".to_owned();
+        assert_eq!(
+            evaluate_tier0_review_fast_path(
+                &d_kw_acc,
+                &repos,
+                &[],
+                None,
+                Some(&pr),
+                &diff_xs,
+                &dispatch
+            ),
+            Tier0Decision::Skip("live_host_acceptance")
+        );
+        let mut d_empty_acc = base_detail();
+        d_empty_acc.task.acceptance.clear();
+        assert!(matches!(
+            evaluate_tier0_review_fast_path(
+                &d_empty_acc,
+                &repos,
+                &[],
+                None,
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9176,7 +9244,7 @@ mod tests {
                 &d_small,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9192,7 +9260,7 @@ mod tests {
                 &d,
                 &repos,
                 &board_device_req,
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9205,7 +9273,7 @@ mod tests {
                 &d,
                 &repos,
                 &board_mixed_req,
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9218,7 +9286,7 @@ mod tests {
                 &d,
                 &repos,
                 &board_non_device_req,
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_xs,
                 &dispatch
@@ -9232,7 +9300,7 @@ mod tests {
                 &d_task_device,
                 &repos,
                 &[],
-                &fleet,
+                Some(&fleet),
                 Some(&pr),
                 &diff_xs,
                 &dispatch
