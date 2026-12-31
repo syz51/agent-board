@@ -3850,9 +3850,11 @@ async fn execute_claimed_run_with_deadline_tears_down_spawned_run_on_post_spawn_
         let _ = axum::serve(listener, app).await;
     });
 
-    let mut cfg = Config::default();
-    cfg.server = Some(format!("http://{addr}"));
-    cfg.device = Some("test-mac".parse().unwrap());
+    let mut cfg = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some("test-mac".parse().unwrap()),
+        ..Config::default()
+    };
     cfg.projects
         .insert("github.com/syz51/agent-board".to_owned(), project);
     let client = Client::new(
@@ -4022,6 +4024,7 @@ async fn execute_claimed_run_with_deadline_terminates_detached_pgid_on_mid_hands
                     .spawn()
                     .unwrap();
                 let pid = child.id();
+                *child_slot.lock().unwrap() = Some(child);
                 let identity = crate::process_identity::capture_process_identity(pid);
                 db.update_local_run_runtime(
                     &run_id,
@@ -4032,7 +4035,6 @@ async fn execute_claimed_run_with_deadline_terminates_detached_pgid_on_mid_hands
                     false,
                     now,
                 )?;
-                *child_slot.lock().unwrap() = Some(child);
                 // Hang after `persist_spawn_in_db` (simulating stalled `send_session_prompt`).
                 std::future::pending::<Result<RunHandle>>().await
             })
