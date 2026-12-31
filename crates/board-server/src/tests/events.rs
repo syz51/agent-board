@@ -814,3 +814,113 @@ async fn prune_operational_tables_bounds_runs_outcomes_wakes_evaluations_and_end
     assert_eq!(t.count("SELECT COUNT(*) FROM run_outcomes"), 0);
     assert_eq!(t.count("SELECT COUNT(*) FROM scheduler_evaluations"), 1);
 }
+
+#[tokio::test]
+async fn event_pages_clamp_limit_at_max_and_page_with_before() {
+    let t = T::new();
+    let total = 1_250usize;
+    t.state
+        .write(move |cx| {
+            cx.db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2) \
+                 INSERT INTO events (at, board, actor, type, task, payload) \
+                 SELECT ?1 + i, 'factory', 'user', 'task_created', NULL, json_object('n', i) FROM n",
+                rusqlite::params![cx.now_ms(), total as i64],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Limit above 1000 is clamped to 1000 (not refused) and pages forward through `next_since`.
+    let page1 = t
+        .ok("GET", "/v1/events?since=0&limit=5000", None, None)
+        .await;
+    let ev1 = page1["events"].as_array().unwrap();
+    assert_eq!(ev1.len(), board_proto::EVENTS_LIMIT_MAX as usize);
+    let next = page1["next_since"].as_i64().unwrap();
+    assert_eq!(next, ev1.last().unwrap()["seq"].as_i64().unwrap());
+
+    let page2 = t
+        .ok(
+            "GET",
+            &format!("/v1/events?since={next}&limit=5000"),
+            None,
+            None,
+        )
+        .await;
+    let ev2 = page2["events"].as_array().unwrap();
+    assert_eq!(ev2.len(), total - board_proto::EVENTS_LIMIT_MAX as usize);
+    assert!(ev2.first().unwrap()["seq"].as_i64().unwrap() > next);
+
+    // `latest=true` also clamps at 1000 and pages backward with `before=<oldest_seq>`.
+    let latest1 = t
+        .ok("GET", "/v1/events?latest=true&limit=5000", None, None)
+        .await;
+    let lev1 = latest1["events"].as_array().unwrap();
+    assert_eq!(lev1.len(), board_proto::EVENTS_LIMIT_MAX as usize);
+    let oldest_seq = lev1.first().unwrap()["seq"].as_i64().unwrap();
+    let head_seq = lev1.last().unwrap()["seq"].as_i64().unwrap();
+    assert_eq!(latest1["next_since"].as_i64(), Some(head_seq));
+    assert_eq!(lev1.last().unwrap()["payload"]["n"].as_i64(), Some(1_250));
+
+    let latest2 = t
+        .ok(
+            "GET",
+            &format!("/v1/events?latest=true&before={oldest_seq}&limit=5000"),
+            None,
+            None,
+        )
+        .await;
+    let lev2 = latest2["events"].as_array().unwrap();
+    assert_eq!(lev2.len(), total - board_proto::EVENTS_LIMIT_MAX as usize);
+    assert_eq!(lev2.first().unwrap()["payload"]["n"].as_i64(), Some(1));
+    assert!(lev2.last().unwrap()["seq"].as_i64().unwrap() < oldest_seq);
+    assert!(
+        lev2.windows(2)
+            .all(|w| w[0]["seq"].as_i64().unwrap() < w[1]["seq"].as_i64().unwrap())
+    );
+
+    // Invalid `before` values return 400 invalid with an actionable `next` hint.
+    for bad in ["bogus", "-1", "2026-01-01T00:00:00Z"] {
+        let (status, body) = t
+            .send(
+                "GET",
+                &format!("/v1/events?before={bad}"),
+                &[("authorization", &format!("Bearer {}", t.token))],
+                None,
+            )
+            .await;
+        assert_eq!(
+            (status.as_u16(), body["code"].as_str()),
+            (400, Some("invalid")),
+            "bad={bad}: {body}"
+        );
+        assert!(
+            body["next"].as_str().is_some_and(|n| !n.is_empty()),
+            "{body}"
+        );
+    }
+
+    // SSE rejects `before`.
+    let (status, body) = t
+        .send(
+            "GET",
+            "/v1/events?before=10",
+            &[
+                ("authorization", &format!("Bearer {}", t.token)),
+                ("accept", "text/event-stream"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status.as_u16(), body["code"].as_str()),
+        (400, Some("invalid")),
+        "{body}"
+    );
+    assert!(
+        body["next"].as_str().is_some_and(|n| !n.is_empty()),
+        "{body}"
+    );
+}

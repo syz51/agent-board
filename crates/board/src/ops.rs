@@ -11,13 +11,13 @@ use board_proto::{
     ApprovedProposalAccept, ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake,
     ApprovedUsageReserve, AskKind, Board, BoardChange, BoardKind, BoardSlug, BoardStatus,
     CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateTask,
-    DeviceEntry, DeviceName, DoneTask, ErrorCode, EventType, EvidenceKind, Lease, NewEvidence,
-    NoteKind, Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX,
-    RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind,
-    RunEventRecord, RunFilter, RunId, RunState, Runtime, SchedulerStats, SnapshotFormat,
-    SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskChange,
-    TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateBoard, UpdateTask,
-    UsageReserve, check_usage_bucket_key,
+    DeviceEntry, DeviceName, DoneTask, EVENTS_LIMIT_DEFAULT, EVENTS_LIMIT_MAX, ErrorCode, Event,
+    EventType, EventsPage, EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff,
+    QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent,
+    ReplayComparison, ResolveFeedback, RunEventKind, RunEventRecord, RunFilter, RunId, RunState,
+    Runtime, SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT,
+    TASKS_LIMIT_MAX, Task, TaskChange, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus,
+    Timestamp, UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -3871,24 +3871,179 @@ pub async fn board_delete(ctx: &Ctx, slug: &BoardSlug) -> Result<Output> {
     ))
 }
 
+pub struct LogResult {
+    pub output: Output,
+    pub note: Option<String>,
+}
+
 pub async fn log(
     ctx: &Ctx,
     since: Option<&str>,
     board: Option<&BoardSlug>,
     types: &[EventType],
     limit: Option<u32>,
-) -> Result<Output> {
-    let latest = since.is_none();
-    let mut page = ctx
-        .client
-        .events_log(since, board, types, limit, latest)
-        .await?;
-    // Older servers ignore the `type` query parameter; filter client-side as well so
-    // `board log --type` always returns only the requested event types.
-    if !types.is_empty() {
-        page.events.retain(|e| types.contains(&e.event_type));
+) -> Result<LogResult> {
+    let target = limit.unwrap_or(EVENTS_LIMIT_DEFAULT).max(1) as usize;
+    let (page, note) = if since.is_some() {
+        log_forward(ctx, since, board, types, target).await?
+    } else {
+        log_latest(ctx, board, types, target).await?
+    };
+    Ok(LogResult {
+        output: Output::new(render::event_list(&page.events), &page),
+        note,
+    })
+}
+
+async fn log_forward(
+    ctx: &Ctx,
+    since: Option<&str>,
+    board: Option<&BoardSlug>,
+    types: &[EventType],
+    target: usize,
+) -> Result<(EventsPage, Option<String>)> {
+    let mut collected: Vec<Event> = Vec::new();
+    let mut cursor: Option<String> = since.map(str::to_owned);
+    let mut last_seq_cursor: Option<i64> = None;
+    let mut next_since: i64 = 0;
+    let mut note: Option<String> = None;
+
+    while collected.len() < target {
+        let remaining = (target - collected.len()).min(EVENTS_LIMIT_MAX as usize) as u32;
+        let mut page = ctx
+            .client
+            .events_log(
+                cursor.as_deref(),
+                None,
+                board,
+                types,
+                Some(remaining),
+                false,
+            )
+            .await?;
+        let raw_len = page.events.len();
+        if let Some(prev) = last_seq_cursor {
+            let Some(first) = page.events.first() else {
+                break;
+            };
+            if first.seq <= prev {
+                note = Some(format!(
+                    "server did not advance past seq {prev}; returning {} of {target} requested events",
+                    collected.len()
+                ));
+                break;
+            }
+        }
+        next_since = page.next_since;
+        let page_last_seq = page.events.last().map(|e| e.seq);
+        // Older servers ignore the `type` query parameter; filter client-side as well so
+        // `board log --type` always returns only the requested event types.
+        if !types.is_empty() {
+            page.events.retain(|e| types.contains(&e.event_type));
+        }
+        collected.extend(page.events);
+
+        if collected.len() >= target || raw_len < EVENTS_LIMIT_MAX as usize {
+            break;
+        }
+        let next_cursor = page_last_seq.map_or(page.next_since, |s| s.max(page.next_since));
+        if last_seq_cursor.is_some_and(|prev| next_cursor <= prev) {
+            note = Some(format!(
+                "server did not advance past seq {next_cursor}; returning {} of {target} requested events",
+                collected.len()
+            ));
+            break;
+        }
+        last_seq_cursor = Some(next_cursor);
+        cursor = Some(next_cursor.to_string());
     }
-    Ok(Output::new(render::event_list(&page.events), &page))
+
+    if collected.len() > target {
+        collected.truncate(target);
+        if let Some(last) = collected.last() {
+            next_since = last.seq;
+        }
+    }
+    Ok((
+        EventsPage {
+            events: collected,
+            next_since,
+        },
+        note,
+    ))
+}
+
+async fn log_latest(
+    ctx: &Ctx,
+    board: Option<&BoardSlug>,
+    types: &[EventType],
+    target: usize,
+) -> Result<(EventsPage, Option<String>)> {
+    let mut chunks: Vec<Vec<Event>> = Vec::new();
+    let mut collected_count: usize = 0;
+    let mut before: Option<i64> = None;
+    let mut head_next_since: i64 = 0;
+    let mut note: Option<String> = None;
+
+    while collected_count < target {
+        let remaining = (target - collected_count).min(EVENTS_LIMIT_MAX as usize) as u32;
+        let mut page = ctx
+            .client
+            .events_log(None, before, board, types, Some(remaining), true)
+            .await?;
+        let raw_len = page.events.len();
+        if chunks.is_empty() {
+            head_next_since = page.next_since;
+        }
+        if let Some(bound) = before {
+            let Some(last) = page.events.last() else {
+                break;
+            };
+            if last.seq >= bound {
+                note = Some(format!(
+                    "server capped latest events at {collected_count} (asked for {target}); \
+                     upgrade board serve or pass --since to page past {EVENTS_LIMIT_MAX}"
+                ));
+                break;
+            }
+        }
+        let page_oldest_seq = page.events.first().map(|e| e.seq);
+        // Older servers ignore the `type` query parameter; filter client-side as well so
+        // `board log --type` always returns only the requested event types.
+        if !types.is_empty() {
+            page.events.retain(|e| types.contains(&e.event_type));
+        }
+        collected_count += page.events.len();
+        chunks.push(page.events);
+
+        if collected_count >= target || raw_len < EVENTS_LIMIT_MAX as usize {
+            break;
+        }
+        let Some(oldest) = page_oldest_seq else {
+            break;
+        };
+        if oldest <= 1 {
+            break;
+        }
+        before = Some(oldest);
+    }
+
+    chunks.reverse();
+    let mut events = Vec::with_capacity(collected_count);
+    for chunk in chunks {
+        events.extend(chunk);
+    }
+    if events.len() > target {
+        let excess = events.len() - target;
+        events.drain(..excess);
+    }
+    Ok((
+        EventsPage {
+            events,
+            next_since: head_next_since,
+        },
+        note,
+    ))
 }
 
 /// A `--since` argument: an RFC 3339 time (including minute-precision forms such as

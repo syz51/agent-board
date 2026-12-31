@@ -387,6 +387,12 @@ pub const SCHEDULER_EVALUATIONS_LIMIT_DEFAULT: u32 = 20;
 /// Maximum number of evaluations returned by `GET /v1/scheduler/evaluations`.
 pub const SCHEDULER_EVALUATIONS_LIMIT_MAX: u32 = 200;
 
+/// Events `GET /v1/events` returns when the request names no `limit`.
+pub const EVENTS_LIMIT_DEFAULT: u32 = 100;
+
+/// Most events one `GET /v1/events` request returns (larger limits are clamped).
+pub const EVENTS_LIMIT_MAX: u32 = 1000;
+
 /// Default number of holds returned by `GET /v1/scheduler/holds`.
 pub const SCHEDULER_HOLDS_LIMIT_DEFAULT: u32 = 50;
 

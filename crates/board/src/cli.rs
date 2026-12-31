@@ -1039,7 +1039,8 @@ pub enum Command {
             value_parser = enum_arg_excluding::<EventType>(&["unknown"]),
         )]
         types: Vec<EventType>,
-        /// Maximum number of events to return (server max 1000).
+        /// Maximum number of events to return (`GET /v1/events` caps each request at 1000;
+        /// larger limits page automatically through `next_since` or `before`).
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
@@ -3753,14 +3754,18 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let since = since
                 .map(|s| ops::list_since(&s, chrono::Utc::now()))
                 .transpose()?;
-            ops::log(
+            let res = ops::log(
                 &ctx()?,
                 since.as_deref(),
                 board.as_ref(),
                 &types,
                 Some(limit),
             )
-            .await?
+            .await?;
+            if let Some(note) = res.note {
+                eprintln!("board: note: {note}");
+            }
+            res.output
         }
         Command::Snapshot {
             kind,

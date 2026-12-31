@@ -8308,6 +8308,9 @@ fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
         "ask_created",
         "--limit <LIMIT>",
         "Maximum number of events to return",
+        "1000",
+        "page automatically",
+        "next_since",
     ] {
         assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
     }
@@ -10748,5 +10751,191 @@ fn login_leaves_existing_config_untouched_when_token_storage_fails() {
     assert_eq!(
         std::fs::read_to_string(home.join("token")).unwrap(),
         "old-token"
+    );
+}
+
+#[test]
+fn log_pages_past_server_limit_cap_for_since_and_latest() {
+    use chrono::TimeDelta;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let device: board_proto::DeviceName = DEVICE.parse().unwrap();
+    let token = board_server::create_device(&db_path, &device, true).unwrap();
+    let srv_cfg = board_server::ServerConfig::new(&db_path);
+    let now = chrono::Utc::now();
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(now - TimeDelta::hours(2)));
+    let state = board_server::AppState::new(db, &srv_cfg, clock);
+
+    // Seed 5,100 events (alternating boards/types on a subset so filters span multiple pages).
+    let total: usize = 5_100;
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let base_ms = (now - TimeDelta::hours(1)).timestamp_millis();
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2) \
+             INSERT INTO events (at, board, actor, type, task, payload) \
+             SELECT ?1 + i, \
+                    CASE WHEN i % 2 = 0 THEN 'factory' ELSE 'other' END, \
+                    'user', \
+                    CASE WHEN i % 2 = 0 THEN 'task_created' ELSE 'board_updated' END, \
+                    NULL, \
+                    json_object('n', i) \
+             FROM n",
+            rusqlite::params![base_ms, total as i64],
+        )
+        .unwrap();
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (addr, handle)
+    });
+
+    let url = format!("http://{addr}");
+    let home = home_for(dir.path(), &url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let run = |args: &[&str]| {
+        board(
+            &home,
+            &cwd,
+            &[("BOARD_AGENT", ME), ("BOARD_TOKEN", token.as_str())],
+            args,
+            "",
+        )
+    };
+
+    // 1. Forward paging (`--since 0 --limit 5000`) pages through `next_since` and returns 5000.
+    let fwd = run(&["log", "--since", "0", "--limit", "5000", "--json"]);
+    assert!(fwd.status.success(), "{}", stderr(&fwd));
+    assert!(
+        stderr(&fwd).is_empty(),
+        "unexpected stderr: {}",
+        stderr(&fwd)
+    );
+    let fwd_page: EventsPage = serde_json::from_str(&stdout(&fwd)).unwrap();
+    assert_eq!(fwd_page.events.len(), 5_000);
+    assert_eq!(fwd_page.events[0].payload["n"], 1);
+    assert_eq!(fwd_page.events[4_999].payload["n"], 5_000);
+    assert!(fwd_page.events.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(fwd_page.next_since, fwd_page.events[4_999].seq);
+
+    // 2. Forward paging past end of log (`--since 0 --limit 6000`) returns all 5100 events.
+    let fwd_all = run(&["log", "--since", "0", "--limit", "6000", "--json"]);
+    assert!(fwd_all.status.success(), "{}", stderr(&fwd_all));
+    let fwd_all_page: EventsPage = serde_json::from_str(&stdout(&fwd_all)).unwrap();
+    assert_eq!(fwd_all_page.events.len(), total);
+    assert_eq!(fwd_all_page.events[0].payload["n"], 1);
+    assert_eq!(fwd_all_page.events[total - 1].payload["n"], total as i64);
+    assert_eq!(fwd_all_page.next_since, fwd_all_page.events[total - 1].seq);
+
+    // 3. Default newest-first mode (`board log --limit 5000`) pages backward through `before`
+    //    and returns the newest 5000 events in ascending `seq` order.
+    let latest = run(&["log", "--limit", "5000", "--json"]);
+    assert!(latest.status.success(), "{}", stderr(&latest));
+    assert!(
+        stderr(&latest).is_empty(),
+        "unexpected stderr: {}",
+        stderr(&latest)
+    );
+    let latest_page: EventsPage = serde_json::from_str(&stdout(&latest)).unwrap();
+    assert_eq!(latest_page.events.len(), 5_000);
+    assert_eq!(latest_page.events[0].payload["n"], 101);
+    assert_eq!(latest_page.events[4_999].payload["n"], 5_100);
+    assert!(latest_page.events.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(latest_page.next_since, latest_page.events[4_999].seq);
+
+    // 4. Default newest-first mode past end of log (`board log --limit 6000`) returns all 5100.
+    let latest_all = run(&["log", "--limit", "6000", "--json"]);
+    assert!(latest_all.status.success(), "{}", stderr(&latest_all));
+    let latest_all_page: EventsPage = serde_json::from_str(&stdout(&latest_all)).unwrap();
+    assert_eq!(latest_all_page.events.len(), total);
+    assert_eq!(latest_all_page.events[0].payload["n"], 1);
+    assert_eq!(latest_all_page.events[total - 1].payload["n"], total as i64);
+    assert_eq!(
+        latest_all_page.next_since,
+        latest_all_page.events[total - 1].seq
+    );
+
+    // 5. Filtered multi-page queries work in both forward and latest modes.
+    let filtered = run(&[
+        "log",
+        "--board",
+        "factory",
+        "--type",
+        "task_created",
+        "--limit",
+        "2500",
+        "--json",
+    ]);
+    assert!(filtered.status.success(), "{}", stderr(&filtered));
+    let filtered_page: EventsPage = serde_json::from_str(&stdout(&filtered)).unwrap();
+    assert_eq!(filtered_page.events.len(), 2_500);
+    assert!(
+        filtered_page
+            .events
+            .iter()
+            .all(|e| e.event_type == EventType::TaskCreated)
+    );
+    assert_eq!(filtered_page.events[0].payload["n"], 102);
+    assert_eq!(filtered_page.events[2_499].payload["n"], 5_100);
+    assert!(filtered_page.events.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    server_handle.abort();
+}
+
+#[test]
+fn log_reports_when_older_server_caps_latest_without_before_support() {
+    let e = env();
+    let cap = board_proto::EVENTS_LIMIT_MAX as i64;
+    let events: Vec<Event> = (1..=cap)
+        .map(|i| Event {
+            seq: 2_000 + i,
+            at: at(),
+            board: Some("factory".parse().unwrap()),
+            actor: ME.into(),
+            event_type: EventType::TaskCreated,
+            task: None,
+            payload: json!({ "n": i }),
+        })
+        .collect();
+    let repeated_page = EventsPage {
+        next_since: 2_000 + cap,
+        events,
+    };
+    // Simulate an older server that ignores `before=` and always returns the newest 1000 events.
+    e.stub.on("GET /v1/events", &repeated_page);
+
+    let out = e.run(&["log", "--limit", "2500", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let page: EventsPage = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(page.events.len(), cap as usize, "must not duplicate events");
+    assert_eq!(page.next_since, 2_000 + cap);
+
+    let reqs = e.stub.requests_to("GET /v1/events");
+    assert_eq!(reqs.len(), 2, "should stop after server ignores before=");
+    let q0 = reqs[0].query_pairs();
+    assert_eq!(q0["limit"], "1000");
+    assert_eq!(q0["latest"], "true");
+    assert!(!q0.contains_key("before"));
+    let q1 = reqs[1].query_pairs();
+    assert_eq!(q1["limit"], "1000");
+    assert_eq!(q1["latest"], "true");
+    assert_eq!(q1["before"], "2001");
+
+    let err = stderr(&out);
+    assert!(
+        err.contains("1000") && err.contains("2500") && err.contains("--since"),
+        "expected stderr note naming cap, asked limit, and --since workaround: {err}"
     );
 }
