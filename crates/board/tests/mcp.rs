@@ -3940,3 +3940,114 @@ fn stdio_mcp_host_tools_enforce_managed_worker_gate_and_missing_host_error() {
     );
     assert!(!projs_txt.contains("BOARD_MANAGED"), "{projs_txt}");
 }
+
+#[test]
+fn task_list_refuses_unknown_board_with_same_not_found_as_task_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let device: board_proto::DeviceName = DEVICE.parse().unwrap();
+    let token = board_server::create_device(&db_path, &device, true).unwrap();
+    let srv_cfg = board_server::ServerConfig::new(&db_path);
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(at()));
+    let state = board_server::AppState::new(db, &srv_cfg, clock);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (addr, handle)
+    });
+
+    let url = format!("http://{addr}");
+    let home = home_for(dir.path(), &url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Create one real board so we can confirm an existing empty board still succeeds.
+    let created = board(
+        &home,
+        &cwd,
+        &[
+            ("BOARD_AGENT", "t3:thread-1"),
+            ("BOARD_TOKEN", token.as_str()),
+        ],
+        &["board", "create", "factory", "--title", "Factory"],
+        "",
+    );
+    assert!(created.status.success(), "{}", stderr(&created));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_board"))
+        .arg("mcp")
+        .current_dir(&cwd)
+        .env("BOARD_HOME", &home)
+        .env("BOARD_TOKEN", &token)
+        .env("BOARD_KEYCHAIN", "0")
+        .env("T3CODE_THREAD_ID", "thread-1")
+        .env_remove("ORCA_AGENT_SESSION_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("OPENCODE_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("BOARD_AGENT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, lines) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut mcp = Mcp {
+        child,
+        stdin,
+        lines,
+    };
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let add_res = mcp.call(
+        2,
+        "task_add",
+        json!({"board": "nosuch", "title": "Check missing board"}),
+    );
+    assert_eq!(add_res["isError"], true, "{add_res}");
+    let add_txt = text(&add_res);
+    assert!(add_txt.contains("not_found"), "{add_txt}");
+    assert!(add_txt.contains("board nosuch does not exist"), "{add_txt}");
+    assert!(add_txt.contains("lists the boards"), "{add_txt}");
+
+    for (id, args) in [
+        (3, json!({"board": "nosuch"})),
+        (4, json!({"board": "nosuch", "q": "x"})),
+    ] {
+        let res = mcp.call(id, "task_list", args.clone());
+        assert_eq!(res["isError"], true, "{args}: {res}");
+        assert_eq!(text(&res), add_txt, "{args}");
+    }
+
+    // An existing empty board still succeeds.
+    let ok = mcp.call(5, "task_list", json!({"board": "factory"}));
+    assert_ne!(ok["isError"], true, "{ok}");
+    assert!(text(&ok).contains("no tasks"), "{ok}");
+
+    drop(mcp);
+    server_handle.abort();
+}
