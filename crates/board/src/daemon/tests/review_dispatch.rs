@@ -2469,3 +2469,479 @@ async fn review_dispatch_paths_ignore_unrelated_pr_urls_and_preserve_own_pr() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn pull_dispatch_verifies_run_worktree_exists_before_spawning_worker_and_review() {
+    use axum::{Json, Router, extract::Path as AxumPath, routing::patch};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&origin).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&origin, &["init", "--bare", "-b", "main"]);
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(
+        &repo_dir,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    std::fs::write(repo_dir.join("README.md"), "# demo\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+    run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+    let now: Timestamp = "2026-12-31T14:30:00Z".parse().unwrap();
+    let board_slug: BoardSlug = "demo".parse().unwrap();
+    let dev: DeviceName = "intel-mbp".parse().unwrap();
+    let repo_key = "github.com/example/demo";
+    let worker_task_id: TaskId = "demo-1".parse().unwrap();
+    let review_task_id: TaskId = "demo-2".parse().unwrap();
+    let worker_run_id: RunId = "run-worker-missing-wt".parse().unwrap();
+    let review_run_id: RunId = "run-review-missing-wt".parse().unwrap();
+    let review_retry_run_id: RunId = "run-review-retry-ok".parse().unwrap();
+
+    let board_json = serde_json::json!({
+        "slug": board_slug,
+        "title": "Demo",
+        "goal": "Ship",
+        "status": "active",
+        "repos": [repo_key],
+        "autopilot": true,
+        "verdict_judges": true,
+        "parallel_tasks": 2,
+        "usage_stop_at": 95,
+        "home_devices": [dev],
+        "counts": {
+            "open": 1,
+            "doing": 0,
+            "blocked": 0,
+            "review": 1,
+            "done": 0,
+            "dropped": 0,
+            "ready": 1,
+            "ready_auto": 1,
+        },
+        "open_asks": 0,
+        "created_at": now.to_rfc3339(),
+        "updated_at": now.to_rfc3339(),
+    });
+    let make_detail_json = |id: &TaskId, status: &str, ready: bool| {
+        let notes = if status == "review" {
+            vec![serde_json::json!({
+                "id": 1,
+                "task": id,
+                "agent": "antigravity:worker-1",
+                "kind": "note",
+                "text": "pr: none",
+                "at": (now - TimeDelta::minutes(5)).to_rfc3339(),
+            })]
+        } else {
+            vec![]
+        };
+        serde_json::json!({
+            "task": {
+                "id": id,
+                "board": board_slug,
+                "parent": null,
+                "title": format!("Task {id}"),
+                "body": "body",
+                "acceptance": "check",
+                "status": status,
+                "priority": "p2",
+                "blocked_reason": null,
+                "owner": null,
+                "owner_stale": false,
+                "blockers": [],
+                "ready": ready,
+                "auto": true,
+                "repo": repo_key,
+                "version": 1,
+                "created_by": "antigravity:worker-1",
+                "created_at": (now - TimeDelta::minutes(10)).to_rfc3339(),
+                "updated_at": (now - TimeDelta::minutes(10)).to_rfc3339(),
+            },
+            "notes": notes,
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+        })
+    };
+    let worker_detail_json = make_detail_json(&worker_task_id, "open", true);
+    let review_detail_json = make_detail_json(&review_task_id, "review", false);
+
+    // Mock server deletes the created run worktree when `PATCH /v1/runs/{id}` sets
+    // `state=starting` while `sabotage_worktree` is armed, simulating a worktree vanishing
+    // between `WorktreeManager::create` and `runner.spawn`.
+    let sabotage_worktree = Arc::new(AtomicBool::new(true));
+    let patches: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let app = {
+        let board_json = board_json.clone();
+        let worker_detail_json = worker_detail_json.clone();
+        let review_detail_json = review_detail_json.clone();
+        let sabotage = Arc::clone(&sabotage_worktree);
+        let patches = Arc::clone(&patches);
+        let dev_name = dev.clone();
+        let slug = board_slug.clone();
+        let worker_id_str = worker_task_id.to_string();
+        Router::new()
+            .route(
+                "/v1/boards/{slug}",
+                axum::routing::get(move || {
+                    let b = board_json.clone();
+                    async move { Json(b) }
+                }),
+            )
+            .route(
+                "/v1/tasks/{id}",
+                axum::routing::get(move |AxumPath(id): AxumPath<String>| {
+                    let wd = worker_detail_json.clone();
+                    let rd = review_detail_json.clone();
+                    let wid = worker_id_str.clone();
+                    async move { if id == wid { Json(wd) } else { Json(rd) } }
+                }),
+            )
+            .route(
+                "/v1/runs",
+                axum::routing::get(|| async { Json(Vec::<board_proto::Run>::new()) }),
+            )
+            .route(
+                "/v1/agents/register",
+                axum::routing::post(move |Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "id": body["id"],
+                        "runtime": "antigravity",
+                        "device": "intel-mbp",
+                        "role": "coordinator",
+                        "state": "running",
+                        "created_at": now.to_rfc3339(),
+                        "updated_at": now.to_rfc3339(),
+                    }))
+                }),
+            )
+            .route(
+                "/v1/tasks/{id}/notes",
+                axum::routing::post(move |AxumPath(id): AxumPath<String>| async move {
+                    Json(serde_json::json!({
+                        "id": 99,
+                        "task": id,
+                        "agent": "dispatch:intel-mbp",
+                        "kind": "note",
+                        "text": "ok",
+                        "at": now.to_rfc3339(),
+                    }))
+                }),
+            )
+            .route(
+                "/v1/runs/{id}",
+                patch(
+                    move |AxumPath(id): AxumPath<String>, Json(body): Json<serde_json::Value>| {
+                        let sabotage = Arc::clone(&sabotage);
+                        let patches = Arc::clone(&patches);
+                        let dev_name = dev_name.clone();
+                        let slug = slug.clone();
+                        async move {
+                            if body.get("state").and_then(|v| v.as_str()) == Some("starting")
+                                && sabotage.load(Ordering::Acquire)
+                                && let Some(cwd) = body.get("cwd").and_then(|v| v.as_str())
+                            {
+                                let _ = std::fs::remove_dir_all(cwd);
+                            }
+                            patches.lock().unwrap().push((id.clone(), body.clone()));
+                            let state = match body.get("state").and_then(|v| v.as_str()) {
+                                Some("starting") => "starting",
+                                Some("running") => "running",
+                                Some("failed") => "failed",
+                                Some("cancelled") => "cancelled",
+                                _ => "running",
+                            };
+                            Json(serde_json::json!({
+                                "id": id,
+                                "origin": "managed",
+                                "kind": "review",
+                                "board": slug,
+                                "device": dev_name,
+                                "runner": "acp",
+                                "state": state,
+                                "cost_units": 2,
+                                "lease_expires_at": (now + TimeDelta::minutes(3)).to_rfc3339(),
+                                "started_at": now.to_rfc3339(),
+                                "created_at": now.to_rfc3339(),
+                                "updated_at": now.to_rfc3339(),
+                            }))
+                        }
+                    },
+                ),
+            )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let home = Home::at(dir.path().join("home"));
+    let mut cfg = Config::default();
+    cfg.projects.insert(repo_key.into(), repo_dir.clone());
+    let client = Client::new(&format!("http://{addr}"), "tok".into(), None, None).unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg,
+        client,
+        device: dev.clone(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+    };
+    struct NoPrGh;
+    impl crate::gh::Gh for NoPrGh {
+        fn view<'a>(
+            &'a self,
+            _: &'a Path,
+            url: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<crate::gh::PullRequest>> {
+            let url = url.to_owned();
+            Box::pin(async move { anyhow::bail!("unexpected gh view {url}") })
+        }
+        fn update_branch<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<crate::gh::Updated>> {
+            Box::pin(async { Ok(crate::gh::Updated::Done) })
+        }
+        fn ready<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn merge<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            _: &str,
+        ) -> futures_util::future::BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+            Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
+        }
+    }
+
+    let fake_acp = crate::runner::FakeRunner::new("acp");
+    let mut daemon = Daemon::new_headless(ctx)
+        .with_runner(fake_acp.clone())
+        .with_gh(NoPrGh);
+
+    let make_claimed = |run_id: &RunId, kind: RunKind, task_id: &TaskId| ClaimedRun {
+        run: board_proto::Run {
+            id: run_id.clone(),
+            origin: board_proto::RunOrigin::Managed,
+            kind,
+            board: Some(board_slug.clone()),
+            task_id: Some(task_id.clone()),
+            agent_id: None,
+            device: dev.clone(),
+            runner: "acp".into(),
+            state: RunState::Leased,
+            title: Some(format!("{} {task_id}", run_kind_str(kind))),
+            worktree_branch: None,
+            cwd: None,
+            attach_hint: None,
+            cost_units: 2,
+            lease_expires_at: Some(now + TimeDelta::minutes(3)),
+            started_at: None,
+            ended_at: None,
+            outcome: None,
+            reason: None,
+            policy_version: None,
+            transcript_uri: None,
+            transcript_sha256: None,
+            created_at: now,
+            updated_at: now,
+            conflict_locks: vec![],
+        },
+        board: board_slug.clone(),
+        task_id: Some(task_id.clone()),
+        tasks: vec![task_id.clone()],
+        score: 1.0,
+        score_breakdown: board_proto::ScoreBreakdown::default(),
+        repo: Some(repo_key.into()),
+        conflict_keys: vec![],
+        housekeeping_action: None,
+    };
+
+    let mut deferred = BTreeMap::new();
+    // 1. Review run whose worktree vanishes before launch: fails cleanly, NEVER spawns ACP.
+    daemon
+        .execute_claimed_run(
+            make_claimed(&review_run_id, RunKind::Review, &review_task_id),
+            now,
+            &mut deferred,
+        )
+        .await;
+    assert!(
+        fake_acp.spawns().is_empty(),
+        "review runner must NEVER be spawned when run worktree disappeared before launch"
+    );
+    assert!(
+        daemon.worktrees.records().unwrap().is_empty(),
+        "dangling review worktree record must be cleaned up"
+    );
+    assert_eq!(
+        daemon
+            .db
+            .get_local_run(review_run_id.as_str())
+            .unwrap()
+            .unwrap()
+            .state,
+        LocalRunState::Failed
+    );
+
+    // 2. Worker run whose worktree vanishes before launch: fails cleanly, NEVER spawns ACP.
+    daemon
+        .execute_claimed_run(
+            make_claimed(&worker_run_id, RunKind::Worker, &worker_task_id),
+            now,
+            &mut deferred,
+        )
+        .await;
+    assert!(
+        fake_acp.spawns().is_empty(),
+        "worker runner must NEVER be spawned when run worktree disappeared before launch"
+    );
+    assert!(
+        daemon.worktrees.records().unwrap().is_empty(),
+        "dangling worker worktree record must be cleaned up"
+    );
+    assert_eq!(
+        daemon
+            .db
+            .get_local_run(worker_run_id.as_str())
+            .unwrap()
+            .unwrap()
+            .state,
+        LocalRunState::Failed
+    );
+
+    // Both runs transitioned to Failed on the server with the missing-worktree reason.
+    {
+        let recorded = patches.lock().unwrap();
+        for rid in [review_run_id.as_str(), worker_run_id.as_str()] {
+            let failed_patch = recorded.iter().find(|(id, body)| {
+                id == rid && body.get("state").and_then(|v| v.as_str()) == Some("failed")
+            });
+            let (_, body) = failed_patch
+                .unwrap_or_else(|| panic!("expected Failed patch for {rid}, got {recorded:?}"));
+            let reason = body["reason"].as_str().unwrap_or("");
+            assert!(
+                reason.contains("does not exist") && reason.contains("pre_spawn"),
+                "unexpected failure reason for {rid}: {reason}"
+            );
+        }
+    }
+
+    // Trail Rule: missing_worktree_before_spawn recorded for both runs.
+    let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    let missing_drops: Vec<serde_json::Value> = drops
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &serde_json::Value| v["kind"] == "missing_worktree_before_spawn")
+        .collect();
+    assert_eq!(
+        missing_drops.len(),
+        2,
+        "expected Trail Rule drop for both review and worker runs: {drops}"
+    );
+
+    // 3. Clean retry after backoff expires when the worktree stays intact launches normally.
+    sabotage_worktree.store(false, Ordering::Release);
+    let retry_now = now + TimeDelta::minutes(10);
+    daemon
+        .execute_claimed_run(
+            make_claimed(&review_retry_run_id, RunKind::Review, &review_task_id),
+            retry_now,
+            &mut deferred,
+        )
+        .await;
+    let spawns = fake_acp.spawns();
+    assert_eq!(
+        spawns.len(),
+        1,
+        "retry run with intact worktree must launch cleanly"
+    );
+    assert!(
+        spawns[0].workdir.is_dir() && spawns[0].workdir.join(".git").exists(),
+        "launched review worktree must exist with .git metadata: {}",
+        spawns[0].workdir.display()
+    );
+
+    // 4. Legacy `start_worker` fails cleanly if the non-git project dir disappears before spawn,
+    //    rolling back `state.workers` and `local_runs` without invoking `runner.spawn`.
+    let gone_dir = dir.path().join("gone-non-git-project");
+    std::fs::create_dir_all(&gone_dir).unwrap();
+    let mut legacy_cfg = Config::default();
+    legacy_cfg
+        .projects
+        .insert(repo_key.into(), gone_dir.clone());
+    let legacy_home = Home::at(dir.path().join("legacy-home"));
+    let legacy_client = Client::new(&format!("http://{addr}"), "tok".into(), None, None).unwrap();
+    let legacy_ctx = Ctx {
+        home: legacy_home.clone(),
+        config: legacy_cfg,
+        client: legacy_client,
+        device: dev.clone(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+    };
+    let legacy_runner = crate::runner::FakeRunner::new("acp");
+    let legacy_daemon = Daemon::new_headless(legacy_ctx)
+        .with_runner(legacy_runner.clone())
+        .with_gh(NoPrGh);
+    std::fs::remove_dir_all(&gone_dir).unwrap();
+    let verify_err = legacy_daemon
+        .verify_run_workdir_before_spawn(
+            &board_slug,
+            Some(&worker_task_id),
+            None,
+            "worker",
+            "acp",
+            &gone_dir,
+            None,
+            None,
+            "pre_spawn",
+            now,
+        )
+        .unwrap_err();
+    assert!(
+        verify_err.to_string().contains("does not exist"),
+        "{verify_err:#}"
+    );
+    assert!(legacy_runner.spawns().is_empty());
+    let legacy_drops =
+        std::fs::read_to_string(legacy_home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    assert!(
+        legacy_drops.contains("\"kind\":\"missing_worktree_before_spawn\""),
+        "{legacy_drops}"
+    );
+
+    mock_handle.abort();
+}

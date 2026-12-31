@@ -4257,6 +4257,29 @@ impl Daemon {
             ("board".to_owned(), board.slug.to_string()),
             ("kind".to_owned(), format!("judge:{}", run.kind_name())),
         ]);
+        if let Err(err) = self.verify_run_workdir_before_spawn(
+            &board.slug,
+            run.tasks.first(),
+            None,
+            run.kind_name(),
+            self.runner.kind(),
+            &workdir,
+            run.worktree_id.as_deref(),
+            local_run.branch.as_deref(),
+            "pre_register",
+            now,
+        ) {
+            self.state.judges.retain(|r| !r.same(&run));
+            let _ = self
+                .db
+                .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
+            self.sync_resource_ledger(now);
+            let _ = self.save_at(now);
+            if let Some(wt_id) = run.worktree_id.as_deref() {
+                self.cleanup_worktree(wt_id, now).await;
+            }
+            return Err(err);
+        }
         if let Some(agent_id) = &preassigned_agent_id {
             metadata.insert("agent_id".to_owned(), agent_id.to_string());
             // Register pre-assigned ACP judge before spawning so Call #1 already holds judge
@@ -4275,6 +4298,40 @@ impl Daemon {
             {
                 run.registered = true;
             }
+        }
+        if preassigned_agent_id.is_some()
+            && let Err(err) = self.verify_run_workdir_before_spawn(
+                &board.slug,
+                run.tasks.first(),
+                None,
+                run.kind_name(),
+                self.runner.kind(),
+                &workdir,
+                run.worktree_id.as_deref(),
+                local_run.branch.as_deref(),
+                "pre_spawn",
+                now,
+            )
+        {
+            self.state.judges.retain(|r| !r.same(&run));
+            let _ = self
+                .db
+                .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
+            self.sync_resource_ledger(now);
+            let _ = self.save_at(now);
+            if let Some(wt_id) = run.worktree_id.as_deref() {
+                self.cleanup_worktree(wt_id, now).await;
+            }
+            if let Some(agent_id) = &preassigned_agent_id
+                && let Err(end_err) = client.end_judge(&run.board, agent_id).await
+            {
+                tracing::warn!(
+                    "ending pre-registered {} judge {agent_id} on {} after missing worktree: {end_err:#}",
+                    run.kind_name(),
+                    run.board
+                );
+            }
+            return Err(err);
         }
         let spec = RunSpec {
             run_id: run_id.clone(),

@@ -1052,6 +1052,8 @@ impl AcpRunner {
         board_agent: Option<&str>,
         board_task: Option<&str>,
     ) -> Result<SpawnedProcess> {
+        crate::worktree::verify_workdir_exists(workdir)
+            .with_context(|| format!("cannot spawn ACP child for {run_id}"))?;
         crate::rlimit::ensure_nofile_soft_limit_for_watch();
         let bin = self.resolve_bin()?;
         let use_systemd = cfg!(target_os = "linux") && self.inner.config.cgroup.enabled;
@@ -1626,6 +1628,12 @@ impl Runner for AcpRunner {
                 let _supports_load = self
                     .rpc_initialize(&mut proc, &spec.run_id, 1, &mut handshake_events)
                     .await?;
+                crate::worktree::verify_workdir_exists(workdir).with_context(|| {
+                    format!(
+                        "cannot start ACP session/new for {}: workdir disappeared during initialize",
+                        spec.run_id
+                    )
+                })?;
                 let mut next_id = 2u64;
                 let session_id = self
                     .rpc_session_new(
@@ -1639,6 +1647,12 @@ impl Runner for AcpRunner {
                     .await?;
                 let now = (self.inner.clock)();
                 proc.process_identity = proc.pid.and_then(capture_process_identity);
+                crate::worktree::verify_workdir_exists(workdir).with_context(|| {
+                    format!(
+                        "cannot send initial ACP prompt for {}: workdir disappeared before prompt launch",
+                        spec.run_id
+                    )
+                })?;
                 self.persist_spawn_in_db(
                     spec,
                     workdir,
@@ -1948,13 +1962,8 @@ impl Runner for AcpRunner {
                     state
                 );
             }
-            if !workdir.exists() {
-                bail!(
-                    "cannot resume ACP session {}: workdir {} does not exist",
-                    handle.native_id,
-                    workdir.display()
-                );
-            }
+            crate::worktree::verify_workdir_exists(&workdir)
+                .with_context(|| format!("cannot resume ACP session {}", handle.native_id))?;
 
             // Respawn official binary and resume via session/load WITHOUT holding `slot.control`,
             // racing against `cancel_rx` so `cancel()`/`close()` abort a stalled handshake at once.
@@ -2095,6 +2104,23 @@ impl Runner for AcpRunner {
                 )
                 .await;
                 bail!("ACP session {} cancelled during resume", handle.native_id);
+            }
+
+            if let Err(err) = crate::worktree::verify_workdir_exists(&workdir).with_context(|| {
+                format!(
+                    "cannot send resume ACP prompt for {}: workdir disappeared during handshake",
+                    handle.native_id
+                )
+            }) {
+                drop(control);
+                teardown_spawned_process(
+                    proc,
+                    &self.inner.transcripts,
+                    &run_id,
+                    self.inner.cancel_grace.min(Duration::from_secs(2)),
+                )
+                .await;
+                return Err(err);
             }
 
             let prompt_res = tokio::select! {
@@ -7809,6 +7835,131 @@ done
                 "4:agent-board-2222",
             ],
             "BOARD_TASK must be injected on spawn, idle respawn, post-restart task_id rehydrate, and meta_json fallback"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_runner_spawn_rejects_missing_empty_or_mid_handshake_deleted_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let spawned_marker = dir.path().join("spawned.log");
+        let prompt_marker = dir.path().join("prompted.log");
+        let delete_on_method = dir.path().join("delete_on_method");
+        let delete_target = dir.path().join("delete_target");
+        let script_path = dir.path().join("mock-acp-workdir-guard.sh");
+        let script = format!(
+            r#"#!/bin/sh
+printf 'spawned\n' >> "{spawned}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ -f "{mode}" ] && [ "$(cat "{mode}")" = "initialize" ]; then
+        rm -rf "$(cat "{target}")"
+      fi
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      if [ -f "{mode}" ] && [ "$(cat "{mode}")" = "session_new" ]; then
+        rm -rf "$(cat "{target}")"
+      fi
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-wd-guard"}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf 'prompted\n' >> "{prompted}"
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":${{id}},\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            spawned = spawned_marker.display(),
+            prompted = prompt_marker.display(),
+            mode = delete_on_method.display(),
+            target = delete_target.display(),
+        );
+        crate::test_script::write_script(&script_path, &script);
+
+        let cfg = AcpRunnerConfig {
+            bin: Some(script_path),
+            cancel_grace_secs: 1,
+            ..AcpRunnerConfig::default()
+        };
+        let runner = AcpRunner::new(cfg, home, db.clone());
+        let make_spec = |run_id: &str| RunSpec {
+            run_id: run_id.to_owned(),
+            title: "workdir guard test".to_owned(),
+            prompt: "hello".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::from([("board".to_owned(), "agent-board".to_owned())]),
+        };
+
+        // 1. Missing directory, empty path, and regular file must fail BEFORE invoking binary.
+        let err = runner
+            .spawn(&make_spec("run-missing"), &dir.path().join("nope"))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
+
+        let err = runner
+            .spawn(&make_spec("run-empty"), Path::new(""))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("empty"), "{err:#}");
+
+        let not_a_dir = dir.path().join("plain-file");
+        std::fs::write(&not_a_dir, "x").unwrap();
+        let err = runner
+            .spawn(&make_spec("run-file"), &not_a_dir)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("not a directory"), "{err:#}");
+        assert!(
+            !spawned_marker.exists(),
+            "ACP binary must never be spawned when workdir is missing, empty, or a file"
+        );
+
+        // 2. Workdir deleted during `initialize` aborts before `session/new` and `session/prompt`.
+        let wt_init = dir.path().join("wt-del-init");
+        std::fs::create_dir_all(&wt_init).unwrap();
+        std::fs::write(&delete_on_method, "initialize").unwrap();
+        std::fs::write(&delete_target, wt_init.to_string_lossy().as_bytes()).unwrap();
+        let err = runner
+            .spawn(&make_spec("run-del-init"), &wt_init)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("disappeared during initialize"),
+            "{err:#}"
+        );
+        assert!(
+            !prompt_marker.exists(),
+            "session/prompt must never be sent after workdir disappears during initialize"
+        );
+
+        // 3. Workdir deleted during `session/new` aborts before `session/prompt` and DB Running.
+        let wt_sess = dir.path().join("wt-del-session-new");
+        std::fs::create_dir_all(&wt_sess).unwrap();
+        std::fs::write(&delete_on_method, "session_new").unwrap();
+        std::fs::write(&delete_target, wt_sess.to_string_lossy().as_bytes()).unwrap();
+        let err = runner
+            .spawn(&make_spec("run-del-sess"), &wt_sess)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("disappeared before prompt launch"),
+            "{err:#}"
+        );
+        assert!(
+            !prompt_marker.exists(),
+            "session/prompt must never be sent after workdir disappears during session/new"
+        );
+        assert!(
+            db.get_local_run("run-del-sess").unwrap().is_none(),
+            "local_runs must not record Running when workdir vanishes before prompt launch"
         );
     }
 }
