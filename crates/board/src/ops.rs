@@ -956,6 +956,7 @@ pub async fn status(
         ctx.repo.branch.as_deref().unwrap_or("-")
     ));
     let board = match board {
+        Some(b) if b.as_str() == "all" => None,
         Some(b) => Some(b),
         None => ctx.resolve_board(None).await.ok(),
     };

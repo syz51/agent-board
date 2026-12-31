@@ -1837,3 +1837,47 @@ async fn board_status_transitions_refuse_closed_to_paused_and_allow_legal_moves(
         "expected actionable reopen hint: {err}"
     );
 }
+
+#[tokio::test]
+async fn board_missing_not_found_names_existing_boards_in_next_hint() {
+    let t = T::new();
+
+    // With no boards created yet, fall back cleanly while still naming GET /v1/boards.
+    let (code, err_code, empty_err) = t.fail("GET", "/v1/boards/nosuch", None, None).await;
+    assert_eq!((code, err_code.as_str()), (404, "not_found"), "{empty_err}");
+    assert_eq!(empty_err["message"], "board nosuch does not exist");
+    let empty_next = empty_err["next"].as_str().unwrap();
+    assert!(empty_next.contains("GET /v1/boards"), "{empty_next}");
+
+    // With boards present, the next hint names them sorted and points at both GET /v1/boards
+    // and board_status board="all".
+    t.board("zeta", &[]).await;
+    t.board("alpha", &[]).await;
+    let (code, err_code, err) = t.fail("GET", "/v1/boards/nosuch", None, None).await;
+    assert_eq!((code, err_code.as_str()), (404, "not_found"), "{err}");
+    assert_eq!(err["message"], "board nosuch does not exist");
+    let next = err["next"].as_str().unwrap();
+    assert!(
+        next.contains("boards: alpha, zeta")
+            && next.contains("GET /v1/boards")
+            && next.contains("board_status board=\"all\""),
+        "expected existing board slugs and listing hint: {next}"
+    );
+
+    // With more than 20 boards, the hint caps at 20 slugs and marks truncation.
+    for i in 1..=21 {
+        t.board(&format!("b{i:02}"), &[]).await;
+    }
+    let (code, err_code, capped) = t.fail("GET", "/v1/boards/nosuch", None, None).await;
+    assert_eq!((code, err_code.as_str()), (404, "not_found"), "{capped}");
+    let capped_next = capped["next"].as_str().unwrap();
+    assert!(
+        capped_next.contains("alpha")
+            && capped_next.contains("b19")
+            && !capped_next.contains("b20")
+            && !capped_next.contains("zeta")
+            && capped_next.contains(", ...")
+            && capped_next.contains("GET /v1/boards"),
+        "expected capped board slug hint: {capped_next}"
+    );
+}

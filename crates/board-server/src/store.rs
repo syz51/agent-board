@@ -1035,7 +1035,7 @@ fn board_row(r: &Row<'_>, now_ms: i64) -> rusqlite::Result<Board> {
 /// and `open_asks` are zero. Counting a board's tasks reads every open one, so a caller
 /// that shows neither number asks for this instead of [`get_board`].
 pub(crate) fn get_board_uncounted(cx: &Ctx<'_>, slug: &BoardSlug) -> Result<Board> {
-    find_board_uncounted(cx, slug)?.ok_or_else(|| board_missing(slug))
+    find_board_uncounted(cx, slug)?.ok_or_else(|| board_missing(cx, slug))
 }
 
 fn find_board_uncounted(cx: &Ctx<'_>, slug: &BoardSlug) -> Result<Option<Board>> {
@@ -1063,14 +1063,44 @@ pub(crate) fn find_board(cx: &Ctx<'_>, slug: &BoardSlug) -> Result<Option<Board>
 }
 
 pub(crate) fn get_board(cx: &Ctx<'_>, slug: &BoardSlug) -> Result<Board> {
-    find_board(cx, slug)?.ok_or_else(|| board_missing(slug))
+    find_board(cx, slug)?.ok_or_else(|| board_missing(cx, slug))
 }
 
-pub(crate) fn board_missing(slug: &BoardSlug) -> crate::Error {
-    not_found(
-        format!("board {slug} does not exist"),
-        "check the slug; GET /v1/boards lists the boards",
-    )
+/// Maximum board slugs named inline in a `not_found` hint so the error stays concise.
+const BOARD_HINT_LIMIT: usize = 20;
+
+fn board_slug_hint(cx: &Ctx<'_>) -> String {
+    let query = || -> rusqlite::Result<Vec<String>> {
+        let mut stmt = cx
+            .db
+            .prepare_cached("SELECT slug FROM boards ORDER BY slug LIMIT ?1")?;
+        let rows = stmt
+            .query_map([(BOARD_HINT_LIMIT + 1) as i64], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    let mut slugs = query().unwrap_or_default();
+    if slugs.is_empty() {
+        return "check the slug; GET /v1/boards lists the boards".to_owned();
+    }
+    let truncated = slugs.len() > BOARD_HINT_LIMIT;
+    if truncated {
+        slugs.truncate(BOARD_HINT_LIMIT);
+    }
+    let listed = slugs.join(", ");
+    if truncated {
+        format!(
+            "check the slug; boards: {listed}, ... (GET /v1/boards or board_status board=\"all\" lists the boards)"
+        )
+    } else {
+        format!(
+            "check the slug; boards: {listed} (GET /v1/boards or board_status board=\"all\" lists the boards)"
+        )
+    }
+}
+
+pub(crate) fn board_missing(cx: &Ctx<'_>, slug: &BoardSlug) -> crate::Error {
+    not_found(format!("board {slug} does not exist"), board_slug_hint(cx))
 }
 
 /// Every board's tasks by status: [`counts`]'s first query, for all boards at once.

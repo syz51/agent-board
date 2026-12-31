@@ -3558,6 +3558,114 @@ fn board_status_hides_stale_idle_agents_unless_detailed() {
 }
 
 #[test]
+fn board_status_all_lists_every_board_with_counts_from_repo_with_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        "POST /v1/agents",
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let mut alpha = board_fixture("alpha", &["github.com/o/alpha"]);
+    alpha.counts.open = 3;
+    alpha.counts.doing = 1;
+    alpha.counts.blocked = 2;
+    alpha.counts.review = 1;
+    alpha.counts.done = 4;
+    alpha.counts.ready = 2;
+    alpha.counts.ready_auto = Some(1);
+
+    let mut factory = board_fixture("factory", &["github.com/o/r"]);
+    factory.goal = "Factory repo goal.".into();
+    factory.counts.open = 5;
+    factory.counts.doing = 2;
+    factory.counts.ready = 3;
+    factory.counts.ready_auto = Some(2);
+
+    stub.on("GET /v1/boards", [&alpha, &factory]);
+    stub.on("GET /v1/boards/factory", &factory);
+    stub.on("GET /v1/agents", Vec::<board_proto::Agent>::new());
+
+    let home = home_for(dir.path(), &stub.url);
+    let repo_cwd = git_repo(&dir.path().join("repo"), "https://github.com/o/r.git");
+    let mut mcp = Mcp::start(&home, &repo_cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Confirm the repo itself resolves to `factory` when `board` is omitted.
+    let single = mcp.call(2, "board_status", json!({}));
+    assert_ne!(single["isError"], true, "{single}");
+    let single_text = text(&single);
+    assert!(
+        single_text.contains("Factory repo goal.") && !single_text.contains("alpha "),
+        "omitting board in a repo with a board must show that board: {single_text}"
+    );
+
+    // Passing board="all" from the same repo lists every board with its counts and
+    // never queries GET /v1/boards/all.
+    let all = mcp.call(3, "board_status", json!({"board": "all"}));
+    assert_ne!(all["isError"], true, "{all}");
+    let all_text = text(&all);
+    assert!(
+        all_text.contains(
+            "alpha \"alpha board\" active · open 3 doing 1 blocked 2 review 1 done 4 ready 2 (auto 1)"
+        ) && all_text.contains(
+            "factory \"factory board\" active · open 5 doing 2 blocked 0 review 0 done 0 ready 3 (auto 2)"
+        ),
+        "board_status(board=\"all\") must list every board with counts: {all_text}"
+    );
+    assert!(
+        stub.requests_to("GET /v1/boards/all").is_empty(),
+        "board_status(board=\"all\") must not call GET /v1/boards/all"
+    );
+
+    // CLI `board status --board all` from the same repo takes the same all-boards path.
+    let cli_out = board(
+        &home,
+        &repo_cwd,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["status", "--board", "all"],
+        "",
+    );
+    assert!(cli_out.status.success(), "stderr: {}", stderr(&cli_out));
+    let cli_text = stdout(&cli_out);
+    assert!(
+        cli_text.contains(
+            "alpha \"alpha board\" active · open 3 doing 1 blocked 2 review 1 done 4 ready 2 (auto 1)"
+        ) && cli_text.contains(
+            "factory \"factory board\" active · open 5 doing 2 blocked 0 review 0 done 0 ready 3 (auto 2)"
+        ),
+        "CLI `board status --board all` must list every board with counts: {cli_text}"
+    );
+    assert!(
+        stub.requests_to("GET /v1/boards/all").is_empty(),
+        "CLI `board status --board all` must not call GET /v1/boards/all"
+    );
+
+    // Outside any board's repo, omitting `board` also lists every board with counts.
+    let no_repo_cwd = dir.path().join("outside");
+    std::fs::create_dir_all(&no_repo_cwd).unwrap();
+    let mut mcp_outside = Mcp::start(&home, &no_repo_cwd);
+    mcp_outside.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp_outside.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let omitted = mcp_outside.call(2, "board_status", json!({}));
+    assert_ne!(omitted["isError"], true, "{omitted}");
+    let omitted_text = text(&omitted);
+    assert!(
+        omitted_text.contains("alpha \"alpha board\" active · open 3 doing 1")
+            && omitted_text.contains("factory \"factory board\" active · open 5 doing 2"),
+        "board_status with no board outside a repo must list every board: {omitted_text}"
+    );
+}
+
+#[test]
 fn task_show_multi_id_compacts_every_task_with_closed_time_counts_and_per_task_cap() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();

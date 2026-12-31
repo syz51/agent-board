@@ -140,11 +140,18 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_status",
         title: "Board Status",
-        description: "State of one board: goal, counts, repos, home devices, autopilot, open asks, and active/recent agents.",
+        description: "State of one board (goal, counts, repos, home devices, autopilot, open asks, and active/recent agents), or pass board=\"all\" (or omit) to list every board.",
         safety: ToolSafety::ReadOnly,
         params: || {
             vec![
-                ("board", s("Board slug.", SLUG_MAX), true),
+                (
+                    "board",
+                    s(
+                        "Board slug, or \"all\" (or omit) to list every board.",
+                        SLUG_MAX,
+                    ),
+                    false,
+                ),
                 (
                     "detailed",
                     b("Include stale idle and all ended agents seen in the last 7 days."),
@@ -1497,9 +1504,13 @@ impl FleetMcp {
             }
             "board_status" => {
                 let a: BoardStatusArgs = parse(name, args)?;
+                let Some(slug) = a.board.filter(|b| b.as_str() != "all") else {
+                    let boards = self.user_client.boards().await?;
+                    return Ok(render::board_list(&boards));
+                };
                 let (board, mut agents) = tokio::try_join!(
-                    self.user_client.board(&a.board),
-                    self.user_client.agents(Some(&a.board))
+                    self.user_client.board(&slug),
+                    self.user_client.agents(Some(&slug))
                 )?;
                 let active_task_owners = crate::ops::load_status_active_task_owners(
                     &self.user_client,
@@ -2712,7 +2723,7 @@ struct EmptyArgs {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoardStatusArgs {
-    board: BoardSlug,
+    board: Option<BoardSlug>,
     #[serde(default)]
     detailed: bool,
 }

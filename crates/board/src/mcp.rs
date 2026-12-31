@@ -201,11 +201,11 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_status",
         description: ToolDescription::Static(
-            "Board state: goal, counts, open asks, autopilot, coordinator and recent agents. Defaults to this repo's board; lists all boards if none.",
+            "Board state: goal, counts, asks, autopilot, coordinator, agents. Default: repo board; board='all' (or no repo board) lists all boards.",
         ),
         params: || {
             vec![
-                ("board", board_arg("Board slug."), false),
+                ("board", board_arg("Board slug, or 'all'."), false),
                 (
                     "detailed",
                     b("Include stale idle and all 7d ended agents."),
@@ -2418,6 +2418,19 @@ mod tests {
             );
         }
         assert_eq!(tools, super::tools(), "the list is deterministic");
+        let status = tools.iter().find(|t| t.name == "board_status").unwrap();
+        let status_desc = status.description.as_deref().unwrap();
+        assert!(
+            status_desc.contains("board='all'") && status_desc.contains("lists all boards"),
+            "board_status description must say how to get all boards: {status_desc}"
+        );
+        let status_board_desc = status.input_schema["properties"]["board"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            status_board_desc.contains("'all'"),
+            "board_status board param must mention 'all': {status_board_desc}"
+        );
         let claim = tools.iter().find(|t| t.name == "task_claim").unwrap();
         let claim = claim.description.as_deref().unwrap();
         for fact in [

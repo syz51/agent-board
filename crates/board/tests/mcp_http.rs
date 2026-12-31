@@ -2195,6 +2195,132 @@ async fn board_status_mcp_http_hides_stale_idle_agents_unless_detailed() {
 }
 
 #[tokio::test]
+async fn board_status_mcp_http_lists_every_board_for_all_or_omitted_board() {
+    let h = TestHarness::start().await;
+    let (_cid, token, _refresh) = h.complete_dcr_oauth("state-status-all").await;
+
+    let board_client =
+        board::client::Client::new(&h.board_url, h.user_token.clone(), None, None).unwrap();
+    for (slug, title) in [("alpha", "Alpha Board"), ("beta", "Beta Board")] {
+        board_client
+            .create_board(&CreateBoard {
+                slug: slug.parse().unwrap(),
+                title: title.to_owned(),
+                goal: String::new(),
+                repos: Vec::new(),
+                autopilot: false,
+                home_devices: Vec::new(),
+                temporary: false,
+            })
+            .await
+            .unwrap();
+    }
+    let seed_agent: AgentId = "t3:seed".parse().unwrap();
+    let seed_client = board_client.with_agent(Some(seed_agent.clone()));
+    seed_client
+        .register(&RegisterAgent {
+            id: seed_agent.clone(),
+            role: AgentRole::Worker,
+            runtime: Runtime::Antigravity,
+            device: "mac-runner".parse().unwrap(),
+            repo: None,
+            branch: None,
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: Default::default(),
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+    seed_client
+        .create_task(&board_proto::CreateTask {
+            board: "alpha".parse().unwrap(),
+            agent: seed_agent,
+            title: "Alpha work".to_owned(),
+            body: String::new(),
+            acceptance: String::new(),
+            priority: board_proto::Priority::P2,
+            parent: None,
+            blockers: Vec::new(),
+            auto: Some(true),
+            not_before: None,
+            claim: false,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            conflict_keys: Vec::new(),
+            affinity: None,
+            preferred_runner: None,
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            origin: None,
+            size: None,
+            expedited: None,
+            wait_for_device: None,
+            proposal: None,
+        })
+        .await
+        .unwrap();
+
+    let list_resp = h
+        .mcp_call(
+            &token,
+            json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}}),
+        )
+        .await;
+    let status_tool = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "board_status")
+        .expect("board_status tool must be listed");
+    assert!(
+        status_tool["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("board=\"all\"") && d.contains("list every board")),
+        "mcp-http board_status description must say how to list all boards: {status_tool}"
+    );
+    assert!(
+        !status_tool["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "board"),
+        "mcp-http board_status board param must be optional: {status_tool}"
+    );
+
+    for (id, arguments) in [(1, json!({"board": "all"})), (2, json!({}))] {
+        let resp = h
+            .mcp_call(
+                &token,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {"name": "board_status", "arguments": arguments}
+                }),
+            )
+            .await;
+        assert!(
+            !resp["result"]["isError"].as_bool().unwrap_or(false),
+            "{resp}"
+        );
+        let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            txt.contains("alpha \"Alpha Board\" active · open 1 doing 0 blocked 0 review 0 done 0 ready 1 (auto 1)")
+                && txt.contains("beta \"Beta Board\" active · open 0 doing 0 blocked 0 review 0 done 0 ready 0 (auto 0)"),
+            "mcp-http board_status({arguments}) must list every board with counts: {txt}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn oauth_register_enforces_http_rate_limits_pruning_and_row_cap() {
     let h = TestHarness::start().await;
     let http = h.no_redirect_http();
