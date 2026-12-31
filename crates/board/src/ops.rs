@@ -1843,6 +1843,12 @@ async fn format_claim_or_take(
             text.push('\n');
             text.push_str(&blocked_take_hint(id));
         }
+        TaskStatus::Review => {
+            if let Some(reason) = &task.claim_held {
+                text.push('\n');
+                text.push_str(&review_take_held_hint(id, reason));
+            }
+        }
         TaskStatus::Doing => {
             text.push('\n');
             text.push_str(CLAIM_HANDOFF_REMINDER);
@@ -2169,6 +2175,16 @@ fn blocked_take_hint(id: &TaskId) -> String {
     format!(
         "{id} stayed blocked (task_claim will not clear another actor's blocked_reason): once \
          the hold no longer applies, resume with task_update {id} status=doing (board update \
+         {id} --status doing) or close directly with task_done {id}."
+    )
+}
+
+/// The last line of a held review take's text: taking a `review` task that still waits on
+/// holding blockers or a future `not_before` transfers ownership without entering `doing`,
+/// so [`CLAIM_HANDOFF_REMINDER`] does not apply and the wait reason is surfaced directly.
+fn review_take_held_hint(id: &TaskId, reason: &str) -> String {
+    format!(
+        "{reason}: once the wait ends, resume with task_update {id} status=doing (board update \
          {id} --status doing) or close directly with task_done {id}."
     )
 }
@@ -6144,7 +6160,7 @@ mod tests {
         let doing_out = task_add(
             &ctx_a,
             NewTask {
-                board: Some(slug),
+                board: Some(slug.clone()),
                 title: "Doing task to take".into(),
                 ..Default::default()
             },
@@ -6165,14 +6181,52 @@ mod tests {
         );
         assert!(!claimed.text.contains("stayed blocked"), "{}", claimed.text);
 
-        // Park the first task in `blocked` with a reason set by owner A before claiming the
-        // second task (one task in `doing` per agent).
+        // Park the first task in `blocked` with a reason set by owner A, and park a review
+        // task with an undone blocker, before claiming the doing task (one task in `doing`
+        // per agent).
         task_update(
             &ctx_a,
             &blocked_id,
             TaskChanges {
                 status: Some(TaskStatus::Blocked),
                 blocked_reason: Some("waiting on external review".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let blocker_out = task_add(
+            &ctx_a,
+            NewTask {
+                board: Some(slug.clone()),
+                title: "Open blocker for review task".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let blocker_id: TaskId = blocker_out.json["id"].as_str().unwrap().parse().unwrap();
+        let review_out = task_add(
+            &ctx_a,
+            NewTask {
+                board: Some(slug),
+                title: "Review task held by blocker".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let review_id: TaskId = review_out.json["id"].as_str().unwrap().parse().unwrap();
+        task_claim(&ctx_a, &review_id, false, None, false)
+            .await
+            .unwrap();
+        task_update(
+            &ctx_a,
+            &review_id,
+            TaskChanges {
+                status: Some(TaskStatus::Review),
+                blockers: Some(vec![blocker_id.clone()]),
                 ..Default::default()
             },
         )
@@ -6250,6 +6304,36 @@ mod tests {
             !taken_doing.text.contains("stayed blocked"),
             "{}",
             taken_doing.text
+        );
+
+        // 4. Taking a stale `review` task that still waits on an undone blocker keeps it in
+        //    `review` under the taker (even while owner B already holds `doing_id`), omits
+        //    CLAIM_HANDOFF_REMINDER, and prints why it stayed.
+        let taken_review = task_action(&ctx_b, &review_id, "take").await.unwrap();
+        assert_eq!(
+            taken_review.json["status"],
+            json!("review"),
+            "{}",
+            taken_review.json
+        );
+        let held = taken_review.json["claim_held"]
+            .as_str()
+            .expect("held review take must populate claim_held");
+        assert!(
+            held.contains(&blocker_id.to_string()) && held.contains("stayed in review"),
+            "{held}"
+        );
+        assert!(
+            !taken_review.text.contains(CLAIM_HANDOFF_REMINDER),
+            "{}",
+            taken_review.text
+        );
+        let expected_review_hint = review_take_held_hint(&review_id, held);
+        assert_eq!(
+            taken_review.text.trim_end().lines().last(),
+            Some(expected_review_hint.as_str()),
+            "{}",
+            taken_review.text
         );
 
         server_task.abort();

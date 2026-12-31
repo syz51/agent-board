@@ -15376,3 +15376,198 @@ async fn task_update_sets_clears_preserves_and_refuses_invalid_parent() {
         json!(other_parent)
     );
 }
+
+#[tokio::test]
+async fn take_of_stale_review_task_with_undone_blocker_keeps_it_in_review_and_reports_why() {
+    let t = setup().await;
+    t.register(B, Some(REPO), Some("main")).await;
+
+    let blocker = t.task(A, "factory", "Open blocker").await;
+    let id = t.task(A, "factory", "Review task with blocker").await;
+    assert!(t.claim(A, &id).await.0.is_success());
+    let (s, parked) = t
+        .patch(A, &id, json!({ "status": "review", "blockers": [blocker] }))
+        .await;
+    assert!(s.is_success(), "{parked}");
+
+    // Even when B already holds a task in `doing` (filling max_doing_per_agent and
+    // parallel_tasks=1), taking a waiting review task succeeds without entering `doing`.
+    let b_doing = t.task(B, "factory", "B's active doing task").await;
+    assert!(t.claim(B, &b_doing).await.0.is_success());
+
+    // Advance past stale_after while keeping B live by touching B after advancing.
+    t.advance(stale_after() + TimeDelta::minutes(1));
+    assert_eq!(t.get_task(&id).await["owner_stale"], true);
+
+    let (s, taken) = take(&t, B, &id).await;
+    assert_eq!(
+        (s, taken["owner"].as_str(), taken["status"].as_str()),
+        (200, Some(B), Some("review")),
+        "{taken}"
+    );
+    assert_eq!(taken["owner_stale"], false);
+    let reason = taken["claim_held"]
+        .as_str()
+        .expect("take reply must explain why the review task stayed in review");
+    assert!(
+        reason.contains(&id)
+            && reason.contains(&format!("{blocker} (open)"))
+            && reason.contains("stayed in review"),
+        "{reason}"
+    );
+
+    // Subsequent GET omits transient `claim_held`, keeps status=review under B, and preserves
+    // the Trail Rule record on the `task_taken` event.
+    let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
+    assert_eq!(detail["task"]["status"], "review");
+    assert_eq!(detail["task"]["owner"], B);
+    assert!(detail["task"].get("claim_held").is_none(), "{detail}");
+    let taken_event = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["type"] == "task_taken")
+        .expect("task_taken event must be recorded");
+    assert_eq!(taken_event["actor"], B);
+    assert_eq!(taken_event["payload"]["from"], A);
+    assert_eq!(taken_event["payload"]["status"], "review");
+    assert_eq!(taken_event["payload"]["claim_held"], reason);
+
+    // Release B's doing task so B has a free slot.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{b_doing}/release"),
+        Some(B),
+        Some(json!({ "agent": B })),
+    )
+    .await;
+
+    // ALONGSIDE_RULE: a blocker in `review` owned by the taker does not hold the task, so
+    // taking another stale review task blocked only on B's review blocker moves it to `doing`.
+    assert!(t.claim(B, &blocker).await.0.is_success());
+    let (s, v) = t.patch(B, &blocker, json!({ "status": "review" })).await;
+    assert!(s.is_success(), "{v}");
+
+    let alongside_id = t
+        .task(A, "factory", "Review task alongside B's blocker")
+        .await;
+    assert!(t.claim(A, &alongside_id).await.0.is_success());
+    let (s, v) = t
+        .patch(
+            A,
+            &alongside_id,
+            json!({ "status": "review", "blockers": [blocker] }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    t.advance(stale_after() + TimeDelta::minutes(1));
+    let (s, moved) = take(&t, B, &alongside_id).await;
+    assert_eq!(
+        (s, moved["owner"].as_str(), moved["status"].as_str()),
+        (200, Some(B), Some("doing")),
+        "{moved}"
+    );
+    assert!(moved.get("claim_held").is_none(), "{moved}");
+}
+
+#[tokio::test]
+async fn take_of_stale_review_task_with_future_not_before_keeps_it_in_review_and_reports_why() {
+    let t = setup().await;
+    t.set_parallel_tasks("factory", 2).await;
+    t.register(B, Some(REPO), Some("main")).await;
+
+    let not_before = t.state.now() + stale_after() + TimeDelta::hours(4);
+    let formatted_nb = not_before.format("%Y-%m-%d %H:%MZ").to_string();
+
+    // 1. Future `not_before` alone keeps the taken review task in `review` and reports why.
+    let id = t.task(A, "factory", "Review task waiting on date").await;
+    assert!(t.claim(A, &id).await.0.is_success());
+    let (s, parked) = t
+        .patch(
+            A,
+            &id,
+            json!({ "status": "review", "not_before": not_before.to_rfc3339() }),
+        )
+        .await;
+    assert!(s.is_success(), "{parked}");
+
+    // 2. Both an undone blocker and a future `not_before` name both waits in `claim_held`.
+    let blocker = t.task(A, "factory", "Another open blocker").await;
+    let both_id = t
+        .task(A, "factory", "Review task with blocker and date")
+        .await;
+    assert!(t.claim(A, &both_id).await.0.is_success());
+    let (s, parked_both) = t
+        .patch(
+            A,
+            &both_id,
+            json!({
+                "status": "review",
+                "blockers": [blocker],
+                "not_before": not_before.to_rfc3339()
+            }),
+        )
+        .await;
+    assert!(s.is_success(), "{parked_both}");
+
+    t.advance(stale_after() + TimeDelta::minutes(1));
+    assert_eq!(t.get_task(&id).await["owner_stale"], true);
+    assert_eq!(t.get_task(&both_id).await["owner_stale"], true);
+
+    let (s, taken) = take(&t, B, &id).await;
+    assert_eq!(
+        (s, taken["owner"].as_str(), taken["status"].as_str()),
+        (200, Some(B), Some("review")),
+        "{taken}"
+    );
+    assert_eq!(taken["owner_stale"], false);
+    let reason = taken["claim_held"]
+        .as_str()
+        .expect("take reply must explain the not_before hold");
+    assert!(
+        reason.contains(&id)
+            && reason.contains(&format!("until {formatted_nb}"))
+            && reason.contains("stayed in review"),
+        "{reason}"
+    );
+    let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
+    let taken_event = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["type"] == "task_taken")
+        .expect("task_taken event must be recorded");
+    assert_eq!(taken_event["payload"]["status"], "review");
+    assert_eq!(taken_event["payload"]["claim_held"], reason);
+
+    let (s, taken_both) = take(&t, B, &both_id).await;
+    assert_eq!(
+        (
+            s,
+            taken_both["owner"].as_str(),
+            taken_both["status"].as_str()
+        ),
+        (200, Some(B), Some("review")),
+        "{taken_both}"
+    );
+    let both_reason = taken_both["claim_held"]
+        .as_str()
+        .expect("take reply must explain both waits");
+    assert!(
+        both_reason.contains(&format!("{blocker} (open)"))
+            && both_reason.contains(&format!("until {formatted_nb}"))
+            && both_reason.contains("stayed in review"),
+        "{both_reason}"
+    );
+
+    // 3. Once `not_before` has passed, taking a stale review task moves it into `doing`.
+    t.advance(TimeDelta::hours(4) + stale_after() + TimeDelta::minutes(1));
+    assert_eq!(t.get_task(&id).await["owner_stale"], true);
+    let (s, resumed) = take(&t, A, &id).await;
+    assert_eq!(
+        (s, resumed["owner"].as_str(), resumed["status"].as_str()),
+        (200, Some(A), Some("doing")),
+        "{resumed}"
+    );
+    assert!(resumed.get("claim_held").is_none(), "{resumed}");
+}
