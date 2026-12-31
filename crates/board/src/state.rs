@@ -1092,9 +1092,41 @@ const AGENT_STEMS: [&str; 5] = [
     "antigravity_3a",
 ];
 
+/// How long an abandoned `write_atomic` temporary file (`*.tmp<pid>` or `*.tmp<pid>.<seq>`)
+/// must sit untouched before [`prune_agents`] removes it; no atomic write lasts a day.
+const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+fn is_agent_state_file(name: &str) -> bool {
+    name.ends_with(".json") && AGENT_STEMS.iter().any(|s| name.starts_with(s))
+}
+
+/// True for temporary filenames created by `config::write_atomic` — both the current
+/// `<name>.tmp<pid>.<seq>` shape and the legacy `<name>.tmp<pid>` shape.
+fn is_atomic_tmp_file(name: &str) -> bool {
+    let Some((stem, suffix)) = name.rsplit_once(".tmp") else {
+        return false;
+    };
+    if stem.is_empty() || suffix.is_empty() {
+        return false;
+    }
+    match suffix.split_once('.') {
+        Some((pid, seq)) => {
+            !pid.is_empty()
+                && pid.bytes().all(|b| b.is_ascii_digit())
+                && !seq.is_empty()
+                && seq.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => suffix.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
 /// Removes the hook state (`state/<agent>.json`) and cached snapshots (`cache/<agent>.json`)
 /// not written for `age`: agents whose sessions ended long ago. An agent that comes back
 /// starts fresh, with a full snapshot. Named state files are left alone.
+///
+/// Also removes abandoned `write_atomic` temporary files (`*.tmp<pid>` and `*.tmp<pid>.<seq>`)
+/// in `state/` and `cache/` older than [`STALE_TMP_AGE`] (one day), while keeping fresher
+/// temporary files from writes in progress.
 pub fn prune_agents(home: &Home, age: std::time::Duration) -> Result<()> {
     for dir in [home.state_dir(), home.cache_dir()] {
         let Some(entries) = read_dir_if_exists(&dir)? else {
@@ -1103,11 +1135,22 @@ pub fn prune_agents(home: &Home, age: std::time::Duration) -> Result<()> {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            // Not `write_atomic`'s temporary files, which end in `.tmp<n>`.
-            let agent = name.to_str().is_some_and(|name| {
-                name.ends_with(".json") && AGENT_STEMS.iter().any(|s| name.starts_with(s))
-            });
-            if agent && entry.file_type()?.is_file() && older_than(&entry.path(), age)? {
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let threshold = if is_agent_state_file(name) {
+                age
+            } else if is_atomic_tmp_file(name) {
+                STALE_TMP_AGE
+            } else {
+                continue;
+            };
+            let is_file = match entry.file_type() {
+                Ok(ft) => ft.is_file(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if is_file && older_than(&entry.path(), threshold)? {
                 remove_if_exists(&entry.path())?;
             }
         }
@@ -1772,6 +1815,104 @@ mod tests {
         assert!(home.state_dir().join("watch.json").exists());
         assert!(home.state_dir().join("offline.json").exists());
         assert!(tmp.exists(), "a write in progress is left alone");
+    }
+
+    #[test]
+    fn stale_tmp_files_are_pruned_after_a_day_and_fresh_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        std::fs::create_dir_all(home.state_dir()).unwrap();
+        std::fs::create_dir_all(home.cache_dir()).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let stale_mtime = now - (STALE_TMP_AGE + std::time::Duration::from_secs(3600));
+        let recent_mtime = now - (STALE_TMP_AGE - std::time::Duration::from_secs(3600));
+        let very_old_mtime = now - std::time::Duration::from_secs(10 * 24 * 3600);
+        let backdate = |path: &Path, mtime: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+
+        // Both legacy `.tmp<pid>` and current `.tmp<pid>.<seq>` files for agent and named
+        // state/cache files are pruned once older than a day, even when agent retention is 7d.
+        let stale_tmps = [
+            home.state_dir().join("t3_3aold.json.tmp45951"),
+            home.state_dir().join("watch.json.tmp5746"),
+            home.state_dir().join("watch.json.tmp5746.0"),
+            home.cache_dir().join("t3_3aold.json.tmp45951"),
+            home.cache_dir().join("managed-runs.json.tmp999.12"),
+        ];
+        for path in &stale_tmps {
+            std::fs::write(path, "{").unwrap();
+            backdate(path, stale_mtime);
+        }
+
+        // Fresh `.tmp` files (brand new or younger than a day) are kept.
+        let fresh_tmps = [
+            home.state_dir().join("t3_3afresh.json.tmp100"),
+            home.state_dir().join("watch.json.tmp101.0"),
+            home.cache_dir().join("t3_3afresh.json.tmp102.3"),
+        ];
+        for path in &fresh_tmps {
+            std::fs::write(path, "{").unwrap();
+        }
+        let under_a_day_tmp = home.state_dir().join("t3_3arecent.json.tmp200");
+        std::fs::write(&under_a_day_tmp, "{").unwrap();
+        backdate(&under_a_day_tmp, recent_mtime);
+
+        // Non-atomic files (including named state, malformed `.tmp*` names, and an agent file
+        // whose id contains `.tmp<n>`) are left alone by tmp pruning.
+        let kept_other = [
+            home.state_dir().join("watch.json"),
+            home.state_dir().join("watch.json.tmp"),
+            home.state_dir().join("watch.json.tmpabc"),
+            home.state_dir().join("watch.json.tmp42."),
+            home.state_dir().join("watch.json.tmp42.abc"),
+            home.state_dir().join("watch.json.tmp42.0.bak"),
+            home.state_dir().join(".tmp42"),
+            home.cache_dir().join("managed-runs.json"),
+        ];
+        for path in &kept_other {
+            std::fs::write(path, "{}").unwrap();
+            backdate(path, very_old_mtime);
+        }
+        let agent_with_tmp_in_id = home.state_dir().join("t3_3afoo.tmp42.json");
+        std::fs::write(&agent_with_tmp_in_id, "{}").unwrap();
+        backdate(&agent_with_tmp_in_id, stale_mtime);
+
+        let tmp_dir = home.state_dir().join("dir.json.tmp42");
+        std::fs::create_dir(&tmp_dir).unwrap();
+
+        let week = std::time::Duration::from_secs(7 * 24 * 3600);
+        prune_agents(&home, week).unwrap();
+
+        for path in &stale_tmps {
+            assert!(
+                !path.exists(),
+                "expected stale tmp pruned: {}",
+                path.display()
+            );
+        }
+        for path in &fresh_tmps {
+            assert!(path.exists(), "expected fresh tmp kept: {}", path.display());
+        }
+        assert!(under_a_day_tmp.exists(), "tmp younger than a day is kept");
+        for path in &kept_other {
+            assert!(
+                path.exists(),
+                "expected non-tmp file kept: {}",
+                path.display()
+            );
+        }
+        assert!(
+            agent_with_tmp_in_id.exists(),
+            "agent file < 7d old with .tmp in id must not be pruned as a tmp file"
+        );
+        assert!(tmp_dir.exists(), "directories are not pruned");
     }
 
     #[test]
