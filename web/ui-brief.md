@@ -34,6 +34,19 @@ spirit of Linear and GitHub where signal dominates chrome.
 - **Needs you (`/asks`) & Ask (`/asks/9`):** Asks grouped cleanly with kind color edge,
   scannable question prose, clear options + growing answer field + primary Send button, and
   task/handoff context beside it on desktop or below on phone.
+- **Secrets (`/secrets` & `/secrets/$id`):** Tailscale-only fallback queue and single-prompt
+  entry cards for ephemeral `request_secret` prompts linked from Telegram notifications,
+  showing device, label, reason, TTL, masked inputs, and explicit Submit / Decline controls
+  with zero secret persistence.
+- **Runs (`/runs` & `/runs/$id`):** Unified managed and interactive run list across devices
+  with compact filters (active, origin, kind, device, board, state) and a detail view with
+  streaming events plus steer/cancel actions.
+- **Health (`/health`):** Unified fleet and system health screen combining host posture,
+  device status/capacity/drain controls, usage quota buckets, and scheduler telemetry /
+  autotune evaluations.
+- **Schedules (`/schedules`):** Cross-machine scheduled-job list and timeline (`launchd`,
+  `systemd`, `crontab`, host schedules) with host/category/status filters, OS-job toggle,
+  and per-job run history dialog.
 - **Empty board (`/boards/sandbox`):** Calm empty state with no dead filter bar.
 - **Server down (`outage`):** Connection banner warns once while the failed view renders a
   neutral error-tinted placeholder (never mimicking an empty board) with a clear Try again

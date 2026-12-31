@@ -7,9 +7,11 @@ issue before you start on anything larger than a fix, so we can agree on the app
 
 You need:
 
-- Rust 1.99 or later (`rustup` installs the stable toolchain the workspace builds with);
+- Rust 1.99 or later (matching `rust-version` in [`Cargo.toml`](Cargo.toml); `rustup`
+  installs stable, and [`Dockerfile`](Dockerfile) builds with `rust:1.100.1-slim-trixie`);
 - [Bun](https://bun.sh) at the version in `packageManager` in
-  [`web/package.json`](web/package.json), for the web view.
+  [`web/package.json`](web/package.json), for the web view;
+- [ShellCheck](https://www.shellcheck.net/) (`shellcheck`), to lint `deploy/*.sh`.
 
 ```sh
 git clone https://github.com/syz51/agent-board
@@ -23,8 +25,9 @@ A release build of `board` embeds `web/dist`, so run `bun run build` there first
 
 ## Before you push
 
-Run the checks in the README's [Development](README.md#development) section. CI runs the
-same ones, plus a Docker build, on every pull request.
+Run all checks in the README's [Development](README.md#development) section (including
+`shellcheck deploy/*.sh`). CI runs the same ones, plus a Docker build, on every pull
+request.
 
 ## Conventions
 
