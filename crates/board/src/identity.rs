@@ -221,12 +221,24 @@ pub fn env_identity_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option
         .any(|name| env(name).is_some_and(|v| !v.trim().is_empty()))
 }
 
+fn agent_from_env_with<T: ProcessTable>(
+    explicit: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+    read_processes: impl FnOnce() -> Result<T>,
+) -> Result<Option<AgentId>> {
+    let nested = harness_identity_applies(explicit, &env)
+        && nested_from_read(read_processes(), std::process::id(), &env);
+    resolve_agent(explicit, env, None, nested)
+}
+
 /// Resolves the agent from the process environment, checking the process ancestry only
 /// when a harness identity env var or `BOARD_PARENT_AGENT` could decide the identity.
 pub fn agent_from_env(explicit: Option<&str>) -> Result<Option<AgentId>> {
-    let env = |name: &str| std::env::var(name).ok();
-    let nested = harness_identity_applies(explicit, env) && nested_here();
-    resolve_agent(explicit, env, None, nested)
+    agent_from_env_with(
+        explicit,
+        |name| std::env::var(name).ok(),
+        SystemProcesses::read,
+    )
 }
 
 /// One process in a [`ProcessTable`].
@@ -334,15 +346,33 @@ pub fn proven_identity_in(env: impl Fn(&str) -> Option<String>, nested: bool) ->
 /// True when `pid` runs nested inside another agent session, either by process ancestry
 /// ([`is_nested`]) or because `BOARD_PARENT_AGENT` is set without a distinct child harness
 /// identity of its own.
+///
+/// Fails closed when `table` is `None` (the process table could not be read), treating the
+/// process as nested so a child process never silently inherits a parent session's harness
+/// identity.
 pub fn is_nested_in_env(
     table: Option<&impl ProcessTable>,
     pid: u32,
     env: impl Fn(&str) -> Option<String>,
 ) -> bool {
-    if table.is_some_and(|t| is_nested(t, pid)) {
+    let Some(table) = table else {
+        return true;
+    };
+    if is_nested(table, pid) {
         return true;
     }
     parent_agent_raw(&env).is_some() && proven_identity_in(env, false).is_none()
+}
+
+fn proven_identity_with<T: ProcessTable>(
+    env: impl Fn(&str) -> Option<String>,
+    read_processes: impl FnOnce() -> Result<T>,
+) -> Option<AgentId> {
+    if !harness_identity_applies(None, &env) {
+        return None;
+    }
+    let nested = nested_from_read(read_processes(), std::process::id(), &env);
+    proven_identity_in(env, nested)
 }
 
 /// The identity this process can prove from its environment: its T3 thread id or non-T3
@@ -352,11 +382,7 @@ pub fn is_nested_in_env(
 /// parent session of another runtime, and an unreadable value proves nothing, so both give
 /// `None`.
 pub fn proven_identity() -> Option<AgentId> {
-    let env = |name: &str| std::env::var(name).ok();
-    if !harness_identity_applies(None, env) {
-        return None;
-    }
-    proven_identity_in(env, nested_here())
+    proven_identity_with(|name| std::env::var(name).ok(), SystemProcesses::read)
 }
 
 /// Refuses an explicit agent (`flag`) other than the one this process proves (`own`): an
@@ -371,28 +397,49 @@ pub fn refuse_borrowed(own: Option<&AgentId>, named: &AgentId, flag: &str) -> Re
     }
 }
 
-/// [`is_nested`] for this process, from one read of the process table, plus
-/// `BOARD_PARENT_AGENT` nesting detection. A table that cannot be read falls back to the
-/// environment check.
-pub fn nested_here() -> bool {
-    let env = |name: &str| std::env::var(name).ok();
-    let table = match SystemProcesses::read() {
+/// Converts a process-table read result into `Option<T>`, logging failures at `warn` so
+/// callers fail closed instead of silently treating an unreadable table as non-nested.
+fn warn_on_process_table_err<T>(table: Result<T>) -> Option<T> {
+    match table {
         Ok(table) => Some(table),
         Err(err) => {
-            tracing::debug!("reading the process table: {err:#}");
+            tracing::warn!("reading the process table (failing closed as nested): {err:#}");
             None
         }
-    };
-    is_nested_in_env(table.as_ref(), std::process::id(), env)
+    }
+}
+
+/// Reads the system process table, logging at `warn` and returning `None` on failure so
+/// callers fail closed as nested.
+pub(crate) fn read_process_table() -> Option<SystemProcesses> {
+    warn_on_process_table_err(SystemProcesses::read())
+}
+
+fn nested_from_read<T: ProcessTable>(
+    table: Result<T>,
+    pid: u32,
+    env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let table = warn_on_process_table_err(table);
+    is_nested_in_env(table.as_ref(), pid, env)
+}
+
+/// [`is_nested`] for this process, from one read of the process table, plus
+/// `BOARD_PARENT_AGENT` nesting detection. When the process table cannot be read, logs a
+/// warning and fails closed (`true`) so a nested process never inherits its parent
+/// session's harness identity.
+pub fn nested_here() -> bool {
+    let env = |name: &str| std::env::var(name).ok();
+    nested_from_read(SystemProcesses::read(), std::process::id(), env)
 }
 
 /// [`ancestor_antigravity_pid`] for this process, from one read of the process table. A
-/// table that cannot be read yields `None`.
+/// table that cannot be read logs a warning and yields `None`.
 pub fn ancestor_antigravity_pid_here() -> Option<u32> {
     match SystemProcesses::read() {
         Ok(table) => ancestor_antigravity_pid(&table, std::process::id()),
         Err(err) => {
-            tracing::debug!("reading the process table: {err:#}");
+            tracing::warn!("reading the process table: {err:#}");
             None
         }
     }
@@ -1560,5 +1607,136 @@ mod tests {
                 .as_deref(),
             Some("acp:child-9")
         );
+    }
+
+    #[test]
+    fn failed_process_table_read_warns_and_fails_closed_without_parent_identity() {
+        use crate::daemon::reachability::test_capture::LogCapture;
+        use tracing::Level;
+
+        let fail_read =
+            || -> Result<HashMap<u32, ProcessEntry>> { anyhow::bail!("ps failed: exit status: 1") };
+
+        // `is_nested_in_env(None, ...)` fails closed even when the environment alone looks
+        // non-nested (including under a `BOARD_PARENT_AGENT` with a distinct child id).
+        let no_table: Option<&HashMap<u32, ProcessEntry>> = None;
+        assert!(is_nested_in_env(
+            no_table,
+            42,
+            env(&[(T3_THREAD_ENV, "parent-thread")])
+        ));
+        assert!(is_nested_in_env(
+            no_table,
+            42,
+            env(&[
+                (BOARD_PARENT_AGENT_ENV, "t3:grandparent"),
+                (T3_THREAD_ENV, "parent-thread"),
+            ])
+        ));
+
+        // `nested_from_read` logs at `tracing::warn!` (never `debug!`) and returns `true`.
+        let (capture, subscriber) = LogCapture::new();
+        let nested = tracing::subscriber::with_default(subscriber, || {
+            nested_from_read(fail_read(), 42, env(&[(T3_THREAD_ENV, "parent-thread")]))
+        });
+        assert!(nested, "failed process-table read must fail closed");
+        assert_eq!(
+            capture.count_level(Level::DEBUG),
+            0,
+            "failed process-table read must not log at debug: {:?}",
+            capture.events()
+        );
+        let warns = capture.messages_at(Level::WARN);
+        assert_eq!(
+            warns.len(),
+            1,
+            "failed process-table read must emit one warn: {:?}",
+            capture.events()
+        );
+        assert!(
+            warns[0].contains("ps failed: exit status: 1"),
+            "warn should include the read error: {:?}",
+            warns[0]
+        );
+
+        // End-to-end: a failed process-table read never yields any parent harness session id
+        // from `agent_from_env_with` or `proven_identity_with`, while still letting a nested
+        // child's own CLI session id or explicit `--agent` resolve.
+        for (var, val) in [
+            (T3_THREAD_ENV, "parent-t3"),
+            (ORCA_SESSION_ENV, "3540ecf3-47c3-4876-b825-81bf5d6b3595"),
+            (ACP_SESSION_ENV, "parent-acp"),
+            (HERDER_SESSION_ENV, "parent-herder"),
+            (PI_SESSION_ENV, "parent-pi"),
+            (OPENCODE_SESSION_ENV, "parent-oc"),
+        ] {
+            let pairs = [(var, val)];
+            let (capture, subscriber) = LogCapture::new();
+            let (resolved, proven) = tracing::subscriber::with_default(subscriber, || {
+                (
+                    agent_from_env_with(None, env(&pairs), fail_read).unwrap(),
+                    proven_identity_with(env(&pairs), fail_read),
+                )
+            });
+            assert_eq!(
+                resolved, None,
+                "{var} must not yield parent session id on failed process read"
+            );
+            assert_eq!(
+                proven, None,
+                "{var} must not prove parent session id on failed process read"
+            );
+            assert_eq!(capture.count_level(Level::WARN), 2, "{var}");
+            assert_eq!(capture.count_level(Level::DEBUG), 0, "{var}");
+        }
+
+        // `BOARD_AGENT` also cannot be proven when the process-table read fails.
+        let (capture, subscriber) = LogCapture::new();
+        let proven_board_agent = tracing::subscriber::with_default(subscriber, || {
+            proven_identity_with(env(&[(BOARD_AGENT_ENV, "antigravity:parent-1")]), fail_read)
+        });
+        assert_eq!(proven_board_agent, None);
+        assert_eq!(capture.count_level(Level::WARN), 1);
+        assert_eq!(capture.count_level(Level::DEBUG), 0);
+
+        // Explicit `--agent` bypasses the process-table read and still resolves without warning.
+        let (capture, subscriber) = LogCapture::new();
+        let explicit = tracing::subscriber::with_default(subscriber, || {
+            agent_from_env_with(
+                Some("claude:explicit"),
+                env(&[(T3_THREAD_ENV, "parent-t3")]),
+                fail_read,
+            )
+            .unwrap()
+            .map(String::from)
+        });
+        assert_eq!(explicit.as_deref(), Some("claude:explicit"));
+        assert_eq!(capture.count_level(Level::WARN), 0);
+        assert_eq!(capture.count_level(Level::DEBUG), 0);
+
+        // A nested `claude -p` under T3 resolves to its own CLI session rather than T3.
+        let nested_claude = [
+            (T3_THREAD_ENV, "parent-t3"),
+            (CLAUDE_SESSION_ENV, "child-claude"),
+        ];
+        let (capture, subscriber) = LogCapture::new();
+        let resolved = tracing::subscriber::with_default(subscriber, || {
+            agent_from_env_with(None, env(&nested_claude), fail_read)
+                .unwrap()
+                .map(String::from)
+        });
+        assert_eq!(resolved.as_deref(), Some("claude:child-claude"));
+        assert_eq!(capture.count_level(Level::WARN), 1);
+        assert_eq!(capture.count_level(Level::DEBUG), 0);
+
+        // Successful non-nested read emits no warning and still yields the harness identity.
+        let plain = table(&[(1, 0, "/sbin/launchd"), (5, 1, "/bin/zsh"), (6, 5, "board")]);
+        let (capture, subscriber) = LogCapture::new();
+        let nested = tracing::subscriber::with_default(subscriber, || {
+            nested_from_read(Ok(plain), 6, env(&[(T3_THREAD_ENV, "parent-t3")]))
+        });
+        assert!(!nested);
+        assert_eq!(capture.count_level(Level::WARN), 0);
+        assert_eq!(capture.count_level(Level::DEBUG), 0);
     }
 }

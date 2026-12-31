@@ -1273,7 +1273,7 @@ pub async fn serve(home: Home, explicit_agent: Option<String>, register: bool) -
         antigravity_pid_overrides_env,
     ) = tokio::task::spawn_blocking(move || {
         let env = |name: &str| std::env::var(name).ok();
-        let table = crate::identity::SystemProcesses::read().ok();
+        let table = crate::identity::read_process_table();
         let me = std::process::id();
         let nested = crate::identity::is_nested_in_env(table.as_ref(), me, env);
         let mut default =
