@@ -367,6 +367,7 @@ async fn client_calls_device_registry_and_usage_bucket_endpoints() {
                     cpu_cores: Some(14),
                 }),
                 free_units: Some(8),
+                memory: None,
                 capabilities: vec!["os:macos".into()],
                 runners: vec!["acp".into()],
                 repos: vec!["github.com/example/app".into()],

@@ -349,14 +349,11 @@ impl Daemon {
     // Capability-matched pull dispatch (`POST /v1/dispatch/claim`, Slice 2.2)
     // -------------------------------------------------------------------------
 
-    /// Available weighted resource units for `POST /v1/dispatch/claim` from `daemon.db`.
+    /// Available weighted resource units for `POST /v1/dispatch/claim` combining `daemon.db`
+    /// headroom, live OS memory gate state, and in-flight startup memory reservation.
+    #[cfg(test)]
     pub(super) fn free_units_for_claim(&self) -> u32 {
-        let capacity =
-            device::device_capacity(&self.ctx.config, self.default_run_limit, self.host_memory);
-        let reserve = device::reserve_units(&self.ctx.config);
-        self.db
-            .free_units(capacity.weight_units, reserve)
-            .unwrap_or(0)
+        self.effective_free_units_and_memory((self.clock)()).0
     }
 
     /// Ensures this device's `dispatch:<device>` agent is registered with the server.
@@ -430,6 +427,7 @@ impl Daemon {
         }
         let t3_load_unknown = self.load_unknown().is_some();
         self.sync_resource_ledger(now);
+        let memory_transitioned = self.refresh_memory_gate(now).await;
 
         let mut deferred_merge = self.merge_backoffs.has_active_wait(now);
         let mut merge_deferred_this_tick: BTreeMap<TaskId, Option<(Timestamp, i64)>> =
@@ -438,7 +436,7 @@ impl Daemon {
         let mut deferred_review = self.review_waits.has_active_wait(now);
         let mut deferred_housekeeping = false;
         let mut claimed_any = false;
-        let mut heartbeat_dirty = self.t3_holds_heartbeat_dirty();
+        let mut heartbeat_dirty = self.t3_holds_heartbeat_dirty() || memory_transitioned;
 
         for _ in 0..PULL_CLAIMS_PER_TICK_MAX {
             if self.self_restart_draining(now) {
@@ -455,10 +453,11 @@ impl Daemon {
                 );
                 break;
             }
-            let free_units = self.free_units_for_claim();
+            let (free_units, _, memory_snapshot) = self.effective_free_units_and_memory(now);
+            let memory_gate_tripped = self.memory_gate_tripped();
             let needs_probe = self.dispatch_claim_supported.is_none()
                 && self.ctx.config.dispatch_mode == DispatchMode::Auto;
-            if free_units == 0 && !needs_probe {
+            if free_units == 0 && !memory_gate_tripped && !needs_probe {
                 break;
             }
             let configured_repos = device::configured_repos(&self.ctx.config);
@@ -477,7 +476,12 @@ impl Daemon {
 
             let acp_auth_backoff = self.active_acp_auth_backoff(now);
             let mut supported_kinds = Vec::new();
-            if has_llm_runner && !t3_load_unknown && !all_repos_backed_off {
+            if has_llm_runner
+                && !t3_load_unknown
+                && !all_repos_backed_off
+                && !memory_gate_tripped
+                && free_units > 0
+            {
                 let mut withheld_judges: Vec<&'static str> = Vec::new();
                 for kind in [
                     RunKind::Worker,
@@ -568,11 +572,14 @@ impl Daemon {
             let repos_before = available_repos.clone();
             let req = DispatchClaimRequest {
                 device: self.ctx.device.clone(),
-                free_units: if t3_load_unknown && !needs_probe {
+                free_units: if memory_gate_tripped {
+                    0
+                } else if t3_load_unknown && !needs_probe {
                     free_units.min(1)
                 } else {
                     free_units
                 },
+                memory: memory_snapshot,
                 runners: available_runners,
                 capabilities: self.advertised_capabilities(),
                 repos: available_repos,
