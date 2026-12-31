@@ -54,7 +54,7 @@ Authoritative configuration templates, scripts, and CLI options live in `deploy/
 
 ## 5. Multi-machine 3-plane fleet isolation & Linux runners
 
-- Separate nodes into three planes via `board admin device-update <name> --role <control|runner|service_host> --taint ...`:
+- Separate nodes into three planes via `board admin device-update <name> --role <control|runner|service_host> --taint ...` (or `board approved device-update <name> ... --said "<words>"` when an interactive agent applies an approved change via `BOARD_USER_HOME`):
   - `control` (server / `mcp-http` gateway): tainted `role=control:no_schedule`.
   - `runner` (Mac workstations & Linux headless runners): pulls tasks via `POST /v1/dispatch/claim`.
   - `service_host` (production infra hosts): tainted `role=service_host:no_schedule`.

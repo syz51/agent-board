@@ -6,16 +6,16 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentStateUpdate, AnswerAsk,
-    ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain, ApprovedProposalAccept,
-    ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, Ask, Board,
-    BoardSlug, CancelRunRequest, CancelRunResponse, CancelSecretPrompt, ClaimCoordinator,
-    ClaimTask, ClientError, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateRun,
-    CreateSecretPrompt, CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT,
-    DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRpcCall,
-    DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DispatchClaimRequest,
-    DispatchClaimResponse, DispatchHoldReason, DoneTask, ErrorCode, ErrorLog, EventType,
-    EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen, Note,
-    PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
+    ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain, ApprovedDeviceUpdate,
+    ApprovedProposalAccept, ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake,
+    ApprovedUsageReserve, Ask, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
+    CancelSecretPrompt, ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard,
+    CreateFeedback, CreateLeases, CreateRun, CreateSecretPrompt, CreateTask, CreatedAsk,
+    DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat,
+    DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
+    DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DoneTask, ErrorCode, ErrorLog,
+    EventType, EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen,
+    Note, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
     RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
     RunId, SchedulerHoldsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
     SecretPromptView, SecretWaitResponse, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
@@ -1451,6 +1451,17 @@ impl Client {
         body: &ApprovedDeviceDrain,
     ) -> Result<DeviceEntry> {
         let path = format!("/v1/admin/devices/{name}/approved-drain");
+        self.with_body(Method::POST, &path, body).await
+    }
+
+    /// Updates a device's plane governance metadata as the user approved in their own words;
+    /// takes an approver or user token.
+    pub async fn approved_update_device(
+        &self,
+        name: &DeviceName,
+        body: &ApprovedDeviceUpdate,
+    ) -> Result<DeviceEntry> {
+        let path = format!("/v1/admin/devices/{name}/approved-update");
         self.with_body(Method::POST, &path, body).await
     }
 

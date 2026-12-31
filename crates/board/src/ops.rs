@@ -7,16 +7,17 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use board_proto::{
     AddNote, AdminUpdateDevice, Agent, AgentId, AgentRole, AgentSource, AgentState,
-    ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain, ApprovedProposalAccept,
-    ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, AskKind, Board,
-    BoardChange, BoardKind, BoardSlug, BoardStatus, CancelRunRequest, CreateAsk, CreateBoard,
-    CreateFeedback, CreateLeases, CreateTask, DeviceEntry, DeviceName, DoneTask, ErrorCode,
-    EventType, EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef,
-    RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison,
-    ResolveFeedback, RunEventKind, RunEventRecord, RunFilter, RunId, RunState, Runtime,
-    SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT,
-    TASKS_LIMIT_MAX, Task, TaskChange, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus,
-    Timestamp, UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
+    ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain, ApprovedDeviceUpdate,
+    ApprovedProposalAccept, ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake,
+    ApprovedUsageReserve, AskKind, Board, BoardChange, BoardKind, BoardSlug, BoardStatus,
+    CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateTask,
+    DeviceEntry, DeviceName, DoneTask, ErrorCode, EventType, EvidenceKind, Lease, NewEvidence,
+    NoteKind, Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX,
+    RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind,
+    RunEventRecord, RunFilter, RunId, RunState, Runtime, SchedulerStats, SnapshotFormat,
+    SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskChange,
+    TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateBoard, UpdateTask,
+    UsageReserve, check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -3595,6 +3596,37 @@ pub async fn device_approved_drain(
         format!(
             "{action} device {} as the user approved; the event log records you and their words",
             entry.name
+        ),
+        &entry,
+    ))
+}
+
+/// Updates a fleet device's plane governance metadata as the user approved in their own words
+/// (`board approved device-update`), with the user's login; `ctx` comes from
+/// [`Ctx::load_user_login`].
+pub async fn device_approved_update(
+    ctx: &Ctx,
+    name: &DeviceName,
+    body: &ApprovedDeviceUpdate,
+) -> Result<Output> {
+    // The event names who used the user's login; the server refuses a request without one.
+    ctx.agent()?;
+    if body.role.is_none()
+        && body.taints.is_none()
+        && body.preference.is_none()
+        && body.drain.is_none()
+        && body.sleepable.is_none()
+    {
+        bail!(
+            "no device fields specified; pass at least one of --role, --preference, --drain, \
+             --sleepable, --taint, or --clear-taints"
+        );
+    }
+    let entry = ctx.client.approved_update_device(name, body).await?;
+    Ok(Output::new(
+        format!(
+            "updated {} as the user approved; the event log records you and their words",
+            device_line(&entry)
         ),
         &entry,
     ))

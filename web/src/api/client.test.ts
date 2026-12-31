@@ -206,18 +206,26 @@ describe("api client parsing", () => {
   test("sends JSON bodies for writes", async () => {
     const { api, calls } = fakeFetch((_, init) => {
       const raw = typeof init?.body === "string" ? init.body : "";
-      const body = JSON.parse(raw) as { autopilot?: boolean; answer?: string; drain?: boolean };
+      const body = JSON.parse(raw) as {
+        autopilot?: boolean;
+        answer?: string;
+        drain?: boolean;
+        preference?: number;
+      };
       if (body.autopilot !== undefined) return json(state.board("factory"));
-      if (body.drain !== undefined) return json(state.devices()[0]);
+      if (body.drain !== undefined || body.preference !== undefined)
+        return json(state.devices()[0]);
       return json(state.ask(5));
     });
     await api.setAutopilot("factory", false);
     await api.answerAsk(7, "The existing ops chat");
     await api.setDeviceDrain("mac-pro", true);
+    await api.updateDevice("mac-pro", { preference: 20 });
     expect(calls.map((call) => [call.init?.method, call.url, call.init?.body])).toEqual([
       ["PATCH", "/v1/boards/factory", '{"autopilot":false}'],
       ["POST", "/v1/asks/7/answer", '{"answer":"The existing ops chat"}'],
       ["PATCH", "/v1/admin/devices/mac-pro", '{"drain":true}'],
+      ["PATCH", "/v1/admin/devices/mac-pro", '{"preference":20}'],
     ]);
     expect((calls[1]?.init?.headers as Record<string, string> | undefined)?.["content-type"]).toBe(
       "application/json",

@@ -36,6 +36,7 @@ import { Icon } from "@/ui/icons.tsx";
 import {
   DeviceCard,
   DeviceDrainButton,
+  DevicePreferenceControl,
   DeviceStatusPill,
   formatPct,
   formatTokens,
@@ -48,6 +49,7 @@ import {
   SchedulerTelemetryView,
   TokenIdentitiesPanel,
   useDeviceDrain,
+  useDeviceUpdate,
 } from "./fleet.tsx";
 
 const healthRoute = getRouteApi("/health");
@@ -538,6 +540,7 @@ function HostHealthCard({
   const versionEntries = Object.entries(host.versions);
   const drainableDevice = device && !isTokenOnlyDevice(device) ? device : undefined;
   const drainMutation = useDeviceDrain();
+  const updateMutation = useDeviceUpdate();
 
   return (
     <article className="grid content-start gap-3 rounded-lg border bg-card p-4">
@@ -576,21 +579,34 @@ function HostHealthCard({
             )}
           </span>
           {drainableDevice && (
-            <DeviceDrainButton
-              device={drainableDevice}
-              pending={drainMutation.isPending}
-              onToggle={() =>
-                drainMutation.mutate({
-                  name: drainableDevice.name,
-                  drain: !drainableDevice.drain,
-                })
-              }
-            />
+            <>
+              <DevicePreferenceControl
+                device={drainableDevice}
+                pending={updateMutation.isPending}
+                onSave={(preference, onDone) =>
+                  updateMutation.mutate(
+                    { name: drainableDevice.name, patch: { preference } },
+                    { onSuccess: onDone },
+                  )
+                }
+              />
+              <DeviceDrainButton
+                device={drainableDevice}
+                pending={drainMutation.isPending}
+                onToggle={() =>
+                  drainMutation.mutate({
+                    name: drainableDevice.name,
+                    drain: !drainableDevice.drain,
+                  })
+                }
+              />
+            </>
           )}
         </div>
       </header>
 
       {drainMutation.error && <ErrorNotice error={drainMutation.error} compact />}
+      {updateMutation.error && <ErrorNotice error={updateMutation.error} compact />}
 
       {/* Connectivity & collector strip */}
       {(net || host.collectors.length > 0) && (

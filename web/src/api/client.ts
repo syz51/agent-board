@@ -186,6 +186,8 @@ export function createApi(fetchImpl: Fetch = (input, init) => fetch(input, init)
     cancelRun: (id: string, reason?: string) =>
       request("POST", `/v1/runs/${seg(id)}/cancel`, s.cancelRunResponse, reason ? { reason } : {}),
     devices: () => get("/v1/devices", array(s.deviceEntry)),
+    updateDevice: (name: string, patch: { drain?: boolean; preference?: number }) =>
+      request("PATCH", `/v1/admin/devices/${seg(name)}`, s.deviceEntry, patch),
     setDeviceDrain: (name: string, drain: boolean) =>
       request("PATCH", `/v1/admin/devices/${seg(name)}`, s.deviceEntry, { drain }),
     usageBuckets: () => get("/v1/usage/buckets", array(s.usageBucket)),

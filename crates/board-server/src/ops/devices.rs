@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use board_proto::{
-    AdminUpdateDevice, AgentId, ApprovedDeviceDrain, BoardSlug, DeviceCapacity, DeviceEntry,
-    DeviceHeartbeat, DeviceName, DeviceRole, DeviceStatus, DeviceStatusSource, DeviceToken,
-    EventType, HarnessListHold, T3ListHold, Taint, TaintEffect, TaskId, TaskStatus,
+    AdminUpdateDevice, AgentId, ApprovedDeviceDrain, ApprovedDeviceUpdate, BoardSlug,
+    DeviceCapacity, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRole, DeviceStatus,
+    DeviceStatusSource, DeviceToken, EventType, HarnessListHold, T3ListHold, Taint, TaintEffect,
+    TaskId, TaskStatus,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -996,6 +997,151 @@ pub(crate) fn validate_approved_drain(req: &ApprovedDeviceDrain) -> Result<()> {
         ));
     }
     check_text("said", &req.said, board_proto::APPROVAL_SAID_CHARS_MAX)
+}
+
+/// Validates an approved device governance update (`POST /v1/admin/devices/{name}/approved-update`).
+pub(crate) fn validate_approved_update(req: ApprovedDeviceUpdate) -> Result<ApprovedDeviceUpdate> {
+    if req.said.trim().is_empty() {
+        return Err(invalid(
+            "said is empty",
+            "quote the user's words that approve updating this device",
+        ));
+    }
+    check_text("said", &req.said, board_proto::APPROVAL_SAID_CHARS_MAX)?;
+    if req.role.is_none()
+        && req.taints.is_none()
+        && req.preference.is_none()
+        && req.drain.is_none()
+        && req.sleepable.is_none()
+    {
+        return Err(invalid(
+            "no device fields specified",
+            "send at least one of role, taints, preference, drain, or sleepable",
+        ));
+    }
+    let validated = validate_admin_update(AdminUpdateDevice {
+        role: req.role,
+        taints: req.taints,
+        preference: req.preference,
+        drain: req.drain,
+        sleepable: req.sleepable,
+    })?;
+    Ok(ApprovedDeviceUpdate {
+        said: req.said,
+        role: validated.role,
+        taints: validated.taints,
+        preference: validated.preference,
+        drain: validated.drain,
+        sleepable: validated.sleepable,
+    })
+}
+
+/// Updates a device's plane governance metadata for `agent` when the user explicitly approved
+/// it in their own words (`POST /v1/admin/devices/{name}/approved-update`). Emits a durable
+/// `device_updated` event carrying `actor = agent`, target `device`, `approver_device`,
+/// `approved: "said"`, `said`, changed `fields`, and each requested field with its prior value.
+pub(crate) fn approved_update(
+    cx: &mut Ctx<'_>,
+    name: &DeviceName,
+    agent: &AgentId,
+    req: ApprovedDeviceUpdate,
+    approver_device: Option<&DeviceName>,
+) -> Result<DeviceEntry> {
+    touch_agent(cx, agent)?;
+    let before = get_active_entry(cx, name)?;
+    let req_role = req.role.is_some();
+    let req_taints = req.taints.is_some();
+    let req_preference = req.preference.is_some();
+    let req_drain = req.drain.is_some();
+    let req_sleepable = req.sleepable.is_some();
+
+    let role = req.role.unwrap_or(before.role);
+    let taints = req.taints.unwrap_or_else(|| before.taints.clone());
+    let preference = req.preference.unwrap_or(before.preference);
+    let drain = req.drain.unwrap_or(before.drain);
+    let sleepable = req.sleepable.unwrap_or(before.sleepable);
+
+    let mut fields: Vec<&str> = Vec::new();
+    if req_role && role != before.role {
+        fields.push("role");
+    }
+    if req_taints && taints != before.taints {
+        fields.push("taints");
+    }
+    if preference != before.preference {
+        fields.push("preference");
+    }
+    if drain != before.drain {
+        fields.push("drain");
+    }
+    if sleepable != before.sleepable {
+        fields.push("sleepable");
+    }
+
+    if !fields.is_empty() {
+        let role_changed = fields.contains(&"role");
+        let taints_changed = fields.contains(&"taints");
+        let taints_json = serde_json::to_string(&taints).expect("taints serialize");
+        cx.db.execute(
+            "UPDATE devices SET \
+             role = CASE WHEN ?6 THEN ?2 ELSE role END, \
+             taints_json = CASE WHEN ?7 THEN ?3 ELSE taints_json END, \
+             preference = ?4, drain = ?5, sleepable = ?8 \
+             WHERE name = ?1 AND revoked_at IS NULL",
+            params![
+                name.as_str(),
+                enum_str(&role),
+                taints_json,
+                preference,
+                drain,
+                role_changed,
+                taints_changed,
+                sleepable,
+            ],
+        )?;
+    }
+
+    let mut payload = serde_json::json!({
+        "device": name,
+        "fields": fields,
+        "approved": "said",
+        "said": req.said,
+    });
+    if let Some(approver_device) = approver_device {
+        payload["approver_device"] = approver_device.as_str().into();
+    }
+    if req_role {
+        payload["role"] = serde_json::json!(role);
+        payload["role_from"] = serde_json::json!(before.role);
+    }
+    if req_taints {
+        payload["taints"] = serde_json::json!(taints);
+        payload["taints_from"] = serde_json::json!(before.taints);
+    }
+    if req_preference {
+        payload["preference"] = serde_json::json!(preference);
+        payload["preference_from"] = serde_json::json!(before.preference);
+    }
+    if req_drain {
+        payload["drain"] = serde_json::json!(drain);
+        payload["drain_from"] = serde_json::json!(before.drain);
+    }
+    if req_sleepable {
+        payload["sleepable"] = serde_json::json!(sleepable);
+        payload["sleepable_from"] = serde_json::json!(before.sleepable);
+    }
+    cx.emit(
+        None,
+        agent.as_str(),
+        EventType::DeviceUpdated,
+        None,
+        payload,
+    )?;
+    let entry = get_active_entry(cx, name)?;
+    if before.drain && !entry.drain && entry.status == DeviceStatus::Online {
+        unpark_tasks_waiting_for_device(cx, name, DeviceStatus::Online)?;
+    }
+    Ok(entry)
 }
 
 /// Sets or clears `drain` on `name` for `agent` when the user explicitly approved it in

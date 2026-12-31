@@ -5,13 +5,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use board_proto::{
-    ASK_OPTION_CHARS_MAX, AdminUpdateDevice, AskKind, BoardSlug, BoardStatus, CreateBoard,
-    CreateFeedback, DeviceName, DeviceRole, EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX,
-    EventType, FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource,
-    NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX,
-    RUN_EVENTS_LIMIT_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind,
-    ResolveFeedback, RunFilter, RunId, RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX,
-    SnapshotFormat, SnapshotKind, Taint, TaintEffect, TaskId, TaskStatus, UpdateBoard,
+    ASK_OPTION_CHARS_MAX, AdminUpdateDevice, ApprovedDeviceUpdate, AskKind, BoardSlug, BoardStatus,
+    CreateBoard, CreateFeedback, DeviceName, DeviceRole, EVIDENCE_ITEMS_MAX,
+    EVIDENCE_VALUE_CHARS_MAX, EventType, FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX,
+    FeedbackActivity, FeedbackSource, NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX,
+    RUN_CANCEL_REASON_CHARS_MAX, RUN_EVENTS_LIMIT_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX,
+    ResolutionKind, ResolveFeedback, RunFilter, RunId, RunKind, RunOrigin, RunState,
+    SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, Taint, TaintEffect, TaskId, TaskStatus,
+    UpdateBoard,
 };
 use clap::builder::TypedValueParser as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -169,6 +170,10 @@ const JSON_SHAPES: &[(&str, &str)] = &[
     (
         "approved device-drain",
         "the device object {name, role, status, drain, ...}",
+    ),
+    (
+        "approved device-update",
+        "the device object {name, role, status, preference, drain, ...}",
     ),
     (
         "log",
@@ -2266,6 +2271,43 @@ pub enum ApprovedCommand {
         ))]
         said: String,
     },
+    /// Update a fleet device's plane governance metadata as the user approved, quoting the
+    /// user's words.
+    DeviceUpdate {
+        name: DeviceName,
+        /// Fleet plane role (`control`, `runner`, `service_host`).
+        #[arg(long, value_enum)]
+        role: Option<DeviceRoleArg>,
+        /// Scheduling preference weight (-1000 to 1000; higher is preferred).
+        #[arg(long, allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-1000..=1000))]
+        preference: Option<i32>,
+        /// Stop scheduling new work on this device when true.
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            value_parser = clap::builder::BoolishValueParser::new(),
+        )]
+        drain: Option<bool>,
+        /// Mark this device as an intermittent/laptop host expected to sleep offline.
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            value_parser = clap::builder::BoolishValueParser::new(),
+        )]
+        sleepable: Option<bool>,
+        /// Replace the device's taints (`key[=value]:no_schedule|prefer_no_schedule`); repeat
+        /// for more.
+        #[arg(long = "taint", value_parser = parse_taint, conflicts_with = "clear_taints")]
+        taints: Vec<Taint>,
+        /// Remove all taints from the device.
+        #[arg(long)]
+        clear_taints: bool,
+        #[arg(long, allow_hyphen_values = true, help = at_most(
+            "The user's words that approve updating this device, quoted",
+            board_proto::APPROVAL_SAID_CHARS_MAX,
+        ))]
+        said: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -3577,6 +3619,35 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // The user's login, not the session's device token; the agent is recorded.
             let ctx = Ctx::load_user_login(agent()?)?;
             ops::device_approved_drain(&ctx, &name, drain, said).await?
+        }
+        Command::Approved(ApprovedCommand::DeviceUpdate {
+            name,
+            role,
+            preference,
+            drain,
+            sleepable,
+            taints,
+            clear_taints,
+            said,
+        }) => {
+            // The user's login, not the session's device token; the agent is recorded.
+            let ctx = Ctx::load_user_login(agent()?)?;
+            let taints = if clear_taints {
+                Some(Vec::new())
+            } else if !taints.is_empty() {
+                Some(taints)
+            } else {
+                None
+            };
+            let req = ApprovedDeviceUpdate {
+                said,
+                role: role.map(Into::into),
+                taints,
+                preference,
+                drain,
+                sleepable,
+            };
+            ops::device_approved_update(&ctx, &name, &req).await?
         }
         Command::Log {
             board,
