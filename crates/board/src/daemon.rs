@@ -1417,11 +1417,11 @@ impl Daemon {
 
     /// Applies an edited `config.toml`: its `[projects]`, `[board_projects]` and
     /// `feedback_board` take effect at once, and boards whose start failed are tried again,
-    /// since a missing project may be what failed. `runs_at_once` takes effect at once
-    /// too. `server`, `device`, `t3_bin`, `[thread_model]`, `[judge_model]` and
-    /// `[judge_models]` are fixed while the daemon runs, so changing them asks for a
-    /// restart. A file gone or
-    /// unreadable keeps the settings in use, with one warning per edit.
+    /// since a missing project may be what failed. `runs_at_once`, `[telemetry]` and
+    /// `[schedules]` take effect at once too. `server`, `device`, `t3_bin`,
+    /// `[thread_model]`, `[judge_model]` and `[judge_models]` are fixed while the daemon
+    /// runs, so changing them asks for a restart. A file gone or unreadable keeps the
+    /// settings in use, with one warning per edit.
     fn reload_config(&mut self) {
         let path = self.ctx.home.config_path();
         let text = match std::fs::read_to_string(&path) {
@@ -1549,6 +1549,14 @@ impl Daemon {
             self.worktrees
                 .set_orca_setup_policy(current.orca_setup_policy());
             tracing::info!("re-read {}: orca_setup settings updated", path.display());
+        }
+        if new.telemetry != current.telemetry {
+            current.telemetry = new.telemetry;
+            tracing::info!("re-read {}: telemetry settings updated", path.display());
+        }
+        if new.schedules != current.schedules {
+            current.schedules = new.schedules;
+            tracing::info!("re-read {}: schedules settings updated", path.display());
         }
         if (
             &new.projects,

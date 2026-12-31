@@ -7338,3 +7338,167 @@ async fn follow_heartbeats_stay_online_during_hung_archive_and_slow_reconcile() 
     res2.unwrap();
     srv_task.abort();
 }
+
+#[test]
+fn reload_config_propagates_telemetry_and_schedules_to_config_tx() {
+    use crate::daemon::reachability::test_capture::LogCapture;
+    use tracing::Level;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let cfg = Config {
+        server: Some("http://127.0.0.1:1".to_owned()),
+        device: Some("test-mac".parse().unwrap()),
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg.clone(),
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let mut daemon = Daemon::new_headless(ctx);
+    let (tx, rx) = tokio::sync::watch::channel(cfg);
+    daemon.config_tx = Some(tx);
+
+    assert!(rx.borrow().telemetry.is_none());
+    assert!(rx.borrow().schedules.is_none());
+
+    // 1. Adding [telemetry] and [schedules] updates both daemon config and config_tx subscribers.
+    std::fs::write(
+        home.config_path(),
+        r#"
+server = "http://127.0.0.1:1"
+device = "test-mac"
+
+[telemetry]
+enabled = true
+interval_secs = 45
+tailscale = true
+launchd_services = ["com.example.svc"]
+
+[schedules]
+enabled = true
+launchd = true
+crontab = true
+"#,
+    )
+    .unwrap();
+    let (capture1, sub1) = LogCapture::new();
+    tracing::subscriber::with_default(sub1, || {
+        daemon.reload_config();
+    });
+
+    let snap1 = rx.borrow().clone();
+    let tel1 = snap1.telemetry.as_ref().expect("telemetry propagated");
+    assert!(tel1.enabled);
+    assert_eq!(tel1.interval_secs, 45);
+    assert!(tel1.tailscale);
+    assert_eq!(tel1.launchd_services, vec!["com.example.svc"]);
+    let sched1 = snap1.schedules.as_ref().expect("schedules propagated");
+    assert!(sched1.enabled);
+    assert!(sched1.launchd);
+    assert!(sched1.crontab);
+    assert_eq!(daemon.ctx.config.telemetry, snap1.telemetry);
+    assert_eq!(daemon.ctx.config.schedules, snap1.schedules);
+    let infos1 = capture1.messages_at(Level::INFO);
+    assert!(
+        infos1
+            .iter()
+            .any(|m| m.contains("telemetry settings updated")),
+        "expected telemetry info log: {infos1:?}"
+    );
+    assert!(
+        infos1
+            .iter()
+            .any(|m| m.contains("schedules settings updated")),
+        "expected schedules info log: {infos1:?}"
+    );
+
+    // 2. Updating only [telemetry] preserves [schedules] and only logs telemetry update.
+    std::fs::write(
+        home.config_path(),
+        r#"
+server = "http://127.0.0.1:1"
+device = "test-mac"
+
+[telemetry]
+enabled = true
+interval_secs = 90
+tailscale = false
+launchd_services = ["com.example.svc"]
+
+[schedules]
+enabled = true
+launchd = true
+crontab = true
+"#,
+    )
+    .unwrap();
+    let (capture2, sub2) = LogCapture::new();
+    tracing::subscriber::with_default(sub2, || {
+        daemon.reload_config();
+    });
+
+    let snap2 = rx.borrow().clone();
+    let tel2 = snap2.telemetry.as_ref().expect("telemetry still present");
+    assert_eq!(tel2.interval_secs, 90);
+    assert!(!tel2.tailscale);
+    assert_eq!(snap2.schedules, snap1.schedules);
+    let infos2 = capture2.messages_at(Level::INFO);
+    assert!(
+        infos2
+            .iter()
+            .any(|m| m.contains("telemetry settings updated")),
+        "expected telemetry info log: {infos2:?}"
+    );
+    assert!(
+        !infos2
+            .iter()
+            .any(|m| m.contains("schedules settings updated")),
+        "did not expect schedules info log when unchanged: {infos2:?}"
+    );
+
+    // 3. Removing [telemetry] and [schedules] clears both sections on config_tx.
+    std::fs::write(
+        home.config_path(),
+        r#"
+server = "http://127.0.0.1:1"
+device = "test-mac"
+"#,
+    )
+    .unwrap();
+    let (capture3, sub3) = LogCapture::new();
+    tracing::subscriber::with_default(sub3, || {
+        daemon.reload_config();
+    });
+
+    let snap3 = rx.borrow().clone();
+    assert!(snap3.telemetry.is_none());
+    assert!(snap3.schedules.is_none());
+    assert!(daemon.ctx.config.telemetry.is_none());
+    assert!(daemon.ctx.config.schedules.is_none());
+    let infos3 = capture3.messages_at(Level::INFO);
+    assert!(
+        infos3
+            .iter()
+            .any(|m| m.contains("telemetry settings updated")),
+        "expected telemetry clear info log: {infos3:?}"
+    );
+    assert!(
+        infos3
+            .iter()
+            .any(|m| m.contains("schedules settings updated")),
+        "expected schedules clear info log: {infos3:?}"
+    );
+}
