@@ -2,7 +2,7 @@ use board_proto::{
     AgentId, AnswerAsk, ApprovedAskAnswer, Ask, AskStatus, BoardSlug, CreateAsk, CreatedAsk,
     DeviceName, EventType, TaskId, TaskStatus,
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::config::Settings;
 use crate::db::{Ctx, enum_str, parse_id};
@@ -512,6 +512,35 @@ pub(crate) fn claim_telegram_send(
     Ok(claimed == 1)
 }
 
+/// Releases an unfinished Telegram send claim for ask `id` on `chat` (only while
+/// `telegram_message_id` is still `NULL`), so a definitively refused send (such as HTTP
+/// 429 after retries or shutdown while waiting on `Retry-After`) does not permanently
+/// block future delivery without risking duplicates for a different chat or sent message.
+pub(crate) fn release_telegram_send(cx: &mut Ctx<'_>, id: i64, chat: i64) -> Result<()> {
+    cx.db.execute(
+        "UPDATE asks SET telegram_chat_id = NULL \
+         WHERE id = ?1 AND telegram_chat_id = ?2 AND telegram_message_id IS NULL",
+        params![id, chat],
+    )?;
+    Ok(())
+}
+
+/// Whether ask `id` is still open and `chat` still holds its unfinished send claim.
+pub(crate) fn telegram_send_claim_live(cx: &Ctx<'_>, id: i64, chat: i64) -> Result<bool> {
+    let row: Option<(String, Option<i64>, Option<i64>)> = cx
+        .db
+        .query_row(
+            "SELECT status, telegram_chat_id, telegram_message_id FROM asks WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(matches!(
+        row,
+        Some((status, Some(claimed), None)) if status == "open" && claimed == chat
+    ))
+}
+
 /// Records the Telegram message an ask was sent as, so replies to it can be matched; not
 /// when pairing another chat dropped the claim meanwhile. Returns the ask's status now,
 /// which may have changed while it was being sent.
@@ -545,7 +574,6 @@ pub(crate) const BY_TELEGRAM_MESSAGE: &str =
 /// The ask sent as `message` in `chat`, which a reply to that message answers. Message ids
 /// are unique only per chat.
 pub(crate) fn by_telegram_message(cx: &Ctx<'_>, chat: i64, message: i64) -> Result<Option<i64>> {
-    use rusqlite::OptionalExtension;
     Ok(cx
         .db
         .prepare_cached(BY_TELEGRAM_MESSAGE)?

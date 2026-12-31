@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -17,6 +19,15 @@ const CHAT: i64 = 4242;
 const TOKEN: &str = "123:test-token";
 const A: &str = "t3:alpha";
 
+/// A queued HTTP 429 reply for the fake Bot API.
+#[derive(Clone, Debug)]
+struct RateLimitReply {
+    /// Value for Telegram's `parameters.retry_after` JSON field, if included.
+    body_retry_after: Option<u64>,
+    /// Value for the HTTP `Retry-After` response header, if included.
+    header_retry_after: Option<u64>,
+}
+
 /// A fake Bot API: records every call and hands out queued updates.
 #[derive(Clone, Default)]
 struct Fake {
@@ -25,9 +36,14 @@ struct Fake {
     /// How long to hold the answer to the "Paired" message, which keeps the notifier
     /// between pairing a chat and sending it the open asks.
     paired_delay: Arc<Mutex<Duration>>,
-    /// How many sendMessage calls to refuse next, as Telegram does when rate limited;
-    /// refused calls are not recorded.
+    /// How many sendMessage calls to refuse next with a non-429 error; refused calls are
+    /// not recorded.
     fail_sends: Arc<Mutex<usize>>,
+    /// Queued HTTP 429 replies for the next `sendMessage` calls.
+    rate_limits: Arc<Mutex<VecDeque<RateLimitReply>>>,
+    /// Every `sendMessage` attempt received by the fake API (including 429-refused
+    /// attempts), with arrival instant, whether it was refused with 429, and request body.
+    send_attempts: Arc<Mutex<Vec<(tokio::time::Instant, bool, Value)>>>,
 }
 
 impl Fake {
@@ -59,24 +75,65 @@ impl Fake {
         .await
         .unwrap_or_else(|_| panic!("{method} called fewer than {count} times"))
     }
+    /// Waits until `send_attempts` has at least `count` entries.
+    async fn wait_attempts(&self, count: usize) -> Vec<(tokio::time::Instant, bool, Value)> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let attempts = self.send_attempts.lock().unwrap().clone();
+                if attempts.len() >= count {
+                    return attempts;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("sendMessage attempts fewer than {count}"))
+    }
 }
 
 async fn bot_api(
     State(fake): State<Fake>,
     Path((bot, method)): Path<(String, String)>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     assert_eq!(bot, format!("bot{TOKEN}"));
     let paired = method == "sendMessage"
         && body["text"]
             .as_str()
             .is_some_and(|t| t.starts_with("Paired"));
     if method == "sendMessage" {
+        if let Some(rl) = fake.rate_limits.lock().unwrap().pop_front() {
+            fake.send_attempts
+                .lock()
+                .unwrap()
+                .push((tokio::time::Instant::now(), true, body));
+            let mut headers = HeaderMap::new();
+            if let Some(secs) = rl.header_retry_after {
+                headers.insert(axum::http::header::RETRY_AFTER, HeaderValue::from(secs));
+            }
+            let mut payload = json!({
+                "ok": false,
+                "error_code": 429,
+                "description": format!(
+                    "Too Many Requests: retry after {}",
+                    rl.body_retry_after.or(rl.header_retry_after).unwrap_or(1)
+                ),
+            });
+            if let Some(secs) = rl.body_retry_after {
+                payload["parameters"] = json!({ "retry_after": secs });
+            }
+            return (StatusCode::TOO_MANY_REQUESTS, headers, Json(payload)).into_response();
+        }
         let mut fail = fake.fail_sends.lock().unwrap();
         if *fail > 0 {
             *fail -= 1;
-            return Json(json!({ "ok": false, "description": "Too Many Requests: retry after 1" }));
+            return Json(json!({ "ok": false, "description": "Too Many Requests: retry after 1" }))
+                .into_response();
         }
+        fake.send_attempts
+            .lock()
+            .unwrap()
+            .push((tokio::time::Instant::now(), false, body.clone()));
     }
     fake.calls.lock().unwrap().push((method.clone(), body));
     if paired {
@@ -100,7 +157,7 @@ async fn bot_api(
         }
         _ => json!(true),
     };
-    Json(json!({ "ok": true, "result": result }))
+    Json(json!({ "ok": true, "result": result })).into_response()
 }
 
 async fn wait_for_answer(t: &T, id: i64) -> Value {
@@ -3623,4 +3680,260 @@ async fn ask_text_renders_attached_change_and_task_change_and_omits_on_ordinary_
         .await
         .expect("the notifier stops on shutdown")
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_429_honors_parameters_retry_after_and_retries_the_ask() {
+    let (fake, api_base) = fake_api().await;
+    fake.rate_limits.lock().unwrap().push_back(RateLimitReply {
+        body_retry_after: Some(1),
+        header_retry_after: None,
+    });
+
+    let t = T::new();
+    let mut config = TelegramConfig::new(CHAT);
+    config.bot_token = Some(TOKEN.to_owned());
+    config.api_base = api_base;
+    let notifier = spawn_telegram(t.state.clone(), config)
+        .unwrap()
+        .expect("a token is set");
+
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A, "board": "factory", "kind": "decision",
+                "question": "Ship after rate limit?", "options": ["yes", "no"],
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+
+    // First sendMessage gets 429 with parameters.retry_after = 1; the ask is still sent
+    // after retry_after (not lost to the send-once claim).
+    let sent = fake.wait("sendMessage", 1).await;
+    assert_eq!(sent[0]["chat_id"], CHAT);
+    assert!(
+        sent[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Ship after rate limit?")
+    );
+
+    let attempts = fake.send_attempts.lock().unwrap().clone();
+    assert_eq!(attempts.len(), 2, "expected 1 refused 429 + 1 retry");
+    assert!(attempts[0].1, "first attempt should be refused with 429");
+    assert!(!attempts[1].1, "second attempt should succeed");
+    let elapsed = attempts[1].0.duration_since(attempts[0].0);
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "retry sent too early after 429: {elapsed:?}"
+    );
+
+    // The retried ask records its telegram_message_id so replying/pressing a button works.
+    fake.push(json!({
+        "update_id": 1,
+        "callback_query": {
+            "id": "cb-retry",
+            "data": format!("ask:{ask_id}:0"),
+            "message": { "message_id": 1001, "chat": { "id": CHAT } },
+        },
+    }));
+    let answered = wait_for_answer(&t, ask_id).await;
+    assert_eq!(answered["answer"], "yes");
+
+    t.state.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), notifier)
+        .await
+        .expect("the notifier stops on shutdown")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_429_pauses_other_sends_until_retry_after_and_honors_header() {
+    let (fake, api_base) = fake_api().await;
+    fake.rate_limits.lock().unwrap().push_back(RateLimitReply {
+        body_retry_after: None,
+        header_retry_after: Some(1),
+    });
+
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    let task = t.task(A, "factory", "Quiet task").await;
+    assert!(t.claim(A, &task).await.0.is_success());
+
+    // Scheduled alert loop ticks every 20 ms; a 429 with HTTP Retry-After: 1 must pause
+    // both the alert retry and any concurrent ask send until the full 1s has elapsed.
+    let _notifier = Scheduled::start(&t, api_base, |_| {});
+    t.advance(stuck_after() + TimeDelta::minutes(1));
+
+    let refused = fake.wait_attempts(1).await;
+    assert!(
+        refused[0].1,
+        "first attempt should be the 429 on stuck alert"
+    );
+    let rate_limited_at = refused[0].0;
+
+    // Give the alert loop a moment to process the localhost 429 reply and arm the shared
+    // cooldown gate, while staying well inside the 1s Retry-After window.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Create an ask immediately during the cooldown window.
+    ask(&t, "Ask created during 429 cooldown").await;
+
+    let sent = fake.wait("sendMessage", 2).await;
+    let texts: Vec<&str> = sent.iter().map(|m| m["text"].as_str().unwrap()).collect();
+    assert!(
+        texts.iter().any(|t| t.starts_with("Stuck: 1 task")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Ask created during 429 cooldown")),
+        "{texts:?}"
+    );
+
+    let attempts = fake.send_attempts.lock().unwrap().clone();
+    assert_eq!(
+        attempts.len(),
+        3,
+        "1 refused + 2 delivered after retry_after"
+    );
+    for (i, (at, was_refused, _)) in attempts.iter().enumerate().skip(1) {
+        assert!(!was_refused, "attempt {i} should succeed");
+        let elapsed = at.duration_since(rate_limited_at);
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "sendMessage attempt {i} fired before Retry-After elapsed: {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ask_withdrawn_during_retry_after_is_not_sent_and_releases_claim() {
+    use crate::ops::asks::claim_telegram_send;
+
+    let (fake, api_base) = fake_api().await;
+    fake.rate_limits.lock().unwrap().push_back(RateLimitReply {
+        body_retry_after: Some(1),
+        header_retry_after: None,
+    });
+
+    let t = T::new();
+    let mut config = TelegramConfig::new(CHAT);
+    config.bot_token = Some(TOKEN.to_owned());
+    config.api_base = api_base;
+    let notifier = spawn_telegram(t.state.clone(), config)
+        .unwrap()
+        .expect("a token is set");
+
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    let ask_id = ask(&t, "Withdraw while waiting on 429").await;
+
+    let attempts = fake.wait_attempts(1).await;
+    assert!(attempts[0].1);
+
+    t.ok(
+        "POST",
+        &format!("/v1/asks/{ask_id}/withdraw"),
+        Some(A),
+        Some(json!({ "agent": A })),
+    )
+    .await;
+
+    // Wait until retry_after passes and the notifier releases the claim rather than
+    // sending the withdrawn ask.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let live = t
+                .state
+                .read(move |cx| {
+                    let chat: Option<i64> = cx
+                        .db
+                        .query_row(
+                            "SELECT telegram_chat_id FROM asks WHERE id = ?1",
+                            [ask_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    Ok(chat)
+                })
+                .await
+                .unwrap();
+            if live.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("claim should be released after retry_after elapses");
+    assert!(
+        fake.calls("sendMessage").is_empty(),
+        "withdrawn ask should not be sent after retry_after"
+    );
+    assert_eq!(fake.send_attempts.lock().unwrap().len(), 1);
+    assert!(fake.calls("editMessageText").is_empty());
+    let can_claim_again = t
+        .state
+        .write(move |cx| claim_telegram_send(cx, ask_id, CHAT, false))
+        .await
+        .unwrap();
+    assert!(can_claim_again, "claim should have been released");
+
+    t.state.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), notifier)
+        .await
+        .expect("the notifier stops on shutdown")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_during_long_retry_after_stops_promptly_and_releases_claim() {
+    use crate::ops::asks::claim_telegram_send;
+
+    let (fake, api_base) = fake_api().await;
+    fake.rate_limits.lock().unwrap().push_back(RateLimitReply {
+        body_retry_after: Some(60),
+        header_retry_after: None,
+    });
+
+    let t = T::new();
+    let mut config = TelegramConfig::new(CHAT);
+    config.bot_token = Some(TOKEN.to_owned());
+    config.api_base = api_base;
+    let notifier = spawn_telegram(t.state.clone(), config)
+        .unwrap()
+        .expect("a token is set");
+
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    let ask_id = ask(&t, "Shutdown during 60s retry_after").await;
+
+    let attempts = fake.wait_attempts(1).await;
+    assert!(attempts[0].1);
+
+    t.state.shutdown();
+    tokio::time::timeout(Duration::from_secs(2), notifier)
+        .await
+        .expect("notifier should stop immediately rather than wait 60s")
+        .unwrap();
+
+    let can_claim_again = t
+        .state
+        .write(move |cx| claim_telegram_send(cx, ask_id, CHAT, false))
+        .await
+        .unwrap();
+    assert!(
+        can_claim_again,
+        "unfinished send claim should be released on shutdown"
+    );
 }

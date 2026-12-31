@@ -23,6 +23,7 @@
 //! URL and the token never reaches the log.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use board_proto::{
@@ -47,6 +48,11 @@ use crate::store::{find_task, get_agent, get_ask, get_board};
 /// Long-poll timeout passed to `getUpdates`.
 const POLL_SECS: u64 = 25;
 const RETRY: Duration = Duration::from_secs(5);
+/// Maximum `Retry-After` / `parameters.retry_after` wait honored for a single 429 reply,
+/// capping runaway values so `Instant` arithmetic cannot overflow.
+const MAX_RETRY_AFTER_SECS: u64 = 3_600;
+/// Maximum number of retries after HTTP 429 for a single Bot API call before giving up.
+const MAX_429_RETRIES: usize = 5;
 /// How often the scheduled alerts are checked.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Telegram's hard character limit per message.
@@ -76,6 +82,55 @@ struct Schedule {
     schedule_alert_consecutive: u32,
 }
 
+/// Shared outbound rate-limit gate across all clones of [`Bot`]. When any outbound call
+/// gets HTTP 429 with `Retry-After` / `parameters.retry_after`, every loop pauses sends
+/// until that deadline has elapsed.
+#[derive(Default)]
+struct RateLimit {
+    send_after: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl RateLimit {
+    fn record_wait(&self, wait: Duration) {
+        let until = tokio::time::Instant::now() + wait;
+        let mut guard = self
+            .send_after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(match *guard {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+    }
+
+    /// Waits until any active rate-limit deadline has elapsed. Returns `Ok(true)` if it
+    /// had to wait, `Ok(false)` if no wait was needed, or `Err(CallError::ShuttingDown)`
+    /// if the server stops while waiting.
+    async fn wait(&self, state: &AppState) -> std::result::Result<bool, CallError> {
+        let mut waited = false;
+        loop {
+            let until = {
+                let guard = self
+                    .send_after
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard
+            };
+            let Some(until) = until else {
+                return Ok(waited);
+            };
+            if tokio::time::Instant::now() >= until {
+                return Ok(waited);
+            }
+            waited = true;
+            tokio::select! {
+                () = state.stopped() => return Err(CallError::ShuttingDown),
+                () = tokio::time::sleep_until(until) => {}
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Bot {
     http: reqwest::Client,
@@ -85,13 +140,85 @@ struct Bot {
     configured: Option<i64>,
     /// Offset that times in messages are shown in.
     utc_offset: FixedOffset,
+    /// Shared outbound 429 cooldown across all notifier tasks.
+    rate_limit: Arc<RateLimit>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Reply<T> {
     ok: bool,
+    #[serde(default)]
+    error_code: Option<u16>,
     result: Option<T>,
     description: Option<String>,
+    #[serde(default)]
+    parameters: Option<ResponseParameters>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponseParameters {
+    #[serde(default)]
+    retry_after: Option<i64>,
+}
+
+#[derive(Debug)]
+enum CallError {
+    RateLimited { wait: Duration, description: String },
+    Api(String),
+    ShuttingDown,
+    Transport(String),
+}
+
+impl CallError {
+    /// Whether Telegram definitively did not accept or send the request, so an
+    /// unfinished ask send claim may be safely released without risking a duplicate.
+    fn definitely_unsent(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited { .. } | Self::Api(_) | Self::ShuttingDown
+        )
+    }
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited { wait, description } => {
+                write!(
+                    f,
+                    "telegram rate limited (retry after {}s): {description}",
+                    wait.as_secs()
+                )
+            }
+            Self::Api(msg) | Self::Transport(msg) => f.write_str(msg),
+            Self::ShuttingDown => f.write_str("telegram notifier shutting down"),
+        }
+    }
+}
+
+impl From<CallError> for Error {
+    fn from(err: CallError) -> Self {
+        Self::Internal(err.to_string())
+    }
+}
+
+fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn retry_after_duration(body_secs: Option<i64>, header_secs: Option<u64>) -> Duration {
+    let body = body_secs.and_then(|s| u64::try_from(s).ok());
+    let secs = match (body, header_secs) {
+        (Some(a), Some(b)) => a.max(b),
+        (a, b) => a.or(b).unwrap_or_else(|| RETRY.as_secs()),
+    };
+    Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS))
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,33 +252,93 @@ struct CallbackQuery {
 }
 
 impl Bot {
-    async fn call<T: for<'de> Deserialize<'de>>(&self, method: &str, body: &Value) -> Result<T> {
+    async fn call_once<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        body: &Value,
+    ) -> std::result::Result<T, CallError> {
         let response = self
             .http
             .post(format!("{}/{method}", self.base))
             .json(body)
             .send()
             .await
-            .map_err(|e| Error::Internal(format!("telegram {method}: {}", e.without_url())))?;
-        let reply: Reply<T> = response
-            .json()
-            .await
-            .map_err(|e| Error::Internal(format!("telegram {method}: {}", e.without_url())))?;
+            .map_err(|e| CallError::Transport(format!("telegram {method}: {}", e.without_url())))?;
+        let status = response.status();
+        let header_retry_after = parse_retry_after_header(response.headers());
+        let reply: Reply<T> = match response.json().await {
+            Ok(reply) => reply,
+            Err(e) => {
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    let wait = retry_after_duration(None, header_retry_after);
+                    return Err(CallError::RateLimited {
+                        wait,
+                        description: format!("HTTP 429 ({})", e.without_url()),
+                    });
+                }
+                return Err(CallError::Transport(format!(
+                    "telegram {method}: {}",
+                    e.without_url()
+                )));
+            }
+        };
         match reply {
             Reply {
                 ok: true,
                 result: Some(result),
                 ..
             } => Ok(result),
-            Reply { description, .. } => Err(Error::Internal(format!(
-                "telegram {method} failed: {}",
-                description.unwrap_or_else(|| "no description".into())
-            ))),
+            Reply {
+                error_code,
+                description,
+                parameters,
+                ..
+            } => {
+                let description = description.unwrap_or_else(|| "no description".into());
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS || error_code == Some(429) {
+                    let body_retry_after = parameters.and_then(|p| p.retry_after);
+                    let wait = retry_after_duration(body_retry_after, header_retry_after);
+                    return Err(CallError::RateLimited { wait, description });
+                }
+                Err(CallError::Api(format!(
+                    "telegram {method} failed: {description}"
+                )))
+            }
         }
     }
 
-    async fn send(&self, body: Value) -> Result<Message> {
-        self.call("sendMessage", &body).await
+    async fn call<T: for<'de> Deserialize<'de>>(
+        &self,
+        state: &AppState,
+        method: &str,
+        body: &Value,
+    ) -> Result<T> {
+        let mut retries = 0usize;
+        loop {
+            self.rate_limit.wait(state).await?;
+            match self.call_once(method, body).await {
+                Ok(value) => return Ok(value),
+                Err(CallError::RateLimited { wait, description }) => {
+                    self.rate_limit.record_wait(wait);
+                    if retries >= MAX_429_RETRIES {
+                        return Err(CallError::RateLimited { wait, description }.into());
+                    }
+                    retries += 1;
+                    tracing::warn!(
+                        method,
+                        retry_after_secs = wait.as_secs(),
+                        attempt = retries,
+                        description,
+                        "telegram rate limited (429); waiting before retry"
+                    );
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
+    }
+
+    async fn send(&self, state: &AppState, body: Value) -> Result<Message> {
+        self.call(state, "sendMessage", &body).await
     }
 
     /// The chat to notify and accept answers from: the configured one, else the paired one.
@@ -198,6 +385,7 @@ pub(crate) fn spawn_with(
         base: format!("{}/bot{token}", config.api_base.trim_end_matches('/')),
         configured: config.chat_id,
         utc_offset: config.utc_offset,
+        rate_limit: Arc::new(RateLimit::default()),
     };
     if config.chat_id.is_none()
         && state
@@ -272,6 +460,7 @@ pub async fn run_telegram_checks_once(state: &AppState, config: &TelegramConfig)
         base: format!("{}/bot{token}", config.api_base.trim_end_matches('/')),
         configured: config.chat_id,
         utc_offset: config.utc_offset,
+        rate_limit: Arc::new(RateLimit::default()),
     };
     let schedule = Schedule {
         stuck_after_secs: config.stuck_after_secs,
@@ -394,7 +583,68 @@ async fn send_ask_to(state: &AppState, bot: &Bot, chat: i64, id: i64) -> Result<
             .collect();
         body["reply_markup"] = json!({ "inline_keyboard": rows });
     }
-    let message = bot.send(body).await?.message_id;
+    let mut retries = 0usize;
+    let message = loop {
+        let waited = match bot.rate_limit.wait(state).await {
+            Ok(waited) => waited,
+            Err(err) => {
+                let _ = state
+                    .write(move |cx| asks::release_telegram_send(cx, id, chat))
+                    .await;
+                return Err(err.into());
+            }
+        };
+        if waited || retries > 0 {
+            // While waiting on Retry-After, the ask may have been answered/withdrawn
+            // or another chat may have been paired.
+            match state
+                .read(move |cx| asks::telegram_send_claim_live(cx, id, chat))
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = state
+                        .write(move |cx| asks::release_telegram_send(cx, id, chat))
+                        .await;
+                    return Ok(());
+                }
+                Err(err) => {
+                    let _ = state
+                        .write(move |cx| asks::release_telegram_send(cx, id, chat))
+                        .await;
+                    return Err(err);
+                }
+            }
+        }
+        match bot.call_once::<Message>("sendMessage", &body).await {
+            Ok(msg) => break msg.message_id,
+            Err(CallError::RateLimited { wait, description }) => {
+                bot.rate_limit.record_wait(wait);
+                if retries >= MAX_429_RETRIES {
+                    let _ = state
+                        .write(move |cx| asks::release_telegram_send(cx, id, chat))
+                        .await;
+                    return Err(CallError::RateLimited { wait, description }.into());
+                }
+                retries += 1;
+                tracing::warn!(
+                    ask = id,
+                    retry_after_secs = wait.as_secs(),
+                    attempt = retries,
+                    description,
+                    "telegram ask send rate limited (429); waiting before retry"
+                );
+            }
+            Err(err) => {
+                if err.definitely_unsent() {
+                    let _ = state
+                        .write(move |cx| asks::release_telegram_send(cx, id, chat))
+                        .await;
+                }
+                return Err(err.into());
+            }
+        }
+    };
     let status = state
         .write(move |cx| asks::set_telegram_message(cx, id, chat, message))
         .await?;
@@ -426,6 +676,7 @@ async fn edit_withdrawn(
 ) -> Result<()> {
     let (_, text) = ask_text(state, id).await?;
     bot.call::<Value>(
+        state,
         "editMessageText",
         &json!({ "chat_id": chat, "message_id": message, "text": text }),
     )
@@ -614,7 +865,8 @@ async fn report_paused(
         ),
         None => format!("{who} is paused until further notice."),
     };
-    bot.send(json!({ "chat_id": chat, "text": text })).await?;
+    bot.send(state, json!({ "chat_id": chat, "text": text }))
+        .await?;
     // Only once sent, so a limit whose report failed is reported by the next pause on it.
     if let Some(limit) = limit {
         limits.reported.insert(limit);
@@ -714,7 +966,7 @@ async fn send_stuck(state: &AppState, bot: &Bot, schedule: &Schedule) -> Result<
         return Ok(());
     }
     let (text, shown) = stuck_text(state, &stuck, schedule, bot.utc_offset);
-    bot.send(json!({ "chat_id": target.chat, "text": text }))
+    bot.send(state, json!({ "chat_id": target.chat, "text": text }))
         .await?;
     let sent: Vec<_> = stuck
         .into_iter()
@@ -798,7 +1050,7 @@ async fn send_stalled(state: &AppState, bot: &Bot, schedule: &Schedule) -> Resul
         return Ok(());
     }
     let (text, shown) = stalled_text(state, &stalled, schedule, bot.utc_offset);
-    bot.send(json!({ "chat_id": target.chat, "text": text }))
+    bot.send(state, json!({ "chat_id": target.chat, "text": text }))
         .await?;
     let sent: Vec<_> = stalled
         .into_iter()
@@ -893,7 +1145,7 @@ async fn send_digest(
     };
     if !digest.is_empty() {
         let text = digest_text(state, &digest, &day);
-        bot.send(json!({ "chat_id": target.chat, "text": text }))
+        bot.send(state, json!({ "chat_id": target.chat, "text": text }))
             .await?;
     }
     state
@@ -971,7 +1223,7 @@ async fn send_schedule_alerts(state: &AppState, bot: &Bot, schedule: &Schedule) 
         return Ok(());
     }
     let (text, shown) = schedule_alert_text(state, &due, schedule, bot.utc_offset);
-    bot.send(json!({ "chat_id": target.chat, "text": text }))
+    bot.send(state, json!({ "chat_id": target.chat, "text": text }))
         .await?;
     let sent: Vec<_> = due
         .into_iter()
@@ -1099,7 +1351,7 @@ async fn send_harness_holds(state: &AppState, bot: &Bot, schedule: &Schedule) ->
         return Ok(());
     }
     let (text, shown) = harness_hold_text(state, &holds, schedule, bot.utc_offset);
-    bot.send(json!({ "chat_id": target.chat, "text": text }))
+    bot.send(state, json!({ "chat_id": target.chat, "text": text }))
         .await?;
     let sent: Vec<_> = holds
         .into_iter()
@@ -1246,7 +1498,7 @@ async fn poll_loop(state: AppState, bot: Bot) {
         });
         let updates = tokio::select! {
             () = state.stopped() => return,
-            updates = bot.call::<Vec<Update>>("getUpdates", &body) => updates,
+            updates = bot.call_once::<Vec<Update>>("getUpdates", &body) => updates,
         };
         match updates {
             Ok(updates) => {
@@ -1255,6 +1507,17 @@ async fn poll_loop(state: AppState, bot: Bot) {
                     if let Err(error) = handle_update(&state, &bot, &mut chat, update).await {
                         tracing::error!(%error, "telegram update failed");
                     }
+                }
+            }
+            Err(CallError::RateLimited { wait, description }) => {
+                tracing::warn!(
+                    retry_after_secs = wait.as_secs(),
+                    description,
+                    "telegram poll rate limited (429); waiting before retry"
+                );
+                tokio::select! {
+                    () = state.stopped() => return,
+                    () = tokio::time::sleep(wait) => {}
                 }
             }
             Err(error) => {
@@ -1311,10 +1574,13 @@ async fn try_pair(
     }
     *paired = Some(chat);
     tracing::info!("telegram: paired a chat; asks go there from now on");
-    bot.send(json!({
-        "chat_id": chat,
-        "text": "Paired: this chat now receives board asks and may answer them.",
-    }))
+    bot.send(
+        state,
+        json!({
+            "chat_id": chat,
+            "text": "Paired: this chat now receives board asks and may answer them.",
+        }),
+    )
     .await?;
     // Open asks, including those created while no chat was paired, go to the new chat.
     let open = state
@@ -1347,6 +1613,7 @@ async fn handle_update(
         };
         let _: Value = bot
             .call(
+                state,
                 "answerCallbackQuery",
                 &json!({ "callback_query_id": query.id, "text": reply }),
             )
@@ -1375,11 +1642,14 @@ async fn handle_update(
         .is_telegram_message(current, original_id)
     {
         let _ = bot
-            .send(json!({
-                "chat_id": current,
-                "text": "Secrets are never accepted via Telegram chat text. Open the Tailscale Web link above instead.",
-                "reply_parameters": { "message_id": message.message_id },
-            }))
+            .send(
+                state,
+                json!({
+                    "chat_id": current,
+                    "text": "Secrets are never accepted via Telegram chat text. Open the Tailscale Web link above instead.",
+                    "reply_parameters": { "message_id": message.message_id },
+                }),
+            )
             .await;
         return Ok(());
     }
@@ -1395,11 +1665,14 @@ async fn handle_update(
             "The board could not read this reply; if it answers an ask, send it again.".to_owned()
         }
     };
-    bot.send(json!({
-        "chat_id": current,
-        "text": reply,
-        "reply_parameters": { "message_id": message.message_id },
-    }))
+    bot.send(
+        state,
+        json!({
+            "chat_id": current,
+            "text": reply,
+            "reply_parameters": { "message_id": message.message_id },
+        }),
+    )
     .await
     .map(|_| ())
 }
@@ -1551,7 +1824,9 @@ async fn send_secret_notice(state: &AppState, bot: &Bot, request_id: &str) -> Re
         return Ok(());
     };
     let text = secret_notice_text(state, &meta, bot.utc_offset);
-    let msg = bot.send(json!({ "chat_id": chat, "text": text })).await?;
+    let msg = bot
+        .send(state, json!({ "chat_id": chat, "text": text }))
+        .await?;
     if let Some(updated) =
         state
             .secret_broker()
@@ -1561,6 +1836,7 @@ async fn send_secret_notice(state: &AppState, bot: &Bot, request_id: &str) -> Re
         let edited = secret_notice_text(state, &updated, bot.utc_offset);
         let _ = bot
             .call::<Value>(
+                state,
                 "editMessageText",
                 &json!({ "chat_id": chat, "message_id": msg.message_id, "text": edited }),
             )
@@ -1579,6 +1855,7 @@ async fn edit_resolved_secret_notice(state: &AppState, bot: &Bot, request_id: &s
     let text = secret_notice_text(state, &meta, bot.utc_offset);
     let _ = bot
         .call::<Value>(
+            state,
             "editMessageText",
             &json!({ "chat_id": chat, "message_id": message_id, "text": text }),
         )
@@ -1588,7 +1865,47 @@ async fn edit_resolved_secret_notice(state: &AppState, bot: &Bot, request_id: &s
 
 #[cfg(test)]
 mod tests {
-    use super::{ask_action_summary, parse_callback, start_code};
+    use std::time::Duration;
+
+    use super::{
+        MAX_RETRY_AFTER_SECS, RETRY, ask_action_summary, parse_callback, parse_retry_after_header,
+        retry_after_duration, start_code,
+    };
+
+    #[test]
+    fn retry_after_parsing_and_clamping() {
+        assert_eq!(retry_after_duration(Some(2), None), Duration::from_secs(2));
+        assert_eq!(retry_after_duration(None, Some(3)), Duration::from_secs(3));
+        assert_eq!(
+            retry_after_duration(Some(2), Some(5)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            retry_after_duration(Some(5), Some(2)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(retry_after_duration(None, None), RETRY);
+        assert_eq!(
+            retry_after_duration(Some(-3), Some(4)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(retry_after_duration(Some(-3), None), RETRY);
+        assert_eq!(retry_after_duration(Some(0), None), Duration::from_secs(0));
+        assert_eq!(
+            retry_after_duration(Some(i64::MAX), None),
+            Duration::from_secs(MAX_RETRY_AFTER_SECS)
+        );
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after_header(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, " 7 ".parse().unwrap());
+        assert_eq!(parse_retry_after_header(&headers), Some(7));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "not-a-number".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after_header(&headers), None);
+    }
 
     #[test]
     fn start_commands_carry_one_code() {
