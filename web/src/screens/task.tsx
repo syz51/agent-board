@@ -486,6 +486,16 @@ function TaskView({
                 </dd>
               </div>
             )}
+            {task.wait_for_device && (
+              <div>
+                <dt>Waits for device</dt>
+                <dd data-field="wait_for_device">
+                  <span className="ident min-w-0 truncate" title={task.wait_for_device}>
+                    <PlainText text={task.wait_for_device} />
+                  </span>
+                </dd>
+              </div>
+            )}
             <div>
               <dt>Created</dt>
               <dd>
@@ -541,6 +551,19 @@ function TaskView({
                   <Icon name="bolt" className="size-3.5" />
                   {task.expedited ? "Clear expedite" : "Expedite"}
                 </Button>
+                {task.wait_for_device && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="xs"
+                    disabled={busy}
+                    title={`Stop waiting for ${task.wait_for_device} to come online`}
+                    onClick={() => updateMutation.mutate({ wait_for_device: null })}
+                  >
+                    <Icon name="fleet" className="size-3.5" />
+                    Clear device wait
+                  </Button>
+                )}
                 {isOpen && (
                   <Button
                     type="button"
