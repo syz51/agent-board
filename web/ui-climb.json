@@ -60,6 +60,12 @@
       "views": ["desktop-light"]
     },
     {
+      "id": "secrets",
+      "title": "Secrets",
+      "path": "/secrets",
+      "views": ["desktop-light", "phone-light"]
+    },
+    {
       "id": "runs",
       "title": "Runs",
       "path": "/runs",
@@ -156,6 +162,11 @@
         "id": "ask-answer-flow",
         "screen": "ask",
         "assertion": "The ask question, selectable options, reply input, and primary Send button are visually unambiguous alongside the related task and handoff context."
+      },
+      {
+        "id": "secrets-entry-clarity",
+        "screen": "secrets",
+        "assertion": "Pending ephemeral secret cards clearly show device, label, reason, TTL, masked inputs, and unambiguous Deliver / Decline actions across desktop and phone viewports."
       },
       {
         "id": "runs-ledger-scan",

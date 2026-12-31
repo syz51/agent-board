@@ -206,6 +206,14 @@ const server = Bun.serve({
     "/v1/asks/:id/answer": {
       POST: api(async (req) => state.answerAsk(Number(req.params.id), await body(req))),
     },
+    "/v1/secrets": api(() => state.secrets()),
+    "/v1/secrets/:id": api((req) => state.secret(req.params.id ?? "")),
+    "/v1/secrets/:id/submit": {
+      POST: api(async (req) => state.submitSecret(req.params.id ?? "", await body(req))),
+    },
+    "/v1/secrets/:id/decline": {
+      POST: api((req) => state.declineSecret(req.params.id ?? "")),
+    },
     "/v1/runs": api((_, url) => state.runs(url.searchParams)),
     "/v1/runs/:id": api((req) => state.run(req.params.id ?? "")),
     "/v1/runs/:id/events": async (req) => {
