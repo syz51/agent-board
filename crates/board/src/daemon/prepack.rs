@@ -28,6 +28,7 @@ use crate::gh::{Checks, MergeState, PrState, PullRequest, ReviewDecision};
 const MAX_TRIAGE_CANDIDATES: usize = 25;
 const MAX_VERDICT_INDEX: usize = 30;
 const MAX_GOAL_DONE_ITEMS: usize = 12;
+const GOAL_DONE_WINDOW_DAYS: i64 = 30;
 const MAX_GOAL_DROPPED_ITEMS: usize = 8;
 const MAX_GOAL_OPEN_ITEMS: usize = 15;
 const MAX_CURATE_FRONTIER: usize = 15;
@@ -172,11 +173,15 @@ pub(crate) async fn build_goal_context(
     now: Timestamp,
 ) -> String {
     // `GET /v1/tasks` returns tasks in priority + number ascending order, not newest-first,
-    // so fetch up to `TASKS_LIMIT_MAX` before sorting by `updated_at DESC` / status locally.
+    // so window `done` tasks to the last 30 days first (keeping boards with >1,000 done tasks
+    // from hitting `TASKS_LIMIT_MAX` with only the oldest completions), falling back to an
+    // unfiltered `status=done` query only when fewer than `MAX_GOAL_DONE_ITEMS + 1` return.
+    let done_since = now - TimeDelta::days(GOAL_DONE_WINDOW_DAYS);
     let dropped_since = now - TimeDelta::days(14);
     let done_query = TaskQuery {
         board: Some(board.slug.clone()),
         status: Some(TaskStatus::Done),
+        since: Some(done_since.to_rfc3339()),
         limit: Some(TASKS_LIMIT_MAX),
         ..TaskQuery::default()
     };
@@ -215,7 +220,30 @@ pub(crate) async fn build_goal_context(
         client.tasks(&open_query)
     );
     let recent_done = match done_res {
-        Ok(list) => list,
+        Ok(mut list) => {
+            if list.len() < MAX_GOAL_DONE_ITEMS + 1 {
+                let fallback_done_query = TaskQuery {
+                    board: Some(board.slug.clone()),
+                    status: Some(TaskStatus::Done),
+                    limit: Some(TASKS_LIMIT_MAX),
+                    ..TaskQuery::default()
+                };
+                match client.tasks(&fallback_done_query).await {
+                    Ok(all_done) => {
+                        let mut seen: BTreeSet<TaskId> =
+                            list.iter().map(|t| t.id.clone()).collect();
+                        list.extend(all_done.into_iter().filter(|t| seen.insert(t.id.clone())));
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            "goal prepack: fallback listing done tasks on {} failed: {err:#}",
+                            board.slug
+                        );
+                    }
+                }
+            }
+            list
+        }
         Err(err) => {
             tracing::debug!(
                 "goal prepack: listing done tasks on {} failed: {err:#}",
@@ -4453,6 +4481,349 @@ channel = "board"
             !crate::brief::append_prepacked_context(String::new(), &verdict_bounded)
                 .contains("... [truncated]"),
             "multi-repo verdict prepack must fit within PREPACKED_CONTEXT_CHARS_MAX"
+        );
+    }
+
+    async fn spawn_goal_tasks_mock(
+        tasks: Vec<Task>,
+    ) -> (
+        Client,
+        std::sync::Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::extract::{Path as AxumPath, Query, State};
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct MockState {
+            tasks: Arc<Vec<Task>>,
+            queries: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+        }
+
+        async fn list_tasks(
+            State(state): State<MockState>,
+            Query(params): Query<BTreeMap<String, String>>,
+        ) -> Json<Vec<Task>> {
+            state.queries.lock().unwrap().push(params.clone());
+            let status_filter = params.get("status").map(String::as_str);
+            let closed_filter = params.get("closed").and_then(|v| v.parse::<bool>().ok());
+            let since_filter = params
+                .get("since")
+                .and_then(|raw| raw.parse::<Timestamp>().ok());
+            let limit = params
+                .get("limit")
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .unwrap_or(TASKS_LIMIT_MAX as usize);
+
+            let mut out: Vec<Task> = state
+                .tasks
+                .iter()
+                .filter(|t| match status_filter {
+                    Some("done") => t.status == TaskStatus::Done,
+                    Some("dropped") => t.status == TaskStatus::Dropped,
+                    Some("open") => t.status == TaskStatus::Open,
+                    Some(_) => false,
+                    None => true,
+                })
+                .filter(|t| match closed_filter {
+                    Some(true) => t.status.is_closed(),
+                    Some(false) => !t.status.is_closed(),
+                    None => true,
+                })
+                .filter(|t| since_filter.is_none_or(|cutoff| t.updated_at > cutoff))
+                .cloned()
+                .collect();
+            // Mirror `GET /v1/tasks`: priority + number ascending, capped at `limit`.
+            out.sort_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| a.id.number().cmp(&b.id.number()))
+            });
+            out.truncate(limit);
+            Json(out)
+        }
+
+        async fn get_task(
+            State(state): State<MockState>,
+            AxumPath(id): AxumPath<String>,
+        ) -> Result<Json<TaskDetail>, StatusCode> {
+            let Some(task) = state.tasks.iter().find(|t| t.id.as_str() == id).cloned() else {
+                return Err(StatusCode::NOT_FOUND);
+            };
+            Ok(Json(make_detail(task, Vec::new(), Vec::new())))
+        }
+
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let state = MockState {
+            tasks: Arc::new(tasks),
+            queries: Arc::clone(&queries),
+        };
+        let app = Router::new()
+            .route("/v1/tasks", get(list_tasks))
+            .route("/v1/tasks/{id}", get(get_task))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = Client::new(
+            &format!("http://{addr}"),
+            "test-token".to_owned(),
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        (client, queries, handle)
+    }
+
+    fn make_goal_board(done_count: u32, now: Timestamp) -> Board {
+        let mut board = make_board(vec!["github.com/o/factory".to_owned()], now);
+        board.slug = "factory".parse().unwrap();
+        board.title = "Factory".to_owned();
+        board.goal = "Keep recent completions visible even on large boards.".to_owned();
+        board.counts.done = done_count;
+        board
+    }
+
+    #[tokio::test]
+    async fn build_goal_context_windows_done_query_on_high_volume_board() {
+        let now = ts("2026-12-31T12:00:00Z");
+        let expected_done_since = (now - TimeDelta::days(GOAL_DONE_WINDOW_DAYS)).to_rfc3339();
+        let mut tasks = Vec::with_capacity(1_050);
+        for n in 1..=1_030_i64 {
+            let mut t = make_task(
+                &format!("factory-{n}"),
+                &format!("Historical done {n}"),
+                TaskStatus::Done,
+            );
+            t.updated_at = now - TimeDelta::days(90) + TimeDelta::minutes(n);
+            tasks.push(t);
+        }
+        for n in 1_031..=1_050_i64 {
+            let mut t = make_task(
+                &format!("factory-{n}"),
+                &format!("Recent done {n}"),
+                TaskStatus::Done,
+            );
+            t.updated_at = now - TimeDelta::days(10) + TimeDelta::hours(n - 1_030);
+            tasks.push(t);
+        }
+
+        let (client, queries, server) = spawn_goal_tasks_mock(tasks).await;
+        let board = make_goal_board(1_050, now);
+        let last_done_id: TaskId = "factory-1050".parse().unwrap();
+
+        let text = build_goal_context(&client, &board, Some(&last_done_id), now).await;
+        server.abort();
+
+        let done_queries: Vec<BTreeMap<String, String>> = queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.get("status").map(String::as_str) == Some("done"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            done_queries.len(),
+            1,
+            "active board with >= MAX_GOAL_DONE_ITEMS + 1 recent completions must not issue fallback query: {done_queries:?}"
+        );
+        assert_eq!(
+            done_queries[0].get("since").map(String::as_str),
+            Some(expected_done_since.as_str()),
+            "done_query must pass 30d since window"
+        );
+
+        assert!(
+            text.contains("### Last finished task (factory-1050)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- factory-1049 [p2] Recent done 1049"),
+            "newest completion after last_done must appear: {text}"
+        );
+        assert!(
+            text.contains("- factory-1038 [p2] Recent done 1038"),
+            "12th newest completion must appear: {text}"
+        );
+        assert!(
+            !text.contains("- factory-1050 [p2] Recent done 1050"),
+            "last_done must not be duplicated in recently finished section: {text}"
+        );
+        assert!(
+            !text.contains("Historical done 1\n"),
+            "historical tasks outside the 30d window must not displace recent completions: {text}"
+        );
+        assert!(
+            !text.contains("task page limit"),
+            "windowed query under TASKS_LIMIT_MAX must not emit page-limit warning: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_goal_context_falls_back_to_unfiltered_done_query_on_quiet_board() {
+        let now = ts("2026-12-31T12:00:00Z");
+        let expected_done_since = (now - TimeDelta::days(GOAL_DONE_WINDOW_DAYS)).to_rfc3339();
+        let mut tasks = Vec::new();
+        for n in 1..=20_i64 {
+            let mut t = make_task(
+                &format!("factory-{n}"),
+                &format!("Older done {n}"),
+                TaskStatus::Done,
+            );
+            t.updated_at = now - TimeDelta::days(65) + TimeDelta::days(n);
+            tasks.push(t);
+        }
+        for n in 21..=23_i64 {
+            let mut t = make_task(
+                &format!("factory-{n}"),
+                &format!("Recent done {n}"),
+                TaskStatus::Done,
+            );
+            t.updated_at = now - TimeDelta::days(5) + TimeDelta::days(n - 20);
+            tasks.push(t);
+        }
+
+        let (client, queries, server) = spawn_goal_tasks_mock(tasks).await;
+        let board = make_goal_board(23, now);
+        let last_done_id: TaskId = "factory-23".parse().unwrap();
+
+        let text = build_goal_context(&client, &board, Some(&last_done_id), now).await;
+        server.abort();
+
+        let done_queries: Vec<BTreeMap<String, String>> = queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.get("status").map(String::as_str) == Some("done"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            done_queries.len(),
+            2,
+            "quiet board with < MAX_GOAL_DONE_ITEMS + 1 recent completions must fall back: {done_queries:?}"
+        );
+        assert_eq!(
+            done_queries[0].get("since").map(String::as_str),
+            Some(expected_done_since.as_str()),
+            "first done_query must use 30d since window"
+        );
+        assert_eq!(
+            done_queries[1].get("since"),
+            None,
+            "fallback done_query must omit since"
+        );
+
+        assert!(
+            text.contains("### Last finished task (factory-23)"),
+            "{text}"
+        );
+        let pos_recent = text.find("- factory-22 [p2] Recent done 22").unwrap();
+        let pos_older = text.find("- factory-20 [p2] Older done 20").unwrap();
+        assert!(
+            pos_recent < pos_older,
+            "recent completions must precede older fallback tasks: {text}"
+        );
+        assert!(
+            text.contains("- factory-11 [p2] Older done 11"),
+            "fallback should fill up to MAX_GOAL_DONE_ITEMS (12) historical tasks: {text}"
+        );
+        assert!(
+            !text.contains("- factory-10 [p2] Older done 10"),
+            "only up to MAX_GOAL_DONE_ITEMS tasks should be shown: {text}"
+        );
+        assert!(!text.contains("task page limit"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn build_goal_context_fallback_boundary_and_preserves_recent_above_limit() {
+        let now = ts("2026-12-31T12:00:00Z");
+
+        // Exact boundary: MAX_GOAL_DONE_ITEMS (12) recent tasks triggers fallback, while
+        // MAX_GOAL_DONE_ITEMS + 1 (13) recent tasks does not.
+        for (recent_count, want_queries) in [
+            (MAX_GOAL_DONE_ITEMS as i64, 2usize),
+            ((MAX_GOAL_DONE_ITEMS + 1) as i64, 1usize),
+        ] {
+            let mut tasks = Vec::new();
+            let mut older = make_task("factory-1", "Older done 1", TaskStatus::Done);
+            older.updated_at = now - TimeDelta::days(60);
+            tasks.push(older);
+            for i in 1..=recent_count {
+                let mut t = make_task(
+                    &format!("factory-{}", 10 + i),
+                    &format!("Recent done {i}"),
+                    TaskStatus::Done,
+                );
+                t.updated_at = now - TimeDelta::days(10) + TimeDelta::hours(i);
+                tasks.push(t);
+            }
+            let (client, queries, server) = spawn_goal_tasks_mock(tasks).await;
+            let board = make_goal_board((1 + recent_count) as u32, now);
+            let _ = build_goal_context(&client, &board, None, now).await;
+            server.abort();
+
+            let done_queries = queries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|q| q.get("status").map(String::as_str) == Some("done"))
+                .count();
+            assert_eq!(
+                done_queries, want_queries,
+                "recent_count={recent_count} expected {want_queries} status=done queries"
+            );
+        }
+
+        // Formerly high-volume board that went quiet (>1,000 historical done + 2 recent in 30d):
+        // fallback merges historical tasks without discarding the 2 recent completions.
+        let mut tasks = Vec::with_capacity(1_012);
+        for n in 1..=1_010_i64 {
+            let mut t = make_task(
+                &format!("factory-{n}"),
+                &format!("Historical done {n}"),
+                TaskStatus::Done,
+            );
+            t.updated_at = now - TimeDelta::days(90) + TimeDelta::minutes(n);
+            tasks.push(t);
+        }
+        for n in 1_011..=1_012_i64 {
+            let mut t = make_task(
+                &format!("factory-{n}"),
+                &format!("Recent done {n}"),
+                TaskStatus::Done,
+            );
+            t.updated_at = now - TimeDelta::days(2) + TimeDelta::hours(n - 1_010);
+            tasks.push(t);
+        }
+        let (client, queries, server) = spawn_goal_tasks_mock(tasks).await;
+        let board = make_goal_board(1_012, now);
+        let text = build_goal_context(&client, &board, None, now).await;
+        server.abort();
+
+        let done_queries = queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.get("status").map(String::as_str) == Some("done"))
+            .count();
+        assert_eq!(done_queries, 2);
+        let pos_recent = text.find("- factory-1012 [p2] Recent done 1012").unwrap();
+        let pos_hist = text
+            .find("- factory-1000 [p2] Historical done 1000")
+            .unwrap();
+        assert!(
+            pos_recent < pos_hist,
+            "recent completions must stay ahead of fallback historical tasks: {text}"
+        );
+        assert!(
+            text.contains("task page limit"),
+            "capped fallback on >1000 historical done tasks should keep page-limit warning: {text}"
         );
     }
 }
