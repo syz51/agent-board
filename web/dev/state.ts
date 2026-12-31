@@ -24,6 +24,7 @@ import type {
   SchedulerStats,
   SecretPrompt,
   SteerRunResponse,
+  SurfaceTaskResponse,
   Task,
   TaskDetail,
   UsageBucket,
@@ -62,6 +63,7 @@ export class DevState {
   private nextNoteId = 40;
   private nextSaidId = 6;
   private nextWakeId = 100;
+  private nextSurfaceSeq = 1;
 
   constructor(private readonly now: () => number = Date.now) {
     this.data = createFixtures(now());
@@ -923,6 +925,227 @@ export class DevState {
       payload: { fields: ["rank"], ranked: ids.length },
     });
     return { tasks: updated };
+  }
+
+  surfaceTask(id: string, body: unknown): SurfaceTaskResponse {
+    const task = this.findTask(id);
+    if (!isRecord(body)) {
+      throw new DevApiError(
+        400,
+        "invalid",
+        "expected a JSON object",
+        'send a JSON object such as {} or {"device": "mac-pro"}',
+      );
+    }
+    if (task.status === "done" || task.status === "dropped") {
+      throw new DevApiError(
+        400,
+        "invalid_transition",
+        `${id} is ${task.status}`,
+        `reopen it first (board update ${id} --status open) before surfacing`,
+      );
+    }
+    if (this.toTask(task).proposal) {
+      throw new DevApiError(
+        400,
+        "unaccepted_proposal",
+        `${id} is an unaccepted proposal`,
+        `accept ${id} first (board accept ${id}) before surfacing`,
+      );
+    }
+
+    let explicitAskId: number | null = null;
+    if (body.ask_id !== undefined && body.ask_id !== null) {
+      if (typeof body.ask_id !== "number" || !Number.isInteger(body.ask_id)) {
+        throw new DevApiError(
+          400,
+          "invalid",
+          "ask_id must be an integer",
+          "omit ask_id or pass an open ask id",
+        );
+      }
+      const ask = this.ask(body.ask_id);
+      if (ask.task !== id) {
+        throw new DevApiError(
+          400,
+          "invalid",
+          `ask #${body.ask_id} is not attached to task ${id}`,
+          `omit ask_id or pass an open ask attached to ${id}`,
+        );
+      }
+      if (ask.status !== "open") {
+        throw new DevApiError(
+          400,
+          "invalid_transition",
+          `ask #${body.ask_id} is already ${ask.status}`,
+          `omit ask_id to surface ${id} without focusing a closed ask`,
+        );
+      }
+      explicitAskId = body.ask_id;
+    }
+    const openAsk = this.data.asks.find((item) => item.task === id && item.status === "open");
+    const focusedAskId = explicitAskId ?? openAsk?.id ?? null;
+
+    let targetDevice: DeviceEntry;
+    if (body.device !== undefined && body.device !== null) {
+      if (typeof body.device !== "string" || body.device.trim().length === 0) {
+        throw new DevApiError(
+          400,
+          "invalid",
+          "device must be a non-empty string",
+          "omit device or pass an online device name",
+        );
+      }
+      const requested = body.device.trim();
+      const found = this.data.devices.find((d) => d.name === requested);
+      if (!found) {
+        throw notFound(`device ${requested}`, "list devices with GET /v1/devices");
+      }
+      if (
+        found.status !== "online" ||
+        found.status_source !== "heartbeat" ||
+        !found.protocol_features.includes("device-rpc-v1")
+      ) {
+        throw new DevApiError(
+          409,
+          "refused",
+          `device ${requested} is not available for device-rpc-v1`,
+          "pick an online heartbeat device advertising device-rpc-v1",
+        );
+      }
+      targetDevice = found;
+    } else {
+      const eligible = this.data.devices
+        .filter(
+          (d) =>
+            d.status === "online" &&
+            d.status_source === "heartbeat" &&
+            d.protocol_features.includes("device-rpc-v1"),
+        )
+        .sort(
+          (a, b) =>
+            Number(a.drain) - Number(b.drain) ||
+            b.preference - a.preference ||
+            a.name.localeCompare(b.name),
+        );
+      const picked = eligible[0];
+      if (!picked) {
+        throw new DevApiError(
+          409,
+          "refused",
+          `no online device advertising device-rpc-v1 is available to surface ${id}`,
+          "start `board watch` on a device with an interactive host and retry, or pass device",
+        );
+      }
+      targetDevice = picked;
+    }
+
+    const nowIso = this.iso();
+    const previousOwner = task.owner;
+    const previousStatus = task.status;
+    const seq = this.nextSurfaceSeq++;
+    const sessionId = `thr-surface-${seq}`;
+    const hostKind = targetDevice.runners.includes("t3") ? "t3" : "orca";
+    const agentId = `${hostKind}:${sessionId}`;
+    const deepLink =
+      hostKind === "t3"
+        ? `https://t3.example/threads/env-1/${sessionId}`
+        : `orca://sessions/${sessionId}`;
+    const board = this.findBoard(task.board);
+    const repo = task.repo ?? board.repos[0] ?? null;
+    const project = repo ? (repo.split("/").at(-1) ?? null) : task.board;
+    const branch = `task/${id}`;
+    const worktree = `/tmp/agent-board/worktrees/${id}`;
+    const activeStates = new Set(["queued", "leased", "starting", "running", "waiting_external"]);
+    for (const run of this.data.runs) {
+      if (run.task_id === id && run.origin === "managed" && activeStates.has(run.state)) {
+        run.state = "cancelled";
+        run.ended_at = nowIso;
+        run.updated_at = nowIso;
+      }
+    }
+
+    this.data.agents.push({
+      id: agentId,
+      handle: `${hostKind}:s${String(seq).padStart(3, "0")}`,
+      runtime: hostKind === "t3" ? "claude" : "antigravity",
+      device: targetDevice.name,
+      role: "worker",
+      title: task.title,
+      repo,
+      branch,
+      cwd: worktree,
+      native_ids: {
+        ...(hostKind === "t3" ? { t3_thread: sessionId, t3_link: deepLink } : {}),
+        session_link: deepLink,
+        host_kind: hostKind,
+        surfaced_task: id,
+        ...(focusedAskId !== null ? { surfaced_ask: String(focusedAskId) } : {}),
+      },
+      forked_from: previousOwner && previousOwner !== agentId ? previousOwner : null,
+      parent_agent: null,
+      wakeable: true,
+      state: "running",
+      paused_until: null,
+      boards: [task.board],
+      last_seen: nowIso,
+      created_at: nowIso,
+    });
+
+    task.owner = agentId;
+    task.status = "doing";
+    task.blocked_reason = null;
+    task.wait_for_device = null;
+    task.cooled_at = null;
+    task.version += 1;
+    task.updated_at = nowIso;
+
+    const noteId = this.nextNoteId++;
+    this.data.notes.push({
+      id: noteId,
+      task: id,
+      agent: agentId,
+      kind: "note",
+      text: `Surfaced ${id} into ${hostKind} session ${sessionId} on ${targetDevice.name} (previous status: ${previousStatus}, previous owner: ${previousOwner ?? "none"}).`,
+      at: nowIso,
+    });
+
+    this.emit({
+      board: task.board,
+      actor: agentId,
+      type: "task_taken",
+      task: id,
+      payload: {
+        from: previousOwner,
+        status: "doing",
+        surfaced: true,
+        actor: "user",
+        device: targetDevice.name,
+        host_kind: hostKind,
+        session_id: sessionId,
+        deep_link: deepLink,
+        ...(focusedAskId !== null ? { ask_id: focusedAskId } : {}),
+        branch,
+        worktree,
+      },
+    });
+
+    return {
+      task: this.toTask(task),
+      device: targetDevice.name,
+      host_kind: hostKind,
+      session_id: sessionId,
+      agent_id: agentId,
+      deep_link: deepLink,
+      project,
+      worktree,
+      worktree_id: null,
+      branch,
+      transcript_path: null,
+      ask_id: focusedAskId,
+      note_id: noteId,
+      previous_owner: previousOwner,
+    };
   }
 
   // The simulator: one plausible change per call.

@@ -1182,7 +1182,7 @@ export function createFixtures(now: number): Fixtures {
       repos: ["github.com/example/factory", "github.com/example/web-view"],
       taints: [],
       preference: 20,
-      protocol_features: ["v1-json", "sse-v1", "runs-v1", "run-events-v1"],
+      protocol_features: ["v1-json", "sse-v1", "runs-v1", "run-events-v1", "device-rpc-v1"],
       heartbeat_at: ago(0.3),
       telemetry_at: null,
     },
