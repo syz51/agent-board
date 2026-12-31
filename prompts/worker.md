@@ -37,7 +37,9 @@ truncated.
    needed — when an overlap is only on an append-only folder where you only add new,
    uniquely named files (including under a peer's broad folder lease) or on a mechanically
    generated or derived file that you only rebuild with its script after fetching and
-   merging the base branch. For any other lease overlap with a task in progress (including
+   merging the base branch. Stop on a glob overlap only when a file matches both globs or
+   you will create one matching the other lease; otherwise note the overlap and go on. For
+   any other lease overlap with a task in progress (including
    any hand-edited file you will change that a peer's lease covers), seniority and hunks
    decide. The earlier lease holds. When your lease overlaps an earlier lease of another
    task in progress, you are the later holder: narrow your globs so they do not overlap,

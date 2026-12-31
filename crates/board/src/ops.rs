@@ -2188,7 +2188,24 @@ pub async fn lease_paths(
             ttl_secs,
         })
         .await?;
-    let holders = lease_holders(&ctx.client, &result.conflicts).await;
+    let mut holders = lease_holders(&ctx.client, &result.conflicts).await;
+    if !result.conflicts.is_empty()
+        && let Some(root) = target.checkout_root.as_deref()
+        && let Some(tracked) = crate::hook::tracked_files(root).await
+    {
+        let my_globs: Vec<&str> = result.leases.iter().map(|l| l.glob.as_str()).collect();
+        for conflict in &result.conflicts {
+            let (files, total) = board_server::matching_overlap_paths(
+                &my_globs,
+                &conflict.glob,
+                &tracked,
+                render::LEASE_OVERLAP_FILES_MAX,
+            );
+            holders
+                .overlap_files
+                .insert(conflict.id, render::OverlapFiles { files, total });
+        }
+    }
     Ok(Output::new(
         render::lease_result(&result, &holders),
         &result,
@@ -2550,6 +2567,7 @@ async fn lease_holders(client: &Client, conflicts: &[Lease]) -> render::LeaseHol
     render::LeaseHolders {
         statuses: statuses.into_iter().flatten().collect(),
         handles: handles.into_iter().flatten().collect(),
+        overlap_files: std::collections::BTreeMap::new(),
     }
 }
 

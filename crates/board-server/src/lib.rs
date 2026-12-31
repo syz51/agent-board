@@ -43,7 +43,7 @@ pub use db::Db;
 pub use error::Error;
 pub use ops::devices::DeviceInfo;
 pub use ops::health::HealthFeedbackSweepSummary;
-pub use ops::leases::globs_overlap;
+pub use ops::leases::{globs_overlap, matching_overlap_paths};
 pub use ops::pathology::PathologySweepSummary;
 pub use ops::replay::{ReplayOptions, load_policy_config, replay_schedule};
 pub use ops::runs::is_standard_upgrade_deploy_check;

@@ -109,20 +109,129 @@ impl<'a> Glob<'a> {
 
     /// Could some path match both globs? Exact for literal paths; for two patterns, true
     /// when either matches the other's text or a recursive (`**`) glob covers the other's
-    /// directory.
+    /// directory and their final segments' literal prefixes and suffixes can agree.
     pub(crate) fn overlaps(&self, other: &Glob<'_>) -> bool {
         if self.matches(other.text) || other.matches(self.text) {
             return true;
         }
         let (a, b) = (self.text, other.text);
         let (da, db) = (static_dir(a), static_dir(b));
-        (db.starts_with(da) && a.contains("**")) || (da.starts_with(db) && b.contains("**"))
+        ((db.starts_with(da) && a.contains("**")) || (da.starts_with(db) && b.contains("**")))
+            && final_segments_compatible(a, b)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalSegment<'a> {
+    /// Cannot safely constrain the final path segment (e.g., backslash escape, trailing `/`,
+    /// or last `/` inside `{...}` or `[...]`).
+    Unconstrained,
+    /// Exact literal filename with no glob metacharacters.
+    Exact(&'a str),
+    /// Glob pattern with guaranteed literal prefix and/or suffix on the final segment.
+    Pattern { prefix: &'a str, suffix: &'a str },
+}
+
+const GLOB_META: [char; 6] = ['*', '?', '[', ']', '{', '}'];
+
+/// Extracts literal prefix/suffix constraints on the final path segment of `glob`.
+/// Always returns a necessary condition satisfied by every matched path's filename (never
+/// stricter than the glob itself), falling back to `Unconstrained` on complex syntax.
+fn final_segment(glob: &str) -> FinalSegment<'_> {
+    if glob.contains('\\') || glob.is_empty() || glob.ends_with('/') {
+        return FinalSegment::Unconstrained;
+    }
+    let seg = match glob.rfind('/') {
+        Some(last_slash) => {
+            // If the last `/` sits inside `{...}` or `[...]` (e.g. `src/{a/b.md,c/d.py}`),
+            // the slice after it is not a standalone final segment.
+            let mut brace_depth: i32 = 0;
+            let mut in_bracket = false;
+            for ch in glob[..last_slash].chars() {
+                match ch {
+                    '[' if !in_bracket => in_bracket = true,
+                    ']' if in_bracket => in_bracket = false,
+                    '{' if !in_bracket => brace_depth += 1,
+                    '}' if !in_bracket => {
+                        if brace_depth == 0 {
+                            return FinalSegment::Unconstrained;
+                        }
+                        brace_depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            if brace_depth != 0 || in_bracket {
+                return FinalSegment::Unconstrained;
+            }
+            &glob[last_slash + 1..]
+        }
+        None => glob,
+    };
+    let Some(first_meta) = seg.find(GLOB_META) else {
+        return FinalSegment::Exact(seg);
+    };
+    let last_meta = seg.rfind(GLOB_META).expect("found above");
+    // Stay conservative on the prefix when the final segment itself contains `**`; any
+    // literal suffix after the final metacharacter still constrains the filename.
+    let prefix = if seg.contains("**") {
+        ""
+    } else {
+        &seg[..first_meta]
+    };
+    let suffix = &seg[last_meta + 1..];
+    FinalSegment::Pattern { prefix, suffix }
+}
+
+fn final_segments_compatible(a: &str, b: &str) -> bool {
+    match (final_segment(a), final_segment(b)) {
+        (FinalSegment::Unconstrained, _) | (_, FinalSegment::Unconstrained) => true,
+        (FinalSegment::Exact(fa), FinalSegment::Exact(fb)) => fa == fb,
+        (FinalSegment::Exact(exact), FinalSegment::Pattern { prefix, suffix })
+        | (FinalSegment::Pattern { prefix, suffix }, FinalSegment::Exact(exact)) => {
+            exact.starts_with(prefix) && exact.ends_with(suffix)
+        }
+        (
+            FinalSegment::Pattern {
+                prefix: pa,
+                suffix: sa,
+            },
+            FinalSegment::Pattern {
+                prefix: pb,
+                suffix: sb,
+            },
+        ) => (pa.starts_with(pb) || pb.starts_with(pa)) && (sa.ends_with(sb) || sb.ends_with(sa)),
     }
 }
 
 /// Whether some path could match both lease globs.
 pub fn globs_overlap(a: &str, b: &str) -> bool {
     Glob::new(a).overlaps(&Glob::new(b))
+}
+
+/// Filters repo-relative `paths` to those matching `their_glob` and at least one glob in
+/// `my_globs`, compiling each glob once. Returns up to `limit` matching paths (in input
+/// order) and the total count of matching paths.
+pub fn matching_overlap_paths<S: AsRef<str>>(
+    my_globs: &[&str],
+    their_glob: &str,
+    paths: &[S],
+    limit: usize,
+) -> (Vec<String>, usize) {
+    let theirs = Glob::new(their_glob);
+    let mine: Vec<Glob<'_>> = my_globs.iter().map(|g| Glob::new(g)).collect();
+    let mut matched = Vec::with_capacity(limit);
+    let mut total = 0usize;
+    for path in paths {
+        let p = path.as_ref();
+        if theirs.matches(p) && mine.iter().any(|g| g.matches(p)) {
+            if matched.len() < limit {
+                matched.push(p.to_owned());
+            }
+            total += 1;
+        }
+    }
+    (matched, total)
 }
 
 /// The directory part of a glob before its first wildcard, such as `crates/board/` for
@@ -858,5 +967,88 @@ mod tests {
             "crates/board-server/src/lib.rs"
         ));
         assert!(!glob_matches("src/*.rs", "src/a/b.rs"));
+    }
+
+    #[test]
+    fn glob_overlap_rejects_disjoint_final_segment_affixes_and_keeps_compatible_ones() {
+        // Acceptance: disjoint extensions do not overlap; compatible prefix+suffix stays true.
+        assert!(!globs_overlap("research/texts/*.md", "research/**/*.py"));
+        assert!(!globs_overlap("research/**/*.py", "research/texts/*.md"));
+        assert!(globs_overlap("research/texts/*.md", "research/**/search*"));
+        assert!(globs_overlap("research/**/search*", "research/texts/*.md"));
+
+        // Disjoint literal prefixes or suffixes across recursive globs.
+        assert!(!globs_overlap(
+            "research/texts/foo*.md",
+            "research/**/bar*.md"
+        ));
+        assert!(!globs_overlap(
+            "research/texts/*_test.rs",
+            "research/**/*_spec.rs"
+        ));
+        assert!(!globs_overlap(
+            "research/texts/shiji.md",
+            "research/**/*.py"
+        ));
+        assert!(!globs_overlap(
+            "research/texts/shiji.md",
+            "research/**/search*"
+        ));
+        assert!(!globs_overlap(
+            "research/texts/foo.md",
+            "research/**/foo.md.bak*"
+        ));
+        assert!(!globs_overlap("research/**/foo.md", "research/**/bar.md"));
+
+        // Compatible prefixes/suffixes, UTF-8 names, and conservative complex syntax stay true.
+        assert!(globs_overlap("research/texts/foo*", "research/**/foobar*"));
+        assert!(globs_overlap(
+            "research/texts/*_test.rs",
+            "research/**/*.rs"
+        ));
+        assert!(globs_overlap("research/texts/foo.md", "research/**/foo*"));
+        assert!(globs_overlap("research/**", "research/texts/*.md"));
+        assert!(globs_overlap("research/texts/**", "research/**/*.md"));
+        assert!(globs_overlap(
+            "research/{a/b.md,c/d.py}",
+            "research/**/*.md"
+        ));
+        assert!(!globs_overlap(
+            "research/texts/史記*.md",
+            "research/**/*.py"
+        ));
+        assert!(globs_overlap("research/texts/史記*.md", "research/**/史*"));
+    }
+
+    #[test]
+    fn matching_overlap_paths_filters_and_caps_at_limit() {
+        let tracked = [
+            "research/texts/alpha.md",
+            "research/texts/search_1.md",
+            "research/texts/search_2.md",
+            "research/texts/search_3.md",
+            "research/texts/search_4.md",
+            "research/texts/search_5.md",
+            "research/texts/search_6.md",
+            "research/scripts/search.py",
+        ];
+        let (matched, total) =
+            matching_overlap_paths(&["research/texts/*.md"], "research/**/search*", &tracked, 5);
+        assert_eq!(total, 6);
+        assert_eq!(
+            matched,
+            vec![
+                "research/texts/search_1.md",
+                "research/texts/search_2.md",
+                "research/texts/search_3.md",
+                "research/texts/search_4.md",
+                "research/texts/search_5.md",
+            ]
+        );
+
+        let (none, zero) =
+            matching_overlap_paths(&["research/texts/*.md"], "research/**/other*", &tracked, 5);
+        assert!(none.is_empty());
+        assert_eq!(zero, 0);
     }
 }
