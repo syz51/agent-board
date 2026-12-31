@@ -844,6 +844,8 @@ pub enum Command {
             limits().question_chars,
         ))]
         question: String,
+        /// Board slug (default: task's board or this checkout's board; a repo with no
+        /// remote must pass `--board` unless an active board lists its `local://<name>` key).
         #[arg(long)]
         board: Option<BoardSlug>,
         #[arg(long)]
@@ -935,7 +937,8 @@ pub enum Command {
     /// (`board ask --set-...`). The event log records who ran it and the words quoted.
     #[command(subcommand)]
     Approved(ApprovedCommand),
-    /// Join a board (default: the one for this repo).
+    /// Join a board (default: the one for this repo; a repo with no remote must pass
+    /// `BOARD` unless an active board lists its `local://<name>` key).
     Join { board: Option<BoardSlug> },
     /// List boards.
     Boards {
@@ -1698,7 +1701,9 @@ pub struct AddArgs {
         )
     )]
     title: Option<String>,
-    /// Board slug (default: parent's board, repo's board, or this checkout's board).
+    /// Board slug (default: parent's board, repo's board, or this checkout's board;
+    /// a repo with no remote must pass `--board` unless an active board lists its
+    /// `local://<name>` key).
     #[arg(long)]
     board: Option<BoardSlug>,
     /// Target repository URL or key; sets task.repo and also resolves the board when --board is omitted.

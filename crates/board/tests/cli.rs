@@ -4865,6 +4865,137 @@ fn local_repo_key_resolves_board_for_add_and_lists_in_boards() {
 }
 
 #[test]
+fn unmatched_repo_resolution_names_active_boards_and_no_remote_hint() {
+    let e = env();
+    let mut paused = board_fixture("paused-board", &["github.com/acme/paused"]);
+    paused.status = board_proto::BoardStatus::Paused;
+    let mut closed = board_fixture("closed-board", &["github.com/acme/closed"]);
+    closed.status = board_proto::BoardStatus::Closed;
+    e.stub.on(
+        "GET /v1/boards",
+        [
+            board_fixture("research", &["github.com/acme/research", "local://notes"]),
+            board_fixture("factory", &["github.com/acme/factory"]),
+            board_fixture("inbox", &[]),
+            paused,
+            closed,
+        ],
+    );
+    e.stub.on("GET /v1/tasks", json!([]));
+
+    let git_ok = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // 1. Origin-less git checkout not listed on any active board.
+    let work_dir = tempfile::tempdir().unwrap();
+    let masters = work_dir.path().join("masters");
+    std::fs::create_dir_all(&masters).unwrap();
+    git_ok(&masters, &["init", "-q", "-b", "main"]);
+
+    let out = board(
+        &e.home,
+        &masters,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Coursework task"],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("local://masters"), "{err}");
+    assert!(
+        err.contains("a repo with no remote must pass `board`"),
+        "{err}"
+    );
+    assert!(err.contains("factory: github.com/acme/factory"), "{err}");
+    assert!(err.contains("inbox: (no repos)"), "{err}");
+    assert!(
+        err.contains("research: github.com/acme/research, local://notes"),
+        "{err}"
+    );
+    assert!(!err.contains("paused-board"), "{err}");
+    assert!(!err.contains("closed-board"), "{err}");
+    assert!(e.stub.requests_to("POST /v1/tasks").is_empty());
+
+    // 2. Non-git directory (`repo.key == None`).
+    let non_git = tempfile::tempdir().unwrap();
+    let out = board(
+        &e.home,
+        non_git.path(),
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Scratch task"],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("no board for this repo: a repo with no remote must pass `board`"),
+        "{err}"
+    );
+    assert!(err.contains("factory: github.com/acme/factory"), "{err}");
+    assert!(err.contains("inbox: (no repos)"), "{err}");
+
+    // 3. Git checkout with an unmatched origin remote.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = other_dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git_ok(&other, &["init", "-q", "-b", "main"]);
+    git_ok(
+        &other,
+        &["remote", "add", "origin", "git@github.com:acme/other.git"],
+    );
+    let out = board(
+        &e.home,
+        &other,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Other task"],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("no board for this repo (github.com/acme/other): pass `board`"),
+        "{err}"
+    );
+    assert!(err.contains("factory: github.com/acme/factory"), "{err}");
+
+    // 4. `board add --repo <unmatched>` also lists active boards and their repos.
+    let out = e.run(&[
+        "add",
+        "Unmatched repo task",
+        "--repo",
+        "github.com/acme/none",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("no active board covers github.com/acme/none: pass `board`"),
+        "{err}"
+    );
+    assert!(err.contains("factory: github.com/acme/factory"), "{err}");
+    assert!(err.contains("inbox: (no repos)"), "{err}");
+    assert!(!err.contains("paused-board"), "{err}");
+
+    // 5. `board add --help` states that a repo with no remote must pass `--board`.
+    let help = stdout(&e.run(&["add", "--help"]));
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("a repo with no remote must pass `--board`"),
+        "{help}"
+    );
+}
+
+#[test]
 fn update_sets_and_clears_a_rank_and_rank_orders_many_tasks_in_one_call() {
     let e = env();
     e.stub.on("GET /v1/tasks/factory-12", noted_detail(&[]));
