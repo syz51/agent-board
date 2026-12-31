@@ -1265,7 +1265,7 @@ fn coordinator_lease(cx: &Ctx<'_>, slug: &BoardSlug) -> Result<Lease> {
             },
         )
         .optional()?
-        .ok_or_else(|| board_missing(slug))
+        .ok_or_else(|| board_missing(cx, slug))
 }
 
 /// Takes or renews the coordinator lease for `req.device`; `req.agent`, once the thread

@@ -622,6 +622,7 @@ pub enum Command {
     },
     /// Who you are, and where the board for this repo stands.
     Status {
+        /// Board slug, or "all" to list every board.
         #[arg(long)]
         board: Option<BoardSlug>,
         /// Every agent of the last 7 days, including stale idle and older ended ones.
