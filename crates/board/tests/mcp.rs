@@ -364,7 +364,8 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
         json!({"agent": "t3:thread-1", "kind": "decision", "text": "x"})
     );
 
-    // A JSON null clears not_before, as `none` does; absent leaves it alone.
+    // JSON null, "none", "null" (case-insensitive), and "" clear not_before; absent leaves it
+    // alone; malformed dates fail with the actionable hint before sending a PATCH.
     stub.on(
         "PATCH /v1/tasks/factory-12",
         task_fixture("factory-12", "Fix the parser"),
@@ -372,16 +373,42 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
     for (id, args) in [
         (6, json!({"id": "factory-12", "not_before": null})),
         (7, json!({"id": "factory-12", "not_before": "none"})),
+        (14, json!({"id": "factory-12", "not_before": "null"})),
+        (15, json!({"id": "factory-12", "not_before": "NULL"})),
+        (16, json!({"id": "factory-12", "not_before": ""})),
         (8, json!({"id": "factory-12", "priority": "p2"})),
     ] {
         let updated = mcp.call(id, "task_update", args);
         assert_ne!(updated["isError"], true, "{updated}");
     }
+    let bad_nb = mcp.call(
+        17,
+        "task_update",
+        json!({"id": "factory-12", "not_before": "not-a-date"}),
+    );
+    assert_eq!(bad_nb["isError"], true, "{bad_nb}");
+    assert!(
+        text(&bad_nb).contains(
+            "neither a date (YYYY-MM-DD) nor an RFC 3339 time; send one, or none to clear it"
+        ),
+        "{bad_nb}"
+    );
     let patches = stub.requests_to("PATCH /v1/tasks/factory-12");
     let sent: Vec<Option<&Value>> = patches.iter().map(|p| p.body.get("not_before")).collect();
-    assert_eq!(sent, [Some(&Value::Null), Some(&Value::Null), None]);
+    assert_eq!(
+        sent,
+        [
+            Some(&Value::Null),
+            Some(&Value::Null),
+            Some(&Value::Null),
+            Some(&Value::Null),
+            Some(&Value::Null),
+            None,
+        ]
+    );
 
     // rank takes a number, and a JSON null clears it; absent leaves it alone.
+    let rank_base = stub.requests_to("PATCH /v1/tasks/factory-12").len();
     for (id, args) in [
         (9, json!({"id": "factory-12", "rank": 2})),
         (10, json!({"id": "factory-12", "rank": null})),
@@ -390,11 +417,11 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
         assert_ne!(updated["isError"], true, "{updated}");
     }
     let patches = stub.requests_to("PATCH /v1/tasks/factory-12");
-    let sent: Vec<Option<&Value>> = patches.iter().map(|p| p.body.get("rank")).collect();
-    assert_eq!(
-        sent,
-        [None, None, None, Some(&json!(2)), Some(&Value::Null)]
-    );
+    let sent: Vec<Option<&Value>> = patches[rank_base..]
+        .iter()
+        .map(|p| p.body.get("rank"))
+        .collect();
+    assert_eq!(sent, [Some(&json!(2)), Some(&Value::Null)]);
 
     // repo normalizes URLs/keys, and null or "none" clears it.
     let base_patches = stub.requests_to("PATCH /v1/tasks/factory-12").len();
