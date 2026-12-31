@@ -2451,3 +2451,576 @@ async fn finalize_in_flight_acp_runs_on_stop_persists_removed_runs_before_flush(
         "preempted run must already be cleared from persisted watch_state before flush()"
     );
 }
+
+fn init_test_git_repo(root: &Path) -> PathBuf {
+    let origin = root.join("origin.git");
+    let repo = root.join("repo");
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    std::fs::create_dir_all(&origin).unwrap();
+    run_git(&origin, &["init", "--bare", "-b", "main"]);
+    run_git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            origin.to_str().unwrap(),
+            repo.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    run_git(&repo, &["add", "README.md"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "initial"]);
+    run_git(&repo, &["push", "--quiet", "-u", "origin", "main"]);
+    repo
+}
+
+#[tokio::test]
+async fn preempted_acp_run_worktrees_are_reaped_on_daemon_restart() {
+    use crate::runner::{FakeRunner, RunnerStatus};
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let repo = init_test_git_repo(dir.path());
+    let repo_key = "github.com/syz51/agent-board";
+
+    let t0: Timestamp = "2026-12-31T00:10:00Z".parse().unwrap();
+    let t_restart = t0 + TimeDelta::seconds(30);
+    let board: BoardSlug = "agent-board".parse().unwrap();
+    let t_clean: TaskId = "agent-board-1181".parse().unwrap();
+    let t_dirty: TaskId = "agent-board-1182".parse().unwrap();
+    let t_live: TaskId = "agent-board-1183".parse().unwrap();
+    let run_clean: RunId = "run-preempt-clean-1".parse().unwrap();
+    let run_dirty: RunId = "run-preempt-dirty-2".parse().unwrap();
+    let run_live: RunId = "run-live-t3-3".parse().unwrap();
+
+    {
+        let mut responses = srv.responses.lock().unwrap();
+        responses.insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        responses.insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        responses.insert(
+            ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({"claimed": [], "holds_summary": []}),
+            ),
+        );
+        for (rid, tid) in [(&run_clean, &t_clean), (&run_dirty, &t_dirty)] {
+            responses.insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": rid,
+                        "task_id": tid,
+                        "board": board,
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "test-mac",
+                        "runner": "acp",
+                        "state": "preempted",
+                        "cost_units": 2,
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+            responses.insert(
+                ("POST".to_owned(), format!("/v1/tasks/{tid}/notes")),
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({
+                        "id": 1,
+                        "task": tid,
+                        "agent": "dispatch:test-mac",
+                        "kind": "note",
+                        "text": "ok",
+                        "at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+        }
+        responses.insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_live}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": run_live,
+                    "task_id": t_live,
+                    "board": board,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "t3",
+                    "state": "running",
+                    "cost_units": 2,
+                    "lease_expires_at": (t_restart + TimeDelta::minutes(3)).to_rfc3339(),
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t_restart.to_rfc3339(),
+                }),
+            ),
+        );
+    }
+
+    let make_config = || {
+        let mut cfg = Config {
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        cfg.projects.insert(repo_key.to_owned(), repo.clone());
+        cfg
+    };
+
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let fake_t3 = Arc::new(FakeRunner::new("t3"));
+    let mut daemon1 = srv
+        .make_daemon(&home, make_config(), UsageSource::Server)
+        .with_clock(Arc::new(move || t0));
+    daemon1
+        .runners
+        .register(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+    daemon1
+        .runners
+        .register(Arc::clone(&fake_t3) as Arc<dyn Runner>);
+
+    // Create 3 real daemon-managed worktrees: 2 ACP runs (one clean, one dirty) + 1 live T3 run.
+    let wt_clean = daemon1
+        .worktrees
+        .prepare_worker(&repo, Some(repo_key), &t_clean, run_clean.as_str(), t0)
+        .await
+        .unwrap()
+        .unwrap();
+    let wt_dirty = daemon1
+        .worktrees
+        .prepare_worker(&repo, Some(repo_key), &t_dirty, run_dirty.as_str(), t0)
+        .await
+        .unwrap()
+        .unwrap();
+    let wt_live = daemon1
+        .worktrees
+        .prepare_worker(&repo, Some(repo_key), &t_live, run_live.as_str(), t0)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Dirty the second ACP worktree with a local commit + modified file + untracked file
+    // (reproducing an in-flight ACP worker interrupted mid-edit during daemon stop).
+    std::fs::write(wt_dirty.path.join("README.md"), "committed change\n").unwrap();
+    let git_out = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&wt_dirty.path)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git_out(&["add", "README.md"]);
+    git_out(&["commit", "--quiet", "-m", "partial work before stop"]);
+    let dirty_head_sha = git_out(&["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(
+        wt_dirty.path.join("README.md"),
+        "uncommitted mid-turn edit\n",
+    )
+    .unwrap();
+    std::fs::write(wt_dirty.path.join("wip_helper.rs"), "pub fn draft() {}\n").unwrap();
+
+    for (rid, tid, runner_name, sess, wt) in [
+        (&run_clean, &t_clean, "acp", "sess-clean", &wt_clean),
+        (&run_dirty, &t_dirty, "acp", "sess-dirty", &wt_dirty),
+        (&run_live, &t_live, "t3", "sess-live-t3", &wt_live),
+    ] {
+        let status = RunnerStatus {
+            state: RunnerState::Running,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(wt.path.clone()),
+            runs: Some(1),
+            reason: None,
+        };
+        if runner_name == "acp" {
+            fake_acp.set_status(sess, status);
+        } else {
+            fake_t3.set_status(sess, status);
+        }
+        let managed = ManagedRun {
+            run_id: rid.clone(),
+            board: board.clone(),
+            kind: RunKind::Worker,
+            task_id: Some(tid.clone()),
+            tasks: vec![tid.clone()],
+            runner: runner_name.to_owned(),
+            native_id: Some(sess.to_owned()),
+            agent_id: Some(format!("antigravity:{rid}").parse().unwrap()),
+            repo: Some(repo_key.to_owned()),
+            project: Some(repo.clone()),
+            worktree_id: Some(wt.id.clone()),
+            worktree_path: Some(wt.path.clone()),
+            branch: Some(wt.branch.clone()),
+            cost_units: 2,
+            title: format!("{tid} worker"),
+            started_at: t0 - TimeDelta::minutes(2),
+            last_renewed_at: Some(t0 - TimeDelta::seconds(5)),
+            lease_expires_at: Some(t0 + TimeDelta::minutes(2)),
+            noted: true,
+            waiting_external: false,
+            last_event_seq: 0,
+        };
+        daemon1
+            .db
+            .upsert_local_run(&local_run_from_managed(&managed, t0))
+            .unwrap();
+        daemon1.state.managed_runs.insert(rid.clone(), managed);
+    }
+
+    // Stop daemon1: preempts both in-flight ACP runs while leaving the live T3 run intact.
+    daemon1.stop().await.unwrap();
+    drop(daemon1);
+
+    // Both preempted worktrees still exist immediately after stop (shutdown doesn't block on GC).
+    assert!(wt_clean.path.exists());
+    assert!(wt_dirty.path.exists());
+    assert!(wt_live.path.exists());
+
+    // Simulate daemon restart: construct a fresh Daemon against the same Home and run startup
+    // reconcile.
+    let mut daemon2 = srv
+        .make_daemon(&home, make_config(), UsageSource::Server)
+        .with_clock(Arc::new(move || t_restart));
+    daemon2
+        .runners
+        .register(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+    daemon2
+        .runners
+        .register(Arc::clone(&fake_t3) as Arc<dyn Runner>);
+
+    daemon2.reconcile(t_restart).await.unwrap();
+
+    // 1. Clean preempted ACP run worktree was reaped and dropped from the store.
+    assert!(
+        !wt_clean.path.exists(),
+        "clean preempted worktree must be reaped on daemon restart"
+    );
+    assert_eq!(daemon2.worktrees.store().get(&wt_clean.id).unwrap(), None);
+
+    // 2. Dirty preempted ACP run worktree was archived to state/worktree-archives/ and reaped,
+    //    while preserving its local git branch and unpushed commit.
+    assert!(
+        !wt_dirty.path.exists(),
+        "dirty preempted worktree must be archived and reaped on daemon restart"
+    );
+    assert_eq!(daemon2.worktrees.store().get(&wt_dirty.id).unwrap(), None);
+    let branch_sha = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["rev-parse", &wt_dirty.branch])
+        .output()
+        .unwrap();
+    assert!(branch_sha.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&branch_sha.stdout).trim(),
+        dirty_head_sha,
+        "preempted branch ref and local commits must remain intact after worktree reap"
+    );
+    let archives: Vec<PathBuf> = std::fs::read_dir(daemon2.worktrees.worktree_archive_dir())
+        .expect("worktree-archives dir must exist")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("patch"))
+        .collect();
+    assert_eq!(
+        archives.len(),
+        1,
+        "expected 1 archived dirty patch: {archives:?}"
+    );
+    let patch_text = std::fs::read_to_string(&archives[0]).unwrap();
+    assert!(
+        patch_text.contains("uncommitted mid-turn edit") && patch_text.contains("pub fn draft()"),
+        "archive patch must preserve both tracked diff and untracked file: {patch_text}"
+    );
+    let trail = std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+    assert!(
+        trail.contains("\"action\":\"dirty_worktree_archived\""),
+        "{trail}"
+    );
+    assert!(
+        trail.contains("\"action\":\"archived_and_removed\""),
+        "{trail}"
+    );
+
+    // 3. Active non-ACP run surviving restart kept its worktree completely untouched.
+    assert!(
+        wt_live.path.exists(),
+        "active run worktree surviving restart must never be reaped"
+    );
+    assert_eq!(
+        daemon2
+            .worktrees
+            .store()
+            .get(&wt_live.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::worktree::WorktreeStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn periodic_gc_reaps_closed_task_and_expired_dirty_worktrees_and_untracked_dirs() {
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let repo = init_test_git_repo(dir.path());
+    let repo_key = "github.com/syz51/agent-board";
+
+    let t0: Timestamp = "2026-12-31T02:00:00Z".parse().unwrap();
+    let board: BoardSlug = "agent-board".parse().unwrap();
+    let task_done: TaskId = "agent-board-1142".parse().unwrap();
+    let task_open: TaskId = "agent-board-1143".parse().unwrap();
+    let task_rev: TaskId = "agent-board-1144".parse().unwrap();
+
+    let task_json = |id: &TaskId, status: &str| {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "board": board,
+            "title": format!("Task {id}"),
+            "body": "",
+            "acceptance": "",
+            "priority": "p2",
+            "status": status,
+            "version": 1,
+            "auto": true,
+            "proposal": false,
+            "created_by": "antigravity:test",
+            "owner_stale": false,
+            "blockers": [],
+            "blockers_closed": true,
+            "ready": false,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        }))
+        .unwrap();
+        serde_json::to_value(board_proto::TaskDetail {
+            task,
+            children: Vec::new(),
+            child_tasks: Vec::new(),
+            blocks: Vec::new(),
+            notes: Vec::new(),
+            asks: Vec::new(),
+            evidence: Vec::new(),
+            history: Vec::new(),
+            handles: BTreeMap::new(),
+        })
+        .unwrap()
+    };
+    {
+        let mut responses = srv.responses.lock().unwrap();
+        responses.insert(
+            ("GET".to_owned(), format!("/v1/tasks/{task_done}")),
+            (StatusCode::OK, task_json(&task_done, "done")),
+        );
+        responses.insert(
+            ("GET".to_owned(), format!("/v1/tasks/{task_open}")),
+            (StatusCode::OK, task_json(&task_open, "open")),
+        );
+    }
+
+    let mut daemon = srv.make_daemon(&home, Config::default(), UsageSource::Server);
+
+    // 1. Completed (`succeeded`) dirty worker worktree for a `done` task.
+    let wt_done = daemon
+        .worktrees
+        .prepare_worker(&repo, Some(repo_key), &task_done, "run-done-dirty", t0)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(wt_done.path.join("leftover.rs"), "// done task edit\n").unwrap();
+    daemon
+        .db
+        .upsert_local_run(&LocalRunRecord {
+            run_id: "run-done-dirty".to_owned(),
+            task_id: Some(task_done.clone()),
+            board: board.clone(),
+            kind: "worker".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some("s-done".to_owned()),
+            worktree_path: Some(wt_done.path.clone()),
+            branch: Some(wt_done.branch.clone()),
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Finished,
+            lease_expires_at: None,
+            created_at: t0,
+            updated_at: t0,
+            meta_json: None,
+        })
+        .unwrap();
+
+    // 2. Failed dirty worker worktree for a still-open task.
+    let wt_open = daemon
+        .worktrees
+        .prepare_worker(&repo, Some(repo_key), &task_open, "run-open-dirty", t0)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(wt_open.path.join("open_wip.rs"), "// open task edit\n").unwrap();
+    daemon
+        .db
+        .upsert_local_run(&LocalRunRecord {
+            run_id: "run-open-dirty".to_owned(),
+            task_id: Some(task_open.clone()),
+            board: board.clone(),
+            kind: "worker".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some("s-open".to_owned()),
+            worktree_path: Some(wt_open.path.clone()),
+            branch: Some(wt_open.branch.clone()),
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Failed,
+            lease_expires_at: None,
+            created_at: t0,
+            updated_at: t0,
+            meta_json: None,
+        })
+        .unwrap();
+
+    // 3. Terminal review worktree with untracked `__pycache__`.
+    let wt_rev = daemon
+        .worktrees
+        .prepare_review(
+            &repo,
+            Some(repo_key),
+            &task_rev,
+            "run-rev-dirty",
+            crate::worktree::ReviewTarget::None,
+            t0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::create_dir_all(wt_rev.handle.path.join("__pycache__")).unwrap();
+    std::fs::write(wt_rev.handle.path.join("__pycache__/x.pyc"), b"pyc").unwrap();
+    daemon
+        .db
+        .upsert_local_run(&LocalRunRecord {
+            run_id: "run-rev-dirty".to_owned(),
+            task_id: Some(task_rev.clone()),
+            board: board.clone(),
+            kind: "review".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some("s-rev".to_owned()),
+            worktree_path: Some(wt_rev.handle.path.clone()),
+            branch: Some(wt_rev.handle.branch.clone()),
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Finished,
+            lease_expires_at: None,
+            created_at: t0,
+            updated_at: t0,
+            meta_json: None,
+        })
+        .unwrap();
+
+    // 4. Untracked clean worktree directly on disk without a worktrees table row.
+    let untracked_path = daemon
+        .worktrees
+        .root()
+        .join("github.com-syz51-agent-board")
+        .join("run-untracked-orphan");
+    let out = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "task/agent-board-1145",
+            untracked_path.to_str().unwrap(),
+            "origin/main",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Pass 1 (t0 + 5m): untracked clean worktree is reaped immediately; dirty worktrees enter
+    // DirtySkipped and stay protected during the grace window.
+    let t_5m = t0 + TimeDelta::minutes(5);
+    daemon.cleanup_ended_worktrees(t_5m).await;
+    assert!(
+        !untracked_path.exists(),
+        "untracked clean worktree must be swept immediately"
+    );
+    assert!(
+        wt_done.path.exists(),
+        "fresh dirty worktree stays protected during closed-task grace"
+    );
+    assert!(wt_open.path.exists());
+    assert!(wt_rev.handle.path.exists());
+
+    // Pass 2 (t0 + 2h): past CLOSED_TASK_DIRTY_WORKTREE_GRACE (1h) — done-task and terminal
+    // review dirty worktrees are archived and reaped; open-task dirty worktree stays until 24h.
+    let t_2h = t0 + TimeDelta::hours(2);
+    daemon.cleanup_ended_worktrees(t_2h).await;
+    assert!(
+        !wt_done.path.exists(),
+        "closed-task dirty worktree must be reaped past grace"
+    );
+    assert!(
+        !wt_rev.handle.path.exists(),
+        "terminal review dirty worktree must be reaped past grace"
+    );
+    assert!(
+        wt_open.path.exists(),
+        "open-task dirty worktree stays until 24h retention"
+    );
+
+    // Pass 3 (t0 + 25h): past DIRTY_WORKTREE_RETENTION (24h) — open-task dirty worktree is
+    // archived and reaped too.
+    let t_25h = t0 + TimeDelta::hours(25);
+    daemon.cleanup_ended_worktrees(t_25h).await;
+    assert!(
+        !wt_open.path.exists(),
+        "expired dirty worktree must be archived and reaped past retention"
+    );
+}
