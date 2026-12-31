@@ -90,6 +90,7 @@ impl Caller {
 
     /// Checks that the request speaks for `agent`: `X-Board-Agent` must name it.
     pub fn act_as(&self, agent: &AgentId) -> Result<()> {
+        check_known_agent_id("agent", agent)?;
         match &self.agent {
             Some(header) if header == agent => Ok(()),
             Some(header) => Err(forbidden(
@@ -240,6 +241,19 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
         .transpose()
 }
 
+/// Refuses unrecognized [`AgentId`] sources at server API boundaries with `400 invalid`.
+pub(crate) fn check_known_agent_id(field: &str, id: &AgentId) -> Result<()> {
+    id.check_known_source().map_err(|e| {
+        invalid(
+            format!("{field}: {e}"),
+            format!(
+                "send an agent id with a supported source ({})",
+                board_proto::KNOWN_AGENT_SOURCES
+            ),
+        )
+    })
+}
+
 pub(crate) fn cross_device_agent_forbidden(
     agent: &AgentId,
     owner_device: &DeviceName,
@@ -265,12 +279,19 @@ pub(crate) async fn authenticate_parts(
 ) -> Result<Caller> {
     let agent = header(&parts.headers, AGENT_HEADER)?
         .map(|v| {
-            v.parse::<AgentId>().map_err(|e| {
+            let id = v.parse::<AgentId>().map_err(|e| {
                 invalid(
                     format!("X-Board-Agent: {e}"),
                     "send your agent id, such as t3:<thread id> or claude:<session id>",
                 )
-            })
+            })?;
+            id.check_known_source().map_err(|e| {
+                invalid(
+                    format!("X-Board-Agent: {e}"),
+                    "send your agent id, such as t3:<thread id> or claude:<session id>",
+                )
+            })?;
+            Ok::<_, Error>(id)
         })
         .transpose()?;
     let bearer = header(&parts.headers, "authorization")?

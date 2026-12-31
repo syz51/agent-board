@@ -298,6 +298,9 @@ pub(crate) fn validate_create(mut req: CreateRun) -> Result<CreateRun> {
         ));
     }
     check_lease_ttl(req.lease_ttl_secs, req.lease_expires_at)?;
+    if let Some(agent) = &req.agent_id {
+        crate::auth::check_known_agent_id("agent_id", agent)?;
+    }
     if let Some(agent) = &req.agent_id
         && let Some(device) = agent.dispatch_device()
         && device != req.device
@@ -346,6 +349,9 @@ pub(crate) fn validate_create(mut req: CreateRun) -> Result<CreateRun> {
 
 /// Validates `GET /v1/runs` query filters.
 pub(crate) fn validate_filter(filter: RunFilter) -> Result<RunFilter> {
+    if let Some(agent) = &filter.agent {
+        crate::auth::check_known_agent_id("agent", agent)?;
+    }
     if filter.kind == Some(RunKind::Unknown) {
         return Err(invalid(
             "unknown run kind filter",
@@ -369,6 +375,9 @@ pub(crate) fn validate_filter(filter: RunFilter) -> Result<RunFilter> {
 
 /// Validates `PATCH /v1/runs/{id}` at the API boundary.
 pub(crate) fn validate_update(mut req: UpdateRun) -> Result<UpdateRun> {
+    if let Some(Some(agent_id)) = &req.agent_id {
+        crate::auth::check_known_agent_id("agent_id", agent_id)?;
+    }
     if req.state == Some(RunState::Unknown) {
         return Err(invalid(
             "unknown run state",

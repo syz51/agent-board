@@ -82,15 +82,18 @@ string_id!(
 );
 
 string_id!(
-    /// An agent (thread) id: `<source>:<native id>`, where the source is `t3` (a T3 Code
-    /// thread), `orca` (an Orca interactive agent session), `claude` (a standalone Claude
-    /// Code session), `codex` (a standalone Codex session), `opencode` (an OpenCode session),
-    /// `antigravity` (an Antigravity session), `acp` (an ACP harness session), `pi` (a Pi
-    /// harness session), `herder` (a Herder harness session), `dispatch` (a device daemon
-    /// that dispatches a board's work, named after its device: `dispatch:<device name>`), or
-    /// `script` (a deterministic non-LLM script or scheduled job, such as
-    /// `script:config-sync`). The native id is 1–256 characters of `A-Z a-z 0-9 . _ - : %`;
-    /// a `dispatch` one is a [`DeviceName`].
+    /// An agent (thread) id: `<source>:<native id>`. Known sources accepted by the server are
+    /// `t3` (a T3 Code thread), `orca` (an Orca interactive agent session), `claude` (a
+    /// standalone Claude Code session), `codex` (a standalone Codex session), `opencode` (an
+    /// OpenCode session), `antigravity` (an Antigravity session), `acp` (an ACP harness
+    /// session), `pi` (a Pi harness session), `herder` (a Herder harness session), `dispatch`
+    /// (a device daemon that dispatches a board's work, named after its device:
+    /// `dispatch:<device name>`), and `script` (a deterministic non-LLM script or scheduled job,
+    /// such as `script:config-sync`). For `/v1` forward compatibility, deserialization accepts
+    /// any lowercase source (`a-z` followed by `a-z`, `0-9`, `-`, `_`, 1–40 chars) and maps
+    /// unrecognized sources to [`AgentSource::Unknown`]; the server enforces known sources at
+    /// every API boundary via [`AgentId::check_known_source`]. The native id is 1–256
+    /// characters of `A-Z a-z 0-9 . _ - : %`; a `dispatch` one is a [`DeviceName`].
     AgentId,
     "agent id",
     check_agent_id
@@ -111,6 +114,10 @@ string_id!(
     check_run_id
 );
 
+/// Human-readable list of [`AgentSource`] wire prefixes accepted at server API boundaries.
+pub const KNOWN_AGENT_SOURCES: &str =
+    "t3, orca, claude, codex, opencode, antigravity, acp, pi, herder, dispatch or script";
+
 /// Where an agent id comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSource {
@@ -127,6 +134,8 @@ pub enum AgentSource {
     Dispatch,
     /// A deterministic non-LLM script or scheduled/cron job (`script:<name>`).
     Script,
+    /// A source added by a newer server that this build does not recognize yet.
+    Unknown,
 }
 
 impl AgentSource {
@@ -144,14 +153,15 @@ impl AgentSource {
             Self::Herder => "herder",
             Self::Dispatch => "dispatch",
             Self::Script => "script",
+            Self::Unknown => "unknown",
         }
     }
 
     /// True for interactive LLM session sources that track an `origin = 'interactive'` run
     /// and local relay resource-ledger capacity; false for non-LLM sources (`dispatch:<device>`
-    /// and `script:<name>`).
+    /// and `script:<name>`) and unrecognized future sources.
     pub fn tracks_interactive_run(self) -> bool {
-        !matches!(self, Self::Dispatch | Self::Script)
+        !matches!(self, Self::Dispatch | Self::Script | Self::Unknown)
     }
 }
 
@@ -196,7 +206,9 @@ impl TryFrom<String> for RequestActor {
         if value == "user" {
             Ok(Self::User)
         } else {
-            AgentId::try_from(value).map(Self::Agent)
+            let id = AgentId::try_from(value)?;
+            id.check_known_source()?;
+            Ok(Self::Agent(id))
         }
     }
 }
@@ -225,19 +237,44 @@ impl fmt::Display for RequestActor {
 }
 
 impl AgentId {
+    /// Wire source prefix before `:` (preserved verbatim even when [`Self::source`] is
+    /// [`AgentSource::Unknown`]).
+    pub fn source_str(&self) -> &str {
+        self.0.split_once(':').map_or("", |(source, _)| source)
+    }
+
     pub fn source(&self) -> AgentSource {
-        match self.0.split_once(':').map(|(source, _)| source) {
-            Some("t3") => AgentSource::T3,
-            Some("orca") => AgentSource::Orca,
-            Some("claude") => AgentSource::Claude,
-            Some("dispatch") => AgentSource::Dispatch,
-            Some("opencode") => AgentSource::Opencode,
-            Some("antigravity") => AgentSource::Antigravity,
-            Some("acp") => AgentSource::Acp,
-            Some("pi") => AgentSource::Pi,
-            Some("herder") => AgentSource::Herder,
-            Some("script") => AgentSource::Script,
-            _ => AgentSource::Codex,
+        match self.source_str() {
+            "t3" => AgentSource::T3,
+            "orca" => AgentSource::Orca,
+            "claude" => AgentSource::Claude,
+            "codex" => AgentSource::Codex,
+            "dispatch" => AgentSource::Dispatch,
+            "opencode" => AgentSource::Opencode,
+            "antigravity" => AgentSource::Antigravity,
+            "acp" => AgentSource::Acp,
+            "pi" => AgentSource::Pi,
+            "herder" => AgentSource::Herder,
+            "script" => AgentSource::Script,
+            _ => AgentSource::Unknown,
+        }
+    }
+
+    /// True when this id uses a source recognized by this build (not [`AgentSource::Unknown`]).
+    pub fn has_known_source(&self) -> bool {
+        self.source() != AgentSource::Unknown
+    }
+
+    /// Enforces that this id uses a recognized [`AgentSource`] (server API boundary check).
+    pub fn check_known_source(&self) -> Result<(), InvalidId> {
+        if self.has_known_source() {
+            Ok(())
+        } else {
+            Err(InvalidId {
+                kind: "agent id",
+                value: self.0.clone(),
+                reason: "source must be t3, orca, claude, codex, opencode, antigravity, acp, pi, herder, dispatch or script",
+            })
         }
     }
 
@@ -324,27 +361,28 @@ fn check_task_id(value: &str) -> Result<(), &'static str> {
         .map_err(|_| "number is too large")
 }
 
+fn check_agent_source_syntax(source: &str) -> Result<(), &'static str> {
+    let bytes = source.as_bytes();
+    if bytes.is_empty() || bytes.len() > 40 {
+        return Err("source must be 1-40 characters");
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return Err("source must start with a lowercase letter (a-z)");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err("source allows only a-z, 0-9, - and _");
+    }
+    Ok(())
+}
+
 fn check_agent_id(value: &str) -> Result<(), &'static str> {
     let (source, native) = value
         .split_once(':')
         .ok_or("must be <source>:<native id>")?;
-    if !matches!(
-        source,
-        "t3" | "orca"
-            | "claude"
-            | "codex"
-            | "opencode"
-            | "antigravity"
-            | "acp"
-            | "pi"
-            | "herder"
-            | "dispatch"
-            | "script"
-    ) {
-        return Err(
-            "source must be t3, orca, claude, codex, opencode, antigravity, acp, pi, herder, dispatch or script",
-        );
-    }
+    check_agent_source_syntax(source)?;
     if source == "dispatch" {
         return check_slug(native)
             .map_err(|_| "a dispatch agent is dispatch:<device name> (a-z, 0-9 and -)");
@@ -390,9 +428,55 @@ mod tests {
         for bad in ["", "-a", "a b", "A", &"a".repeat(41)] {
             assert!(bad.parse::<BoardSlug>().is_err(), "{bad}");
         }
-        for bad in ["t3", "t3:", "gpt:1", "t3:a b", "t3:<x>"] {
+        let long_source = format!("{}:1", "a".repeat(41));
+        for bad in [
+            "t3",
+            "t3:",
+            ":1",
+            "GPT:1",
+            "T3:1",
+            "12:30",
+            "-a:1",
+            "_a:1",
+            "a b:1",
+            "a/b:1",
+            long_source.as_str(),
+            "t3:a b",
+            "t3:<x>",
+        ] {
             assert!(bad.parse::<AgentId>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn unknown_lowercase_agent_sources_parse_as_unknown_and_fail_known_check() {
+        for (raw, expected_source_str, expected_native) in [
+            ("gpt:1", "gpt", "1"),
+            ("future:abc-123", "future", "abc-123"),
+            ("kilo-code:sess_1", "kilo-code", "sess_1"),
+            ("my_harness:thread%3A1", "my_harness", "thread%3A1"),
+        ] {
+            let id: AgentId = serde_json::from_str(&format!("\"{raw}\"")).unwrap();
+            assert_eq!(id.as_str(), raw);
+            assert_eq!(id.source_str(), expected_source_str);
+            assert_eq!(id.source(), AgentSource::Unknown);
+            assert_eq!(id.source().as_str(), "unknown");
+            assert_eq!(id.native(), expected_native);
+            assert!(!id.has_known_source());
+            assert!(!id.source().tracks_interactive_run());
+            assert_eq!(id.dispatch_device(), None);
+            assert_eq!(serde_json::to_string(&id).unwrap(), format!("\"{raw}\""));
+            let err = id.check_known_source().unwrap_err();
+            assert_eq!(err.kind, "agent id");
+            assert_eq!(err.value, raw);
+            assert!(err.reason.contains("t3"));
+        }
+
+        // Known `codex` still decodes as `AgentSource::Codex` (not `Unknown`).
+        let codex: AgentId = "codex:sess-1".parse().unwrap();
+        assert_eq!(codex.source(), AgentSource::Codex);
+        assert!(codex.has_known_source());
+        assert!(codex.check_known_source().is_ok());
     }
 
     #[test]
@@ -477,9 +561,12 @@ mod tests {
         assert!(AgentSource::Claude.tracks_interactive_run());
         assert!(AgentSource::Codex.tracks_interactive_run());
         assert!(AgentSource::Opencode.tracks_interactive_run());
-        for bad in ["script:", "script:a b", "script:a/b", "cron:job"] {
+        for bad in ["script:", "script:a b", "script:a/b"] {
             assert!(bad.parse::<AgentId>().is_err(), "{bad}");
         }
+        let unknown_cron: AgentId = "cron:job".parse().unwrap();
+        assert_eq!(unknown_cron.source(), AgentSource::Unknown);
+        assert!(unknown_cron.check_known_source().is_err());
     }
 
     #[test]

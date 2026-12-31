@@ -8,12 +8,13 @@ Clients (`board mcp`, `board watch`, web tabs) run for hours and upgrade indepen
 
 1. **New endpoints and optional request fields** are always safe.
 2. **New response fields** must be ignored by older clients and carry `#[serde(default)]` (and `skip_serializing_if` when optional) so newer clients still decode older servers.
-3. **Open enums (`#[serde(other)] Unknown` in Rust; `oneOfOrUnknown` in `web/`):**
-   - Older clients decode unrecognized wire variants as `unknown` without failing the read.
-   - Write endpoints reject `Unknown` with `400 invalid` and an actionable `next` hint, except passive host telemetry fallbacks (`ServiceState::Unknown`, `BackupState::Unknown`) where collectors legitimately report an unrecognized OS state.
-4. **Closed enums & closed `AgentId` sources:**
+3. **Open enums & open `AgentId` sources (`#[serde(other)] Unknown` in Rust; `oneOfOrUnknown` in `web/`; `AgentSource::Unknown` for `AgentId`):**
+   - Older clients decode unrecognized enum variants as `unknown` and unrecognized lowercase `<source>:<native id>` agent ids as `AgentSource::Unknown` (preserving the raw string) without failing the read.
+   - Write endpoints (and server inputs carrying `AgentId`: `X-Board-Agent`, `RegisterAgent`, request bodies, query filters, and agent path parameters) reject `Unknown` with `400 invalid` (or `404 not_found` in paths) and an actionable `next` hint, except passive host telemetry fallbacks (`ServiceState::Unknown`, `BackupState::Unknown`) where collectors legitimately report an unrecognized OS state.
+   - Adding a new `AgentId` source needs only a server upgrade first (once running clients are on a build with open `AgentId` deserialization); older clients continue reading responses carrying the new source without restarting.
+4. **Closed enums:**
    - Never add a variant directly to a closed enum while older clients are running — they will fail to deserialize any response carrying it.
-   - Two-release rollout required: (1) ship a release that opens the enum with `#[serde(other)] Unknown` (or adds the new `AgentId` source) and restart every `board mcp` / daemon client; (2) only then emit the new value from the server or new clients.
+   - Two-release rollout required: (1) ship a release that opens the enum with `#[serde(other)] Unknown` and restart every `board mcp` / daemon client; (2) only then emit the new value from the server or new clients.
 
 ## Trust & identity boundaries
 

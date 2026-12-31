@@ -38,7 +38,9 @@ use board_proto::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::auth::{ApprovedCaller, Caller, DeviceTokenKind, authenticate_parts};
+use crate::auth::{
+    ApprovedCaller, Caller, DeviceTokenKind, authenticate_parts, check_known_agent_id,
+};
 use crate::device_rpc;
 use crate::error::{Error, Result, forbidden, invalid, not_found, refused};
 use crate::ops::tasks::{TaskFilter, parse_task_id};
@@ -79,6 +81,13 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Q<T> {
 fn parse_path<T: std::str::FromStr<Err = board_proto::InvalidId>>(raw: &str) -> Result<T> {
     raw.parse()
         .map_err(|e: board_proto::InvalidId| not_found(e.to_string(), "check the id in the path"))
+}
+
+fn parse_agent_path(raw: &str) -> Result<AgentId> {
+    let id: AgentId = parse_path(raw)?;
+    id.check_known_source()
+        .map_err(|e| not_found(e.to_string(), "check the id in the path"))?;
+    Ok(id)
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -360,7 +369,7 @@ async fn show_agent(
     _caller: Caller,
     Path(id): Path<String>,
 ) -> Result<Json<Agent>> {
-    let id: AgentId = parse_path(&id)?;
+    let id = parse_agent_path(&id)?;
     Ok(Json(state.read(move |cx| get_agent(cx, &id)).await?))
 }
 
@@ -370,7 +379,7 @@ async fn agent_state(
     Path(id): Path<String>,
     Body(update): Body<AgentStateUpdate>,
 ) -> Result<Json<Agent>> {
-    let id: AgentId = parse_path(&id)?;
+    let id = parse_agent_path(&id)?;
     caller.act_as(&id)?;
     agents::validate_state(&update)?;
     Ok(Json(
@@ -385,7 +394,7 @@ async fn show_handoff(
     _caller: Caller,
     Path(id): Path<String>,
 ) -> Result<Json<Handoff>> {
-    let id: AgentId = parse_path(&id)?;
+    let id = parse_agent_path(&id)?;
     let handoff = state
         .read(move |cx| {
             get_agent(cx, &id)?;
@@ -406,7 +415,7 @@ async fn put_handoff(
     Path(id): Path<String>,
     Body(req): Body<PutHandoff>,
 ) -> Result<Json<Handoff>> {
-    let id: AgentId = parse_path(&id)?;
+    let id = parse_agent_path(&id)?;
     caller.act_as(&id)?;
     let s = state.settings();
     agents::validate_handoff(&req, s.handoff_now_max(), s.handoff_field_chars)?;
@@ -585,7 +594,7 @@ async fn end_judge(
     Path((slug, agent)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     let slug: BoardSlug = parse_path(&slug)?;
-    let agent: AgentId = parse_path(&agent)?;
+    let agent = parse_agent_path(&agent)?;
     let caller_agent = caller.agent.clone();
     let is_user = caller.is_user();
     let actor = caller.actor();
@@ -630,7 +639,7 @@ async fn list_said(
     Q(q): Q<SaidQuery>,
 ) -> Result<Json<Vec<Said>>> {
     caller.require_user()?;
-    let id: AgentId = parse_path(&id)?;
+    let id = parse_agent_path(&id)?;
     let limit = q.limit.unwrap_or(updates::SAID_LIST_DEFAULT);
     if !(1..=updates::SAID_KEPT).contains(&limit) {
         return Err(invalid(
@@ -1029,6 +1038,9 @@ async fn list_tasks(
     caller: Caller,
     Q(q): Q<TasksQuery>,
 ) -> Result<Json<Vec<Task>>> {
+    if let Some(owner) = &q.owner {
+        check_known_agent_id("owner", owner)?;
+    }
     let owner = if q.mine == Some(true) {
         let me = caller.agent()?.clone();
         if q.owner.as_ref().is_some_and(|o| *o != me) {
@@ -1506,6 +1518,11 @@ async fn surface_task(
             "device {device} task.surface returned invalid agent_id {agent_id_raw:?}: {e}"
         ))
     })?;
+    agent_id.check_known_source().map_err(|e| {
+        Error::Internal(format!(
+            "device {device} task.surface returned invalid agent_id {agent_id_raw:?}: {e}"
+        ))
+    })?;
 
     let opt_str = |key: &str| {
         val[key]
@@ -1591,6 +1608,9 @@ async fn list_leases(
     caller: Caller,
     Q(q): Q<LeasesQuery>,
 ) -> Result<Json<Vec<Lease>>> {
+    if let Some(agent) = &q.agent {
+        check_known_agent_id("agent", agent)?;
+    }
     let agent = if q.mine == Some(true) {
         let me = caller.agent()?.clone();
         if q.agent.as_ref().is_some_and(|a| *a != me) {
@@ -1808,6 +1828,9 @@ async fn show_snapshot(
     caller: Caller,
     Q(q): Q<SnapshotQuery>,
 ) -> Result<Json<Snapshot>> {
+    if let Some(agent) = &q.agent {
+        check_known_agent_id("agent", agent)?;
+    }
     let agent = match (q.agent, &caller.agent) {
         (Some(agent), Some(_)) => {
             caller.act_as(&agent)?;

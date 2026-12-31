@@ -580,6 +580,119 @@ fn legacy_minimal_v1_payloads_deserialize_without_new_additive_fields() {
 }
 
 #[test]
+fn client_reads_board_task_and_agent_list_with_unknown_agent_source() {
+    let ts = "2026-12-01T12:00:00Z";
+
+    // Board with a coordinator carrying an unrecognized future source.
+    let board: Board = serde_json::from_value(json!({
+        "slug": "app",
+        "title": "App",
+        "goal": "",
+        "status": "active",
+        "repos": [],
+        "autopilot": true,
+        "coordinator": "future:coord-1",
+        "home_devices": ["mac"],
+        "counts": {
+            "open": 1,
+            "ready": 1,
+            "doing": 0,
+            "blocked": 0,
+            "review": 0,
+            "done": 0,
+            "dropped": 0
+        },
+        "open_asks": 0,
+        "created_at": ts,
+        "updated_at": ts
+    }))
+    .expect("Board with unknown agent source must deserialize");
+    let coord = board.coordinator.as_ref().expect("coordinator present");
+    assert_eq!(coord.source(), AgentSource::Unknown);
+    assert_eq!(coord.source_str(), "future");
+    assert_eq!(coord.native(), "coord-1");
+    assert_eq!(coord.as_str(), "future:coord-1");
+    assert_eq!(
+        serde_json::to_value(&board).unwrap()["coordinator"],
+        json!("future:coord-1")
+    );
+
+    // Task owned and created by agents carrying unrecognized future sources.
+    let task: Task = serde_json::from_value(json!({
+        "id": "app-1",
+        "board": "app",
+        "parent": null,
+        "title": "Work from a newer harness",
+        "body": "",
+        "acceptance": "",
+        "status": "doing",
+        "priority": "p2",
+        "blocked_reason": null,
+        "owner": "future:worker-1",
+        "owner_stale": false,
+        "blockers": [],
+        "ready": false,
+        "auto": true,
+        "created_by": "next-harness:creator-2",
+        "version": 2,
+        "created_at": ts,
+        "updated_at": ts
+    }))
+    .expect("Task with unknown agent source must deserialize");
+    let owner = task.owner.as_ref().expect("owner present");
+    assert_eq!(owner.source(), AgentSource::Unknown);
+    assert_eq!(owner.as_str(), "future:worker-1");
+    assert_eq!(task.created_by.source(), AgentSource::Unknown);
+    assert_eq!(task.created_by.as_str(), "next-harness:creator-2");
+    let task_json = serde_json::to_value(&task).unwrap();
+    assert_eq!(task_json["owner"], json!("future:worker-1"));
+    assert_eq!(task_json["created_by"], json!("next-harness:creator-2"));
+
+    // Agent list carrying agents with unknown sources across id, forked_from, and parent_agent.
+    let agents: Vec<Agent> = serde_json::from_value(json!([
+        {
+            "id": "future:worker-1",
+            "handle": "future:ab12",
+            "runtime": "future_runtime",
+            "device": "mac",
+            "role": "worker",
+            "title": "Worker",
+            "repo": null,
+            "branch": null,
+            "cwd": null,
+            "native_ids": {},
+            "forked_from": "future:orig-0",
+            "parent_agent": "next_harness:parent-0",
+            "state": "running",
+            "paused_until": null,
+            "boards": ["app"],
+            "last_seen": ts,
+            "created_at": ts
+        }
+    ]))
+    .expect("Agent list with unknown agent source must deserialize");
+    assert_eq!(agents.len(), 1);
+    let agent = &agents[0];
+    assert_eq!(agent.id.source(), AgentSource::Unknown);
+    assert_eq!(agent.id.as_str(), "future:worker-1");
+    assert_eq!(agent.runtime, Runtime::Unknown);
+    assert!(!agent.id.source().tracks_interactive_run());
+    assert!(!agent.is_wakeable());
+    assert_eq!(
+        agent.forked_from.as_ref().map(AgentId::source),
+        Some(AgentSource::Unknown)
+    );
+    assert_eq!(
+        agent.parent_agent.as_ref().map(AgentId::source),
+        Some(AgentSource::Unknown)
+    );
+    assert_eq!(
+        serde_json::to_value(&agents).unwrap()[0]["id"],
+        json!("future:worker-1")
+    );
+}
+
+#[test]
 fn wire_prefix_and_header_names_stay_stable() {
     assert_eq!(API_PREFIX, "/v1");
     assert_eq!(AGENT_HEADER, "x-board-agent");

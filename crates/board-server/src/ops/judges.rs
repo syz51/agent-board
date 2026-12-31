@@ -11,6 +11,7 @@ use board_proto::{
 };
 use rusqlite::{OptionalExtension, Row, named_params, params};
 
+use crate::auth::check_known_agent_id;
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Result, forbidden, invalid, refused};
 use crate::store::{agent_by_id_or_handle, find_agent, get_board_uncounted, get_task};
@@ -95,6 +96,7 @@ static LIST: LazyLock<String> = LazyLock::new(|| {
 /// Validates a registration at the API boundary: repeats are dropped, then the task list
 /// is bounded, and a review names what it reviews.
 pub(crate) fn validate_register(mut req: RegisterJudge) -> Result<RegisterJudge> {
+    check_known_agent_id("agent", &req.agent)?;
     let mut seen = std::collections::HashSet::new();
     req.tasks.retain(|t| seen.insert(t.clone()));
     if req.tasks.len() > JUDGE_TASKS_MAX {

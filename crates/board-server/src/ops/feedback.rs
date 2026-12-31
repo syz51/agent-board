@@ -146,7 +146,10 @@ pub(crate) fn normalize(text: &str, quotes: bool) -> String {
     fn flush(word: &mut String, out: &mut String) {
         let core = word.trim_end_matches(['.', ':', '-', '_']);
         let tail = &word[core.len()..];
-        if core.parse::<AgentId>().is_ok() {
+        if core
+            .parse::<AgentId>()
+            .is_ok_and(|id| id.has_known_source())
+        {
             out.push_str("AGENT");
         } else if core.chars().any(|c| c.is_alphabetic()) && core.parse::<TaskId>().is_ok() {
             out.push_str("ID");
@@ -2837,5 +2840,10 @@ mod tests {
                 "waits until N-N-N"
             );
         }
+        // Arbitrary key:value tokens with unknown prefixes stay intact instead of becoming AGENT.
+        assert_eq!(
+            normalize("requires os:macos and device:mac-pro failed", false),
+            "requires os:macos and device:mac-pro failed"
+        );
     }
 }

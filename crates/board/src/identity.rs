@@ -131,7 +131,9 @@ pub fn resolve_agent(
     nested: bool,
 ) -> Result<Option<AgentId>> {
     if let Some(id) = explicit {
-        return Ok(Some(id.parse().context("--agent")?));
+        let parsed: AgentId = id.parse().context("--agent")?;
+        parsed.check_known_source().context("--agent")?;
+        return Ok(Some(parsed));
     }
     let non_empty = |name: &str| env(name).filter(|v| !v.trim().is_empty());
     let parent = parent_agent_raw(&env);
@@ -167,9 +169,13 @@ pub fn resolve_agent(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    raw.parse()
-        .map(Some)
-        .with_context(|| format!("agent id from the environment: {raw:?}"))
+    let parsed: AgentId = raw
+        .parse()
+        .with_context(|| format!("agent id from the environment: {raw:?}"))?;
+    parsed
+        .check_known_source()
+        .with_context(|| format!("agent id from the environment: {raw:?}"))?;
+    Ok(Some(parsed))
 }
 
 /// True when the identity would come from `T3CODE_THREAD_ID`, so whether this process runs

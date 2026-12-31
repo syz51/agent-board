@@ -334,8 +334,11 @@ pub(crate) fn resolve_registration_runtime(config: &Config, agent: &AgentId) -> 
             })
             .unwrap_or(Runtime::Claude),
         // Non-LLM agents (`dispatch:<device>`, `script:<name>`) run no model;
-        // `Claude` uses `Runtime::Claude`.
-        AgentSource::Claude | AgentSource::Dispatch | AgentSource::Script => Runtime::Claude,
+        // `Claude` uses `Runtime::Claude`. Unrecognized future sources fall back here too.
+        AgentSource::Claude
+        | AgentSource::Dispatch
+        | AgentSource::Script
+        | AgentSource::Unknown => Runtime::Claude,
     }
 }
 

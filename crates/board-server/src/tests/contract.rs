@@ -268,3 +268,285 @@ async fn open_enum_unknown_values_are_rejected_on_write_endpoints() {
         .await;
     assert_rejected("POST /v1/hosts/mac/schedules source", s, &v);
 }
+
+#[tokio::test]
+async fn unknown_agent_id_sources_are_rejected_at_server_boundaries() {
+    let t = T::new();
+    let agent = "t3:known-boundary";
+    t.register(agent, None, None).await;
+    t.board("demo", &[REPO]).await;
+    let task_id = t.task(agent, "demo", "Boundary task").await;
+
+    let (s, run_val) = t
+        .call(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "board": "demo",
+                "task_id": task_id,
+                "runner": "t3",
+                "cost_units": 1,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "create baseline run: {run_val}");
+    let run_id = run_val["id"].as_str().unwrap().to_owned();
+
+    let assert_invalid = |label: &str, status: axum::http::StatusCode, v: &serde_json::Value| {
+        assert_eq!(
+            status.as_u16(),
+            400,
+            "{label}: expected 400 invalid, got {status} ({v})"
+        );
+        assert_eq!(v["code"], "invalid", "{label}: expected code=invalid ({v})");
+        let next = v["next"].as_str().unwrap_or("").trim();
+        assert!(!next.is_empty(), "{label}: error must include `next` ({v})");
+    };
+
+    // 1. X-Board-Agent header with unknown source
+    let (s, v) = t
+        .call("GET", "/v1/boards", Some("future:hdr-1"), None)
+        .await;
+    assert_invalid("X-Board-Agent on GET /v1/boards", s, &v);
+
+    // 2. RegisterAgent: id (both matching header and valid header), forked_from, parent_agent
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/agents",
+            Some("future:reg-1"),
+            Some(json!({
+                "id": "future:reg-1",
+                "runtime": "claude",
+                "device": "mac",
+            })),
+        )
+        .await;
+    assert_invalid("POST /v1/agents unknown id + header", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/agents",
+            Some(agent),
+            Some(json!({
+                "id": "future:reg-2",
+                "runtime": "claude",
+                "device": "mac",
+            })),
+        )
+        .await;
+    assert_invalid("POST /v1/agents unknown id with known header", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/agents",
+            Some("t3:known-fork-child"),
+            Some(json!({
+                "id": "t3:known-fork-child",
+                "runtime": "claude",
+                "device": "mac",
+                "forked_from": "future:orig-1",
+            })),
+        )
+        .await;
+    assert_invalid("POST /v1/agents unknown forked_from", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/agents",
+            Some("t3:known-parent-child"),
+            Some(json!({
+                "id": "t3:known-parent-child",
+                "runtime": "claude",
+                "device": "mac",
+                "parent_agent": "future:parent-1",
+            })),
+        )
+        .await;
+    assert_invalid("POST /v1/agents unknown parent_agent", s, &v);
+
+    // 3. Request bodies carrying AgentId / RequestActor
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/tasks",
+            Some(agent),
+            Some(json!({ "board": "demo", "agent": "future:task-1", "title": "Bad agent" })),
+        )
+        .await;
+    assert_invalid("POST /v1/tasks body.agent", s, &v);
+
+    let (s, v) = t
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{task_id}"),
+            Some(agent),
+            Some(json!({ "agent": "future:patch-1", "version": 1, "title": "Nope" })),
+        )
+        .await;
+    assert_invalid("PATCH /v1/tasks/{id} body.agent", s, &v);
+
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{task_id}"),
+            Some(json!({ "version": 1, "owner": "future:owner-1" })),
+        )
+        .await;
+    assert_invalid("PATCH /v1/tasks/{id} body.owner", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{task_id}/claim"),
+            Some(agent),
+            Some(json!({ "agent": "future:claim-1" })),
+        )
+        .await;
+    assert_invalid("POST /v1/tasks/{id}/claim body.agent", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/boards/demo/join",
+            Some(agent),
+            Some(json!({ "agent": "future:join-1" })),
+        )
+        .await;
+    assert_invalid("POST /v1/boards/{slug}/join body.agent", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/boards/demo/judges",
+            Some(agent),
+            Some(json!({ "agent": "future:judge-1", "kind": "verdict" })),
+        )
+        .await;
+    assert_invalid("POST /v1/boards/{slug}/judges body.agent", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/boards/demo/rank",
+            Some(agent),
+            Some(json!({ "agent": "future:rank-1", "tasks": [&task_id] })),
+        )
+        .await;
+    assert_invalid("POST /v1/boards/{slug}/rank body.agent", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "board": "demo",
+                "agent_id": "future:run-1",
+                "runner": "t3",
+                "cost_units": 1,
+            })),
+        )
+        .await;
+    assert_invalid("POST /v1/runs body.agent_id", s, &v);
+
+    let (s, v) = t
+        .call(
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({ "agent_id": "future:run-2" })),
+        )
+        .await;
+    assert_invalid("PATCH /v1/runs/{id} body.agent_id", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/leases",
+            Some(agent),
+            Some(json!({ "agent": "future:lease-1", "repo": REPO, "paths": ["src/a.rs"] })),
+        )
+        .await;
+    assert_invalid("POST /v1/leases body.agent", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/asks",
+            Some(agent),
+            Some(json!({
+                "board": "demo",
+                "agent": "future:ask-1",
+                "kind": "decision",
+                "question": "Pick one",
+                "options": ["A", "B"],
+            })),
+        )
+        .await;
+    assert_invalid("POST /v1/asks body.agent", s, &v);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/secrets",
+            Some(agent),
+            Some(json!({
+                "device": "mac",
+                "agent": "future:sec-1",
+                "session": "sess-1",
+                "label": "API key",
+                "reason": "Needed for deploy",
+                "fields": [{ "name": "token", "label": "Token" }],
+            })),
+        )
+        .await;
+    assert_invalid("POST /v1/secrets body.agent", s, &v);
+
+    // 4. Query filters and path parameters
+    let (s, v) = t
+        .call("GET", "/v1/tasks?owner=future:q-1", Some(agent), None)
+        .await;
+    assert_invalid("GET /v1/tasks?owner=unknown", s, &v);
+
+    let (s, v) = t
+        .call("GET", "/v1/leases?agent=future:q-1", Some(agent), None)
+        .await;
+    assert_invalid("GET /v1/leases?agent=unknown", s, &v);
+
+    let (s, v) = t
+        .call("GET", "/v1/runs?agent=future:q-1", Some(agent), None)
+        .await;
+    assert_invalid("GET /v1/runs?agent=unknown", s, &v);
+
+    let (s, v) = t
+        .as_user("GET", "/v1/snapshot?agent=future:q-1", None)
+        .await;
+    assert_invalid("GET /v1/snapshot?agent=unknown", s, &v);
+
+    let (s, v) = t
+        .call("GET", "/v1/agents/future:path-1", Some(agent), None)
+        .await;
+    assert_eq!(s.as_u16(), 404, "GET /v1/agents/future:path-1: {v}");
+    assert_eq!(v["code"], "not_found");
+
+    let (s, v) = t
+        .as_user("DELETE", "/v1/boards/demo/judges/future:path-1", None)
+        .await;
+    assert_eq!(
+        s.as_u16(),
+        404,
+        "DELETE /v1/boards/demo/judges/future:path-1: {v}"
+    );
+    assert_eq!(v["code"], "not_found");
+}
