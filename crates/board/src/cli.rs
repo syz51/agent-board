@@ -18,7 +18,7 @@ use clap::builder::TypedValueParser as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::client::TaskQuery;
-use crate::config::{Config, Home, TokenStore, store_token};
+use crate::config::{Config, Home, StoredToken, TokenStore, store_token};
 use crate::identity::{agent_from_env, proven_identity};
 use crate::ops::{
     self, BODY_AIM_CHARS, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS,
@@ -2962,6 +2962,32 @@ async fn report_refusal(ctx: &Ctx, route: &str, refused: &ops::Refused) {
     }
 }
 
+/// Debug builds only: milliseconds for the CLI's total HTTP request timeout instead of
+/// [`crate::client::REQUEST_TIMEOUT`], so integration tests can exercise stalled servers
+/// without waiting 20s. Release builds ignore this variable.
+#[cfg(debug_assertions)]
+pub const CLI_TIMEOUT_ENV: &str = "BOARD_CLI_TIMEOUT_MS";
+
+#[cfg(any(debug_assertions, test))]
+fn parse_cli_timeout_override(raw: Option<&str>) -> std::time::Duration {
+    let default = crate::client::REQUEST_TIMEOUT;
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(std::time::Duration::from_millis)
+        .map_or(default, |override_timeout| override_timeout.min(default))
+}
+
+fn cli_request_timeout() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    {
+        parse_cli_timeout_override(std::env::var(CLI_TIMEOUT_ENV).ok().as_deref())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        crate::client::REQUEST_TIMEOUT
+    }
+}
+
 #[allow(clippy::disallowed_methods)] // CLI wall-clock boundary
 async fn dispatch(cli: Cli) -> Result<()> {
     let home = Home::from_env()?;
@@ -2970,6 +2996,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         bail!("--register registers the --agent id: pass --agent <id> with it");
     }
     let agent = || agent_from_env(cli.agent.as_deref());
+    let request_timeout = cli_request_timeout();
+    let load_user_ctx = || Ctx::load_user_login(agent()?, Some(request_timeout));
     // --agent naming the identity the environment proves acts as that identity.
     let named_own = std::cell::Cell::new(false);
     let loaded = std::cell::OnceCell::new();
@@ -2987,7 +3015,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             crate::identity::refuse_borrowed(own.as_ref(), &named, "--agent")?;
             named_own.set(own.is_some());
         }
-        let mut ctx = Ctx::load(home.clone(), agent()?, None)?;
+        let mut ctx = Ctx::load(home.clone(), agent()?, Some(request_timeout))?;
         // A read the proxy fails while the server restarts is sent again, not left to the agent.
         ctx.client = ctx
             .client
@@ -3558,7 +3586,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             said,
         })) => {
             // The user home's approver/user login, not the session's device token; the agent is recorded.
-            let user_ctx = Ctx::load_user_login(agent()?)?;
+            let user_ctx = load_user_ctx()?;
             let bucket = ops::active_quota_bucket(&home, &user_ctx)?;
             // Resolving `--until-reset` reads usage buckets, which an approver-only token is
             // refused on; use the device's regular login when available.
@@ -3590,7 +3618,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             said,
         }) => {
             // The user home's approver/user login, not the session's device token; the agent is recorded.
-            let user_ctx = Ctx::load_user_login(agent()?)?;
+            let user_ctx = load_user_ctx()?;
             let bucket = ops::resolve_usage_bucket(
                 ops::active_quota_bucket(&home, &user_ctx)?,
                 provider,
@@ -3622,12 +3650,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 .or(answer_pos)
                 .expect("clap requires <ANSWER> or --answer");
             // The user's login, not the session's device token; the agent is recorded.
-            let ctx = Ctx::load_user_login(agent()?)?;
+            let ctx = load_user_ctx()?;
             ops::ask_approved(&ctx, id, answer, said).await?
         }
         Command::Approved(ApprovedCommand::Take { id, board: _, said }) => {
             // The user's login, not the session's device token; the agent is recorded.
-            let ctx = Ctx::load_user_login(agent()?)?;
+            let ctx = load_user_ctx()?;
             ops::task_approved_take(&ctx, &id, said).await?
         }
         Command::Approved(ApprovedCommand::Accept {
@@ -3639,7 +3667,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             said,
         }) => {
             // The user's login, not the session's device token; the agent is recorded.
-            let ctx = Ctx::load_user_login(agent()?)?;
+            let ctx = load_user_ctx()?;
             ops::task_approved_accept(&ctx, &id, priority, rank_top, claim, said).await?
         }
         Command::Approved(ApprovedCommand::Expedite {
@@ -3650,7 +3678,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             said,
         }) => {
             // The user's login, not the session's device token; the agent is recorded.
-            let ctx = Ctx::load_user_login(agent()?)?;
+            let ctx = load_user_ctx()?;
             let expedited = if clear {
                 false
             } else {
@@ -3665,12 +3693,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
             said,
         }) => {
             // The user's login, not the session's device token; the agent is recorded.
-            let ctx = Ctx::load_user_login(agent()?)?;
+            let ctx = load_user_ctx()?;
             ops::task_approved_drop(&ctx, &id, reason, said).await?
         }
         Command::Approved(ApprovedCommand::DeviceDrain { name, drain, said }) => {
             // The user's login, not the session's device token; the agent is recorded.
-            let ctx = Ctx::load_user_login(agent()?)?;
+            let ctx = load_user_ctx()?;
             ops::device_approved_drain(&ctx, &name, drain, said).await?
         }
         Command::Approved(ApprovedCommand::DeviceUpdate {
@@ -3684,7 +3712,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             said,
         }) => {
             // The user's login, not the session's device token; the agent is recorded.
-            let ctx = Ctx::load_user_login(agent()?)?;
+            let ctx = load_user_ctx()?;
             let taints = if clear_taints {
                 Some(Vec::new())
             } else if !taints.is_empty() {
@@ -3979,6 +4007,21 @@ fn parse_task_lists(lists: &[String]) -> Result<Vec<TaskId>> {
         .collect()
 }
 
+/// Persists the login token before writing `config.toml`: the hook relay stamps only
+/// `config.toml`'s mtime to trigger a reload, so writing `config.toml` last ensures any
+/// reload observes the new token and a failed token write leaves `config.toml` untouched.
+fn write_login(
+    home: &Home,
+    config: &Config,
+    token: &str,
+    store: impl FnOnce(&Home, &str) -> Result<StoredToken>,
+    save: impl FnOnce(&Config, &Home) -> Result<()>,
+) -> Result<StoredToken> {
+    let stored = store(home, token)?;
+    save(config, home)?;
+    Ok(stored)
+}
+
 fn login(home: &Home, server: String, device: DeviceName) -> Result<()> {
     let server = server.trim().trim_end_matches('/').to_owned();
     if !(server.starts_with("http://") || server.starts_with("https://")) {
@@ -3995,8 +4038,7 @@ fn login(home: &Home, server: String, device: DeviceName) -> Result<()> {
     let mut config = Config::load(home)?;
     config.server = Some(server.clone());
     config.device = Some(device.clone());
-    config.save(home)?;
-    let stored = store_token(home, token)?;
+    let stored = write_login(home, &config, token, store_token, Config::save)?;
     let place = match stored.store {
         TokenStore::Keychain => format!(
             "the macOS Keychain and {} (mode 0600)",
@@ -7283,6 +7325,77 @@ mod tests {
                 && update_help.contains("keeps the owner")
                 && update_help.contains("no idle \"away\" wake"),
             "{update_help}"
+        );
+    }
+
+    #[test]
+    fn write_login_stores_token_before_saving_config_and_skips_config_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let config = Config {
+            server: Some("https://board.example.ts.net".into()),
+            device: Some("mac-air".parse().unwrap()),
+            ..Config::default()
+        };
+
+        let order = std::cell::RefCell::new(Vec::new());
+        let stored = write_login(
+            &home,
+            &config,
+            "tok-123",
+            |_home, _token| {
+                order.borrow_mut().push("store_token");
+                Ok(StoredToken {
+                    store: TokenStore::File,
+                    note: None,
+                })
+            },
+            |_cfg, _home| {
+                order.borrow_mut().push("config.save");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(stored.store, TokenStore::File);
+        assert_eq!(*order.borrow(), ["store_token", "config.save"]);
+
+        let mut saved = false;
+        let err = write_login(
+            &home,
+            &config,
+            "tok-123",
+            |_home, _token| anyhow::bail!("token write failed"),
+            |_cfg, _home| {
+                saved = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("token write failed"), "{err:#}");
+        assert!(!saved, "config.save must not run when store_token fails");
+    }
+
+    #[test]
+    fn parse_cli_timeout_override_defaults_and_caps_at_request_timeout() {
+        assert_eq!(
+            parse_cli_timeout_override(None),
+            crate::client::REQUEST_TIMEOUT
+        );
+        assert_eq!(
+            parse_cli_timeout_override(Some("0")),
+            crate::client::REQUEST_TIMEOUT
+        );
+        assert_eq!(
+            parse_cli_timeout_override(Some("not-a-number")),
+            crate::client::REQUEST_TIMEOUT
+        );
+        assert_eq!(
+            parse_cli_timeout_override(Some("250")),
+            std::time::Duration::from_millis(250)
+        );
+        assert_eq!(
+            parse_cli_timeout_override(Some("999999")),
+            crate::client::REQUEST_TIMEOUT
         );
     }
 }

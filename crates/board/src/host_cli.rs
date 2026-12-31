@@ -704,7 +704,7 @@ pub(crate) fn build_rpc_client(
                 "run `board login` with a --user token or set BOARD_TOKEN",
             )
         })?;
-    Client::new(server, token, None, None).map_err(|err| {
+    Client::new(server, token, None, Some(crate::client::REQUEST_TIMEOUT)).map_err(|err| {
         HostError::new(
             "client_error",
             format!("{err:#}"),

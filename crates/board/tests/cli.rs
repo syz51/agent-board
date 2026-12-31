@@ -10559,3 +10559,194 @@ fn cli_update_parent_sets_clears_preserves_and_refuses_invalid_parents() {
 
     server_handle.abort();
 }
+
+#[test]
+fn cli_request_to_unresponsive_server_fails_after_timeout_with_next_steps() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    // 1. Server accepts TCP connections and never answers at all -> read CLI command fails
+    //    promptly after the bounded total timeout with next-step guidance.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let stop_silent = Arc::new(AtomicBool::new(false));
+    let stop_silent_bg = Arc::clone(&stop_silent);
+    silent.set_nonblocking(true).unwrap();
+    let silent_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_silent_bg.load(Ordering::SeqCst) {
+            match silent.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_for(dir.path(), &format!("http://{silent_addr}"));
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let started = Instant::now();
+    let out = board(
+        &home,
+        &cwd,
+        &[("BOARD_CLI_TIMEOUT_MS", "200")],
+        &["boards"],
+        "",
+    );
+    let elapsed = started.elapsed();
+    stop_silent.store(true, Ordering::SeqCst);
+    let _ = silent_thread.join();
+
+    assert!(
+        !out.status.success(),
+        "expected unresponsive server to fail; stdout={}",
+        stdout(&out)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "CLI must fail promptly at timeout; elapsed={elapsed:?}"
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("board server did not answer within 200ms")
+            && err.contains("no change was sent")
+            && err.contains("repeat"),
+        "expected actionable read timeout guidance, got: {err}"
+    );
+
+    // 2. Server answers agent registration lookup (`GET /v1/agents/...`), then stalls on the
+    //    write (`POST /v1/tasks/factory-1/claim`) -> write CLI command fails after the total
+    //    timeout and tells the caller to check with a read before repeating.
+    let stall_write = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_addr = stall_write.local_addr().unwrap();
+    let stop_write = Arc::new(AtomicBool::new(false));
+    let stop_write_bg = Arc::clone(&stop_write);
+    stall_write.set_nonblocking(true).unwrap();
+    let agent_body =
+        serde_json::to_string(&agent_fixture(ME, DEVICE, board_proto::AgentState::Running))
+            .unwrap();
+    let write_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_write_bg.load(Ordering::SeqCst) {
+            match stall_write.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /v1/agents/") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            agent_body.len(),
+                            agent_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    } else {
+                        held.push(stream);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    std::fs::write(
+        home.join("config.toml"),
+        format!("server = \"http://{stall_addr}\"\ndevice = \"{DEVICE}\"\n"),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let out = board(
+        &home,
+        &cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_CLI_TIMEOUT_MS", "200"),
+        ],
+        &["claim", "factory-1"],
+        "",
+    );
+    let elapsed = started.elapsed();
+    stop_write.store(true, Ordering::SeqCst);
+    let _ = write_thread.join();
+
+    assert!(
+        !out.status.success(),
+        "expected stalled write to fail; stdout={}",
+        stdout(&out)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "CLI write must fail promptly at timeout; elapsed={elapsed:?}"
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("board server did not answer within 200ms")
+            && err
+                .contains("check with a read whether this change took effect before you repeat it"),
+        "expected actionable write timeout guidance, got: {err}"
+    );
+}
+
+#[test]
+fn login_leaves_existing_config_untouched_when_token_storage_fails() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("existing");
+    std::fs::create_dir_all(&home).unwrap();
+    let original_config = "server = \"https://old.example.ts.net\"\ndevice = \"old-dev\"\n";
+    std::fs::write(home.join("config.toml"), original_config).unwrap();
+    std::fs::write(home.join("token"), "old-token").unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_board"))
+        .args([
+            "login",
+            "--server",
+            "https://new.example.ts.net",
+            "--device",
+            "new-dev",
+        ])
+        .env("BOARD_HOME", &home)
+        .env("BOARD_KEYCHAIN", "0")
+        .env_remove("BOARD_TOKEN")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Spaces make `store_token` reject the token before writing it.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"invalid token with spaces\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "expected invalid token to fail");
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        original_config,
+        "config.toml must stay untouched when store_token fails"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("token")).unwrap(),
+        "old-token"
+    );
+}

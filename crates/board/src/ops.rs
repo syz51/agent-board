@@ -104,7 +104,7 @@ impl Ctx {
     /// token of the user home ([`Home::user_from_env`]), never the session's `BOARD_TOKEN`.
     /// `agent` is who runs the command, which the server records. Refuses when the home
     /// holds no login.
-    pub fn load_user_login(agent: Option<AgentId>) -> Result<Self> {
+    pub fn load_user_login(agent: Option<AgentId>, timeout: Option<Duration>) -> Result<Self> {
         let home = Home::user_from_env()?;
         let config = Config::load(&home)?;
         let missing = || {
@@ -124,7 +124,7 @@ impl Ctx {
         let Some(token) = load_stored_token(&home)? else {
             return Err(missing());
         };
-        let client = Client::new(server, token, agent, None)?;
+        let client = Client::new(server, token, agent, timeout)?;
         let cwd = std::env::current_dir().unwrap_or_default();
         Ok(Self {
             home,
