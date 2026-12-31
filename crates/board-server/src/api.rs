@@ -15,12 +15,12 @@ use axum::{Json, Router};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentState, AgentStateUpdate,
     AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain,
-    ApprovedProposalAccept, ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake,
-    ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
-    CancelSecretPrompt, ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard,
-    CreateDevice, CreateFeedback, CreateLeases, CreateRun, CreateSecretPrompt, CreateTask,
-    CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat, DeviceInfo, DeviceName,
-    DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DeviceToken,
+    ApprovedDeviceUpdate, ApprovedProposalAccept, ApprovedTaskDrop, ApprovedTaskExpedite,
+    ApprovedTaskTake, ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest,
+    CancelRunResponse, CancelSecretPrompt, ClaimCoordinator, ClaimTask, ClientError, CreateAsk,
+    CreateBoard, CreateDevice, CreateFeedback, CreateLeases, CreateRun, CreateSecretPrompt,
+    CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat, DeviceInfo,
+    DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DeviceToken,
     DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType,
     FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse,
     HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, Lease, LeaseResult, MarkSeen, Note,
@@ -194,6 +194,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(
             "/admin/devices/{name}/approved-drain",
             post(approved_drain_device),
+        )
+        .route(
+            "/admin/devices/{name}/approved-update",
+            post(approved_update_device),
         )
         .fallback(unknown_api)
         .layer(middleware::from_fn_with_state(state.clone(), record_errors));
@@ -1786,6 +1790,7 @@ struct SnapshotQuery {
     kind: Option<SnapshotKind>,
     since: Option<i64>,
     format: Option<SnapshotFormat>,
+    board: Option<BoardSlug>,
 }
 
 async fn show_snapshot(
@@ -1814,6 +1819,7 @@ async fn show_snapshot(
         kind: q.kind.unwrap_or(SnapshotKind::Full),
         since: q.since,
         format: q.format.unwrap_or_default(),
+        board: q.board,
     };
     let snapshot = if advance {
         // Rendered on a read connection, so snapshots of many agents render at once and
@@ -2594,6 +2600,35 @@ async fn approved_drain_device(
         .write(move |cx| {
             get_agent(cx, &agent)?;
             devices::approved_drain(cx, &name, &agent, &req, approver_device.as_ref())
+        })
+        .await?;
+    Ok(Json(entry))
+}
+
+/// `POST /v1/admin/devices/{name}/approved-update`: updates a device's plane governance
+/// metadata when the user explicitly approved it in their own words
+/// (`board approved device-update`).
+async fn approved_update_device(
+    State(state): State<AppState>,
+    ApprovedCaller(caller): ApprovedCaller,
+    Path(name): Path<String>,
+    Body(req): Body<ApprovedDeviceUpdate>,
+) -> Result<Json<DeviceEntry>> {
+    if !caller.can_approve() {
+        return Err(forbidden(
+            "only an approver or user login may apply an approved device update",
+            "run `board approved device-update <name> --preference <n> --said \"<their words>\"` \
+             where the user home holds a login with a token created with --approver (or --user)",
+        ));
+    }
+    let name: DeviceName = parse_path(&name)?;
+    let req = devices::validate_approved_update(req)?;
+    let agent = caller.agent()?.clone();
+    let approver_device = caller.device().cloned();
+    let entry = state
+        .write(move |cx| {
+            get_agent(cx, &agent)?;
+            devices::approved_update(cx, &name, &agent, req, approver_device.as_ref())
         })
         .await?;
     Ok(Json(entry))

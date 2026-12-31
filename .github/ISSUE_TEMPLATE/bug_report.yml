@@ -14,9 +14,12 @@ body:
       options:
         - Server (board serve)
         - CLI
-        - MCP server (board mcp)
+        - Stdio MCP server (board mcp)
+        - Remote MCP HTTP gateway (board mcp-http)
         - Hooks (board hook)
-        - Daemon (board watch)
+        - Daemon & runners (board watch)
+        - Interactive host / PR watch (board host / board pr)
+        - Secrets / Host telemetry & schedules (board secrets / board report-host)
         - Installers (board install)
         - Web view
         - Container image or deployment
@@ -50,7 +53,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      placeholder: macOS 26 arm64, Claude Code 3.1 inside T3 Code; server in the container image
+      placeholder: macOS arm64 / Ubuntu 24.04; Antigravity (ACP), Claude Code, Codex, OpenCode, or Orca; server in container image
   - type: textarea
     id: logs
     attributes:

@@ -25,21 +25,37 @@ inset panel, and lists that run edge to edge across it.
   colours stay, always with a shape and a word: board tallies spell out "3 done 1 review"
   after a dot of each bar colour. Agent and board states are one style everywhere: a dot and
   a word, no pill.
-- **Navigation**: Home, Needs you and Agents; the sidebar on wide screens, a top bar and
-  bottom tabs on phones. Counts there are what waits on the user, in one pill: filled amber
-  for the total (Needs you), tinted amber for a board's share of it. Home has no count; its
-  Since you last looked says what is new. A count that cannot load is an offline mark, and
-  boards that cannot load are placeholder rows. On a board or a task the sidebar marks the
-  board, not Home.
+- **Navigation**: Home, Needs you (asks and ephemeral secret prompts), Runs, Health,
+  Schedules, and Agents; the sidebar on wide screens, a top bar and bottom tabs on phones.
+  Counts in navigation stay restrained: a filled amber pill for waiting asks on Needs you,
+  a tinted amber pill for each board's open asks, and a neutral pill for active runs on
+  Runs. Home has no count; its Since you last looked says what is new. A count that cannot
+  load is an offline mark, and boards that cannot load are placeholder rows. On a board or
+  a task the sidebar marks the board, not Home; `/secrets` highlights Needs you and `/fleet`
+  redirects to `/health`.
 - **Home**: what the user follows, in sections they collapse and reorder: waiting asks (a
   left edge in each kind's colour, as on Needs you, and an Answer cue on hover), the boards,
   tasks in progress across boards (Doing and Review under their own headings), and what
   changed since they last looked. Finished tasks there are one-line rows whose summary
-  opens on demand. Needs you holds only asks, the things that wait on the user. Board
+  opens on demand. Needs you holds asks waiting on the user, while `/secrets` and
+  `/secrets/$id` provide the Tailscale-only fallback cards for ephemeral secret entry
+  linked from Telegram notices (never storing or logging secret values). Board
   status groups collapse, with the chevron left of the label as on Home, and done starts
-  collapsed. What a task waits for (blockers, a start date) is muted text with an icon;
-  outlined chips are tags only. A board with nothing to filter has no filter bar. On phones
-  a task row's time sits on its title line.
+  collapsed. What a task waits for (blockers, a start date, an offline device) is muted text
+  with an icon; outlined chips are tags only. A board with nothing to filter has no filter
+  bar. On phones a task row's time sits on its title line.
+- **Runs (`/runs`, `/runs/$id`)**: unified ledger of managed and interactive runs across
+  devices with filter controls (active, origin, kind, device, board, state). Selecting a run
+  opens its live event stream, metadata, and operator controls (steer and cancel) without
+  leaving the panel chrome.
+- **Health (`/health`)**: unified operations view covering fleet posture, device liveness
+  (heartbeat, telemetry, or token-only, with asleep state for intermittent laptops), host
+  resource/service/backup/alert summaries, usage quota buckets, and scheduler policy,
+  telemetry, and autotune evaluation history.
+- **Schedules (`/schedules`)**: cross-machine scheduled-job inventory (`launchd`, `systemd`,
+  `crontab`, and interactive host schedules) grouped by host or category or switched to a
+  timeline view, with OS maintenance jobs hidden by default (`include_os` toggle) and
+  per-job run history on demand.
 - **Asks**: a filled Send closes the answer group at its left, under the options and a
   two-line field that grows, so it plainly sends either; Cmd or Ctrl with Enter sends from
   the field. A single ask is titled with its kind ("Decision · Ask #9"), across the content

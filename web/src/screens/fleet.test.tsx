@@ -453,4 +453,129 @@ describe("Fleet redirect to HealthScreen", () => {
       globalThis.fetch = original;
     }
   });
+
+  test("edits device preference inline, validates range, and surfaces server errors", async () => {
+    const localState = new DevState(() => now);
+    const calls: { url: string; method: string | undefined; body: string | undefined }[] = [];
+    const original = globalThis.fetch;
+    let failNext = true;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, body });
+      if (url.startsWith("/v1/admin/devices/") && init?.method === "PATCH") {
+        if (failNext) {
+          failNext = false;
+          return Response.json(
+            {
+              code: "forbidden",
+              message: "only the user may do this",
+              next: "sign in via Tailscale",
+            },
+            { status: 403 },
+          );
+        }
+        const name = decodeURIComponent(url.slice("/v1/admin/devices/".length));
+        return Response.json(localState.updateDevice(name, JSON.parse(body ?? "{}")));
+      }
+      if (url === "/v1/devices") {
+        return Response.json(localState.devices());
+      }
+      if (url.startsWith("/v1/health/overview")) {
+        return Response.json(localState.healthOverview(new URLSearchParams()));
+      }
+      if (url.startsWith("/v1/stats/scheduler")) {
+        return Response.json(localState.schedulerStats(new URLSearchParams()));
+      }
+      if (url.startsWith("/v1/scheduler/policy")) {
+        return Response.json(localState.schedulerPolicy());
+      }
+      if (url.startsWith("/v1/scheduler/evaluations")) {
+        return Response.json(localState.schedulerEvaluations(new URLSearchParams()));
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const { container } = await renderRoute("/fleet", {
+        seed(client) {
+          client.setQueryData(queries.boards().queryKey, localState.boards());
+          client.setQueryData(queries.agents().queryKey, localState.agents(new URLSearchParams()));
+          client.setQueryData(
+            queries.openAsks().queryKey,
+            localState.asks(new URLSearchParams({ status: "open" })),
+          );
+          client.setQueryData(
+            queries.activeRuns().queryKey,
+            localState.runs(new URLSearchParams({ active: "true" })),
+          );
+          client.setQueryData(queries.devices().queryKey, localState.devices());
+          client.setQueryData(queries.usageBuckets().queryKey, localState.usageBuckets());
+          client.setQueryData(queries.schedulerPolicy().queryKey, localState.schedulerPolicy());
+          client.setQueryData(
+            queries.schedulerStats(7).queryKey,
+            localState.schedulerStats(new URLSearchParams()),
+          );
+          client.setQueryData(
+            queries.schedulerEvaluations(20).queryKey,
+            localState.schedulerEvaluations(new URLSearchParams()),
+          );
+          client.setQueryData(
+            queries.healthOverview(7).queryKey,
+            localState.healthOverview(new URLSearchParams()),
+          );
+        },
+      });
+
+      const editBtn = screen.getByRole("button", { name: "Edit preference for mac-pro" });
+      fireEvent.click(editBtn);
+
+      const input = screen.getByLabelText("Preference for mac-pro");
+      const saveBtn = screen.getByRole("button", { name: "Save" });
+
+      fireEvent.change(input, { target: { value: "1001" } });
+      expect((saveBtn as HTMLButtonElement).disabled).toBe(true);
+
+      fireEvent.change(input, { target: { value: "20" } });
+      expect((saveBtn as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(saveBtn);
+
+      await waitFor(() => {
+        expect(screen.getByText("only the user may do this")).toBeTruthy();
+      });
+
+      // Cancelling after an error closes the editor and clears the stale error banner.
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => {
+        expect(screen.queryByText("only the user may do this")).toBeNull();
+      });
+
+      // Re-open and save cleanly.
+      fireEvent.click(screen.getByRole("button", { name: "Edit preference for mac-pro" }));
+      fireEvent.change(screen.getByLabelText("Preference for mac-pro"), {
+        target: { value: "20" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => {
+        expect(
+          calls.some(
+            (c) =>
+              c.method === "PATCH" &&
+              c.url === "/v1/admin/devices/mac-pro" &&
+              c.body === '{"preference":20}',
+          ),
+        ).toBe(true);
+      });
+      await waitFor(() => {
+        expect(
+          screen.getByRole("button", { name: "Edit preference for mac-pro" }).textContent,
+        ).toContain("Pref 20");
+      });
+
+      expect(container.querySelectorAll("[style]").length).toBe(0);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
 });

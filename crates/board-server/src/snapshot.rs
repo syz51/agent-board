@@ -297,6 +297,7 @@ pub(crate) struct Request {
     pub kind: SnapshotKind,
     pub since: Option<i64>,
     pub format: SnapshotFormat,
+    pub board: Option<BoardSlug>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -332,7 +333,13 @@ pub(crate) fn snapshot(cx: &Ctx<'_>, req: Request) -> Result<Rendered> {
     let (cursor, shown) = (seen.0, seen.1.as_deref());
     let since = req.since.unwrap_or(cursor);
     let seq = cx.max_seq()?;
-    let board = primary_board(cx, &agent)?;
+    let board = match &req.board {
+        Some(slug) => {
+            get_board_uncounted(cx, slug)?;
+            Some(slug.clone())
+        }
+        None => primary_board(cx, &agent)?,
+    };
     let board_counts = board
         .as_ref()
         .map(|b| counts(cx, b).map(Counts::from))
@@ -824,7 +831,9 @@ fn paused_or_over(
 }
 
 /// The board a snapshot is about: the board of the agent's task in `doing`, else a board
-/// it joined that covers its repo, else its first board, else a board covering its repo.
+/// on which it holds live coordinator, judge, or managed-run rights (preferring one that
+/// covers its repo), else a board it joined that covers its repo, else its first board,
+/// else a board covering its repo.
 fn primary_board(cx: &Ctx<'_>, agent: &Agent) -> Result<Option<BoardSlug>> {
     let doing: Option<String> = cx
         .db
@@ -838,11 +847,22 @@ fn primary_board(cx: &Ctx<'_>, agent: &Agent) -> Result<Option<BoardSlug>> {
     if let Some(board) = doing {
         return Ok(Some(parse_id(&board)?));
     }
-    let joined = agent_boards(cx, &agent.id)?;
     let by_repo = match &agent.repo {
         Some(repo) => boards_for_repo(cx, repo)?,
         None => Vec::new(),
     };
+    let rights: Vec<BoardSlug> = crate::ops::judges::boards_with_rights(cx, &agent.id)?
+        .into_iter()
+        .map(|s| parse_id(&s))
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some(board) = rights
+        .iter()
+        .find(|b| by_repo.contains(b))
+        .or(rights.first())
+    {
+        return Ok(Some(board.clone()));
+    }
+    let joined = agent_boards(cx, &agent.id)?;
     Ok(joined
         .iter()
         .find(|b| by_repo.contains(b))

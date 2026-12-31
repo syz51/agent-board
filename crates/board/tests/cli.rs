@@ -730,10 +730,16 @@ fn add_feedback_ask_answer_log_and_snapshot_send_their_bodies() {
         (
             q["agent"].as_str(),
             q["kind"].as_str(),
-            q["format"].as_str()
+            q["format"].as_str(),
+            q.get("board").map(String::as_str),
         ),
-        (ME, "full", "lines")
+        (ME, "full", "lines", None)
     );
+
+    let out = e.run(&["snapshot", "--board", "beta"]);
+    assert_eq!(stdout(&out).trim(), "<board>x</board>");
+    let q = e.stub.requests_to("GET /v1/snapshot")[1].query_pairs();
+    assert_eq!(q.get("board").map(String::as_str), Some("beta"));
 }
 
 #[test]
@@ -1752,19 +1758,26 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
         "PATCH /v1/tasks/factory-7",
         task_fixture("factory-7", "Later"),
     );
-    let out = e.run(&["update", "factory-7", "--not-before", "none"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let body = &e.stub.requests_to("PATCH /v1/tasks/factory-7")[0].body;
-    assert_eq!(body["not_before"], Value::Null);
-    assert!(body.as_object().unwrap().contains_key("not_before"));
+    for clear in ["none", "null", "NULL", ""] {
+        let before = e.stub.requests_to("PATCH /v1/tasks/factory-7").len();
+        let out = e.run(&["update", "factory-7", "--not-before", clear]);
+        assert!(out.status.success(), "{clear:?}: {}", stderr(&out));
+        let body = &e.stub.requests_to("PATCH /v1/tasks/factory-7")[before].body;
+        assert_eq!(body["not_before"], Value::Null, "{clear:?}");
+        assert!(
+            body.as_object().unwrap().contains_key("not_before"),
+            "{clear:?}"
+        );
+    }
     // A passed date is not shown as a wait.
     let mut passed = waiting.clone();
     passed.not_before = Some("2020-01-01T00:00:00Z".parse().unwrap());
     e.stub.on("PATCH /v1/tasks/factory-7", &passed);
+    let before = e.stub.requests_to("PATCH /v1/tasks/factory-7").len();
     let out = e.run(&["update", "factory-7", "--priority", "p1"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stdout(&out).contains("waits until"), "{}", stdout(&out));
-    let body = &e.stub.requests_to("PATCH /v1/tasks/factory-7")[1].body;
+    let body = &e.stub.requests_to("PATCH /v1/tasks/factory-7")[before].body;
     assert!(
         !body.as_object().unwrap().contains_key("not_before"),
         "{body}"
@@ -1780,7 +1793,9 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
     ]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("neither a date (YYYY-MM-DD) nor an RFC 3339 time"),
+        stderr(&out).contains(
+            "neither a date (YYYY-MM-DD) nor an RFC 3339 time; send one, or none to clear it"
+        ),
         "{}",
         stderr(&out)
     );
@@ -6176,6 +6191,96 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
     );
     assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
     assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // `board approved device-update` updates governance metadata using the user/approver
+    // login (ignoring `BOARD_TOKEN`), and refuses an empty update before making a request.
+    let updated_device = json!({
+        "name": "laptop-pro",
+        "role": "runner",
+        "status": "online",
+        "drain": false,
+        "sleepable": true,
+        "taints": [],
+        "preference": 5,
+        "capabilities": [],
+        "runners": [],
+        "repos": [],
+        "protocol_features": [],
+    });
+    e.stub.on(
+        "POST /v1/admin/devices/laptop-pro/approved-update",
+        &updated_device,
+    );
+    let empty_err = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "device-update",
+            "laptop-pro",
+            "--said",
+            "Nothing specified.",
+        ],
+        "",
+    );
+    assert!(!empty_err.status.success());
+    assert!(
+        stderr(&empty_err).contains("no device fields specified"),
+        "{}",
+        stderr(&empty_err)
+    );
+    assert!(
+        e.stub
+            .requests_to("POST /v1/admin/devices/laptop-pro/approved-update")
+            .is_empty()
+    );
+
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+            ("BOARD_TOKEN", "session-device-token-must-be-ignored"),
+        ],
+        &[
+            "approved",
+            "device-update",
+            "laptop-pro",
+            "--preference",
+            "5",
+            "--sleepable",
+            "true",
+            "--clear-taints",
+            "--said",
+            "Set laptop-pro preference to 5.",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/admin/devices/laptop-pro/approved-update")[0];
+    assert_eq!(
+        sent.body,
+        json!({
+            "said": "Set laptop-pro preference to 5.",
+            "preference": 5,
+            "sleepable": true,
+            "taints": [],
+        })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
 }
 
 #[test]
@@ -9918,6 +10023,81 @@ fn log_since_accepts_duration_rfc3339_seq_and_defaults_to_newest() {
     let err = stderr(&bad);
     assert!(err.contains("RFC 3339"), "{err}");
     assert!(err.contains("event sequence number"), "{err}");
+
+    server_handle.abort();
+}
+
+#[test]
+fn ls_refuses_unknown_board_with_same_not_found_as_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let device: board_proto::DeviceName = DEVICE.parse().unwrap();
+    let token = board_server::create_device(&db_path, &device, true).unwrap();
+    let srv_cfg = board_server::ServerConfig::new(&db_path);
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(at()));
+    let state = board_server::AppState::new(db, &srv_cfg, clock);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (addr, handle)
+    });
+
+    let url = format!("http://{addr}");
+    let home = home_for(dir.path(), &url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let run = |args: &[&str]| {
+        board(
+            &home,
+            &cwd,
+            &[("BOARD_AGENT", ME), ("BOARD_TOKEN", token.as_str())],
+            args,
+            "",
+        )
+    };
+
+    let created = run(&["board", "create", "factory", "--title", "Factory"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+
+    let add_err = run(&["add", "Missing board", "--board", "nosuch"]);
+    assert!(!add_err.status.success());
+    let add_stderr = stderr(&add_err);
+    assert!(add_stderr.contains("not_found"), "{add_stderr}");
+    assert!(
+        add_stderr.contains("board nosuch does not exist"),
+        "{add_stderr}"
+    );
+    assert!(add_stderr.contains("lists the boards"), "{add_stderr}");
+
+    for args in [
+        &["ls", "--board", "nosuch"][..],
+        &["ls", "--board", "nosuch", "--search", "x"][..],
+        &["ls", "nosuch"][..],
+    ] {
+        let out = run(args);
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for {args:?}, stdout: {}",
+            stdout(&out)
+        );
+        let err = stderr(&out);
+        assert_eq!(err, add_stderr, "args={args:?}");
+    }
+
+    // An existing empty board still exits 0 and prints "no tasks".
+    let empty = run(&["ls", "--board", "factory"]);
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    assert_eq!(stdout(&empty).trim(), "no tasks");
 
     server_handle.abort();
 }

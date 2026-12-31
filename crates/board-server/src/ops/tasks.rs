@@ -1555,7 +1555,12 @@ fn search_query(words: &[String], any: bool) -> Option<String> {
 }
 
 pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
-    let board = filter.board.as_ref().map(|b| b.as_str().to_owned());
+    let board = if let Some(board) = &filter.board {
+        get_board_uncounted(cx, board)?;
+        Some(board.as_str().to_owned())
+    } else {
+        None
+    };
     let mut status_vals: Vec<&'static str> = Vec::new();
     for status in filter.statuses {
         let s = status_str(status);

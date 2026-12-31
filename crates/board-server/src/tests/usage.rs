@@ -313,12 +313,66 @@ async fn only_the_user_lowers_the_usage_reserve_or_turns_it_off() {
         .await;
     t.ok("PUT", "/v1/usage/reserve", Some(ME), reserve(json!(6.0)))
         .await;
-    for r in [json!(5.5), Value::Null] {
-        let (code, err, v) = t
-            .fail("PUT", "/v1/usage/reserve", Some(ME), reserve(r))
-            .await;
-        assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+    let assert_device_refusal = |v: &Value, provider: &str, account: &str| {
+        assert_eq!(
+            v["message"].as_str(),
+            Some("only the user may lower the usage reserve or turn it off"),
+            "{v}"
+        );
+        let next = v["next"].as_str().unwrap_or("");
+        assert!(
+            next.contains("as the user, run the command with your own user token (the `--user` login, via `BOARD_HOME` or `BOARD_TOKEN`)"),
+            "refusal should name the user route without leaking a home path: {v}"
+        );
+        assert!(
+            next.contains("as an agent, ask the user (ask_user) to change it"),
+            "refusal should tell an agent to ask the user: {v}"
+        );
+        assert!(
+            next.contains(&format!(
+                "board approved usage --provider {provider} --account {account} --reserve <n|off> --said"
+            )),
+            "refusal should name the approved-usage command for {provider}/{account}: {v}"
+        );
+        for leaked in [
+            "agent-board-user",
+            "BOARD_USER_HOME",
+            ".local/share",
+            "~/",
+            "/Users/",
+            "/home/",
+        ] {
+            assert!(
+                !next.contains(leaked),
+                "refusal must not leak user-token home path ({leaked}): {v}"
+            );
+        }
+    };
+    for caller in [Some(ME), None] {
+        for r in [json!(5.5), Value::Null] {
+            let (code, err, v) = t.fail("PUT", "/v1/usage/reserve", caller, reserve(r)).await;
+            assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+            assert_device_refusal(&v, "anthropic", "default");
+        }
     }
+    // Bucket reserve route uses the same device-caller refusal naming that bucket.
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default/reserve",
+        None,
+        reserve(json!(8.0)),
+    )
+    .await;
+    let (code, err, v) = t
+        .fail(
+            "PUT",
+            "/v1/usage/antigravity/default/reserve",
+            None,
+            reserve(json!(5.0)),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+    assert_device_refusal(&v, "antigravity", "default");
     for r in [json!(-1.0), json!(100.0)] {
         let (code, _, v) = t
             .fail("PUT", "/v1/usage/reserve", Some(ME), reserve(r))

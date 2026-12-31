@@ -364,7 +364,8 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
         json!({"agent": "t3:thread-1", "kind": "decision", "text": "x"})
     );
 
-    // A JSON null clears not_before, as `none` does; absent leaves it alone.
+    // JSON null, "none", "null" (case-insensitive), and "" clear not_before; absent leaves it
+    // alone; malformed dates fail with the actionable hint before sending a PATCH.
     stub.on(
         "PATCH /v1/tasks/factory-12",
         task_fixture("factory-12", "Fix the parser"),
@@ -372,16 +373,42 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
     for (id, args) in [
         (6, json!({"id": "factory-12", "not_before": null})),
         (7, json!({"id": "factory-12", "not_before": "none"})),
+        (14, json!({"id": "factory-12", "not_before": "null"})),
+        (15, json!({"id": "factory-12", "not_before": "NULL"})),
+        (16, json!({"id": "factory-12", "not_before": ""})),
         (8, json!({"id": "factory-12", "priority": "p2"})),
     ] {
         let updated = mcp.call(id, "task_update", args);
         assert_ne!(updated["isError"], true, "{updated}");
     }
+    let bad_nb = mcp.call(
+        17,
+        "task_update",
+        json!({"id": "factory-12", "not_before": "not-a-date"}),
+    );
+    assert_eq!(bad_nb["isError"], true, "{bad_nb}");
+    assert!(
+        text(&bad_nb).contains(
+            "neither a date (YYYY-MM-DD) nor an RFC 3339 time; send one, or none to clear it"
+        ),
+        "{bad_nb}"
+    );
     let patches = stub.requests_to("PATCH /v1/tasks/factory-12");
     let sent: Vec<Option<&Value>> = patches.iter().map(|p| p.body.get("not_before")).collect();
-    assert_eq!(sent, [Some(&Value::Null), Some(&Value::Null), None]);
+    assert_eq!(
+        sent,
+        [
+            Some(&Value::Null),
+            Some(&Value::Null),
+            Some(&Value::Null),
+            Some(&Value::Null),
+            Some(&Value::Null),
+            None,
+        ]
+    );
 
     // rank takes a number, and a JSON null clears it; absent leaves it alone.
+    let rank_base = stub.requests_to("PATCH /v1/tasks/factory-12").len();
     for (id, args) in [
         (9, json!({"id": "factory-12", "rank": 2})),
         (10, json!({"id": "factory-12", "rank": null})),
@@ -390,11 +417,11 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
         assert_ne!(updated["isError"], true, "{updated}");
     }
     let patches = stub.requests_to("PATCH /v1/tasks/factory-12");
-    let sent: Vec<Option<&Value>> = patches.iter().map(|p| p.body.get("rank")).collect();
-    assert_eq!(
-        sent,
-        [None, None, None, Some(&json!(2)), Some(&Value::Null)]
-    );
+    let sent: Vec<Option<&Value>> = patches[rank_base..]
+        .iter()
+        .map(|p| p.body.get("rank"))
+        .collect();
+    assert_eq!(sent, [Some(&json!(2)), Some(&Value::Null)]);
 
     // repo normalizes URLs/keys, and null or "none" clears it.
     let base_patches = stub.requests_to("PATCH /v1/tasks/factory-12").len();
@@ -3939,4 +3966,192 @@ fn stdio_mcp_host_tools_enforce_managed_worker_gate_and_missing_host_error() {
         "{projs_txt}"
     );
     assert!(!projs_txt.contains("BOARD_MANAGED"), "{projs_txt}");
+}
+
+#[test]
+fn task_list_refuses_unknown_board_with_same_not_found_as_task_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let device: board_proto::DeviceName = DEVICE.parse().unwrap();
+    let token = board_server::create_device(&db_path, &device, true).unwrap();
+    let srv_cfg = board_server::ServerConfig::new(&db_path);
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(at()));
+    let state = board_server::AppState::new(db, &srv_cfg, clock);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (addr, handle)
+    });
+
+    let url = format!("http://{addr}");
+    let home = home_for(dir.path(), &url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Create one real board so we can confirm an existing empty board still succeeds.
+    let created = board(
+        &home,
+        &cwd,
+        &[
+            ("BOARD_AGENT", "t3:thread-1"),
+            ("BOARD_TOKEN", token.as_str()),
+        ],
+        &["board", "create", "factory", "--title", "Factory"],
+        "",
+    );
+    assert!(created.status.success(), "{}", stderr(&created));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_board"))
+        .arg("mcp")
+        .current_dir(&cwd)
+        .env("BOARD_HOME", &home)
+        .env("BOARD_TOKEN", &token)
+        .env("BOARD_KEYCHAIN", "0")
+        .env("T3CODE_THREAD_ID", "thread-1")
+        .env_remove("ORCA_AGENT_SESSION_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("OPENCODE_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("BOARD_AGENT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, lines) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut mcp = Mcp {
+        child,
+        stdin,
+        lines,
+    };
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let add_res = mcp.call(
+        2,
+        "task_add",
+        json!({"board": "nosuch", "title": "Check missing board"}),
+    );
+    assert_eq!(add_res["isError"], true, "{add_res}");
+    let add_txt = text(&add_res);
+    assert!(add_txt.contains("not_found"), "{add_txt}");
+    assert!(add_txt.contains("board nosuch does not exist"), "{add_txt}");
+    assert!(add_txt.contains("lists the boards"), "{add_txt}");
+
+    for (id, args) in [
+        (3, json!({"board": "nosuch"})),
+        (4, json!({"board": "nosuch", "q": "x"})),
+    ] {
+        let res = mcp.call(id, "task_list", args.clone());
+        assert_eq!(res["isError"], true, "{args}: {res}");
+        assert_eq!(text(&res), add_txt, "{args}");
+    }
+
+    // An existing empty board still succeeds.
+    let ok = mcp.call(5, "task_list", json!({"board": "factory"}));
+    assert_ne!(ok["isError"], true, "{ok}");
+    assert!(text(&ok).contains("no tasks"), "{ok}");
+
+    drop(mcp);
+    server_handle.abort();
+}
+
+#[test]
+fn board_snapshot_accepts_optional_board_slug() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(
+            board_proto::SnapshotKind::Full,
+            "<board board=\"beta\">ok</board>",
+            11,
+        ),
+    );
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Schema declares optional board slug parameter.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let snap_tool = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "board_snapshot")
+        .unwrap();
+    let board_prop = &snap_tool["inputSchema"]["properties"]["board"];
+    assert_eq!(board_prop["type"], "string", "{snap_tool}");
+    assert!(board_prop["maxLength"].as_u64().is_some(), "{snap_tool}");
+    let required = snap_tool["inputSchema"]
+        .get("required")
+        .and_then(Value::as_array);
+    assert!(
+        required.is_none_or(|r| !r.iter().any(|v| v == "board")),
+        "board must be optional: {snap_tool}"
+    );
+
+    // Omitting board omits the query parameter.
+    let res1 = mcp.call(3, "board_snapshot", json!({}));
+    assert_eq!(res1["isError"], false, "{res1}");
+    assert_eq!(text(&res1), "<board board=\"beta\">ok</board>");
+    let reqs = stub.requests_to("GET /v1/snapshot");
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        !reqs[0].query_pairs().contains_key("board"),
+        "{:?}",
+        reqs[0]
+    );
+
+    // Passing board forwards ?board=<slug> to GET /v1/snapshot.
+    let res2 = mcp.call(4, "board_snapshot", json!({"board": "beta"}));
+    assert_eq!(res2["isError"], false, "{res2}");
+    let reqs = stub.requests_to("GET /v1/snapshot");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[1].query_pairs().get("board").map(String::as_str),
+        Some("beta"),
+        "{:?}",
+        reqs[1]
+    );
+
+    // Invalid board slug is rejected before sending a server request.
+    let res3 = mcp.call(5, "board_snapshot", json!({"board": "NOT A SLUG!"}));
+    assert_eq!(res3["isError"], true, "{res3}");
+    assert_eq!(stub.requests_to("GET /v1/snapshot").len(), 2);
 }

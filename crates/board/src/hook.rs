@@ -4476,6 +4476,7 @@ impl Hook<'_> {
                 kind,
                 since,
                 format: SnapshotFormat::Lines,
+                board: None,
             })
             .await
     }
@@ -4600,29 +4601,57 @@ impl Hook<'_> {
         Ok(self.apply_scheduled_hold_exemption(snap))
     }
 
-    /// Records the snapshot's sequence (and caches a full one) and returns its text.
+    /// Records the snapshot's sequence (and caches a full one) and returns its text,
+    /// annotating any lease-vs-lease overlap alert lines with tracked files from the local
+    /// checkout that match both globs.
     ///
     /// A subagent's tool call shares the agent's state, so it moves the subagents' cursor
     /// and leaves the agent's: the server sends the agent its alerts again, at its own
     /// next heartbeat. The subagent gets the lines it can use ([`subagent_alerts`]).
-    fn keep(&mut self, snap: Snapshot) -> Result<String> {
+    async fn keep(&mut self, snap: Snapshot) -> Result<String> {
         self.local.held = !snap.held_by.is_empty();
         self.local.held_by = paused_boards(&snap);
         self.local.held_since = snap.held_since;
         if self.subagent.is_some() {
             self.local.subagent_seq = Some(snap.seq);
-            return Ok(subagent_alerts(&snap.text));
+            let alerts = subagent_alerts(&snap.text);
+            return Ok(self.annotate_lease_overlaps(alerts).await);
         }
         self.local.seq = Some(snap.seq);
         if snap.kind == SnapshotKind::Full {
             state::save_cached_snapshot(&self.home, &self.agent, &snap)?;
         }
-        Ok(snap.text)
+        Ok(self.annotate_lease_overlaps(snap.text).await)
+    }
+
+    /// Annotates lease-vs-lease overlap alert lines in `text` with tracked files matching
+    /// both globs in this checkout. Skips git entirely when `text` has no such alert.
+    async fn annotate_lease_overlaps(&mut self, text: String) -> String {
+        if !text.contains("than your lease ") || !text.contains(LEASE_OVERLAP_ACTION) {
+            return text;
+        }
+        let Ok(repo) = self.ensure_repo().await else {
+            return text;
+        };
+        let Some(root) = repo.root.clone() else {
+            return text;
+        };
+        let budget = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_secs(2));
+        if budget.is_zero() {
+            return text;
+        }
+        let Some(tracked) = tracked_files_within(&root, budget).await else {
+            return text;
+        };
+        annotate_lease_overlaps_with_files(&text, &tracked)
     }
 
     async fn snapshot(&mut self, kind: SnapshotKind) -> Result<String> {
         let snap = self.fetch(kind).await?;
-        self.keep(snap)
+        self.keep(snap).await
     }
 
     async fn ensure_repo(&mut self) -> Result<&RepoInfo> {
@@ -4990,7 +5019,7 @@ impl Hook<'_> {
                 self.local.turn_seen_at = Some(snap.at);
             }
             self.set_state(AgentState::Running, None).await?;
-            let mut text = self.keep(snap)?;
+            let mut text = self.keep(snap).await?;
             self.local.last_delta_at = Some(self.now);
             if self.runtime == Runtime::Antigravity && is_counts_only_delta(&text) {
                 text.clear();
@@ -5060,7 +5089,7 @@ impl Hook<'_> {
             self.beat_and_fetch(kind).await?
         };
         self.local.turn_seen_at = Some(snap.at);
-        let mut text = self.keep(snap)?;
+        let mut text = self.keep(snap).await?;
         if self.runtime == Runtime::Antigravity {
             self.local.last_delta_at = Some(self.now);
         }
@@ -5152,7 +5181,7 @@ impl Hook<'_> {
             let cause = hold_cause(&snap);
             let reason = halt_reason(&snap);
             let boards = paused_boards_for_stop(&snap);
-            let mut alerts = self.keep(snap)?;
+            let mut alerts = self.keep(snap).await?;
             if self.local.held && self.subagent_passes() {
                 // The subagent's turn holds no user message, so the hold line would stop
                 // the work its launching turn went on with.
@@ -5744,6 +5773,105 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
         out.status
     );
     Ok(out.stdout)
+}
+
+/// Repo-relative tracked paths in the git checkout at `root` (`git ls-files -z`), deduped
+/// across merge-conflict index stages. Returns `None` if `git` fails or times out so callers
+/// never falsely claim that no tracked file matches.
+pub(crate) async fn tracked_files(root: &Path) -> Option<Vec<String>> {
+    tracked_files_within(root, Duration::from_secs(2)).await
+}
+
+async fn tracked_files_within(root: &Path, timeout: Duration) -> Option<Vec<String>> {
+    let out = tokio::time::timeout(timeout, git_output(root, &["ls-files", "-z"]))
+        .await
+        .ok()?
+        .ok()?;
+    let mut paths: Vec<String> = out
+        .split(|b| *b == 0)
+        .filter_map(|p| std::str::from_utf8(p).ok())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    paths.dedup();
+    Some(paths)
+}
+
+/// Parses either a JSON-quoted string or a bare token (stopping at `stop`) from the start
+/// of `s`, returning the decoded value and the unconsumed tail.
+fn parse_display_glob<'a>(s: &'a str, stop: &[char]) -> Option<(String, &'a str)> {
+    if s.starts_with('"') {
+        let mut escaped = false;
+        let mut end = None;
+        for (idx, ch) in s.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end = Some(idx + 1);
+                break;
+            }
+        }
+        let end = end?;
+        let parsed: String = serde_json::from_str(&s[..end]).ok()?;
+        Some((parsed, &s[end..]))
+    } else {
+        let end = s.find(stop).unwrap_or(s.len());
+        if end == 0 {
+            return None;
+        }
+        Some((s[..end].to_owned(), &s[end..]))
+    }
+}
+
+/// Extracts `(their_glob, my_glob)` from a server-rendered lease-vs-lease overlap alert
+/// line (`! <actor> leased <theirs> ... (earlier|later than your lease <mine>; ...) -> ...`).
+fn parse_lease_overlap_globs(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("! ")?;
+    let body = rest
+        .strip_suffix(LEASE_OVERLAP_ACTION)?
+        .strip_suffix(" -> ")?;
+    let (_, after_leased) = body.split_once(" leased ")?;
+    let (theirs, after_theirs) = parse_display_glob(after_leased, &[' '])?;
+    let (_, after_mine) = after_theirs.split_once("than your lease ")?;
+    let (mine, _) = parse_display_glob(after_mine, &[';', ')', ' '])?;
+    (!theirs.is_empty() && !mine.is_empty()).then_some((theirs, mine))
+}
+
+/// Annotates each lease-vs-lease overlap alert line in `text` with the tracked files that
+/// match both globs (keeping the ` -> coordinate before editing those files` action suffix
+/// intact so subagent filters continue passing these lines through).
+fn annotate_lease_overlaps_with_files(text: &str, tracked: &[String]) -> String {
+    let mut changed = false;
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            let Some((theirs, mine)) = parse_lease_overlap_globs(line) else {
+                return line.to_owned();
+            };
+            let Some(prefix) = line
+                .strip_suffix(LEASE_OVERLAP_ACTION)
+                .and_then(|l| l.strip_suffix(" -> "))
+            else {
+                return line.to_owned();
+            };
+            let (files, total) = board_server::matching_overlap_paths(
+                &[mine.as_str()],
+                &theirs,
+                tracked,
+                render::LEASE_OVERLAP_FILES_MAX,
+            );
+            let detail = render::OverlapFiles { files, total }.describe();
+            changed = true;
+            format!("{prefix} [{detail}] -> {LEASE_OVERLAP_ACTION}")
+        })
+        .collect();
+    if changed {
+        lines.join("\n")
+    } else {
+        text.to_owned()
+    }
 }
 
 /// NUL-separated paths from `git -z` output, under the work tree `root`.
@@ -8793,6 +8921,59 @@ mod tests {
                 Some("mcp:parent-0"),
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn annotate_lease_overlaps_parses_bare_and_quoted_globs_and_names_tracked_files() {
+        let bare = format!(
+            "! t3:e00e leased research/**/search* for guwen-33 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> {LEASE_OVERLAP_ACTION}"
+        );
+        assert_eq!(
+            parse_lease_overlap_globs(&bare),
+            Some((
+                "research/**/search*".to_owned(),
+                "research/texts/*.md".to_owned()
+            ))
+        );
+        let quoted = format!(
+            "! t3:d00d leased \"my dir/*.md\" for guwen-8 1m ago (later than your lease \"my dir/search*\"; your earlier lease holds — note the later task and go on) -> {LEASE_OVERLAP_ACTION}"
+        );
+        assert_eq!(
+            parse_lease_overlap_globs(&quoted),
+            Some(("my dir/*.md".to_owned(), "my dir/search*".to_owned()))
+        );
+        let edited = format!(
+            "! t3:a91c leased \"src/**\" 1m ago; you edited \"src/lib.rs\" 5m ago -> {LEASE_OVERLAP_ACTION}"
+        );
+        assert_eq!(parse_lease_overlap_globs(&edited), None);
+
+        let none_tracked = vec![
+            "research/texts/shiji.md".to_owned(),
+            "research/scripts/search.py".to_owned(),
+        ];
+        let annotated_none = annotate_lease_overlaps_with_files(&bare, &none_tracked);
+        assert!(
+            annotated_none.contains("[possible overlap; no current file matches both] -> "),
+            "{annotated_none}"
+        );
+        assert!(
+            annotated_none.ends_with(LEASE_OVERLAP_ACTION),
+            "{annotated_none}"
+        );
+
+        let one_tracked = vec![
+            "research/texts/shiji.md".to_owned(),
+            "research/texts/search.md".to_owned(),
+        ];
+        let annotated_one = annotate_lease_overlaps_with_files(&bare, &one_tracked);
+        assert!(
+            annotated_one.contains("[matching file: research/texts/search.md] -> "),
+            "{annotated_one}"
+        );
+        assert_eq!(
+            annotate_lease_overlaps_with_files(&edited, &one_tracked),
+            edited
         );
     }
 }

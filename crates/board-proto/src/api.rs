@@ -595,6 +595,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "POST /v1/admin/devices",
     "PATCH /v1/admin/devices/{name}",
     "POST /v1/admin/devices/{name}/approved-drain",
+    "POST /v1/admin/devices/{name}/approved-update",
     "DELETE /v1/admin/devices/{name}",
 ];
 
@@ -1624,6 +1625,28 @@ pub struct ApprovedDeviceDrain {
     pub said: String,
     /// Whether to drain (`true`) or undrain (`false`) the device.
     pub drain: bool,
+}
+
+/// `POST /v1/admin/devices/{name}/approved-update` (approver or user only): updates a
+/// device's plane isolation and scheduling governance metadata when the user explicitly
+/// approved it in their own words. Absent fields are left unchanged. The event records the
+/// calling agent, target device, approver device (when applicable), `said`, and fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedDeviceUpdate {
+    /// The user's words approving updating this device, quoted; at most
+    /// [`crate::APPROVAL_SAID_CHARS_MAX`] characters.
+    pub said: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<DeviceRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taints: Option<Vec<Taint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preference: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleepable: Option<bool>,
 }
 
 /// `POST /v1/devices/{name}/rpc` (user only): invoke an in-memory RPC method on an online

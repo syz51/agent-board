@@ -5,6 +5,11 @@
 # Optional static OAuth client credentials (for clients that prefer static OAuth over DCR):
 #   BOARD_MCP_STATIC_CLIENT_ID=<client id>
 #   BOARD_MCP_STATIC_CLIENT_SECRET=<client secret>
+#
+# Immediately mark the gateway device control-plane only so no worker runs schedule on it:
+#   board admin device-update mcp-http --role control --taint role=control:no_schedule
+# Reverse-proxy boundary: publish ONLY the 7 OAuth/MCP/healthz routes exposed by
+# `board mcp-http`, strip any inbound `Tailscale-User-Login`, and never expose port 7377.
 
 listen = "127.0.0.1:7378"
 public_url = "https://board-mcp.example.com"

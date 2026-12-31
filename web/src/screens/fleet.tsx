@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
+import { useState } from "react";
 import { type ApiFailure, api } from "@/api/client.ts";
 import type {
   AutotuneDecision,
@@ -17,6 +18,7 @@ import type {
 } from "@/api/schema.ts";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
+import { Input } from "@/components/ui/input.tsx";
 import { NativeSelectOption } from "@/components/ui/native-select.tsx";
 import { cn } from "@/lib/utils.ts";
 import { fetching, invalidateTags, queries } from "@/live/query.ts";
@@ -439,6 +441,30 @@ export function FleetScreen() {
   );
 }
 
+function syncUpdatedDevice(queryClient: ReturnType<typeof useQueryClient>, updated: DeviceEntry) {
+  queryClient.setQueryData<DeviceEntry[]>(queries.devices().queryKey, (prev) =>
+    prev ? prev.map((d) => (d.name === updated.name ? updated : d)) : prev,
+  );
+  void invalidateTags(queryClient, [tags.devices, tags.scheduler, tags.health]);
+}
+
+export function useDeviceUpdate() {
+  const queryClient = useQueryClient();
+  return useMutation<
+    DeviceEntry,
+    ApiFailure,
+    { name: string; patch: { drain?: boolean; preference?: number } }
+  >({
+    mutationFn: fetching(
+      ({ name, patch }: { name: string; patch: { drain?: boolean; preference?: number } }) =>
+        api.updateDevice(name, patch),
+    ),
+    onSuccess(updated) {
+      syncUpdatedDevice(queryClient, updated);
+    },
+  });
+}
+
 export function useDeviceDrain() {
   const queryClient = useQueryClient();
   return useMutation<DeviceEntry, ApiFailure, { name: string; drain: boolean }>({
@@ -446,12 +472,89 @@ export function useDeviceDrain() {
       api.setDeviceDrain(name, drain),
     ),
     onSuccess(updated) {
-      queryClient.setQueryData<DeviceEntry[]>(queries.devices().queryKey, (prev) =>
-        prev ? prev.map((d) => (d.name === updated.name ? updated : d)) : prev,
-      );
-      void invalidateTags(queryClient, [tags.devices, tags.scheduler, tags.health]);
+      syncUpdatedDevice(queryClient, updated);
     },
   });
+}
+
+const PREFERENCE_MIN = -1000;
+const PREFERENCE_MAX = 1000;
+
+export function DevicePreferenceControl({
+  device,
+  pending,
+  onSave,
+  onCancel,
+}: {
+  device: DeviceEntry;
+  pending: boolean;
+  onSave: (preference: number, onDone: () => void) => void;
+  onCancel?: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(String(device.preference));
+
+  const cancel = () => {
+    setEditing(false);
+    onCancel?.();
+  };
+
+  if (!editing) {
+    return (
+      <Button
+        type="button"
+        variant="outline"
+        size="xs"
+        disabled={pending}
+        aria-label={`Edit preference for ${device.name}`}
+        title={`Scheduling preference for ${device.name} (${PREFERENCE_MIN} to ${PREFERENCE_MAX}; higher is preferred)`}
+        onClick={() => {
+          setDraft(String(device.preference));
+          setEditing(true);
+        }}
+      >
+        Pref {device.preference}
+      </Button>
+    );
+  }
+
+  const trimmed = draft.trim();
+  const parsed = trimmed === "" ? Number.NaN : Number(trimmed);
+  const valid = Number.isInteger(parsed) && parsed >= PREFERENCE_MIN && parsed <= PREFERENCE_MAX;
+
+  return (
+    <form
+      className="flex items-center gap-1"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!valid || pending) return;
+        onSave(parsed, () => setEditing(false));
+      }}
+    >
+      <Input
+        type="number"
+        min={PREFERENCE_MIN}
+        max={PREFERENCE_MAX}
+        step={1}
+        value={draft}
+        disabled={pending}
+        aria-label={`Preference for ${device.name}`}
+        className="h-6 w-20 px-1.5 text-xs tabular-nums"
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            cancel();
+          }
+        }}
+      />
+      <Button type="submit" size="xs" disabled={pending || !valid} aria-busy={pending}>
+        {pending ? "Saving…" : "Save"}
+      </Button>
+      <Button type="button" variant="ghost" size="xs" disabled={pending} onClick={cancel}>
+        Cancel
+      </Button>
+    </form>
+  );
 }
 
 export function DeviceDrainButton({
@@ -488,6 +591,7 @@ export function DeviceDrainButton({
 export function DeviceCard({ device }: { device: DeviceEntry }) {
   const tokenOnly = isTokenOnlyDevice(device);
   const drainMutation = useDeviceDrain();
+  const updateMutation = useDeviceUpdate();
   const effectiveSource: DeviceStatusSource = tokenOnly ? "token_only" : device.status_source;
   const totalUnits = device.capacity?.weight_units ?? null;
   const freeUnits = device.free_units;
@@ -560,16 +664,30 @@ export function DeviceCard({ device }: { device: DeviceEntry }) {
             )}
           </span>
           {!tokenOnly && (
-            <DeviceDrainButton
-              device={device}
-              pending={drainMutation.isPending}
-              onToggle={() => drainMutation.mutate({ name: device.name, drain: !device.drain })}
-            />
+            <>
+              <DevicePreferenceControl
+                device={device}
+                pending={updateMutation.isPending}
+                onSave={(preference, onDone) =>
+                  updateMutation.mutate(
+                    { name: device.name, patch: { preference } },
+                    { onSuccess: onDone },
+                  )
+                }
+                onCancel={() => updateMutation.reset()}
+              />
+              <DeviceDrainButton
+                device={device}
+                pending={drainMutation.isPending}
+                onToggle={() => drainMutation.mutate({ name: device.name, drain: !device.drain })}
+              />
+            </>
           )}
         </div>
       </header>
 
       {drainMutation.error && <ErrorNotice error={drainMutation.error} compact />}
+      {updateMutation.error && <ErrorNotice error={updateMutation.error} compact />}
 
       {totalUnits !== null && (
         <div className="grid gap-1">

@@ -58,6 +58,7 @@ fn snapshot_query() -> SnapshotQuery {
         kind: SnapshotKind::Delta,
         since: None,
         format: SnapshotFormat::Lines,
+        board: None,
     }
 }
 
@@ -303,8 +304,9 @@ async fn other_server_errors_are_not_repeated() {
 #[tokio::test]
 async fn client_calls_device_registry_and_usage_bucket_endpoints() {
     use board_proto::{
-        AdminUpdateDevice, ApprovedDeviceDrain, DeviceCapacity, DeviceHeartbeat, DeviceRole,
-        DeviceStatus, PutUsageBucket, PutUsageBucketReserve, Taint, TaintEffect, UsageWindow,
+        AdminUpdateDevice, ApprovedDeviceDrain, ApprovedDeviceUpdate, DeviceCapacity,
+        DeviceHeartbeat, DeviceRole, DeviceStatus, PutUsageBucket, PutUsageBucketReserve, Taint,
+        TaintEffect, UsageWindow,
     };
     use serde_json::json;
 
@@ -338,7 +340,11 @@ async fn client_calls_device_registry_and_usage_bucket_endpoints() {
     stub.on("PUT /v1/devices/mac-pro/heartbeat", entry.clone())
         .on("GET /v1/devices", json!([entry.clone()]))
         .on("PATCH /v1/admin/devices/mac-pro", entry.clone())
-        .on("POST /v1/admin/devices/mac-pro/approved-drain", entry)
+        .on(
+            "POST /v1/admin/devices/mac-pro/approved-drain",
+            entry.clone(),
+        )
+        .on("POST /v1/admin/devices/mac-pro/approved-update", entry)
         .on("PUT /v1/usage/antigravity/default", bucket.clone())
         .on("PUT /v1/usage/antigravity/default/reserve", bucket.clone())
         .on(
@@ -407,6 +413,26 @@ async fn client_calls_device_registry_and_usage_bucket_endpoints() {
     assert_eq!(
         stub.requests_to("POST /v1/admin/devices/mac-pro/approved-drain")[0].body,
         json!({ "said": "drain mac-pro", "drain": true })
+    );
+
+    let updated = c
+        .approved_update_device(
+            &dev,
+            &ApprovedDeviceUpdate {
+                said: "set mac-pro preference to 5".into(),
+                role: None,
+                taints: None,
+                preference: Some(5),
+                drain: None,
+                sleepable: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.name, dev);
+    assert_eq!(
+        stub.requests_to("POST /v1/admin/devices/mac-pro/approved-update")[0].body,
+        json!({ "said": "set mac-pro preference to 5", "preference": 5, "sleepable": true })
     );
 
     let b = c

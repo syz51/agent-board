@@ -1106,6 +1106,7 @@ mod tests {
             "mechanically generated or derived files that a script rebuilds",
             "Do not stop — and no manual decision note is needed — when an overlap is only on an append-only folder where you only add new, uniquely named files",
             "or on a mechanically generated or derived file that you only rebuild with its script after fetching and merging the base branch",
+            "Stop on a glob overlap only when a file matches both globs or you will create one matching the other lease; otherwise note the overlap and go on.",
             "For any other lease overlap with a task in progress (including any hand-edited file you will change that a peer's lease covers), seniority and hunks decide.",
             "stop: set your task `open` with a note naming that task, and end.",
         ] {

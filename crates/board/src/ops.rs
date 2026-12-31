@@ -7,16 +7,17 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use board_proto::{
     AddNote, AdminUpdateDevice, Agent, AgentId, AgentRole, AgentSource, AgentState,
-    ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain, ApprovedProposalAccept,
-    ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake, ApprovedUsageReserve, AskKind, Board,
-    BoardChange, BoardKind, BoardSlug, BoardStatus, CancelRunRequest, CreateAsk, CreateBoard,
-    CreateFeedback, CreateLeases, CreateTask, DeviceEntry, DeviceName, DoneTask, ErrorCode,
-    EventType, EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef,
-    RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison,
-    ResolveFeedback, RunEventKind, RunEventRecord, RunFilter, RunId, RunState, Runtime,
-    SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT,
-    TASKS_LIMIT_MAX, Task, TaskChange, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus,
-    Timestamp, UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
+    ApprovedAskAnswer, ApprovedBoardChange, ApprovedDeviceDrain, ApprovedDeviceUpdate,
+    ApprovedProposalAccept, ApprovedTaskDrop, ApprovedTaskExpedite, ApprovedTaskTake,
+    ApprovedUsageReserve, AskKind, Board, BoardChange, BoardKind, BoardSlug, BoardStatus,
+    CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateTask,
+    DeviceEntry, DeviceName, DoneTask, ErrorCode, EventType, EvidenceKind, Lease, NewEvidence,
+    NoteKind, Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX,
+    RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind,
+    RunEventRecord, RunFilter, RunId, RunState, Runtime, SchedulerStats, SnapshotFormat,
+    SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskChange,
+    TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateBoard, UpdateTask,
+    UsageReserve, check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -311,13 +312,14 @@ impl Output {
     }
 }
 
-/// A `not_before` argument: absent leaves it alone (`None`); `none` clears it
-/// (`Some(None)`); otherwise a date (`YYYY-MM-DD`, midnight UTC) or an RFC 3339 time.
+/// A `not_before` argument: absent leaves it alone (`None`); `none`, `null`, or empty clears
+/// it (`Some(None)`); otherwise a date (`YYYY-MM-DD`, midnight UTC) or an RFC 3339 time.
 pub fn parse_not_before(value: Option<&str>) -> Result<Option<Option<Timestamp>>> {
     let Some(value) = value.map(str::trim) else {
         return Ok(None);
     };
-    if value.eq_ignore_ascii_case("none") {
+    if value.is_empty() || value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("null")
+    {
         return Ok(Some(None));
     }
     if let Ok(at) = chrono::DateTime::parse_from_rfc3339(value) {
@@ -540,6 +542,7 @@ pub async fn snapshot(
     kind: SnapshotKind,
     format: SnapshotFormat,
     since: Option<i64>,
+    board: Option<BoardSlug>,
 ) -> Result<Output> {
     let snap = ctx
         .client
@@ -548,9 +551,10 @@ pub async fn snapshot(
             kind,
             since,
             format,
+            board: board.clone(),
         })
         .await?;
-    if kind == SnapshotKind::Full {
+    if kind == SnapshotKind::Full && board.is_none() {
         // Best effort: the cache only serves the offline fallback.
         let _ = crate::state::save_cached_snapshot(&ctx.home, ctx.agent()?, &snap);
     }
@@ -2187,7 +2191,24 @@ pub async fn lease_paths(
             ttl_secs,
         })
         .await?;
-    let holders = lease_holders(&ctx.client, &result.conflicts).await;
+    let mut holders = lease_holders(&ctx.client, &result.conflicts).await;
+    if !result.conflicts.is_empty()
+        && let Some(root) = target.checkout_root.as_deref()
+        && let Some(tracked) = crate::hook::tracked_files(root).await
+    {
+        let my_globs: Vec<&str> = result.leases.iter().map(|l| l.glob.as_str()).collect();
+        for conflict in &result.conflicts {
+            let (files, total) = board_server::matching_overlap_paths(
+                &my_globs,
+                &conflict.glob,
+                &tracked,
+                render::LEASE_OVERLAP_FILES_MAX,
+            );
+            holders
+                .overlap_files
+                .insert(conflict.id, render::OverlapFiles { files, total });
+        }
+    }
     Ok(Output::new(
         render::lease_result(&result, &holders),
         &result,
@@ -2549,6 +2570,7 @@ async fn lease_holders(client: &Client, conflicts: &[Lease]) -> render::LeaseHol
     render::LeaseHolders {
         statuses: statuses.into_iter().flatten().collect(),
         handles: handles.into_iter().flatten().collect(),
+        overlap_files: std::collections::BTreeMap::new(),
     }
 }
 
@@ -3595,6 +3617,37 @@ pub async fn device_approved_drain(
         format!(
             "{action} device {} as the user approved; the event log records you and their words",
             entry.name
+        ),
+        &entry,
+    ))
+}
+
+/// Updates a fleet device's plane governance metadata as the user approved in their own words
+/// (`board approved device-update`), with the user's login; `ctx` comes from
+/// [`Ctx::load_user_login`].
+pub async fn device_approved_update(
+    ctx: &Ctx,
+    name: &DeviceName,
+    body: &ApprovedDeviceUpdate,
+) -> Result<Output> {
+    // The event names who used the user's login; the server refuses a request without one.
+    ctx.agent()?;
+    if body.role.is_none()
+        && body.taints.is_none()
+        && body.preference.is_none()
+        && body.drain.is_none()
+        && body.sleepable.is_none()
+    {
+        bail!(
+            "no device fields specified; pass at least one of --role, --preference, --drain, \
+             --sleepable, --taint, or --clear-taints"
+        );
+    }
+    let entry = ctx.client.approved_update_device(name, body).await?;
+    Ok(Output::new(
+        format!(
+            "updated {} as the user approved; the event log records you and their words",
+            device_line(&entry)
         ),
         &entry,
     ))
@@ -4771,7 +4824,16 @@ mod tests {
         ] {
             assert_eq!(parse_since(since, now).unwrap(), at(want), "{since}");
         }
-        for bad in ["", "d", "14w", "-3d", "none", "yesterday", "100000000d"] {
+        for bad in [
+            "",
+            "d",
+            "14w",
+            "-3d",
+            "none",
+            "null",
+            "yesterday",
+            "100000000d",
+        ] {
             assert!(parse_since(bad, now).is_err(), "{bad}");
         }
     }
@@ -4814,6 +4876,7 @@ mod tests {
             "0h",
             "-2h",
             "none",
+            "null",
             "2026-11-08T12:00:00Z",
             "2026-11-08T11:59:00Z",
             "2026-11-08",
@@ -5311,6 +5374,37 @@ mod tests {
             )),
             "mcp-http · runner · token-only"
         );
+    }
+
+    #[test]
+    fn parse_not_before_handles_none_null_empty_valid_and_invalid() {
+        assert_eq!(parse_not_before(None).unwrap(), None);
+        for clear in [
+            "none", "NONE", " none ", "null", "NULL", " Null ", "", "   ",
+        ] {
+            assert_eq!(
+                parse_not_before(Some(clear)).unwrap(),
+                Some(None),
+                "{clear:?}"
+            );
+        }
+        assert_eq!(
+            parse_not_before(Some("2099-11-21")).unwrap(),
+            Some(Some("2099-11-21T00:00:00Z".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_not_before(Some("2099-11-21T09:30:00+08:00")).unwrap(),
+            Some(Some("2099-11-21T01:30:00Z".parse().unwrap()))
+        );
+        for bad in ["next week", "2099-99-99", "nullish"] {
+            let err = parse_not_before(Some(bad)).unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "neither a date (YYYY-MM-DD) nor an RFC 3339 time; send one, or none to clear it"
+                ),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     #[test]

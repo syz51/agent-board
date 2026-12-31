@@ -2,7 +2,7 @@
 db = "/var/lib/agent-board/board.db"
 listen = "127.0.0.1:7377"
 
-# Tailscale logins treated as you (web view, answering asks).
+# Tailscale logins treated as you (web view, answering asks, ephemeral secrets).
 users = ["you@example.com"]
 # Safe only because the listener is on loopback and reached solely through `tailscale serve`.
 trust_identity_header = true
@@ -17,14 +17,29 @@ public_url = "https://board-host.your-tailnet.ts.net"
 # stuck_after_secs = 14400
 # An autopilot board whose ready work sat unclaimed this long is reported once; 0 turns it off.
 # stalled_after_secs = 7200
-# A configured device project T3 cannot list for this long is reported once per spell; 0 turns it off.
-# t3_hold_after_secs = 900
+# A configured device project an interactive harness cannot list for this long is reported once
+# per spell (legacy alias: t3_hold_after_secs); 0 turns it off.
+# harness_hold_after_secs = 900
 # The daily Needs you digest, at this local time; "off" turns it off.
 # digest_at = "09:00"
 # utc_offset = "+00:00"
 # Opt-in scheduled-job categories that alert after N consecutive failing/overdue reports (empty turns it off).
 # schedule_alert_categories = ["backup", "security"]
 # schedule_alert_consecutive = 2
+
+# Optional automated scheduler evaluation & guardrailed self-tuning.
+# [scheduler]
+# [scheduler.autotune]
+# enabled = true
+# mode = "apply"              # "off" | "propose" | "apply"
+# interval_secs = 21600       # minimum interval between evaluations (default 6h, min 60s)
+# window_days = 7             # replay window in days (1..=90)
+# min_runs = 20               # minimum recorded run_outcomes before candidate search
+# min_improvement_pct = 5.0   # minimum composite replay improvement to promote/propose
+# cooldown_secs = 86400       # cooldown between promotions/proposals/rollbacks (default 24h)
+# rollback_min_runs = 10      # post-promotion runs before rollback watchdog evaluates
+# rollback_orphan_delta = 0.05
+# rollback_p90_ratio = 1.25
 
 # Optional scheduler & board defaults.
 # [defaults]

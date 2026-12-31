@@ -1732,6 +1732,269 @@ async fn approved_drain_toggles_drain_with_audit_trail_guards_and_unparks_waitin
 }
 
 #[tokio::test]
+async fn approved_update_device_works_and_records_audit_trail() {
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    t.board("dev-update", &[REPO]).await;
+
+    let (s, approver) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{approver}");
+    let approver_bearer = format!("Bearer {}", approver["token"].as_str().unwrap());
+    let approver_headers = [
+        ("authorization", approver_bearer.as_str()),
+        ("x-board-agent", ME),
+    ];
+
+    let hb = t
+        .ok(
+            "PUT",
+            "/v1/devices/mac/heartbeat",
+            None,
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(hb["status"], "online");
+    assert_eq!(hb["preference"], 0);
+
+    // 1. Regular device token is refused with 403 forbidden.
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            "/v1/admin/devices/mac/approved-update",
+            Some(ME),
+            Some(json!({ "said": "set preference 20", "preference": 20 })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+
+    // 2. Empty `said`, empty update (no fields), out-of-range preference, unknown role/taint,
+    //    unknown field, missing `X-Board-Agent`, and nonexistent device are refused.
+    for (body, expected_status, expected_code) in [
+        (json!({ "said": "   ", "preference": 20 }), 400, "invalid"),
+        (json!({ "said": "nothing set" }), 400, "invalid"),
+        (
+            json!({ "said": "too high", "preference": 1001 }),
+            400,
+            "invalid",
+        ),
+        (
+            json!({ "said": "too low", "preference": -1001 }),
+            400,
+            "invalid",
+        ),
+        (
+            json!({ "said": "bad role", "role": "future_plane" }),
+            400,
+            "invalid",
+        ),
+        (
+            json!({
+                "said": "bad taint",
+                "taints": [{ "key": "weight", "value": "heavy", "effect": "future_effect" }]
+            }),
+            400,
+            "invalid",
+        ),
+        (
+            json!({ "said": "unknown field", "preference": 20, "extra": true }),
+            400,
+            "invalid",
+        ),
+    ] {
+        let (s, v) = t
+            .send(
+                "POST",
+                "/v1/admin/devices/mac/approved-update",
+                &approver_headers,
+                Some(body),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (expected_status, Some(expected_code)),
+            "{v}"
+        );
+    }
+
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-update",
+            &[("authorization", approver_bearer.as_str())],
+            Some(json!({ "said": "set preference 20", "preference": 20 })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/no-such-device/approved-update",
+            &approver_headers,
+            Some(json!({ "said": "update ghost", "preference": 20 })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (404, Some("not_found")),
+        "{v}"
+    );
+
+    // 3. Approver token updates preference, sleepable, drain, and taints, recording an audited
+    //    `device_updated` event.
+    let (s, updated) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-update",
+            &approver_headers,
+            Some(json!({
+                "said": "configure mac as spillover pref 5 and drained",
+                "preference": 5,
+                "sleepable": true,
+                "drain": true,
+                "taints": [{ "key": "weight", "value": "heavy", "effect": "prefer_no_schedule" }]
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{updated}");
+    assert_eq!(updated["preference"], 5);
+    assert_eq!(updated["sleepable"], true);
+    assert_eq!(updated["drain"], true);
+    assert_eq!(updated["taints"].as_array().unwrap().len(), 1);
+
+    // 4. Idempotent update still records an audit event with empty `fields`.
+    let (s, again) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-update",
+            &approver_headers,
+            Some(json!({ "said": "keep pref 5", "preference": 5 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{again}");
+    assert_eq!(again["preference"], 5);
+
+    // 5. Undraining online `mac` via `approved-update` unparks tasks waiting for `mac`.
+    let waiting = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "dev-update",
+                "agent": ME,
+                "title": "Needs undrained mac",
+                "wait_for_device": "mac"
+            })),
+        )
+        .await;
+    let waiting_id = waiting["id"].as_str().unwrap().to_owned();
+    assert_eq!(waiting["wait_for_device"], "mac");
+
+    let (s, undrained) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-update",
+            &approver_headers,
+            Some(json!({
+                "said": "undrain mac and bump preference to 20",
+                "drain": false,
+                "preference": 20,
+                "taints": []
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{undrained}");
+    assert_eq!(undrained["drain"], false);
+    assert_eq!(undrained["preference"], 20);
+    assert_eq!(undrained["taints"], json!([]));
+
+    let unparked = t.get_task(&waiting_id).await;
+    assert!(
+        unparked.get("wait_for_device").is_none(),
+        "undraining online device via approved-update must unpark waiting tasks: {unparked}"
+    );
+
+    // 6. Tailscale user session with X-Board-Agent is accepted without approver_device.
+    let (s, ts_updated) = t
+        .send(
+            "POST",
+            "/v1/admin/devices/mac/approved-update",
+            &[("tailscale-user-login", USER), ("x-board-agent", ME)],
+            Some(json!({ "said": "set role via tailscale", "role": "service_host" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ts_updated}");
+    assert_eq!(ts_updated["role"], "service_host");
+
+    // Verify all 4 durable `device_updated` audit events.
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=200", None, None)
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let update_events: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "device_updated")
+        .collect();
+    assert_eq!(update_events.len(), 4, "{update_events:?}");
+
+    assert_eq!(update_events[0]["actor"], ME);
+    assert_eq!(update_events[0]["payload"]["device"], "mac");
+    assert_eq!(
+        update_events[0]["payload"]["approver_device"],
+        "mac-approver"
+    );
+    assert_eq!(update_events[0]["payload"]["approved"], "said");
+    assert_eq!(
+        update_events[0]["payload"]["said"],
+        "configure mac as spillover pref 5 and drained"
+    );
+    assert_eq!(update_events[0]["payload"]["preference"], 5);
+    assert_eq!(update_events[0]["payload"]["preference_from"], 0);
+    assert_eq!(update_events[0]["payload"]["sleepable"], true);
+    assert_eq!(update_events[0]["payload"]["sleepable_from"], false);
+    assert_eq!(update_events[0]["payload"]["drain"], true);
+    assert_eq!(update_events[0]["payload"]["drain_from"], false);
+    assert_eq!(
+        update_events[0]["payload"]["fields"],
+        json!(["taints", "preference", "drain", "sleepable"])
+    );
+
+    assert_eq!(update_events[1]["payload"]["fields"], json!([]));
+    assert_eq!(update_events[1]["payload"]["preference"], 5);
+    assert_eq!(update_events[1]["payload"]["preference_from"], 5);
+
+    assert_eq!(update_events[2]["payload"]["drain"], false);
+    assert_eq!(update_events[2]["payload"]["drain_from"], true);
+    assert_eq!(update_events[2]["payload"]["preference"], 20);
+    assert_eq!(update_events[2]["payload"]["preference_from"], 5);
+    assert_eq!(
+        update_events[2]["payload"]["fields"],
+        json!(["taints", "preference", "drain"])
+    );
+
+    assert_eq!(
+        update_events[3]["payload"]["said"],
+        "set role via tailscale"
+    );
+    assert_eq!(update_events[3]["payload"]["role"], "service_host");
+    assert_eq!(update_events[3]["payload"]["role_from"], "runner");
+    assert!(update_events[3]["payload"].get("approver_device").is_none());
+}
+
+#[tokio::test]
 async fn patch_clearing_wait_for_device_auto_resumes_blocked_tasks_and_preserves_other_holds() {
     const OTHER: &str = "t3:other";
 

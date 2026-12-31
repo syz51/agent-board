@@ -689,6 +689,29 @@ impl Daemon {
         if acp_run_ids.is_empty() {
             return;
         }
+
+        struct PreparedStopRun {
+            run_id: RunId,
+            run: ManagedRun,
+            runner: Option<Arc<dyn Runner>>,
+            handle: Option<RunHandle>,
+            expected_from: RunState,
+            target_server_state: RunState,
+            reason: String,
+            collected_usage: Option<RunTokenUsage>,
+            local_pid: Option<u32>,
+            local_identity: Option<crate::process_identity::ProcessIdentity>,
+        }
+
+        // Phase 1 (write-ahead, local-only): record Trail Rule drops, persist
+        // `pending_terminal_sync(Preempted)` + `preempted_on_stop: true` into `daemon.db`,
+        // and remove every in-flight ACP run from `watch_state.managed_runs` BEFORE tearing
+        // down child processes or attempting network PATCHes. On hosts with tight shutdown
+        // timeouts (e.g. Omarchy's 2s `DefaultTimeoutStopSec` when `tailscaled` stops before
+        // `user@.service`), `SIGKILL` can arrive mid-`runner.close()` or mid-PATCH; persisting
+        // write-ahead first guarantees startup `reconcile_stale_local_runs` replays `Preempted`
+        // (with partial token usage) rather than misclassifying the run as `Orphaned`.
+        let mut prepared = Vec::with_capacity(acp_run_ids.len());
         for run_id in acp_run_ids {
             let Some(run) = self.state.managed_runs.get(&run_id).cloned() else {
                 continue;
@@ -715,7 +738,7 @@ impl Daemon {
                 } else {
                     None
                 };
-            let mut collected_usage = match runner_usage {
+            let collected_usage = match runner_usage {
                 Some(usage) => Some(usage),
                 None => {
                     self.collect_local_run_tokens(
@@ -740,6 +763,7 @@ impl Daemon {
                 "daemon stopping on {}: interrupted in-flight ACP run {run_id}",
                 self.ctx.device
             ));
+            let outcome_val = collected_usage.map(|usage| usage.to_outcome_json());
 
             // Trail Rule ("Record before you act"): persist drop record before tearing down
             // the local child process or mutating server/daemon.db state.
@@ -755,7 +779,7 @@ impl Daemon {
                     "runner": run.runner,
                     "native_id": run.native_id,
                     "target_state": target_server_state,
-                    "outcome": collected_usage.map(|usage| usage.to_outcome_json()),
+                    "outcome": outcome_val,
                 }),
                 now,
             );
@@ -767,6 +791,66 @@ impl Daemon {
                 .flatten()
                 .map(|rec| (rec.pid, rec.process_identity))
                 .unwrap_or((None, None));
+
+            let mut fallback = local_run_from_managed(&run, now);
+            mark_local_run_preempted_on_stop(&mut fallback);
+            self.defer_local_run_terminal_sync(
+                &run_id,
+                &PendingTerminalSync {
+                    server_state: target_server_state,
+                    local_state: LocalRunState::Orphaned,
+                    reason: Some(reason.clone()),
+                    outcome: outcome_val,
+                },
+                false,
+                Some(fallback),
+                now,
+            );
+            if let Ok(Some(mut rec)) = self.db.get_local_run(run_id.as_str()) {
+                mark_local_run_preempted_on_stop(&mut rec);
+                let _ = self.db.upsert_local_run(&rec);
+            }
+            let _ = self.db.remove_resource(&format!("run:{run_id}"));
+            self.state.managed_runs.remove(&run_id);
+
+            prepared.push(PreparedStopRun {
+                run_id,
+                run,
+                runner,
+                handle,
+                expected_from,
+                target_server_state,
+                reason,
+                collected_usage,
+                local_pid,
+                local_identity,
+            });
+        }
+        self.sync_resource_ledger(now);
+        // Persist removal of all preempted runs before slow child teardown or network calls so
+        // an early SIGKILL cannot leave them in `watch_state.managed_runs` and cause startup
+        // `renew_runs` to misclassify them as `Orphaned`.
+        if let Err(err) = self.save_at(now) {
+            tracing::warn!(
+                "saving daemon state after write-ahead preemption of in-flight ACP runs: {err:#}"
+            );
+        }
+
+        // Phase 2: tear down child processes cleanly and deliver best-effort server PATCHes
+        // and forced-shutdown Trail Rule notes within the remaining stop budget.
+        for item in prepared {
+            let PreparedStopRun {
+                run_id,
+                run,
+                runner,
+                handle,
+                expected_from,
+                target_server_state,
+                reason,
+                mut collected_usage,
+                local_pid,
+                local_identity,
+            } = item;
 
             // Stop the child process cleanly within a bounded share of the remaining stop budget.
             let mut closed_cleanly = false;
@@ -862,6 +946,15 @@ impl Daemon {
                         rec.worktree_path = run.worktree_path.clone();
                     }
                     rec.updated_at = now;
+                    // Clear the now-settled `pending_terminal_sync` while keeping
+                    // `preempted_on_stop: true` for startup worktree GC.
+                    if let Some(raw) = rec.meta_json.as_deref()
+                        && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw)
+                        && let Some(obj) = val.as_object_mut()
+                    {
+                        obj.remove("pending_terminal_sync");
+                        rec.meta_json = serde_json::to_string(&val).ok();
+                    }
                     mark_local_run_preempted_on_stop(&mut rec);
                     let _ = self.db.upsert_local_run(&rec);
                 }
@@ -891,6 +984,12 @@ impl Daemon {
                     }
                 }
             }
+            // Enqueue transcript archiving only AFTER Phase 2 child teardown completes so the
+            // SHA-256 hash and uploaded file include all trailing lines flushed during exit
+            // (`agent-board-1210`). If SIGKILL interrupts Phase 2 before this line, startup
+            // `reconcile_orphaned_transcripts` discovers the terminal run and archives it.
+            let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
+
             if let Some(ref task_id) = run.task_id {
                 let note_budget = deadline
                     .saturating_duration_since(tokio::time::Instant::now())
@@ -933,18 +1032,6 @@ impl Daemon {
                         ),
                     }
                 }
-            }
-            let _ = self.db.remove_resource(&format!("run:{run_id}"));
-            self.state.managed_runs.remove(&run_id);
-            let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
-            self.sync_resource_ledger(now);
-            // Persist removal after each preempted run so a SIGKILL mid-loop or during
-            // `flush()` cannot leave already-preempted runs in `watch_state` and produce
-            // duplicate post-restart `managed_run_interrupted` drops.
-            if let Err(err) = self.save_at(now) {
-                tracing::warn!(
-                    "saving daemon state after preempting in-flight ACP run {run_id}: {err:#}"
-                );
             }
         }
     }

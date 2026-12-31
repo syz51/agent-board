@@ -3024,3 +3024,1196 @@ async fn periodic_gc_reaps_closed_task_and_expired_dirty_worktrees_and_untracked
         "expired dirty worktree must be archived and reaped past retention"
     );
 }
+
+#[tokio::test]
+async fn finalize_in_flight_acp_runs_on_stop_write_ahead_survives_sigkill_during_close() {
+    use crate::runner::{
+        RunEvent, RunHandle, RunSpec, RunTokenUsage, Runner, RunnerStatus, SteerMessage,
+    };
+
+    /// Runner whose `close()` blocks forever to simulate systemd `SIGKILL` arriving after a
+    /// tight `TimeoutStopSec=2s` while `finalize_in_flight_acp_runs_on_stop` is still closing
+    /// the child process (before any network PATCH can complete).
+    struct BlockingCloseAcpRunner {
+        usage: RunTokenUsage,
+    }
+
+    impl Runner for BlockingCloseAcpRunner {
+        fn kind(&self) -> &'static str {
+            "acp"
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            _spec: &'a RunSpec,
+            _workdir: &'a Path,
+        ) -> BoxFuture<'a, Result<RunHandle>> {
+            Box::pin(async { anyhow::bail!("unused in test") })
+        }
+
+        fn send<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _msg: &'a SteerMessage,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn status<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+            Box::pin(async {
+                Ok(RunnerStatus {
+                    state: RunnerState::Gone,
+                    runnable: false,
+                    busy: false,
+                    runtime: Some(Runtime::Antigravity),
+                    workdir: None,
+                    runs: Some(0),
+                    reason: None,
+                })
+            })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _reason: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, ()> {
+            Box::pin(std::future::pending())
+        }
+
+        fn collect_token_usage<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+        ) -> BoxFuture<'a, Option<RunTokenUsage>> {
+            let usage = self.usage;
+            Box::pin(async move { Some(usage) })
+        }
+
+        fn poll_events<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _after_seq: u64,
+        ) -> BoxFuture<'a, Result<Vec<RunEvent>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let t0: Timestamp = "2026-12-31T14:07:54Z".parse().unwrap();
+    let run_id: RunId = "run-sigkill-preempt-1".parse().unwrap();
+    let board: BoardSlug = "fleet-hub".parse().unwrap();
+    let tid: TaskId = "fleet-hub-47".parse().unwrap();
+
+    let blocking_runner = Arc::new(BlockingCloseAcpRunner {
+        usage: RunTokenUsage {
+            tokens_in: 669_847,
+            cached_tokens: 524_504,
+            tokens_out: 11_453,
+            reasoning_tokens: 9_694,
+        },
+    });
+    let transcript_path = crate::state::transcript_path(&home, run_id.as_str());
+    std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+    std::fs::write(&transcript_path, "{\"event\":\"partial\"}\n").unwrap();
+    let cfg = Config {
+        archive: Some(crate::config::ArchiveConfig {
+            enabled: true,
+            ..crate::config::ArchiveConfig::default()
+        }),
+        ..Config::default()
+    };
+    let mut daemon = srv
+        .make_daemon(&home, cfg, UsageSource::Server)
+        .with_clock(Arc::new(move || t0));
+    daemon.runners.register(blocking_runner.clone());
+
+    let managed = ManagedRun {
+        run_id: run_id.clone(),
+        board: board.clone(),
+        kind: RunKind::Worker,
+        task_id: Some(tid.clone()),
+        tasks: vec![tid.clone()],
+        runner: "acp".to_owned(),
+        native_id: Some("sess-sigkill-1".to_owned()),
+        agent_id: Some("antigravity:run-sigkill-preempt-1".parse().unwrap()),
+        repo: None,
+        project: None,
+        worktree_id: None,
+        worktree_path: Some(dir.path().to_path_buf()),
+        branch: Some("task/fleet-hub-47".to_owned()),
+        cost_units: 2,
+        title: "work fleet-hub-47".to_owned(),
+        started_at: t0 - TimeDelta::minutes(2),
+        last_renewed_at: Some(t0 - TimeDelta::seconds(10)),
+        lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+        noted: true,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+    daemon
+        .db
+        .upsert_local_run(&local_run_from_managed(&managed, t0))
+        .unwrap();
+    daemon.state.managed_runs.insert(run_id.clone(), managed);
+    daemon.save_at(t0).unwrap();
+
+    // Simulate `SIGKILL` interrupting `finalize_in_flight_acp_runs_on_stop` 50ms into
+    // `runner.close()` before any network PATCH can even begin.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let aborted = tokio::time::timeout(
+        Duration::from_millis(50),
+        daemon.finalize_in_flight_acp_runs_on_stop(t0, deadline),
+    )
+    .await;
+    assert!(
+        aborted.is_err(),
+        "expected simulated SIGKILL timeout during close()"
+    );
+    assert!(
+        srv.bodies.lock().unwrap().is_empty(),
+        "no server PATCH should have completed before simulated SIGKILL"
+    );
+    assert!(
+        daemon
+            .db
+            .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+            .unwrap()
+            .is_empty(),
+        "Phase 1 write-ahead must NOT enqueue transcript archive before Phase 2 child teardown completes"
+    );
+
+    // Phase 1 write-ahead must already have persisted `pending_terminal_sync(Preempted)`,
+    // `preempted_on_stop: true`, and removed the run from persisted `watch_state`.
+    let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    assert!(
+        local_run_was_preempted_on_stop(&row),
+        "expected preempted_on_stop marker written ahead of close(): {row:?}"
+    );
+    let pending = parse_pending_terminal_sync(row.meta_json.as_deref())
+        .expect("expected write-ahead pending_terminal_sync before close()");
+    assert_eq!(pending.server_state, RunState::Preempted);
+    assert_eq!(pending.local_state, LocalRunState::Orphaned);
+    assert_eq!(
+        pending.outcome,
+        Some(serde_json::json!({
+            "tokens_in": 669_847,
+            "cached_tokens": 524_504,
+            "tokens_out": 11_453,
+            "reasoning_tokens": 9_694,
+            "warm_cache_hit": true,
+        }))
+    );
+
+    // After restart, a fresh daemon must NOT see the run in `managed_runs` (so `renew_runs`
+    // never misclassifies it as `Orphaned`), and `reconcile_stale_local_runs` must replay
+    // `Preempted` with the preserved partial tokens.
+    srv.responses.lock().unwrap().insert(
+        ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": run_id,
+                "task_id": tid,
+                "board": board,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "test-mac",
+                "runner": "acp",
+                "state": "preempted",
+                "cost_units": 2,
+                "created_at": t0.to_rfc3339(),
+                "updated_at": t0.to_rfc3339(),
+            }),
+        ),
+    );
+    let mut reloaded = srv
+        .make_daemon(&home, Config::default(), UsageSource::Server)
+        .with_clock(Arc::new(move || t0 + TimeDelta::seconds(40)));
+    reloaded.runners.register(blocking_runner);
+    assert!(
+        !reloaded.state.managed_runs.contains_key(&run_id),
+        "write-ahead preemption must already have removed run from watch_state before close()"
+    );
+    let reconciled = reloaded
+        .reconcile_stale_local_runs(t0 + TimeDelta::seconds(40))
+        .await;
+    assert_eq!(reconciled, 1);
+
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let patch = bodies
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_id}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected startup replay PATCH for write-ahead preempted run");
+    assert_eq!(patch["state"], "preempted");
+    assert_eq!(patch["outcome"]["tokens_in"], 669_847);
+}
+
+#[tokio::test]
+async fn execute_claimed_run_with_deadline_cancels_stalled_spawn_before_reconcile_budget() {
+    use crate::runner::{RunEvent, RunHandle, RunSpec, Runner, RunnerStatus, SteerMessage};
+
+    struct HangingSpawnAcpRunner;
+
+    impl Runner for HangingSpawnAcpRunner {
+        fn kind(&self) -> &'static str {
+            "acp"
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            _spec: &'a RunSpec,
+            _workdir: &'a Path,
+        ) -> BoxFuture<'a, Result<RunHandle>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn send<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _msg: &'a SteerMessage,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn status<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+            Box::pin(async { anyhow::bail!("unused") })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _reason: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn poll_events<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _after_seq: u64,
+        ) -> BoxFuture<'a, Result<Vec<RunEvent>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let project = dir.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let t0: Timestamp = "2026-12-31T14:12:50Z".parse().unwrap();
+    let run_id: RunId = "run-budget-cancel-1".parse().unwrap();
+    let board: BoardSlug = "agent-board".parse().unwrap();
+
+    {
+        let mut responses = srv.responses.lock().unwrap();
+        responses.insert(
+            ("GET".to_owned(), format!("/v1/boards/{board}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "slug": board,
+                    "title": "agent-board",
+                    "goal": "",
+                    "repos": ["github.com/syz51/agent-board"],
+                    "status": "active",
+                    "autopilot": true,
+                    "coordinator": null,
+                    "home_devices": ["test-mac"],
+                    "counts": {
+                        "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                        "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+                    },
+                    "open_asks": 0,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        responses.insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": run_id,
+                    "board": board,
+                    "kind": "command",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "cancelled",
+                    "cost_units": 2,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+    }
+
+    let mut cfg = Config::default();
+    cfg.projects
+        .insert("github.com/syz51/agent-board".to_owned(), project);
+    let mut daemon = srv
+        .make_daemon(&home, cfg, UsageSource::Server)
+        .with_clock(Arc::new(move || t0));
+    daemon.runners.register(Arc::new(HangingSpawnAcpRunner));
+
+    let claimed = ClaimedRun {
+        run: board_proto::Run {
+            id: run_id.clone(),
+            task_id: None,
+            board: Some(board.clone()),
+            kind: RunKind::Command,
+            origin: board_proto::RunOrigin::Managed,
+            device: "test-mac".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: RunState::Leased,
+            lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+            worktree_branch: None,
+            cwd: None,
+            title: Some("slow command".to_owned()),
+            attach_hint: None,
+            outcome: None,
+            reason: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_locks: Vec::new(),
+            transcript_uri: None,
+            transcript_sha256: None,
+            created_at: t0,
+            started_at: None,
+            ended_at: None,
+            updated_at: t0,
+        },
+        board: board.clone(),
+        task_id: None,
+        tasks: Vec::new(),
+        score: 100.0,
+        score_breakdown: board_proto::ScoreBreakdown::default(),
+        conflict_keys: Vec::new(),
+        repo: Some("github.com/syz51/agent-board".to_owned()),
+        housekeeping_action: None,
+    };
+
+    // 5s cleanup margin + 150ms spawn window -> cancels cleanly well before reconcile_deadline.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(5_150);
+    let mut merge_deferred = BTreeMap::new();
+    let exec = daemon
+        .execute_claimed_run_with_deadline(claimed, t0, Some(deadline), &mut merge_deferred)
+        .await;
+    assert!(
+        exec.stop_pull_tick,
+        "stalled spawn cancellation must stop claiming further runs this tick"
+    );
+
+    // Server received `cancelled` (NOT `orphaned` or left stuck in `leased`/`starting`).
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let cancel_patch = bodies
+        .iter()
+        .rev()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_id}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected cancellation PATCH for stalled spawn");
+    assert_eq!(cancel_patch["state"], "cancelled");
+
+    // Local DB row is settled as `Cancelled` (never left in `Intent`/`Starting`).
+    let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    assert_eq!(row.state, LocalRunState::Cancelled);
+
+    // Trail Rule record written before server cancellation.
+    let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    assert!(
+        drops.contains("reconcile_budget_spawn_cancelled") && drops.contains(run_id.as_str()),
+        "expected reconcile_budget_spawn_cancelled Trail Rule drop: {drops}"
+    );
+}
+
+#[tokio::test]
+async fn finalize_in_flight_acp_runs_on_stop_enqueues_transcript_archive_after_close_flushes() {
+    use crate::runner::{RunEvent, RunHandle, RunSpec, Runner, RunnerStatus, SteerMessage};
+    use std::io::Write as _;
+
+    struct FlushingCloseAcpRunner {
+        transcript_path: PathBuf,
+    }
+
+    impl Runner for FlushingCloseAcpRunner {
+        fn kind(&self) -> &'static str {
+            "acp"
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            _spec: &'a RunSpec,
+            _workdir: &'a Path,
+        ) -> BoxFuture<'a, Result<RunHandle>> {
+            Box::pin(async { anyhow::bail!("unused in test") })
+        }
+
+        fn send<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _msg: &'a SteerMessage,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn status<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+            Box::pin(async {
+                Ok(RunnerStatus {
+                    state: RunnerState::Gone,
+                    runnable: false,
+                    busy: false,
+                    runtime: Some(Runtime::Antigravity),
+                    workdir: None,
+                    runs: Some(0),
+                    reason: None,
+                })
+            })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _reason: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, ()> {
+            let path = self.transcript_path.clone();
+            Box::pin(async move {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+                writeln!(f, "{{\"event\":\"final_flush_during_close\"}}").unwrap();
+            })
+        }
+
+        fn poll_events<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _after_seq: u64,
+        ) -> BoxFuture<'a, Result<Vec<RunEvent>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let t0: Timestamp = "2026-12-31T14:08:00Z".parse().unwrap();
+    let run_id: RunId = "run-stop-archive-after-close".parse().unwrap();
+    let board: BoardSlug = "fleet-hub".parse().unwrap();
+    let tid: TaskId = "fleet-hub-47".parse().unwrap();
+
+    let transcript_path = crate::state::transcript_path(&home, run_id.as_str());
+    std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+    std::fs::write(&transcript_path, "{\"event\":\"initial\"}\n").unwrap();
+    let pre_close_sha = telemetry::compute_file_sha256(&transcript_path).unwrap();
+
+    srv.responses.lock().unwrap().insert(
+        ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": run_id,
+                "task_id": tid,
+                "board": board,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "test-mac",
+                "runner": "acp",
+                "state": "preempted",
+                "cost_units": 2,
+                "created_at": t0.to_rfc3339(),
+                "updated_at": t0.to_rfc3339(),
+            }),
+        ),
+    );
+
+    let cfg = Config {
+        archive: Some(crate::config::ArchiveConfig {
+            enabled: true,
+            ..crate::config::ArchiveConfig::default()
+        }),
+        ..Config::default()
+    };
+    let mut daemon = srv
+        .make_daemon(&home, cfg, UsageSource::Server)
+        .with_clock(Arc::new(move || t0));
+    daemon.runners.register(Arc::new(FlushingCloseAcpRunner {
+        transcript_path: transcript_path.clone(),
+    }));
+
+    let managed = ManagedRun {
+        run_id: run_id.clone(),
+        board: board.clone(),
+        kind: RunKind::Worker,
+        task_id: Some(tid.clone()),
+        tasks: vec![tid],
+        runner: "acp".to_owned(),
+        native_id: Some("sess-close-flush".to_owned()),
+        agent_id: Some("antigravity:run-stop-archive-after-close".parse().unwrap()),
+        repo: None,
+        project: None,
+        worktree_id: None,
+        worktree_path: Some(dir.path().to_path_buf()),
+        branch: Some("task/fleet-hub-47".to_owned()),
+        cost_units: 2,
+        title: "work fleet-hub-47".to_owned(),
+        started_at: t0 - TimeDelta::minutes(1),
+        last_renewed_at: Some(t0 - TimeDelta::seconds(10)),
+        lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+        noted: true,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+    daemon
+        .db
+        .upsert_local_run(&local_run_from_managed(&managed, t0))
+        .unwrap();
+    daemon.state.managed_runs.insert(run_id.clone(), managed);
+    daemon.save_at(t0).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    daemon
+        .finalize_in_flight_acp_runs_on_stop(t0, deadline)
+        .await;
+
+    let final_sha = telemetry::compute_file_sha256(&transcript_path).unwrap();
+    assert_ne!(
+        pre_close_sha, final_sha,
+        "close() must have flushed trailing transcript lines"
+    );
+
+    let queued = daemon
+        .db
+        .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+        .unwrap();
+    assert_eq!(queued.len(), 1, "expected one transcript archive job");
+    let job: TranscriptArchiveJob = serde_json::from_str(&queued[0].payload_json).unwrap();
+    assert_eq!(job.run_id, run_id);
+    assert_eq!(
+        job.sha256, final_sha,
+        "archived transcript SHA-256 must be computed AFTER runner.close() finishes flushing"
+    );
+}
+
+#[tokio::test]
+async fn execute_claimed_run_with_deadline_tears_down_spawned_run_on_post_spawn_update_timeout() {
+    use crate::runner::{RunEvent, RunHandle, RunSpec, Runner, RunnerStatus, SteerMessage};
+    use axum::{Router, extract::State, routing::any};
+    use std::sync::Mutex;
+
+    struct RecordingSpawnAcpRunner {
+        local_db: LocalDb,
+        cancelled: Arc<Mutex<Vec<(String, String)>>>,
+        closed: Arc<Mutex<Vec<String>>>,
+        clock_now: Timestamp,
+    }
+
+    impl Runner for RecordingSpawnAcpRunner {
+        fn kind(&self) -> &'static str {
+            "acp"
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            spec: &'a RunSpec,
+            workdir: &'a Path,
+        ) -> BoxFuture<'a, Result<RunHandle>> {
+            let run_id = spec.run_id.clone();
+            let workdir = workdir.to_path_buf();
+            let db = self.local_db.clone();
+            let now = self.clock_now;
+            Box::pin(async move {
+                let sid = format!("sess-{run_id}");
+                // Mimic `AcpRunner::spawn()` persisting session_id + pid before returning.
+                db.update_local_run_runtime(
+                    &run_id,
+                    LocalRunState::Running,
+                    Some(&sid),
+                    Some(999_991),
+                    None,
+                    false,
+                    now,
+                )?;
+                Ok(RunHandle::new("acp", sid).with_workdir(workdir))
+            })
+        }
+
+        fn send<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _msg: &'a SteerMessage,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn status<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+            Box::pin(async { anyhow::bail!("unused") })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            handle: &'a RunHandle,
+            reason: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.cancelled
+                .lock()
+                .unwrap()
+                .push((handle.native_id.clone(), reason.to_owned()));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'a>(&'a self, handle: &'a RunHandle) -> BoxFuture<'a, ()> {
+            self.closed.lock().unwrap().push(handle.native_id.clone());
+            Box::pin(async {})
+        }
+
+        fn poll_events<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _after_seq: u64,
+        ) -> BoxFuture<'a, Result<Vec<RunEvent>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[derive(Clone)]
+    struct StallRunningState {
+        board: BoardSlug,
+        task_id: TaskId,
+        run_id: RunId,
+        t0: Timestamp,
+        patches: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    async fn handler(
+        State(st): State<StallRunningState>,
+        req: axum::extract::Request,
+    ) -> (StatusCode, axum::Json<serde_json::Value>) {
+        let method = req.method().as_str().to_owned();
+        let path = req.uri().path().to_owned();
+        let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        let t0 = st.t0.to_rfc3339();
+
+        if method == "GET" && path == format!("/v1/boards/{}", st.board) {
+            return (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "slug": st.board,
+                    "title": "agent-board",
+                    "goal": "",
+                    "repos": ["github.com/syz51/agent-board"],
+                    "status": "active",
+                    "autopilot": true,
+                    "coordinator": null,
+                    "home_devices": ["test-mac"],
+                    "counts": {
+                        "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                        "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+                    },
+                    "open_asks": 0,
+                    "created_at": t0,
+                    "updated_at": t0,
+                })),
+            );
+        }
+        if method == "GET" && path == format!("/v1/tasks/{}", st.task_id) {
+            return (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "task": {
+                        "id": st.task_id,
+                        "board": st.board,
+                        "parent": null,
+                        "title": "Worker task with stalled running patch",
+                        "body": "Body",
+                        "acceptance": "Tests pass",
+                        "status": "open",
+                        "priority": "p2",
+                        "rank": 0,
+                        "blocked_reason": null,
+                        "owner": null,
+                        "owner_stale": false,
+                        "blockers": [],
+                        "ready": true,
+                        "auto": true,
+                        "created_by": "dispatch:test-mac",
+                        "version": 1,
+                        "repo": "github.com/syz51/agent-board",
+                        "created_at": t0,
+                        "updated_at": t0,
+                    },
+                    "notes": [],
+                    "evidence": [],
+                    "blocks": [],
+                    "children": [],
+                    "asks": [],
+                    "history": [],
+                })),
+            );
+        }
+        if method == "PATCH" && path == format!("/v1/runs/{}", st.run_id) {
+            st.patches.lock().unwrap().push(body.clone());
+            let target_state = body["state"].as_str().unwrap_or("");
+            if target_state == "running" {
+                // Stall `update_run(Running)` past `spawn_budget` AFTER `runner.spawn()` succeeded.
+                std::future::pending::<()>().await;
+            }
+            return (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "id": st.run_id,
+                    "task_id": st.task_id,
+                    "board": st.board,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": target_state,
+                    "cost_units": 2,
+                    "created_at": t0,
+                    "updated_at": t0,
+                })),
+            );
+        }
+        (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "code": "not_found", "message": path })),
+        )
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let project = dir.path().join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+    std::fs::write(project.join("README.md"), "hello\n").unwrap();
+    for args in [&["add", "README.md"][..], &["commit", "-m", "init"]] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    let t0: Timestamp = "2026-12-31T14:20:00Z".parse().unwrap();
+    let run_id: RunId = "run-post-spawn-timeout-1".parse().unwrap();
+    let board: BoardSlug = "agent-board".parse().unwrap();
+    let task_id: TaskId = "agent-board-999".parse().unwrap();
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let state = StallRunningState {
+        board: board.clone(),
+        task_id: task_id.clone(),
+        run_id: run_id.clone(),
+        t0,
+        patches: Arc::clone(&patches),
+    };
+    let app = Router::new()
+        .route("/{*path}", any(handler))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut cfg = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some("test-mac".parse().unwrap()),
+        ..Config::default()
+    };
+    cfg.projects
+        .insert("github.com/syz51/agent-board".to_owned(), project);
+    let client = Client::new(
+        &format!("http://{addr}"),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None)).with_clock(Arc::new(move || t0));
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    let closed = Arc::new(Mutex::new(Vec::new()));
+    daemon.runners.register(Arc::new(RecordingSpawnAcpRunner {
+        local_db: daemon.db.clone(),
+        cancelled: Arc::clone(&cancelled),
+        closed: Arc::clone(&closed),
+        clock_now: t0,
+    }));
+
+    let claimed = ClaimedRun {
+        run: board_proto::Run {
+            id: run_id.clone(),
+            task_id: Some(task_id.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Worker,
+            origin: board_proto::RunOrigin::Managed,
+            device: "test-mac".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: RunState::Leased,
+            lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+            worktree_branch: None,
+            cwd: None,
+            title: Some("work agent-board-999".to_owned()),
+            attach_hint: None,
+            outcome: None,
+            reason: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_locks: Vec::new(),
+            transcript_uri: None,
+            transcript_sha256: None,
+            created_at: t0,
+            started_at: None,
+            ended_at: None,
+            updated_at: t0,
+        },
+        board: board.clone(),
+        task_id: Some(task_id),
+        tasks: Vec::new(),
+        score: 100.0,
+        score_breakdown: board_proto::ScoreBreakdown::default(),
+        conflict_keys: Vec::new(),
+        repo: Some("github.com/syz51/agent-board".to_owned()),
+        housekeeping_action: None,
+    };
+
+    // 5s cleanup margin + 2s window: plenty of room for git worktree add + runner.spawn(), then
+    // hits timeout while `PATCH state=running` is stalled.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(7_000);
+    let mut merge_deferred = BTreeMap::new();
+    let exec = daemon
+        .execute_claimed_run_with_deadline(claimed, t0, Some(deadline), &mut merge_deferred)
+        .await;
+    server_task.abort();
+
+    let drops_debug =
+        std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap_or_default();
+    assert!(exec.stop_pull_tick);
+    assert!(
+        !daemon.state.managed_runs.contains_key(&run_id),
+        "timed-out post-spawn run must not be tracked in managed_runs"
+    );
+
+    let cancelled_calls = cancelled.lock().unwrap().clone();
+    assert_eq!(
+        cancelled_calls.len(),
+        1,
+        "runner.cancel() must be called on post-spawn timeout: cancelled={cancelled_calls:?} patches={:?} drops={drops_debug}",
+        patches.lock().unwrap()
+    );
+    assert_eq!(cancelled_calls[0].0, format!("sess-{run_id}"));
+
+    let closed_calls = closed.lock().unwrap().clone();
+    assert_eq!(
+        closed_calls,
+        vec![format!("sess-{run_id}")],
+        "runner.close() must be called on post-spawn timeout"
+    );
+
+    // Daemon-managed worktree created before runner.spawn() must be cleaned up.
+    assert!(
+        daemon.worktrees.records().unwrap().is_empty(),
+        "created worktree must be cleaned up on post-spawn timeout: {:?}",
+        daemon.worktrees.records().unwrap()
+    );
+
+    // Server saw `starting`, `running` (stalled), and then `cancelled`.
+    let patch_states: Vec<String> = patches
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["state"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        patch_states,
+        vec!["starting", "running", "cancelled"],
+        "unexpected PATCH sequence: {patch_states:?}"
+    );
+
+    // Local DB row is settled Cancelled with PID/identity cleared.
+    let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    assert_eq!(row.state, LocalRunState::Cancelled);
+    assert_eq!(row.pid, None, "local_runs.pid must be cleared on timeout");
+    assert_eq!(row.process_identity, None);
+
+    // Trail Rule drop records the post-spawn cancellation and session id.
+    let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    assert!(
+        drops.contains("reconcile_budget_spawn_cancelled")
+            && drops.contains(&format!("sess-{run_id}")),
+        "expected post-spawn Trail Rule drop: {drops}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_claimed_run_with_deadline_terminates_detached_pgid_on_mid_handshake_drop() {
+    use crate::runner::{RunEvent, RunHandle, RunSpec, Runner, RunnerStatus, SteerMessage};
+    use std::sync::Mutex;
+
+    struct MidHandshakeDropRunner {
+        local_db: LocalDb,
+        clock_now: Timestamp,
+        child_slot: Arc<Mutex<Option<std::process::Child>>>,
+    }
+
+    impl Runner for MidHandshakeDropRunner {
+        fn kind(&self) -> &'static str {
+            "acp"
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            spec: &'a RunSpec,
+            _workdir: &'a Path,
+        ) -> BoxFuture<'a, Result<RunHandle>> {
+            let run_id = spec.run_id.clone();
+            let db = self.local_db.clone();
+            let now = self.clock_now;
+            let child_slot = Arc::clone(&self.child_slot);
+            Box::pin(async move {
+                use std::os::unix::process::CommandExt as _;
+                // Spawn `sleep` directly (without `/bin/sh -c`) so `capture_process_identity`
+                // cannot race with the shell `exec`ing into a different binary name.
+                let child = std::process::Command::new("/bin/sleep")
+                    .arg("60")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let pid = child.id();
+                *child_slot.lock().unwrap() = Some(child);
+                let identity = crate::process_identity::capture_process_identity(pid);
+                db.update_local_run_runtime(
+                    &run_id,
+                    LocalRunState::Running,
+                    Some("sess-mid-handshake"),
+                    Some(pid),
+                    identity.as_ref(),
+                    false,
+                    now,
+                )?;
+                // Hang after `persist_spawn_in_db` (simulating stalled `send_session_prompt`).
+                std::future::pending::<Result<RunHandle>>().await
+            })
+        }
+
+        fn send<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _msg: &'a SteerMessage,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn status<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+            Box::pin(async { anyhow::bail!("unused") })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _reason: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            // Simulate cancel failing so timeout cleanup must fall back to
+            // `terminate_detached_process_group`.
+            Box::pin(async { anyhow::bail!("cancel unavailable mid-handshake") })
+        }
+
+        fn poll_events<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _after_seq: u64,
+        ) -> BoxFuture<'a, Result<Vec<RunEvent>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let project = dir.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let t0: Timestamp = "2026-12-31T14:25:00Z".parse().unwrap();
+    let run_id: RunId = "run-mid-handshake-pgid-1".parse().unwrap();
+    let board: BoardSlug = "agent-board".parse().unwrap();
+
+    {
+        let mut responses = srv.responses.lock().unwrap();
+        responses.insert(
+            ("GET".to_owned(), format!("/v1/boards/{board}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "slug": board,
+                    "title": "agent-board",
+                    "goal": "",
+                    "repos": ["github.com/syz51/agent-board"],
+                    "status": "active",
+                    "autopilot": true,
+                    "coordinator": null,
+                    "home_devices": ["test-mac"],
+                    "counts": {
+                        "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                        "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+                    },
+                    "open_asks": 0,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        responses.insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": run_id,
+                    "board": board,
+                    "kind": "command",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "cancelled",
+                    "cost_units": 2,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+    }
+
+    let mut cfg = Config::default();
+    cfg.projects
+        .insert("github.com/syz51/agent-board".to_owned(), project);
+    let mut daemon = srv
+        .make_daemon(&home, cfg, UsageSource::Server)
+        .with_clock(Arc::new(move || t0));
+    let child_slot = Arc::new(Mutex::new(None));
+    daemon.runners.register(Arc::new(MidHandshakeDropRunner {
+        local_db: daemon.db.clone(),
+        clock_now: t0,
+        child_slot: Arc::clone(&child_slot),
+    }));
+
+    let claimed = ClaimedRun {
+        run: board_proto::Run {
+            id: run_id.clone(),
+            task_id: None,
+            board: Some(board.clone()),
+            kind: RunKind::Command,
+            origin: board_proto::RunOrigin::Managed,
+            device: "test-mac".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: RunState::Leased,
+            lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+            worktree_branch: None,
+            cwd: None,
+            title: Some("slow handshake command".to_owned()),
+            attach_hint: None,
+            outcome: None,
+            reason: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_locks: Vec::new(),
+            transcript_uri: None,
+            transcript_sha256: None,
+            created_at: t0,
+            started_at: None,
+            ended_at: None,
+            updated_at: t0,
+        },
+        board: board.clone(),
+        task_id: None,
+        tasks: Vec::new(),
+        score: 100.0,
+        score_breakdown: board_proto::ScoreBreakdown::default(),
+        conflict_keys: Vec::new(),
+        repo: Some("github.com/syz51/agent-board".to_owned()),
+        housekeeping_action: None,
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(5_200);
+    let mut merge_deferred = BTreeMap::new();
+    let exec = daemon
+        .execute_claimed_run_with_deadline(claimed, t0, Some(deadline), &mut merge_deferred)
+        .await;
+    assert!(exec.stop_pull_tick);
+
+    // The detached process group spawned during handshake must already be terminated.
+    let mut child = child_slot
+        .lock()
+        .unwrap()
+        .take()
+        .expect("mid-handshake child should have been spawned");
+    let status = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .expect("detached process group must have been killed by timeout cleanup")
+    .unwrap()
+    .unwrap();
+    assert!(
+        !status.success(),
+        "detached sleep child should have exited via signal, got {status:?}"
+    );
+
+    let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    assert_eq!(row.state, LocalRunState::Cancelled);
+    assert_eq!(row.pid, None);
+    assert_eq!(row.process_identity, None);
+
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let cancel_patch = bodies
+        .iter()
+        .rev()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_id}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected cancel PATCH after mid-handshake teardown");
+    assert_eq!(cancel_patch["state"], "cancelled");
+}

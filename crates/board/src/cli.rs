@@ -5,13 +5,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use board_proto::{
-    ASK_OPTION_CHARS_MAX, AdminUpdateDevice, AskKind, BoardSlug, BoardStatus, CreateBoard,
-    CreateFeedback, DeviceName, DeviceRole, EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX,
-    EventType, FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource,
-    NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX,
-    RUN_EVENTS_LIMIT_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind,
-    ResolveFeedback, RunFilter, RunId, RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX,
-    SnapshotFormat, SnapshotKind, Taint, TaintEffect, TaskId, TaskStatus, UpdateBoard,
+    ASK_OPTION_CHARS_MAX, AdminUpdateDevice, ApprovedDeviceUpdate, AskKind, BoardSlug, BoardStatus,
+    CreateBoard, CreateFeedback, DeviceName, DeviceRole, EVIDENCE_ITEMS_MAX,
+    EVIDENCE_VALUE_CHARS_MAX, EventType, FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX,
+    FeedbackActivity, FeedbackSource, NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX,
+    RUN_CANCEL_REASON_CHARS_MAX, RUN_EVENTS_LIMIT_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX,
+    ResolutionKind, ResolveFeedback, RunFilter, RunId, RunKind, RunOrigin, RunState,
+    SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, Taint, TaintEffect, TaskId, TaskStatus,
+    UpdateBoard,
 };
 use clap::builder::TypedValueParser as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -169,6 +170,10 @@ const JSON_SHAPES: &[(&str, &str)] = &[
     (
         "approved device-drain",
         "the device object {name, role, status, drain, ...}",
+    ),
+    (
+        "approved device-update",
+        "the device object {name, role, status, preference, drain, ...}",
     ),
     (
         "log",
@@ -1115,6 +1120,9 @@ pub enum Command {
         /// header, used with `--kind delta`).
         #[arg(long)]
         since: Option<i64>,
+        /// Board slug to snapshot instead of your default board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
     },
     /// Report something in a setup that cost a step: the server files a feedback item, or
     /// adds the report to the live one with the same signature.
@@ -1589,6 +1597,10 @@ pub struct LsArgs {
     /// Only tasks on this board (same as positional `[BOARD]`).
     #[arg(long, value_name = "BOARD", conflicts_with = "board_pos")]
     board: Option<BoardSlug>,
+    /// List tasks across all boards (the default when no board is named; conflicts with
+    /// `--board` and positional `[BOARD]`).
+    #[arg(long)]
+    all_boards: bool,
     /// Only tasks with one of these statuses. Accepts comma-separated lists or repeated
     /// flags (`--status open,doing,blocked`); use `--open` to list all non-closed statuses
     /// or `--done` for done tasks.
@@ -2266,6 +2278,43 @@ pub enum ApprovedCommand {
         ))]
         said: String,
     },
+    /// Update a fleet device's plane governance metadata as the user approved, quoting the
+    /// user's words.
+    DeviceUpdate {
+        name: DeviceName,
+        /// Fleet plane role (`control`, `runner`, `service_host`).
+        #[arg(long, value_enum)]
+        role: Option<DeviceRoleArg>,
+        /// Scheduling preference weight (-1000 to 1000; higher is preferred).
+        #[arg(long, allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-1000..=1000))]
+        preference: Option<i32>,
+        /// Stop scheduling new work on this device when true.
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            value_parser = clap::builder::BoolishValueParser::new(),
+        )]
+        drain: Option<bool>,
+        /// Mark this device as an intermittent/laptop host expected to sleep offline.
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            value_parser = clap::builder::BoolishValueParser::new(),
+        )]
+        sleepable: Option<bool>,
+        /// Replace the device's taints (`key[=value]:no_schedule|prefer_no_schedule`); repeat
+        /// for more.
+        #[arg(long = "taint", value_parser = parse_taint, conflicts_with = "clear_taints")]
+        taints: Vec<Taint>,
+        /// Remove all taints from the device.
+        #[arg(long)]
+        clear_taints: bool,
+        #[arg(long, allow_hyphen_values = true, help = at_most(
+            "The user's words that approve updating this device, quoted",
+            board_proto::APPROVAL_SAID_CHARS_MAX,
+        ))]
+        said: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2691,6 +2740,16 @@ impl Command {
     /// ids) before any request is sent.
     fn check_cli_guards(&self) -> Result<()> {
         match self {
+            Self::Ls(a) => {
+                if a.all_boards && a.resolved_board().is_some() {
+                    let flag = if a.board.is_some() {
+                        "--board"
+                    } else {
+                        "a board argument"
+                    };
+                    bail!("{flag} and --all-boards name different lists: pass one of them");
+                }
+            }
             Self::Show { ids, board, .. } | Self::Rank { ids, board, .. } => {
                 check_task_board(board.as_ref(), ids)?;
             }
@@ -3578,6 +3637,35 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let ctx = Ctx::load_user_login(agent()?)?;
             ops::device_approved_drain(&ctx, &name, drain, said).await?
         }
+        Command::Approved(ApprovedCommand::DeviceUpdate {
+            name,
+            role,
+            preference,
+            drain,
+            sleepable,
+            taints,
+            clear_taints,
+            said,
+        }) => {
+            // The user's login, not the session's device token; the agent is recorded.
+            let ctx = Ctx::load_user_login(agent()?)?;
+            let taints = if clear_taints {
+                Some(Vec::new())
+            } else if !taints.is_empty() {
+                Some(taints)
+            } else {
+                None
+            };
+            let req = ApprovedDeviceUpdate {
+                said,
+                role: role.map(Into::into),
+                taints,
+                preference,
+                drain,
+                sleepable,
+            };
+            ops::device_approved_update(&ctx, &name, &req).await?
+        }
         Command::Log {
             board,
             since,
@@ -3600,7 +3688,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             kind,
             format,
             since,
-        } => ops::snapshot(&ctx()?, kind, format, since).await?,
+            board,
+        } => ops::snapshot(&ctx()?, kind, format, since, board).await?,
         Command::Feedback {
             about,
             activity,
@@ -6895,6 +6984,59 @@ mod tests {
         let conflict =
             try_parse_from(["board", "ls", "agent-board", "--board", "agent-board"]).unwrap_err();
         assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        // `board ls --all-boards` parses and conflicts with `--board` and positional `<BOARD>`.
+        for argv in [
+            &["board", "ls", "--all-boards"][..],
+            &["board", "list", "--all-boards", "--open"],
+            &[
+                "board",
+                "ls",
+                "--json",
+                "--all-boards",
+                "--search",
+                "worktree",
+            ],
+        ] {
+            let cli = try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            cli.command
+                .check_cli_guards()
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Command::Ls(ls) = cli.command else {
+                panic!("expected Ls for {argv:?}");
+            };
+            assert!(ls.all_boards, "{argv:?}");
+            assert!(ls.resolved_board().is_none(), "{argv:?}");
+        }
+        for (argv, expected_board_label) in [
+            (
+                &["board", "ls", "--all-boards", "--board", "factory"][..],
+                "--board",
+            ),
+            (
+                &["board", "ls", "--board", "factory", "--all-boards"],
+                "--board",
+            ),
+            (
+                &["board", "ls", "--all-boards", "factory"],
+                "a board argument",
+            ),
+        ] {
+            let cli = try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
+            assert!(
+                err.contains(expected_board_label)
+                    && err.contains("--all-boards")
+                    && err.contains("name different lists"),
+                "{argv:?}: {err}"
+            );
+        }
+        let mut cmd = command();
+        let ls_help = cmd
+            .try_get_matches_from_mut(["board", "ls", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(ls_help.contains("--all-boards"), "{ls_help}");
 
         // `board approved answer` and `board answer` accept both positional and `--answer`.
         for argv in [
