@@ -25,6 +25,7 @@ use board::identity::RepoInfo;
 use board::local_db::{LocalDb, ResourceEntry, ResourceOrigin};
 use board::ops::Ctx;
 use board::runner::{FakeRunner, RunEventKind, Runner, RunnerRegistry, RunnerState, RunnerStatus};
+use board::sse::Eventsource;
 use board::t3::{ListedThread, NewWorktree, RecentMessages, T3, ThreadInfo};
 use board_proto::{
     AgentRole, BoardSlug, CancelRunRequest, CreateBoard, CreateRun, CreateTask, DeviceName,
@@ -33,7 +34,6 @@ use board_proto::{
 };
 use board_server::{AppState, Clock, Db, ManualClock, ServerConfig};
 use chrono::TimeDelta;
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;

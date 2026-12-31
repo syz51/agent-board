@@ -4284,7 +4284,7 @@ pub async fn run_logs_follow(
     limit: Option<u32>,
     json: bool,
 ) -> Result<()> {
-    use eventsource_stream::Eventsource as _;
+    use crate::sse::Eventsource as _;
     use futures_util::StreamExt as _;
     use std::io::Write as _;
 

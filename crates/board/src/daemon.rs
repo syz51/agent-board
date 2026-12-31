@@ -52,7 +52,6 @@ use board_proto::{
     UpdateTask, Usage, normalize_repo,
 };
 use chrono::{TimeDelta, Utc};
-use eventsource_stream::Eventsource as _;
 use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -79,6 +78,7 @@ use crate::runner::{
     RunnerRegistry, RunnerState, RunnerStatus, SteerMessage, T3Runner, UnconfiguredRunner,
     clip_event_summary, runner_agent_source, system_clock,
 };
+use crate::sse::Eventsource as _;
 use crate::state;
 use crate::t3::{SendMode, T3, TimedOut, folder_gone};
 use crate::usage::UsageSource;
@@ -3341,8 +3341,7 @@ impl Daemon {
                         tracing::warn!("{warning}");
                     }
                     let opened = tokio::time::Instant::now();
-                    let mut stream =
-                        Box::pin(idle_limited(resp, self.timing.stream_idle).eventsource());
+                    let mut stream = idle_limited(resp, self.timing.stream_idle).eventsource();
                     loop {
                         let draining = self.any_acp_drain_waiting();
                         if draining && !was_draining {
@@ -3356,7 +3355,7 @@ impl Daemon {
                                 // so a stream that drops after each event still backs off.
                                 Some(Ok(message)) => Step::Event(message.data),
                                 Some(Err(err)) => {
-                                    if matches!(err, eventsource_stream::EventStreamError::Transport(_))
+                                    if matches!(err, crate::sse::EventStreamError::Transport(_))
                                         && self.reachability.is_unreachable()
                                     {
                                         tracing::debug!("event stream: {err}");
