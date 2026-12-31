@@ -886,7 +886,7 @@ pub fn launchd_plist(bin: &Path, home: &Home) -> String {
 pub fn systemd_unit(bin: &Path, home: &Home) -> String {
     let quote = |s: String| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     format!(
-        "[Unit]\nDescription=agent-board device daemon (board watch)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={bin} watch\nEnvironment={home}\nEnvironment={path}\nLimitNOFILE={nofile}\nRestart=always\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=agent-board device daemon (board watch)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={bin} watch\nEnvironment={home}\nEnvironment={path}\nLimitNOFILE={nofile}\nTimeoutStopSec=15s\nRestart=always\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
         bin = quote(bin.display().to_string()),
         home = quote(format!("BOARD_HOME={}", home.root().display())),
         path = quote(format!("PATH={}", service_path_env())),
@@ -1085,6 +1085,7 @@ mod tests {
         assert!(unit.contains("ExecStart=\"/opt/my board\" watch"));
         assert!(unit.contains("Environment=\"BOARD_HOME=/data/board & co\""));
         assert!(unit.contains("LimitNOFILE=8192"));
+        assert!(unit.contains("TimeoutStopSec=15s"));
     }
 
     #[test]

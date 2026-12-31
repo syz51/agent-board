@@ -605,7 +605,12 @@ impl Daemon {
             let mut newly_runner_auth_backed_off = false;
             for claimed in resp.claimed {
                 let exec = self
-                    .execute_claimed_run(claimed, now, &mut merge_deferred_this_tick)
+                    .execute_claimed_run_with_deadline(
+                        claimed,
+                        now,
+                        Some(reconcile_deadline),
+                        &mut merge_deferred_this_tick,
+                    )
                     .await;
                 deferred_merge |= exec.deferred_merge;
                 deferred_review |= exec.deferred_review;
@@ -872,12 +877,32 @@ impl Daemon {
 
     /// Executes one `ClaimedRun` returned by `POST /v1/dispatch/claim` with write-before-act
     /// intent persistence in `daemon.db` (`local_runs` + `resource_ledger`).
+    #[cfg(test)]
     pub(super) async fn execute_claimed_run(
         &mut self,
         claimed: ClaimedRun,
         now: Timestamp,
         merge_deferred_this_tick: &mut BTreeMap<TaskId, Option<(Timestamp, i64)>>,
     ) -> ClaimedExecution {
+        self.execute_claimed_run_with_deadline(claimed, now, None, merge_deferred_this_tick)
+            .await
+    }
+
+    /// Executes one `ClaimedRun`, optionally bounding LLM spawn preparation inside
+    /// `reconcile_deadline - SPAWN_CLEANUP_MARGIN` so a slow `git fetch` / `gh` / `acp`
+    /// startup cancels cleanly (releasing server conflict locks and avoiding an untracked
+    /// `Intent` row) before `reconcile_logged`'s outer timeout drops the future.
+    pub(super) async fn execute_claimed_run_with_deadline(
+        &mut self,
+        claimed: ClaimedRun,
+        now: Timestamp,
+        reconcile_deadline: Option<tokio::time::Instant>,
+        merge_deferred_this_tick: &mut BTreeMap<TaskId, Option<(Timestamp, i64)>>,
+    ) -> ClaimedExecution {
+        /// Headroom reserved inside `reconcile_budget` to cancel a stalled pre-spawn run and
+        /// finish `reconcile_pull` housekeeping before `reconcile_logged` drops the future.
+        const SPAWN_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
+
         let run_id = claimed.run.id.clone();
         let run_id_str = run_id.as_str().to_owned();
         let resource_entry_id = format!("run:{run_id}");
@@ -941,12 +966,33 @@ impl Daemon {
             | RunKind::Curate
             | RunKind::Command => {
                 let mut observed_task_stamp: Option<(Timestamp, i64)> = None;
-                match self
-                    .spawn_claimed_llm_run(&claimed, &mut local_run, &mut observed_task_stamp, now)
+                let spawn_outcome = if let Some(deadline) = reconcile_deadline {
+                    let spawn_budget = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .saturating_sub(SPAWN_CLEANUP_MARGIN);
+                    tokio::time::timeout(
+                        spawn_budget,
+                        self.spawn_claimed_llm_run(
+                            &claimed,
+                            &mut local_run,
+                            &mut observed_task_stamp,
+                            now,
+                        ),
+                    )
                     .await
-                {
-                    Ok(exec) => exec,
-                    Err(err) => {
+                } else {
+                    Ok(self
+                        .spawn_claimed_llm_run(
+                            &claimed,
+                            &mut local_run,
+                            &mut observed_task_stamp,
+                            now,
+                        )
+                        .await)
+                };
+                match spawn_outcome {
+                    Ok(Ok(exec)) => exec,
+                    Ok(Err(err)) => {
                         tracing::warn!(
                             "spawning claimed {} run {run_id} on {}: {err:#}",
                             run_kind_str(claimed.run.kind),
@@ -961,6 +1007,51 @@ impl Daemon {
                         }
                         self.fail_claimed_run(&claimed, &format!("{err:#}"), now)
                             .await;
+                        ClaimedExecution {
+                            stop_pull_tick: true,
+                            ..ClaimedExecution::default()
+                        }
+                    }
+                    Err(_) => {
+                        // If spawn already succeeded and registered the live run in `managed_runs`
+                        // before hitting the deadline during post-spawn start-note delivery, keep
+                        // the live run intact and stop claiming further work this tick.
+                        if self.state.managed_runs.contains_key(&run_id) {
+                            tracing::warn!(
+                                "post-spawn housekeeping for {} run {run_id} on {} exceeded reconcile_budget margin; keeping live run and ending pull tick",
+                                run_kind_str(claimed.run.kind),
+                                claimed.board
+                            );
+                            return ClaimedExecution {
+                                stop_pull_tick: true,
+                                ..ClaimedExecution::default()
+                            };
+                        }
+                        let reason = format!(
+                            "cancelled claimed {} run {run_id} ({}) after pre-spawn preparation exceeded reconcile_budget ({}s with {}s cleanup margin)",
+                            run_kind_str(claimed.run.kind),
+                            claimed.run.runner,
+                            self.timing.reconcile_budget.as_secs(),
+                            SPAWN_CLEANUP_MARGIN.as_secs(),
+                        );
+                        tracing::warn!("{}: {reason}", claimed.board);
+                        // Trail Rule: record before cancelling server/local state.
+                        self.record_drop(
+                            "reconcile_budget_spawn_cancelled",
+                            Some(&claimed.board),
+                            claimed.task_id.as_ref(),
+                            None,
+                            &reason,
+                            serde_json::json!({
+                                "run_id": run_id,
+                                "kind": claimed.run.kind,
+                                "runner": claimed.run.runner,
+                                "local_state": local_run.state,
+                                "reconcile_budget_secs": self.timing.reconcile_budget.as_secs(),
+                            }),
+                            now,
+                        );
+                        self.cancel_claimed_run(&claimed, &reason, now).await;
                         ClaimedExecution {
                             stop_pull_tick: true,
                             ..ClaimedExecution::default()

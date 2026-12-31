@@ -3024,3 +3024,398 @@ async fn periodic_gc_reaps_closed_task_and_expired_dirty_worktrees_and_untracked
         "expired dirty worktree must be archived and reaped past retention"
     );
 }
+
+#[tokio::test]
+async fn finalize_in_flight_acp_runs_on_stop_write_ahead_survives_sigkill_during_close() {
+    use crate::runner::{
+        RunEvent, RunHandle, RunSpec, RunTokenUsage, Runner, RunnerStatus, SteerMessage,
+    };
+
+    /// Runner whose `close()` blocks forever to simulate systemd `SIGKILL` arriving after a
+    /// tight `TimeoutStopSec=2s` while `finalize_in_flight_acp_runs_on_stop` is still closing
+    /// the child process (before any network PATCH can complete).
+    struct BlockingCloseAcpRunner {
+        usage: RunTokenUsage,
+    }
+
+    impl Runner for BlockingCloseAcpRunner {
+        fn kind(&self) -> &'static str {
+            "acp"
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            _spec: &'a RunSpec,
+            _workdir: &'a Path,
+        ) -> BoxFuture<'a, Result<RunHandle>> {
+            Box::pin(async { anyhow::bail!("unused in test") })
+        }
+
+        fn send<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _msg: &'a SteerMessage,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn status<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+            Box::pin(async {
+                Ok(RunnerStatus {
+                    state: RunnerState::Gone,
+                    runnable: false,
+                    busy: false,
+                    runtime: Some(Runtime::Antigravity),
+                    workdir: None,
+                    runs: Some(0),
+                    reason: None,
+                })
+            })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _reason: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, ()> {
+            Box::pin(std::future::pending())
+        }
+
+        fn collect_token_usage<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+        ) -> BoxFuture<'a, Option<RunTokenUsage>> {
+            let usage = self.usage;
+            Box::pin(async move { Some(usage) })
+        }
+
+        fn poll_events<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _after_seq: u64,
+        ) -> BoxFuture<'a, Result<Vec<RunEvent>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let t0: Timestamp = "2026-12-31T14:07:54Z".parse().unwrap();
+    let run_id: RunId = "run-sigkill-preempt-1".parse().unwrap();
+    let board: BoardSlug = "fleet-hub".parse().unwrap();
+    let tid: TaskId = "fleet-hub-47".parse().unwrap();
+
+    let blocking_runner = Arc::new(BlockingCloseAcpRunner {
+        usage: RunTokenUsage {
+            tokens_in: 669_847,
+            cached_tokens: 524_504,
+            tokens_out: 11_453,
+            reasoning_tokens: 9_694,
+        },
+    });
+    let mut daemon = srv
+        .make_daemon(&home, Config::default(), UsageSource::Server)
+        .with_clock(Arc::new(move || t0));
+    daemon.runners.register(blocking_runner.clone());
+
+    let managed = ManagedRun {
+        run_id: run_id.clone(),
+        board: board.clone(),
+        kind: RunKind::Worker,
+        task_id: Some(tid.clone()),
+        tasks: vec![tid.clone()],
+        runner: "acp".to_owned(),
+        native_id: Some("sess-sigkill-1".to_owned()),
+        agent_id: Some("antigravity:run-sigkill-preempt-1".parse().unwrap()),
+        repo: None,
+        project: None,
+        worktree_id: None,
+        worktree_path: Some(dir.path().to_path_buf()),
+        branch: Some("task/fleet-hub-47".to_owned()),
+        cost_units: 2,
+        title: "work fleet-hub-47".to_owned(),
+        started_at: t0 - TimeDelta::minutes(2),
+        last_renewed_at: Some(t0 - TimeDelta::seconds(10)),
+        lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+        noted: true,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+    daemon
+        .db
+        .upsert_local_run(&local_run_from_managed(&managed, t0))
+        .unwrap();
+    daemon.state.managed_runs.insert(run_id.clone(), managed);
+    daemon.save_at(t0).unwrap();
+
+    // Simulate `SIGKILL` interrupting `finalize_in_flight_acp_runs_on_stop` 50ms into
+    // `runner.close()` before any network PATCH can even begin.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let aborted = tokio::time::timeout(
+        Duration::from_millis(50),
+        daemon.finalize_in_flight_acp_runs_on_stop(t0, deadline),
+    )
+    .await;
+    assert!(
+        aborted.is_err(),
+        "expected simulated SIGKILL timeout during close()"
+    );
+    assert!(
+        srv.bodies.lock().unwrap().is_empty(),
+        "no server PATCH should have completed before simulated SIGKILL"
+    );
+
+    // Phase 1 write-ahead must already have persisted `pending_terminal_sync(Preempted)`,
+    // `preempted_on_stop: true`, and removed the run from persisted `watch_state`.
+    let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    assert!(
+        local_run_was_preempted_on_stop(&row),
+        "expected preempted_on_stop marker written ahead of close(): {row:?}"
+    );
+    let pending = parse_pending_terminal_sync(row.meta_json.as_deref())
+        .expect("expected write-ahead pending_terminal_sync before close()");
+    assert_eq!(pending.server_state, RunState::Preempted);
+    assert_eq!(pending.local_state, LocalRunState::Orphaned);
+    assert_eq!(
+        pending.outcome,
+        Some(serde_json::json!({
+            "tokens_in": 669_847,
+            "cached_tokens": 524_504,
+            "tokens_out": 11_453,
+            "reasoning_tokens": 9_694,
+            "warm_cache_hit": true,
+        }))
+    );
+
+    // After restart, a fresh daemon must NOT see the run in `managed_runs` (so `renew_runs`
+    // never misclassifies it as `Orphaned`), and `reconcile_stale_local_runs` must replay
+    // `Preempted` with the preserved partial tokens.
+    srv.responses.lock().unwrap().insert(
+        ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": run_id,
+                "task_id": tid,
+                "board": board,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "test-mac",
+                "runner": "acp",
+                "state": "preempted",
+                "cost_units": 2,
+                "created_at": t0.to_rfc3339(),
+                "updated_at": t0.to_rfc3339(),
+            }),
+        ),
+    );
+    let mut reloaded = srv
+        .make_daemon(&home, Config::default(), UsageSource::Server)
+        .with_clock(Arc::new(move || t0 + TimeDelta::seconds(40)));
+    reloaded.runners.register(blocking_runner);
+    assert!(
+        !reloaded.state.managed_runs.contains_key(&run_id),
+        "write-ahead preemption must already have removed run from watch_state before close()"
+    );
+    let reconciled = reloaded
+        .reconcile_stale_local_runs(t0 + TimeDelta::seconds(40))
+        .await;
+    assert_eq!(reconciled, 1);
+
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let patch = bodies
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_id}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected startup replay PATCH for write-ahead preempted run");
+    assert_eq!(patch["state"], "preempted");
+    assert_eq!(patch["outcome"]["tokens_in"], 669_847);
+}
+
+#[tokio::test]
+async fn execute_claimed_run_with_deadline_cancels_stalled_spawn_before_reconcile_budget() {
+    use crate::runner::{RunEvent, RunHandle, RunSpec, Runner, RunnerStatus, SteerMessage};
+
+    struct HangingSpawnAcpRunner;
+
+    impl Runner for HangingSpawnAcpRunner {
+        fn kind(&self) -> &'static str {
+            "acp"
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            _spec: &'a RunSpec,
+            _workdir: &'a Path,
+        ) -> BoxFuture<'a, Result<RunHandle>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn send<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _msg: &'a SteerMessage,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn status<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+            Box::pin(async { anyhow::bail!("unused") })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _reason: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn poll_events<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _after_seq: u64,
+        ) -> BoxFuture<'a, Result<Vec<RunEvent>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let project = dir.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let t0: Timestamp = "2026-12-31T14:12:50Z".parse().unwrap();
+    let run_id: RunId = "run-budget-cancel-1".parse().unwrap();
+    let board: BoardSlug = "agent-board".parse().unwrap();
+
+    {
+        let mut responses = srv.responses.lock().unwrap();
+        responses.insert(
+            ("GET".to_owned(), format!("/v1/boards/{board}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "slug": board,
+                    "title": "agent-board",
+                    "goal": "",
+                    "repos": ["github.com/syz51/agent-board"],
+                    "status": "active",
+                    "autopilot": true,
+                    "coordinator": null,
+                    "home_devices": ["test-mac"],
+                    "counts": {
+                        "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                        "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+                    },
+                    "open_asks": 0,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        responses.insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": run_id,
+                    "board": board,
+                    "kind": "command",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "cancelled",
+                    "cost_units": 2,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+    }
+
+    let mut cfg = Config::default();
+    cfg.projects
+        .insert("github.com/syz51/agent-board".to_owned(), project);
+    let mut daemon = srv
+        .make_daemon(&home, cfg, UsageSource::Server)
+        .with_clock(Arc::new(move || t0));
+    daemon.runners.register(Arc::new(HangingSpawnAcpRunner));
+
+    let claimed = ClaimedRun {
+        run: board_proto::Run {
+            id: run_id.clone(),
+            task_id: None,
+            board: Some(board.clone()),
+            kind: RunKind::Command,
+            origin: board_proto::RunOrigin::Managed,
+            device: "test-mac".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: RunState::Leased,
+            lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+            worktree_branch: None,
+            cwd: None,
+            title: Some("slow command".to_owned()),
+            attach_hint: None,
+            outcome: None,
+            reason: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_locks: Vec::new(),
+            transcript_uri: None,
+            transcript_sha256: None,
+            created_at: t0,
+            started_at: None,
+            ended_at: None,
+            updated_at: t0,
+        },
+        board: board.clone(),
+        task_id: None,
+        tasks: Vec::new(),
+        score: 100.0,
+        score_breakdown: board_proto::ScoreBreakdown::default(),
+        conflict_keys: Vec::new(),
+        repo: Some("github.com/syz51/agent-board".to_owned()),
+        housekeeping_action: None,
+    };
+
+    // 5s cleanup margin + 150ms spawn window -> cancels cleanly well before reconcile_deadline.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(5_150);
+    let mut merge_deferred = BTreeMap::new();
+    let exec = daemon
+        .execute_claimed_run_with_deadline(claimed, t0, Some(deadline), &mut merge_deferred)
+        .await;
+    assert!(
+        exec.stop_pull_tick,
+        "stalled spawn cancellation must stop claiming further runs this tick"
+    );
+
+    // Server received `cancelled` (NOT `orphaned` or left stuck in `leased`/`starting`).
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let cancel_patch = bodies
+        .iter()
+        .rev()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_id}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected cancellation PATCH for stalled spawn");
+    assert_eq!(cancel_patch["state"], "cancelled");
+
+    // Local DB row is settled as `Cancelled` (never left in `Intent`/`Starting`).
+    let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    assert_eq!(row.state, LocalRunState::Cancelled);
+
+    // Trail Rule record written before server cancellation.
+    let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    assert!(
+        drops.contains("reconcile_budget_spawn_cancelled") && drops.contains(run_id.as_str()),
+        "expected reconcile_budget_spawn_cancelled Trail Rule drop: {drops}"
+    );
+}
