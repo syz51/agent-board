@@ -1683,7 +1683,7 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
                             "{task} has sat in review for {}; its owner is gone and autopilot is off",
                             age("in_review_since")
                         ),
-                        action: format!("check its PR; once merged, {then}"),
+                        action: unrun_review_action(&then),
                         rank: rank(QUIET_REVIEW),
                     },
                     None => Alert {
@@ -2277,6 +2277,14 @@ fn closed_blockers(
     Ok(())
 }
 
+/// Action text for an unrun-review alert (owner gone and autopilot off, so no review
+/// judge or dispatcher merges the PR).
+fn unrun_review_action(then: &str) -> String {
+    format!(
+        "check its PR (no judge runs—merge it once checks pass, or ask the user); once merged, {then}"
+    )
+}
+
 /// The most tasks [`left_reviews`] names in one snapshot, the longest in review first.
 const LEFT_REVIEWS_SHOWN: usize = 5;
 
@@ -2313,7 +2321,7 @@ fn left_reviews(cx: &Ctx<'_>, model: &mut Model, agent: &Agent, board: &BoardSlu
         if let Some(then) = unrun_review(cx, &task, agent)? {
             model.alerts.push(Alert {
                 alert: format!("{task} is in review; its owner is gone and autopilot is off"),
-                action: format!("check its PR; once merged, {then}"),
+                action: unrun_review_action(&then),
                 rank: (QUIET_REVIEW, model.seq),
             });
             shown += 1;
