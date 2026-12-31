@@ -2014,6 +2014,19 @@ pub fn overlaps(result: &TouchResult) -> Vec<String> {
         .overlaps
         .iter()
         .map(|o| {
+            let branch_tag = if o.other_checkout {
+                o.branch
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .map_or(String::new(), |b| format!(" (branch {})", title(b)))
+            } else {
+                String::new()
+            };
+            let overlap_action = if o.other_checkout {
+                board_proto::MERGE_RISK_OVERLAP_ACTION
+            } else {
+                board_proto::EDIT_OVERLAP_ACTION
+            };
             if o.via == "lease" {
                 let task_tag = o
                     .task
@@ -2023,7 +2036,7 @@ pub fn overlaps(result: &TouchResult) -> Vec<String> {
                     Some(true) => {
                         let target = o.task.as_ref().map_or(o.handle.as_str(), |t| t.as_str());
                         format!(
-                            "! {} leases {}{task_tag} {} (later than your lease) -> your earlier lease holds; note {target} and go on",
+                            "! {} leases {}{task_tag}{branch_tag} {} (later than your lease) -> your earlier lease holds; note {target} and go on",
                             o.handle,
                             title(&o.path),
                             ago(o.at)
@@ -2035,14 +2048,14 @@ pub fn overlaps(result: &TouchResult) -> Vec<String> {
                             None => o.handle.clone(),
                         };
                         format!(
-                            "! {} leases {}{task_tag} {} (earlier than your lease) -> earlier lease holds ({owner}): stop or narrow your globs (unless the overlap is only append-only/generated paths or their diff touches only disjoint hunks)",
+                            "! {} leases {}{task_tag}{branch_tag} {} (earlier than your lease) -> earlier lease holds ({owner}): stop or narrow your globs (unless the overlap is only append-only/generated paths or their diff touches only disjoint hunks)",
                             o.handle,
                             title(&o.path),
                             ago(o.at)
                         )
                     }
                     None => format!(
-                        "! {} leases {}{task_tag} {} -> re-read before editing",
+                        "! {} leases {}{task_tag}{branch_tag} {} -> {overlap_action}",
                         o.handle,
                         title(&o.path),
                         ago(o.at)
@@ -2050,7 +2063,7 @@ pub fn overlaps(result: &TouchResult) -> Vec<String> {
                 }
             } else {
                 format!(
-                    "! {} edited {} {} -> re-read before editing",
+                    "! {} edited {}{branch_tag} {} -> {overlap_action}",
                     o.handle,
                     title(&o.path),
                     ago(o.at)
@@ -2850,6 +2863,8 @@ mod tests {
                     at,
                     task: Some("acme-104".parse().unwrap()),
                     your_lease_earlier: Some(true),
+                    other_checkout: false,
+                    branch: None,
                 },
                 board_proto::Overlap {
                     path: "docs/notes/b.md".into(),
@@ -2859,6 +2874,8 @@ mod tests {
                     at,
                     task: Some("acme-92".parse().unwrap()),
                     your_lease_earlier: Some(false),
+                    other_checkout: false,
+                    branch: None,
                 },
                 board_proto::Overlap {
                     path: "docs/notes/c.md".into(),
@@ -2868,6 +2885,8 @@ mod tests {
                     at,
                     task: None,
                     your_lease_earlier: None,
+                    other_checkout: false,
+                    branch: None,
                 },
             ],
         };
@@ -2892,6 +2911,119 @@ mod tests {
                 .contains("! t3:e7ab leases \"docs/notes/c.md\" 2m ago -> re-read before editing"),
             "{}",
             lines[2]
+        );
+    }
+
+    #[test]
+    fn overlaps_distinguish_same_checkout_and_other_checkout_wording() {
+        #[allow(clippy::disallowed_methods)] // matches `overlaps()` wall-clock `ago()`
+        let at = Utc::now() - TimeDelta::minutes(3);
+        let result = board_proto::TouchResult {
+            overlaps: vec![
+                board_proto::Overlap {
+                    path: "src/lib.rs".into(),
+                    agent: "t3:same-edit".parse().unwrap(),
+                    handle: "t3:1111".into(),
+                    via: "touch".into(),
+                    at,
+                    task: None,
+                    your_lease_earlier: None,
+                    other_checkout: false,
+                    branch: Some("main".into()),
+                },
+                board_proto::Overlap {
+                    path: "src/lib.rs".into(),
+                    agent: "t3:other-edit".parse().unwrap(),
+                    handle: "t3:2222".into(),
+                    via: "touch".into(),
+                    at,
+                    task: None,
+                    your_lease_earlier: None,
+                    other_checkout: true,
+                    branch: Some("task/acme-10".into()),
+                },
+                board_proto::Overlap {
+                    path: "src/lib.rs".into(),
+                    agent: "t3:other-edit-detached".parse().unwrap(),
+                    handle: "t3:3333".into(),
+                    via: "touch".into(),
+                    at,
+                    task: None,
+                    your_lease_earlier: None,
+                    other_checkout: true,
+                    branch: None,
+                },
+                board_proto::Overlap {
+                    path: "src/lib.rs".into(),
+                    agent: "t3:same-lease".parse().unwrap(),
+                    handle: "t3:4444".into(),
+                    via: "lease".into(),
+                    at,
+                    task: Some("acme-11".parse().unwrap()),
+                    your_lease_earlier: None,
+                    other_checkout: false,
+                    branch: Some("main".into()),
+                },
+                board_proto::Overlap {
+                    path: "src/lib.rs".into(),
+                    agent: "t3:other-lease".parse().unwrap(),
+                    handle: "t3:5555".into(),
+                    via: "lease".into(),
+                    at,
+                    task: Some("acme-12".parse().unwrap()),
+                    your_lease_earlier: None,
+                    other_checkout: true,
+                    branch: Some("task/acme-12".into()),
+                },
+            ],
+        };
+        let lines = overlaps(&result);
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(
+            lines[0].contains("! t3:1111 edited \"src/lib.rs\" 3m ago -> re-read before editing"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains(&format!(
+                "! t3:2222 edited \"src/lib.rs\" (branch \"task/acme-10\") 3m ago -> {}",
+                board_proto::MERGE_RISK_OVERLAP_ACTION
+            )),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            !lines[1].contains(board_proto::EDIT_OVERLAP_ACTION),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains(&format!(
+                "! t3:3333 edited \"src/lib.rs\" 3m ago -> {}",
+                board_proto::MERGE_RISK_OVERLAP_ACTION
+            )),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains(
+                "! t3:4444 leases \"src/lib.rs\" for acme-11 3m ago -> re-read before editing"
+            ),
+            "{}",
+            lines[3]
+        );
+        assert!(
+            lines[4].contains(&format!(
+                "! t3:5555 leases \"src/lib.rs\" for acme-12 (branch \"task/acme-12\") 3m ago -> {}",
+                board_proto::MERGE_RISK_OVERLAP_ACTION
+            )),
+            "{}",
+            lines[4]
+        );
+        assert!(
+            !lines[4].contains(board_proto::EDIT_OVERLAP_ACTION),
+            "{}",
+            lines[4]
         );
     }
 
