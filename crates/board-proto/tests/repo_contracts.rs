@@ -5,7 +5,8 @@
 //!    shared across >=2 crates, and crates reference workspace deps via `.workspace = true`).
 //! 3. Public-repository placeholder & secret hygiene (no private keys, real API tokens, real
 //!    tailnet hostnames, personal `com.syz51.*` job IDs, non-`agent-board` `syz51/*` repos,
-//!    personal home paths, or personal device hostnames in tracked files).
+//!    personal home paths, personal hostnames, private repo/project names, or private local
+//!    tooling references in tracked files).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -254,10 +255,56 @@ fn scan_for_secrets(rel: &str, content: &str, findings: &mut Vec<String>) {
                 break;
             }
         }
-        for device in ["sunmacbook-", "yizhemacbook-"] {
+        for device in ["sunmacbook-", "yizhemacbook-", "roy-macbook-"] {
             if lower.contains(device) {
                 findings.push(format!(
                     "{rel}:{lineno}: personal device name `{device}*` detected (use `laptop-a`/`laptop-b` or `laptop-pro`/`laptop-air`)"
+                ));
+            }
+        }
+
+        // 7. Personal fleet hostnames and private repo/project names (bounded on ASCII
+        //    alphanumeric runs split by `-` and `_`, so words like "said" or "sailing" do not
+        //    false-positive while snake_case/kebab-case identifiers like `_sai_` or `kb_rag`
+        //    are caught).
+        for tok in lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .filter(|t| !t.is_empty())
+        {
+            let parts: Vec<&str> = tok.split(['-', '_']).filter(|p| !p.is_empty()).collect();
+            let has_personal_host = parts.iter().any(|p| matches!(*p, "sai" | "svps"))
+                || parts.windows(2).any(|w| w == ["intel", "mbp"]);
+            if has_personal_host {
+                findings.push(format!(
+                    "{rel}:{lineno}: personal fleet hostname `{tok}` detected (use `board-server`, `worker-host`, or `worker-linux`)"
+                ));
+            }
+
+            let has_private_repo = parts
+                .iter()
+                .any(|p| matches!(*p, "guwen" | "haishitown" | "hilbertpolya" | "riemann"))
+                || parts.windows(2).any(|w| {
+                    matches!(w, ["kb", "rag"] | ["email", "agent"] | ["hilbert", "polya"])
+                });
+            if has_private_repo {
+                findings.push(format!(
+                    "{rel}:{lineno}: private project/repo name `{tok}` detected (use `acme/docs` or another neutral placeholder)"
+                ));
+            }
+        }
+
+        // 8. Private local tooling and personal script references.
+        for marker in [
+            "storagectl",
+            "agents/factory",
+            "factory init",
+            "factory evolve",
+            "factory climb",
+            "factory ui",
+        ] {
+            if lower.contains(marker) {
+                findings.push(format!(
+                    "{rel}:{lineno}: private local tooling reference `{marker}` detected (use a configurable command or generic placeholder)"
                 ));
             }
         }
@@ -286,10 +333,20 @@ fn secret_scanner_catches_real_leaks_and_allows_placeholders() {
         "laptop-a laptop-b laptop-pro laptop-air",
         "sunmacbook-air",
         "yizhemacbook-pro",
+        "roy-macbook-pro",
+        "The user said sailing is fine on board-server and worker-host",
+        "Safe snake_case identifiers: list_said, HOSTILE_SAID, agent_said_ok",
+        "Deploy to sai and svps from intel-mbp",
+        "Identifiers: pr_watch_sai_webhooks test_svps_relay test_intel_mbp_host",
+        "Repos: guwen, haishitown, kb-rag, email-agent, HilbertPolya, riemann",
+        "Tasks: guwen-33, kb-rag-42",
+        "Private snake_case: guwen_33 kb_rag_42 test_email_agent_board hilbert_polya_task",
+        "Run storagectl get and bun ~/.config/agents/factory/cli.js climb",
+        "Bootstrap with factory init and factory evolve",
     ]
     .join("\n");
     scan_for_secrets("docs/sample.md", &sample, &mut findings);
-    assert_eq!(findings.len(), 11, "expected 11 findings, got {findings:?}");
+    assert_eq!(findings.len(), 34, "expected 34 findings, got {findings:?}");
 }
 
 #[test]

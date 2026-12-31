@@ -1576,7 +1576,7 @@ mod tests {
             };
 
         // 1. Moderate generic load (6 x 2u = 12u == exact primary tier cap 8u + 4u):
-        //    100% handled by primary tier (4 on Air, 2 on intel-mbp -> 0.0 primary-tier Gini),
+        //    100% handled by primary tier (4 on Air, 2 on laptop-mbp -> 0.0 primary-tier Gini),
         //    0 runs on spillover Pro.
         let moderate: Vec<SimItem> = (0..6)
             .map(|i| {
@@ -1608,7 +1608,7 @@ mod tests {
         assert_eq!(m_mod.device_runs.get(&pro), Some(&0));
         assert!(
             m_mod.primary_tier_utilization_gini < 1e-6,
-            "same-tier Air(8u) and intel-mbp(4u) should spread proportionally: {:.4}",
+            "same-tier Air(8u) and laptop-mbp(4u) should spread proportionally: {:.4}",
             m_mod.primary_tier_utilization_gini
         );
 

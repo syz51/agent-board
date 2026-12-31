@@ -2,7 +2,7 @@
 //! UDS native macOS card client, Tailscale Web fallback client, 45s detach, and
 //! [`InteractiveHost::wake`] resume delivery.
 //!
-//! Secret bytes are NEVER returned to the caller, NEVER written to `sai` SQLite, and NEVER
+//! Secret bytes are NEVER returned to the caller, NEVER written to `board-server` SQLite, and NEVER
 //! logged. Files are written atomically with mode `0600` under
 //! `~/.local/state/agent-board/secrets/<session>/<id>` (or `$BOARD_SECRET_DIR`) and zeroized +
 //! unlinked on TTL expiry or session end.

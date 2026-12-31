@@ -110,7 +110,7 @@ pub fn is_climb_task(title: &str, body: &str, acceptance: &str) -> bool {
     [
         "ui-climb",
         "climb.json",
-        "factory climb",
+        "climb capture",
         "climb round",
         "climb tournament",
         "decision.tsv",
@@ -118,7 +118,6 @@ pub fn is_climb_task(title: &str, body: &str, acceptance: &str) -> bool {
         "score:",
         "pass bar",
         "climb bar",
-        "factory ui",
         "climb/",
     ]
     .iter()
@@ -1694,16 +1693,15 @@ mod tests {
         let goal = flat(&judge_brief(JudgeKind::Goal, &board(), &[task(7)]));
         for rule in [
             "Day-0 archetype bootstrap check",
-            "inbox boards",
+            "inbox/feedback boards",
             "governance: owner-paced",
-            "riemann",
             "no_autonomous_proposals = true",
             "$0",
             "PR CI",
             "climb.json",
             "research.toml",
             "p2",
-            "factory init",
+            "bootstrap proposal",
         ] {
             assert!(goal.contains(rule), "goal prompt missing {rule:?}: {goal}");
         }
@@ -1727,10 +1725,10 @@ mod tests {
             );
         }
 
-        // 3. Worker climbs prompt targets unified climb with immutability & owner-merge rules.
+        // 3. Worker climbs prompt targets configured climb loop with immutability & owner-merge rules.
         let climbs = flat(WORKER_CLIMBS_PROMPT);
         for rule in [
-            "bun ~/.config/agents/factory/cli.js climb",
+            "configured `climb` loop CLI",
             "decision.tsv",
             "Champion",
             "auto-revert",
@@ -1752,7 +1750,7 @@ mod tests {
         assert!(is_climb_task("Tune eval", "Run climb.json rounds", ""));
         assert!(is_climb_task(
             "Optimize latency",
-            "Use factory climb and check decision.tsv",
+            "Run climb capture and check decision.tsv",
             ""
         ));
         assert!(is_climb_task(
@@ -1761,11 +1759,11 @@ mod tests {
             ""
         ));
 
-        // 4. Worker revisits prompt connects 14d outcomes with factory evolve ladder.
+        // 4. Worker revisits prompt connects 14d outcomes with evaluation / compression ladder.
         let revisits = flat(WORKER_REVISITS_PROMPT);
         for rule in [
             "Escalation & Compression Ladder",
-            "factory/cli.js evolve --days 14 --evaluate",
+            "configured evaluation command",
             "revisit: held",
             "revisit: adjust",
             "revisit: revert",

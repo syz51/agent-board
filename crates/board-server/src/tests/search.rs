@@ -8,7 +8,7 @@ const A: &str = "t3:search-a";
 async fn setup() -> T {
     let t = T::new();
     t.register(A, Some(REPO), Some("main")).await;
-    t.board("guwen", &[REPO]).await;
+    t.board("classics", &[REPO]).await;
     t
 }
 
@@ -49,20 +49,20 @@ async fn q_matches_chinese_across_scripts_and_inside_han_runs() {
     let simp_only = t
         .task_with(
             A,
-            json!({ "board": "guwen", "title": "阜阳简牍", "body": "整理记录" }),
+            json!({ "board": "classics", "title": "阜阳简牍", "body": "整理记录" }),
         )
         .await;
     let trad_only = t
         .task_with(
             A,
-            json!({ "board": "guwen", "title": "其他条目", "body": "僅記錄阜陽" }),
+            json!({ "board": "classics", "title": "其他条目", "body": "僅記錄阜陽" }),
         )
         .await;
     let inside_run = t
         .task_with(
             A,
             json!({
-                "board": "guwen",
+                "board": "classics",
                 "title": "残片目录",
                 "body": "出土於阜阳的石經殘片，附衞國與《周易》第3章校勘"
             }),
@@ -71,10 +71,10 @@ async fn q_matches_chinese_across_scripts_and_inside_han_runs() {
     let separated = t
         .task_with(
             A,
-            json!({ "board": "guwen", "title": "无关", "body": "阜，阳分列逗号两侧" }),
+            json!({ "board": "classics", "title": "无关", "body": "阜，阳分列逗号两侧" }),
         )
         .await;
-    let across_notes = t.task(A, "guwen", "跨笔记边界").await;
+    let across_notes = t.task(A, "classics", "跨笔记边界").await;
     for text in ["末尾为阜", "开头为阳"] {
         t.ok(
             "POST",
@@ -136,7 +136,7 @@ async fn q_matches_chinese_across_scripts_and_inside_han_runs() {
 async fn q_ranks_chinese_title_body_notes_highlights_snippets_and_falls_back_to_any_word() {
     let t = setup().await;
     // Created in reverse of expected relevance, all at default p2.
-    let in_note = t.task(A, "guwen", "第三项").await;
+    let in_note = t.task(A, "classics", "第三项").await;
     t.ok(
         "POST",
         &format!("/v1/tasks/{in_note}/notes"),
@@ -148,7 +148,7 @@ async fn q_ranks_chinese_title_body_notes_highlights_snippets_and_falls_back_to_
         .task_with(
             A,
             json!({
-                "board": "guwen",
+                "board": "classics",
                 "title": "第二项",
                 "body": format!(
                     "{}出土於阜阳的石經殘片，等待进一步校勘。{}",
@@ -158,8 +158,8 @@ async fn q_ranks_chinese_title_body_notes_highlights_snippets_and_falls_back_to_
             }),
         )
         .await;
-    let in_title = t.task(A, "guwen", "漢代石經校勘").await;
-    t.task(A, "guwen", "无关任务").await;
+    let in_title = t.task(A, "classics", "漢代石經校勘").await;
+    t.task(A, "classics", "无关任务").await;
 
     // Simplified query against Traditional content ranks title > body > notes.
     let found = search(&t, "石经").await;
@@ -237,7 +237,7 @@ async fn q_ranks_chinese_title_body_notes_highlights_snippets_and_falls_back_to_
         .task_with(
             A,
             json!({
-                "board": "guwen",
+                "board": "classics",
                 "title": "Mixed entry",
                 "body": "catalog reference fuyang for 出土石經殘片"
             }),
@@ -260,7 +260,7 @@ async fn q_ranks_chinese_title_body_notes_highlights_snippets_and_falls_back_to_
 #[tokio::test]
 async fn q_chinese_follows_updates_notes_and_done_summary() {
     let t = setup().await;
-    let task = t.task(A, "guwen", "初始标题").await;
+    let task = t.task(A, "classics", "初始标题").await;
     assert_eq!(listed(&search(&t, "阜陽").await), Vec::<String>::new());
 
     let version = t.get_task(&task).await["version"].clone();
@@ -324,13 +324,13 @@ async fn migration_0049_makes_preexisting_cjk_tasks_searchable_via_http() {
         }
         conn.execute_batch(
             "INSERT INTO boards (slug, title, goal, status, repos, autopilot, home_devices, \
-             created_at, updated_at) VALUES ('guwen', 'Guwen', '', 'active', '[]', 0, '[]', 0, 0); \
+             created_at, updated_at) VALUES ('classics', 'Classics', '', 'active', '[]', 0, '[]', 0, 0); \
              INSERT INTO tasks (id, board, number, title, body, acceptance, status, priority, \
              auto, created_by, version, created_at, updated_at) VALUES \
-             ('guwen-1', 'guwen', 1, '旧任务', '出土於阜阳的石經殘片', '', 'open', 'p2', 0, \
+             ('classics-1', 'classics', 1, '旧任务', '出土於阜阳的石經殘片', '', 'open', 'p2', 0, \
               't3:old', 1, 0, 10); \
              INSERT INTO notes (task, agent, kind, text, at) VALUES \
-             ('guwen-1', 't3:old', 'note', '歷史文獻補註', 1);",
+             ('classics-1', 't3:old', 'note', '歷史文獻補註', 1);",
         )
         .unwrap();
     }
@@ -340,6 +340,6 @@ async fn migration_0049_makes_preexisting_cjk_tasks_searchable_via_http() {
     let t = T::over(db, |_| {});
     for q in ["阜陽", "阜阳", "石经", "石經", "历史文献"] {
         let found = search(&t, q).await;
-        assert_eq!(listed(&found), vec!["guwen-1"], "query={q}: {found}");
+        assert_eq!(listed(&found), vec!["classics-1"], "query={q}: {found}");
     }
 }

@@ -2414,18 +2414,18 @@ fn snapshot_lease_overlap_alerts_annotate_tracked_files_in_checkout() {
     let e = env();
     e.agent_ok();
     std::fs::create_dir_all(e.repo.join("research/texts")).unwrap();
-    std::fs::write(e.repo.join("research/texts/shiji.md"), "# shiji\n").unwrap();
+    std::fs::write(e.repo.join("research/texts/intro.md"), "# intro\n").unwrap();
     assert!(
         std::process::Command::new("git")
             .arg("-C")
             .arg(&e.repo)
-            .args(["add", "research/texts/shiji.md"])
+            .args(["add", "research/texts/intro.md"])
             .status()
             .unwrap()
             .success()
     );
-    let snap_text = "<board agent=\"claude:0089\" board=\"guwen\" src=\"board server\" seq=\"30\">\n\
-        ! t3:e00e leased research/**/search* for guwen-33 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> coordinate before editing those files\n\
+    let snap_text = "<board agent=\"claude:0089\" board=\"docs\" src=\"board server\" seq=\"30\">\n\
+        ! t3:e00e leased research/**/search* for docs-33 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> coordinate before editing those files\n\
         </board>";
     e.stub.on(
         "GET /v1/snapshot",

@@ -13,13 +13,14 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Default timeout for `storagectl get` when fetching a cross-device transcript.
-const STORAGECTL_GET_TIMEOUT: Duration = Duration::from_secs(60);
+use crate::config::ArchiveConfig;
+
+/// Default timeout for `[archive] fetch_command` when fetching a cross-device transcript.
+const ARCHIVE_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default bounding thresholds for the compact `--transcript` view.
 const PROMPT_MAX_CHARS: usize = 600;
@@ -795,23 +796,11 @@ fn build_entry_view(
     }
 }
 
-/// Fetches a remote archived transcript via `storagectl get` into a unique temp directory,
-/// optionally verifies its SHA-256 digest, reads its raw bytes, and unconditionally removes
-/// the temp directory before returning.
+/// Fetches a remote archived transcript using `[archive] fetch_command` into a unique temp
+/// directory, optionally verifies its SHA-256 digest, reads its raw bytes, and unconditionally
+/// removes the temp directory before returning.
 pub async fn fetch_archived_transcript(
-    run_id: &str,
-    uri: &str,
-    expected_sha256: Option<&str>,
-) -> Result<String> {
-    let bin = std::env::var_os("BOARD_STORAGECTL_BIN")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "storagectl".into());
-    fetch_archived_transcript_with_bin(bin.as_os_str(), run_id, uri, expected_sha256).await
-}
-
-/// Same as [`fetch_archived_transcript`] with an explicit `storagectl` binary path (for tests).
-pub async fn fetch_archived_transcript_with_bin(
-    storagectl_bin: &OsStr,
+    archive: Option<&ArchiveConfig>,
     run_id: &str,
     uri: &str,
     expected_sha256: Option<&str>,
@@ -830,15 +819,40 @@ pub async fn fetch_archived_transcript_with_bin(
         );
     }
 
+    let Some(template) = archive
+        .and_then(|cfg| cfg.fetch_command.as_deref())
+        .filter(|cmd| !cmd.is_empty())
+    else {
+        bail!(
+            "cannot fetch archived transcript {trimmed_uri} for run {run_id}: `[archive] fetch_command` is not configured in config.toml (for example `fetch_command = [\"aws\", \"s3\", \"cp\", \"{{uri}}\", \"{{file}}\"]`)"
+        );
+    };
+    let timeout = archive
+        .and_then(|cfg| cfg.timeout_secs)
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(ARCHIVE_FETCH_TIMEOUT);
+
     let guard = TempDirGuard::new(run_id)?;
     let local_file = guard.dir.join(format!("{}.jsonl", safe_filename(run_id)));
+    let file_str = local_file.to_string_lossy();
+    let substitute = |part: &str| -> String {
+        part.replace("{uri}", trimmed_uri)
+            .replace("{file}", &file_str)
+            .replace("{run_id}", run_id)
+    };
+    let program = substitute(&template[0]);
+    if program.trim().is_empty() {
+        bail!(
+            "cannot fetch archived transcript {trimmed_uri} for run {run_id}: `[archive] fetch_command` program is empty"
+        );
+    }
+    let args: Vec<String> = template[1..].iter().map(|a| substitute(a)).collect();
 
     let output = tokio::time::timeout(
-        STORAGECTL_GET_TIMEOUT,
-        tokio::process::Command::new(storagectl_bin)
-            .arg("get")
-            .arg(trimmed_uri)
-            .arg(&local_file)
+        timeout,
+        tokio::process::Command::new(&program)
+            .args(&args)
             .kill_on_drop(true)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -848,14 +862,14 @@ pub async fn fetch_archived_transcript_with_bin(
     .map_err(|_| {
         anyhow!(
             "fetching archived transcript {trimmed_uri} via {:?} timed out after {}s",
-            storagectl_bin,
-            STORAGECTL_GET_TIMEOUT.as_secs()
+            program,
+            timeout.as_secs()
         )
     })?
     .with_context(|| {
         format!(
-            "spawning {:?} to fetch archived transcript {trimmed_uri} (is `storagectl` installed and on PATH?)",
-            storagectl_bin
+            "spawning {:?} to fetch archived transcript {trimmed_uri} (check `[archive] fetch_command` in config.toml)",
+            program
         )
     })?;
 
@@ -863,7 +877,8 @@ pub async fn fetch_archived_transcript_with_bin(
         let stderr = String::from_utf8_lossy(&output.stderr);
         let snippet: String = stderr.trim().chars().take(400).collect();
         bail!(
-            "storagectl get {trimmed_uri} failed ({}): {}",
+            "archive fetch command {:?} failed for {trimmed_uri} ({}): {}",
+            program,
             output.status,
             if snippet.is_empty() {
                 "no stderr output"
@@ -875,7 +890,7 @@ pub async fn fetch_archived_transcript_with_bin(
 
     let bytes = std::fs::read(&local_file).with_context(|| {
         format!(
-            "reading fetched transcript from {} after `storagectl get {trimmed_uri}`",
+            "reading fetched transcript from {} after running `{program}` for {trimmed_uri}",
             local_file.display()
         )
     })?;
@@ -1411,9 +1426,10 @@ pub fn clip_text(text: &str, max_chars: usize, max_lines: usize) -> (String, boo
 }
 
 /// Loads raw transcript text from `$BOARD_HOME/state/transcripts/<run-id>.jsonl` when present,
-/// otherwise fetches via `storagectl get` when `transcript_uri` is recorded.
+/// otherwise fetches via `[archive] fetch_command` when `transcript_uri` is recorded.
 pub async fn load_raw_transcript(
     local_path: &Path,
+    archive: Option<&ArchiveConfig>,
     run_id: &str,
     transcript_uri: Option<&str>,
     transcript_sha256: Option<&str>,
@@ -1430,7 +1446,7 @@ pub async fn load_raw_transcript(
             local_path.display()
         );
     };
-    let raw = fetch_archived_transcript(run_id, uri, transcript_sha256).await?;
+    let raw = fetch_archived_transcript(archive, run_id, uri, transcript_sha256).await?;
     Ok((raw, TranscriptSource::Archive))
 }
 
@@ -1868,7 +1884,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn fetch_archived_transcript_runs_storagectl_get_verifies_sha_and_cleans_up_temp() {
+    async fn fetch_archived_transcript_runs_configured_fetch_command_verifies_sha_and_cleans_up_temp()
+     {
         let tmp = tempfile::tempdir().unwrap();
         let record_path = tmp.path().join("recorded-dest.txt");
         let payload = "{\"at\":\"2026-12-22T18:00:00Z\",\"dir\":\"runner\",\"payload\":{\"event\":\"done\"}}\n";
@@ -1876,7 +1893,7 @@ mod tests {
         let src_file = tmp.path().join("source.jsonl");
         std::fs::write(&src_file, payload).unwrap();
 
-        let fake_bin = tmp.path().join("fake-storagectl");
+        let fake_bin = tmp.path().join("fake-archive-fetch");
         let script = format!(
             "#!/bin/sh\n\
              if [ \"$1\" != \"get\" ]; then echo \"bad subcmd $1\" >&2; exit 2; fi\n\
@@ -1887,10 +1904,36 @@ mod tests {
         );
         crate::test_script::write_script(&fake_bin, &script);
 
-        let fetched = fetch_archived_transcript_with_bin(
-            fake_bin.as_os_str(),
+        // Missing `[archive] fetch_command` returns an actionable configuration error.
+        let unconfigured_err = fetch_archived_transcript(
+            None,
             "run-cross01",
-            "cloud:archive/agent-board/runs/agent-board/run-cross01.jsonl",
+            "s3://example-bucket/agent-board/runs/agent-board/run-cross01.jsonl",
+            Some(&expected_sha),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            unconfigured_err
+                .to_string()
+                .contains("[archive] fetch_command"),
+            "{unconfigured_err:#}"
+        );
+
+        let archive_cfg = ArchiveConfig {
+            fetch_command: Some(vec![
+                fake_bin.to_string_lossy().into_owned(),
+                "get".into(),
+                "{uri}".into(),
+                "{file}".into(),
+            ]),
+            ..ArchiveConfig::default()
+        };
+
+        let fetched = fetch_archived_transcript(
+            Some(&archive_cfg),
+            "run-cross01",
+            "s3://example-bucket/agent-board/runs/agent-board/run-cross01.jsonl",
             Some(&expected_sha),
         )
         .await
@@ -1911,10 +1954,10 @@ mod tests {
         );
 
         // SHA-256 mismatch is rejected AND still cleans up its temp directory.
-        let err = fetch_archived_transcript_with_bin(
-            fake_bin.as_os_str(),
+        let err = fetch_archived_transcript(
+            Some(&archive_cfg),
             "run-cross01",
-            "cloud:archive/agent-board/runs/agent-board/run-cross01.jsonl",
+            "s3://example-bucket/agent-board/runs/agent-board/run-cross01.jsonl",
             Some("0000000000000000000000000000000000000000000000000000000000000000"),
         )
         .await

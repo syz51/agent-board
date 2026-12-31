@@ -694,9 +694,14 @@ pub struct ArchiveConfig {
     /// Command template executed directly (no shell) to upload a transcript file. Supports
     /// `{file}`, `{run_id}`, `{board}`, and `{uri}` placeholders in each argument. Uses a bare
     /// URI printed on stdout when present, otherwise falls back to `{uri}` derived from
-    /// `uri_prefix` (ignoring multi-word status lines such as `storagectl put` output).
+    /// `uri_prefix` (ignoring multi-word human status lines printed by upload CLIs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+    /// Command template executed directly (no shell) to download an archived transcript by URI
+    /// into a local file (`board logs <run-id> --transcript`). Supports `{uri}`, `{file}`,
+    /// and `{run_id}` placeholders in each argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_command: Option<Vec<String>>,
     /// Optional object storage URI prefix (for example `"s3://archive-bucket/runs/"`), used
     /// to build `{uri}` as `<prefix>/<board>/<run_id>.jsonl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3496,12 +3501,25 @@ uri_prefix = "s3://archive-bucket/runs/"
 [archive]
 enabled = true
 command = ["archive-tool", "put", "{file}", "{uri}"]
+fetch_command = ["archive-tool", "get", "{uri}", "{file}"]
 uri_prefix = "s3://archive-bucket/runs/"
 timeout_secs = 120
 "#,
         )
         .unwrap();
         let custom_archive = custom_timeout_cfg.archive.as_ref().expect("archive parsed");
+        assert_eq!(
+            custom_archive.fetch_command.as_deref(),
+            Some(
+                [
+                    "archive-tool".to_owned(),
+                    "get".to_owned(),
+                    "{uri}".to_owned(),
+                    "{file}".to_owned(),
+                ]
+                .as_slice()
+            )
+        );
         assert_eq!(custom_archive.timeout_secs, Some(120));
         assert_eq!(
             custom_archive.timeout(),

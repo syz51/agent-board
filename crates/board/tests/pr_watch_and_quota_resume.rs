@@ -1,4 +1,4 @@
-//! Unit and integration tests for Layer-4 PR watch reactor (`board pr watch` / MCP / `sai`
+//! Unit and integration tests for Layer-4 PR watch reactor (`board pr watch` / MCP / server
 //! webhook / daemon poller) and `usage_pace` quota-reset auto-resume across `T3Host`,
 //! `MockHost`, `NoopHost`, `LocalDb` v5, `device_rpc`, and `Daemon`.
 
@@ -806,7 +806,7 @@ async fn pr_watch_cycle_cap_bot_filter_human_takeover_and_merge_on_mock_host() {
 }
 
 #[tokio::test]
-async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
+async fn pr_watch_works_against_t3_host_and_server_webhooks_and_device_rpc() {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::at(dir.path().to_path_buf());
     let db = LocalDb::open_for_home(&home).unwrap();
@@ -837,7 +837,7 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
 
     let gh = FakeGh::default();
 
-    // 1. sai webhook: bot issue_comment -> filtered (0 wakes) on zero-gh fast path.
+    // 1. server webhook: bot issue_comment -> filtered (0 wakes) on zero-gh fast path.
     let bot_hook = json!({
         "event": "issue_comment",
         "payload": {
@@ -871,7 +871,7 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
     assert_eq!(gh.snapshot_calls(), 0);
     assert!(fake_t3.take_sent().is_empty());
 
-    // 2. sai webhook: check_suite completed with success -> reconciles through gh.watch_snapshot
+    // 2. server webhook: check_suite completed with success -> reconciles through gh.watch_snapshot
     //    + evaluate_snapshot and wakes T3Host via InteractiveHost::wake!
     let mut pr = sample_pr(pr_url, "aaaa000011112222333344445555666677778888");
     pr.checks = Checks::Passed;
@@ -911,7 +911,7 @@ async fn pr_watch_works_against_t3_host_and_sai_webhooks_and_device_rpc() {
     assert!(sent[0].1.contains("CI checks passed (rust, web)"));
     assert_eq!(*fake_t3.cache_invalidations.lock().unwrap(), 1);
 
-    // 3. sai webhook over device_rpc (`pr.webhook`): PR closed without merging -> wakes & stops!
+    // 3. server webhook over device_rpc (`pr.webhook`): PR closed without merging -> wakes & stops!
     let close_call = DeviceRpcCall {
         id: "rpc-1".into(),
         method: "pr.webhook".into(),

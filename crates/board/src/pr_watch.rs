@@ -1,8 +1,8 @@
-//! Layer-4 PR watch reactor (`board pr watch` / MCP / `sai` webhook / daemon poller).
+//! Layer-4 PR watch reactor (`board pr watch` / MCP / server webhook / daemon poller).
 //!
 //! Replaces T3's `watch_pull_request` with zero third-party cloud dependency, working identically
 //! across `T3Host`, `OrcaHost`, `HerdrHost`, `MockHost`, or any future [`InteractiveHost`]:
-//! - Watches linked PRs via `gh` polling (`Gh::watch_snapshot`) or pushed `sai` GitHub webhooks
+//! - Watches linked PRs via `gh` polling (`Gh::watch_snapshot`) or pushed server GitHub webhooks
 //!   (`board pr notify` / `device_rpc` `pr.webhook`).
 //! - Wakes the owning interactive session via [`InteractiveHost::wake`] on CI completion, human
 //!   reviews/comments, merge conflicts, merge, or close.
@@ -99,7 +99,7 @@ const KNOWN_BOT_LOGINS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrWatchStatus {
-    /// Actively watching via `gh` polling and/or `sai` webhook notifications.
+    /// Actively watching via `gh` polling and/or pushed webhook notifications.
     Active,
     /// Automatically paused by a safety guardrail (cycle cap, human push takeover, or errors).
     Paused,
@@ -1156,7 +1156,7 @@ fn is_human_push_takeover(
     !watch.awaiting_agent_push
 }
 
-/// Normalized `sai` GitHub webhook event targeting a pull request.
+/// Normalized GitHub webhook event targeting a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrWebhookEvent {
     Merged {
@@ -1202,7 +1202,7 @@ impl PrWebhookEvent {
     }
 }
 
-/// Parses a `sai`-forwarded GitHub webhook payload (either wrapped `{ event, payload }` or raw
+/// Parses a forwarded GitHub webhook payload (either wrapped `{ event, payload }` or raw
 /// GitHub webhook JSON with optional `event_hint`) into a [`PrWebhookEvent`].
 /// Returns `Ok(None)` for non-actionable GitHub webhook events (e.g. `ping`, `in_progress`,
 /// non-PR `issue_comment`).
@@ -1857,7 +1857,7 @@ pub async fn poll_due_watches_with_hosts(
     Ok(report)
 }
 
-/// Processes one `sai` GitHub webhook JSON payload against all matching active watches in `db`,
+/// Processes one forwarded GitHub webhook JSON payload against all matching active watches in `db`,
 /// delivering wakes immediately via `host.wake(...)`.
 ///
 /// Non-check events (`Merged`, `Closed`, `Synchronize`, `ReviewSubmitted`, `CommentCreated`) stay
@@ -1888,7 +1888,7 @@ pub async fn process_webhook(
     .await
 }
 
-/// Processes one `sai` GitHub webhook JSON payload against all matching active watches in `db`,
+/// Processes one forwarded GitHub webhook JSON payload against all matching active watches in `db`,
 /// routing each watch to its owning attached [`InteractiveHost`] via
 /// [`PrWatchHosts::resolve_for_watch`].
 #[allow(clippy::too_many_arguments)]

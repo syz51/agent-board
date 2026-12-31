@@ -100,9 +100,11 @@ runners = ["acp", "deterministic"]
 
 # Optional lossless transcript archival (disabled by default; uploads raw JSONL with
 # SHA-256 so `board logs <run-id> --transcript` can read completed runs across devices).
-# `command` executes directly (no shell) and expands {file}, {run_id}, {board}, {uri}.
+# `command` (upload) and `fetch_command` (download) execute directly (no shell) and
+# expand {file}, {uri}, {run_id} (plus {board} for `command`).
 # [archive]
 # enabled = false
 # uri_prefix = "s3://your-archive-bucket/agent-board/runs"
 # command = ["aws", "s3", "cp", "{file}", "{uri}"]
+# fetch_command = ["aws", "s3", "cp", "{uri}", "{file}"]
 # timeout_secs = 120

@@ -8939,7 +8939,7 @@ mod tests {
     #[test]
     fn annotate_lease_overlaps_parses_bare_and_quoted_globs_and_names_tracked_files() {
         let bare = format!(
-            "! t3:e00e leased research/**/search* for guwen-33 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> {LEASE_OVERLAP_ACTION}"
+            "! t3:e00e leased research/**/search* for docs-33 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> {LEASE_OVERLAP_ACTION}"
         );
         assert_eq!(
             parse_lease_overlap_globs(&bare),
@@ -8949,14 +8949,14 @@ mod tests {
             ))
         );
         let quoted = format!(
-            "! t3:d00d leased \"my dir/*.md\" for guwen-8 1m ago (later than your lease \"my dir/search*\"; your earlier lease holds — note the later task and go on) -> {LEASE_OVERLAP_ACTION}"
+            "! t3:d00d leased \"my dir/*.md\" for docs-8 1m ago (later than your lease \"my dir/search*\"; your earlier lease holds — note the later task and go on) -> {LEASE_OVERLAP_ACTION}"
         );
         assert_eq!(
             parse_lease_overlap_globs(&quoted),
             Some(("my dir/*.md".to_owned(), "my dir/search*".to_owned()))
         );
         let with_branch = format!(
-            "! t3:e00e leased research/**/search* for guwen-33 (branch task/guwen-33) 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> {LEASE_OVERLAP_ACTION}"
+            "! t3:e00e leased research/**/search* for docs-33 (branch task/docs-33) 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> {LEASE_OVERLAP_ACTION}"
         );
         assert_eq!(
             parse_lease_overlap_globs(&with_branch),
@@ -8971,7 +8971,7 @@ mod tests {
         assert_eq!(parse_lease_overlap_globs(&edited), None);
 
         let none_tracked = vec![
-            "research/texts/shiji.md".to_owned(),
+            "research/texts/intro.md".to_owned(),
             "research/scripts/search.py".to_owned(),
         ];
         let annotated_none = annotate_lease_overlaps_with_files(&bare, &none_tracked);

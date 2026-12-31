@@ -500,7 +500,7 @@ async fn teardown_archive_process_group(child: &mut tokio::process::Child, pgid:
         if child_reaped && !pgid.is_some_and(crate::process_identity::raw_process_group_exists) {
             return;
         }
-        // 1. Send SIGTERM to the entire process group so children (`storagectl`/`rclone`) can
+        // 1. Send SIGTERM to the entire process group so children (e.g. `aws`/`rclone`) can
         // clean up temporary state before exiting.
         if let Some(pg) = pgid {
             let _ = signal_archive_process_group(pg, rustix::process::Signal::TERM);
@@ -673,8 +673,8 @@ pub(super) async fn run_archive_command_with_timeout(
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_owned);
-    // Upload tools like `storagectl put {file} {uri}` print human status text on stdout
-    // (`sent /path/file.jsonl to cloud:archive/...`). Only override `default_uri` when
+    // Upload tools like `aws s3 cp {file} {uri}` print human status text on stdout
+    // (`upload: /path/file.jsonl to s3://archive/...`). Only override `default_uri` when
     // stdout is a bare single-token URI without whitespace.
     let bare_printed = printed_uri
         .as_ref()
@@ -1358,7 +1358,8 @@ mod tests {
         let cfg = ArchiveConfig {
             enabled: true,
             command: Some(vec!["sh".into(), "-c".into(), script]),
-            uri_prefix: Some("cloud:archive/runs".into()),
+            fetch_command: None,
+            uri_prefix: Some("s3://archive-bucket/runs".into()),
             timeout_secs: Some(1),
         };
 
@@ -1398,7 +1399,8 @@ mod tests {
         let cfg = ArchiveConfig {
             enabled: true,
             command: Some(vec!["sh".into(), "-c".into(), script]),
-            uri_prefix: Some("cloud:archive/runs".into()),
+            fetch_command: None,
+            uri_prefix: Some("s3://archive-bucket/runs".into()),
             timeout_secs: None,
         };
 
@@ -1439,7 +1441,8 @@ mod tests {
         let cfg = ArchiveConfig {
             enabled: true,
             command: Some(vec!["sh".into(), "-c".into(), script]),
-            uri_prefix: Some("cloud:archive/runs".into()),
+            fetch_command: None,
+            uri_prefix: Some("s3://archive-bucket/runs".into()),
             timeout_secs: Some(30),
         };
 
@@ -1488,7 +1491,8 @@ mod tests {
                 "-c".into(),
                 "echo 'simulated timeout/upload failure' >&2; exit 1".into(),
             ]),
-            uri_prefix: Some("cloud:archive/runs".into()),
+            fetch_command: None,
+            uri_prefix: Some("s3://archive-bucket/runs".into()),
             timeout_secs: Some(5),
         };
         let cfg = Config {
@@ -1689,7 +1693,8 @@ mod tests {
         let archive_cfg = ArchiveConfig {
             enabled: true,
             command: Some(vec!["sh".into(), "-c".into(), script]),
-            uri_prefix: Some("cloud:archive/runs".into()),
+            fetch_command: None,
+            uri_prefix: Some("s3://archive-bucket/runs".into()),
             timeout_secs: Some(1),
         };
         let cfg = Config {
@@ -1808,7 +1813,8 @@ mod tests {
         let fast_cfg = ArchiveConfig {
             enabled: true,
             command: Some(vec!["sh".into(), "-c".into(), script2]),
-            uri_prefix: Some("cloud:archive/runs".into()),
+            fetch_command: None,
+            uri_prefix: Some("s3://archive-bucket/runs".into()),
             timeout_secs: Some(5),
         };
         let t1 = expected_next_retry + TimeDelta::seconds(1);

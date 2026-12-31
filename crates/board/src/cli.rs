@@ -1470,7 +1470,7 @@ pub struct LogsArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(RUN_EVENTS_LIMIT_MAX)), conflicts_with_all = ["transcript", "entry", "raw"])]
     limit: Option<u32>,
     /// Read the ACP run transcript coalesced into numbered bounded entries (fetches archived
-    /// `transcript_uri` via `storagectl get` when absent locally).
+    /// `transcript_uri` via `[archive] fetch_command` when absent locally).
     #[arg(long)]
     transcript: bool,
     /// Print one coalesced transcript entry (`#N`, 1-based) completely unclipped (implies
@@ -6611,7 +6611,7 @@ mod tests {
             "add",
             "Child",
             "--board",
-            "guwen",
+            "classics",
             "--parent",
             "research-factory-712",
         ])
@@ -6620,7 +6620,7 @@ mod tests {
         assert!(
             err.contains("research-factory-712")
                 && err.contains("research-factory")
-                && err.contains("guwen")
+                && err.contains("classics")
                 && err.contains("same board")
                 && err.contains("body")
                 && err.contains("blockers"),

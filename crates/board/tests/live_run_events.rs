@@ -771,6 +771,7 @@ async fn transcript_archival_retries_offline_failures_and_reconciles_orphans() {
             "{run_id}".into(),
             "{board}".into(),
         ]),
+        fetch_command: None,
         uri_prefix: Some("s3://archive-bucket/runs/".into()),
         timeout_secs: None,
     };
@@ -1107,8 +1108,8 @@ async fn archive_command_ignores_human_status_stdout_and_records_default_uri() {
 
     let board = srv.create_autopilot_board("delta").await;
 
-    // Mimic `storagectl put {file} {uri}`, which prints `sent <file> to <uri>` on stdout.
-    let script_path = home_dir.path().join("fake-storagectl.sh");
+    // Mimic an upload CLI like `archive-cli put {file} {uri}` that prints human status on stdout.
+    let script_path = home_dir.path().join("fake-archive-cli.sh");
     common::script::write_script(
         &script_path,
         "#!/bin/sh\n\
@@ -1124,6 +1125,7 @@ async fn archive_command_ignores_human_status_stdout_and_records_default_uri() {
             "{file}".into(),
             "{uri}".into(),
         ]),
+        fetch_command: None,
         uri_prefix: Some("cloud:archive/agent-board/runs".into()),
         timeout_secs: None,
     };

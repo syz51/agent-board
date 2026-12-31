@@ -7,8 +7,8 @@ statistical/revisit verification → `$0` deterministic code → compress/retire
 1. Count errors with `board errors --since <deploy time>` for each watch its body names.
    Records older than `error_retention_days` (35 by default) are gone: say so when cut.
 2. Read routed feedback items and their reports. For setup, hook, or prompt/rule changes,
-   also run `bun ~/.config/agents/factory/cli.js evolve --days 14 --evaluate` (when
-   available) so `lab evaluate` before/after statistical verdicts inform the outcome.
+   also run the revisit's configured evaluation command (when specified or available) so
+   before/after statistical verdicts inform the outcome.
 3. Choose one outcome:
    - **`held`** (under bar, no regression): if the fix was a temporary prose rule with a
      deterministic predicate, file a `p3` proposal to compile it into a `$0` hook, checker,
@@ -22,6 +22,6 @@ statistical/revisit verification → `$0` deterministic code → compress/retire
      to revert or retire the change with counts and evidence (never silently delete
      history), or `ask_user` for user-chosen values.
 4. Add a `decision` note starting `revisit: held`, `revisit: adjust`, or `revisit: revert`
-   with counts, window, bar, and `factory evolve --evaluate` / ladder outcome. Add it to
+   with counts, window, bar, and evaluation / ladder outcome. Add it to
    each fixed task it watches and to each watched feedback item so reporters see the answer.
 5. Park the revisit in `review` with a note naming the outcome and counts.

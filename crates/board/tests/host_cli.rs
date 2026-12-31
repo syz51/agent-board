@@ -1231,10 +1231,10 @@ esac
 #[test]
 fn board_host_cli_projects_includes_orca_only_repos_and_resolves_them() {
     let dir = tempfile::tempdir().unwrap();
-    let haishitown = dir.path().join("haishitown");
+    let acme_app = dir.path().join("acme-app");
     let orca_plugins = dir.path().join("orca-plugins");
     let hidden_repo = dir.path().join("hidden-repo");
-    for repo in [&haishitown, &orca_plugins, &hidden_repo] {
+    for repo in [&acme_app, &orca_plugins, &hidden_repo] {
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     }
@@ -1246,7 +1246,7 @@ fn board_host_cli_projects_includes_orca_only_repos_and_resolves_them() {
             r#"#!/bin/sh
 case "$1 $2" in
   "repo list")
-    printf '%s\n' '{{"id":"r1","ok":true,"result":{{"repos":[{{"id":"repo-h","path":"{haishitown}","displayName":"haishitown","kind":"git","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/haishitown"}}}},{{"id":"repo-p","path":"{orca_plugins}","displayName":"orca-plugins","kind":"git","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/orca-plugins"}}}},{{"id":"repo-x","path":"{hidden}","displayName":"hidden-repo","hiddenAt":1798299999999,"kind":"git","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/hidden-repo"}}}},{{"id":"repo-ssh","path":"/srv/remote","displayName":"remote-ssh","executionHostId":"ssh:box-1","kind":"git"}}]}}}}'
+    printf '%s\n' '{{"id":"r1","ok":true,"result":{{"repos":[{{"id":"repo-h","path":"{acme_app}","displayName":"acme-app","kind":"git","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/acme-app"}}}},{{"id":"repo-p","path":"{orca_plugins}","displayName":"orca-plugins","kind":"git","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/orca-plugins"}}}},{{"id":"repo-x","path":"{hidden}","displayName":"hidden-repo","hiddenAt":1798299999999,"kind":"git","gitRemoteIdentity":{{"canonicalKey":"github.com/acme/hidden-repo"}}}},{{"id":"repo-ssh","path":"/srv/remote","displayName":"remote-ssh","executionHostId":"ssh:box-1","kind":"git"}}]}}}}'
     ;;
   "agent list")
     printf '%s\n' '{{"id":"a1","ok":true,"result":{{"agents":[{{"orcaSessionId":"orca_session_id:aaaa1111-2222-3333-4444-555555555555","kind":"chat","agent":"antigravity","state":"working","worktreeId":"repo-p::{orca_plugins}","workspace":"main","title":"Plugin sidebar","updatedAt":1798235331423}}],"truncated":false}}}}'
@@ -1260,7 +1260,7 @@ case "$1 $2" in
     ;;
 esac
 "#,
-            haishitown = haishitown.display(),
+            acme_app = acme_app.display(),
             orca_plugins = orca_plugins.display(),
             hidden = hidden_repo.display(),
         ),
@@ -1268,13 +1268,13 @@ esac
 
     let board_home = dir.path().join("board-home-orca-projects");
     std::fs::create_dir_all(&board_home).unwrap();
-    // Only `haishitown` is in config.toml; `orca-plugins` exists only in Orca.
+    // Only `acme-app` is in config.toml; `orca-plugins` exists only in Orca.
     std::fs::write(
         board_home.join("config.toml"),
         format!(
-            "device = \"mac-pro\"\n[interactive_host]\nkind = \"orca\"\norca_bin = {:?}\n[projects]\n\"github.com/acme/haishitown\" = {:?}\n",
+            "device = \"mac-pro\"\n[interactive_host]\nkind = \"orca\"\norca_bin = {:?}\n[projects]\n\"github.com/acme/acme-app\" = {:?}\n",
             fake_orca.display().to_string(),
-            haishitown.display().to_string(),
+            acme_app.display().to_string(),
         ),
     )
     .unwrap();
@@ -1296,8 +1296,8 @@ esac
     let projs_j: Value = serde_json::from_slice(&projects.stdout).unwrap();
     let arr = projs_j.as_array().unwrap();
     assert_eq!(arr.len(), 2, "{projs_j}");
-    assert_eq!(arr[0]["name"], "haishitown");
-    assert_eq!(arr[0]["id"], "github.com/acme/haishitown");
+    assert_eq!(arr[0]["name"], "acme-app");
+    assert_eq!(arr[0]["id"], "github.com/acme/acme-app");
     assert_eq!(arr[1]["name"], "orca-plugins");
     assert_eq!(arr[1]["id"], "github.com/acme/orca-plugins");
     assert_eq!(arr[1]["root_path"], orca_plugins.display().to_string());

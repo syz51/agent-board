@@ -1031,7 +1031,7 @@ async fn pull_dispatch_review_applies_adaptive_thought_level_end_to_end() {
                 status: None,
                 title: None,
                 body: None,
-                acceptance: Some("Verify on sai via ssh after rollout".to_owned()),
+                acceptance: Some("Verify on board-server via ssh after rollout".to_owned()),
                 priority: None,
                 blockers: None,
                 blocked_reason: None,
@@ -2519,7 +2519,7 @@ async fn pull_dispatch_verifies_run_worktree_exists_before_spawning_worker_and_r
 
     let now: Timestamp = "2026-12-31T14:30:00Z".parse().unwrap();
     let board_slug: BoardSlug = "demo".parse().unwrap();
-    let dev: DeviceName = "intel-mbp".parse().unwrap();
+    let dev: DeviceName = "worker-linux".parse().unwrap();
     let repo_key = "github.com/example/demo";
     let worker_task_id: TaskId = "demo-1".parse().unwrap();
     let review_task_id: TaskId = "demo-2".parse().unwrap();
@@ -2640,7 +2640,7 @@ async fn pull_dispatch_verifies_run_worktree_exists_before_spawning_worker_and_r
                     Json(serde_json::json!({
                         "id": body["id"],
                         "runtime": "antigravity",
-                        "device": "intel-mbp",
+                        "device": "worker-linux",
                         "role": "coordinator",
                         "state": "running",
                         "created_at": now.to_rfc3339(),
@@ -2654,7 +2654,7 @@ async fn pull_dispatch_verifies_run_worktree_exists_before_spawning_worker_and_r
                     Json(serde_json::json!({
                         "id": 99,
                         "task": id,
-                        "agent": "dispatch:intel-mbp",
+                        "agent": "dispatch:worker-linux",
                         "kind": "note",
                         "text": "ok",
                         "at": now.to_rfc3339(),

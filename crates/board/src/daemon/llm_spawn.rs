@@ -1127,10 +1127,34 @@ impl Daemon {
                             diff_stat: prepacked.diff_stat.as_deref(),
                             head_oid_verified: prepacked.head_oid_verified,
                         };
+                        let fleet_devices: Option<Vec<board_proto::DeviceName>> = if !detail
+                            .task
+                            .acceptance
+                            .trim()
+                            .is_empty()
+                            && !judges::has_live_host_or_deploy_acceptance(
+                                &detail.task.acceptance,
+                                &[],
+                            ) {
+                            match self.client().list_devices().await {
+                                Ok(ds) => Some(ds.into_iter().map(|d| d.name).collect()),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        task = %detail.task.id,
+                                        error = %err,
+                                        "list_devices failed during Tier 0 review evaluation; failing closed to LLM review"
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            Some(Vec::new())
+                        };
                         match judges::evaluate_tier0_review_fast_path(
                             detail,
                             &board.repos,
                             &board.requires,
+                            fleet_devices.as_deref(),
                             pr_view.as_deref(),
                             &diff_summary,
                             &dispatch_agent,

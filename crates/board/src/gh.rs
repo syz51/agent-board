@@ -128,7 +128,7 @@ pub(crate) fn is_merge_already_in_progress_stderr(stderr: &str) -> bool {
 }
 
 /// One review submitted on a pull request, extracted from `gh pr view --json reviews`
-/// (or a `sai` GitHub webhook payload).
+/// (or a forwarded GitHub webhook payload).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PrReviewItem {
     pub id: String,

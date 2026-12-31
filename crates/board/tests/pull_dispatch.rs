@@ -9600,7 +9600,7 @@ async fn reconcile_stale_local_runs_cancels_pre_running_acp_intent_without_orpha
         .await;
     let task_running = server.add_ready_task(&board, "Dead running ACP run").await;
 
-    let mut node = spawn_device_node(&server, "intel-mbp", 8, 2, None);
+    let mut node = spawn_device_node(&server, "worker-host", 8, 2, None);
     let dev_client = server.device_client(&node.token, None);
     let now = server.now();
 
@@ -9613,7 +9613,7 @@ async fn reconcile_stale_local_runs_cancels_pre_running_acp_intent_without_orpha
             board: Some(board.clone()),
             kind: RunKind::Worker,
             origin: RunOrigin::Managed,
-            device: "intel-mbp".parse().unwrap(),
+            device: "worker-host".parse().unwrap(),
             runner: "acp".to_owned(),
             agent_id: None,
             state: Some(RunState::Leased),
@@ -9641,7 +9641,7 @@ async fn reconcile_stale_local_runs_cancels_pre_running_acp_intent_without_orpha
             board: Some(board.clone()),
             kind: RunKind::Review,
             origin: RunOrigin::Managed,
-            device: "intel-mbp".parse().unwrap(),
+            device: "worker-host".parse().unwrap(),
             runner: "acp".to_owned(),
             agent_id: None,
             state: Some(RunState::Starting),
@@ -9666,7 +9666,7 @@ async fn reconcile_stale_local_runs_cancels_pre_running_acp_intent_without_orpha
             board: Some(board.clone()),
             kind: RunKind::Worker,
             origin: RunOrigin::Managed,
-            device: "intel-mbp".parse().unwrap(),
+            device: "worker-host".parse().unwrap(),
             runner: "acp".to_owned(),
             agent_id: None,
             state: Some(RunState::Running),

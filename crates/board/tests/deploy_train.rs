@@ -59,7 +59,7 @@ impl TrainFixture {
         }
 
         let config = root.join("upgrade.conf");
-        fs::write(&config, "server sai\ndevice local\n").expect("write upgrade.conf");
+        fs::write(&config, "server board-server\ndevice local\n").expect("write upgrade.conf");
 
         let state_file = root.join("state/deploy-train.jsonl");
         let upgrade_stub = root.join("stub-upgrade.sh");
@@ -218,7 +218,7 @@ fn dry_run_prints_batched_plan_without_applying_or_writing_state() {
 echo "upgrade to {c3_s} (main, {c3})"
 echo "  pending commits (3):"
 echo "    {c3_s} commit 3: change 3"
-echo "  server sai: {c0_s} (running {c0_s}) -> {c3_s}"
+echo "  server board-server: {c0_s} (running {c0_s}) -> {c3_s}"
 echo "  device local: {c0_s} -> {c3_s}"
 echo "plan only: nothing changed. Run again with --yes to apply."
 "#
@@ -252,7 +252,7 @@ fn noop_when_fleet_already_current_skips_ci_and_deploy() {
     f.write_upgrade_stub(&format!(
         r#"
 echo "upgrade to {c3_s} (main, {c3})"
-echo "  server sai: {c3_s} (already there)"
+echo "  server board-server: {c3_s} (already there)"
 echo "  device local: {c3_s} (already there; board watch already running {c3_s})"
 echo "plan only: nothing changed. Run again with --yes to apply."
 "#
@@ -297,7 +297,7 @@ if [[ " $* " == *" --yes "* ]]; then
     echo "  local: {c3_s} (was {c0_s})"
 else
     echo "upgrade to {c3_s} (main, {c3})"
-    echo "  server sai: {c0_s} (running {c0_s}) -> {c3_s}"
+    echo "  server board-server: {c0_s} (running {c0_s}) -> {c3_s}"
     echo "  device local: {c0_s} -> {c3_s}"
     echo "plan only: nothing changed. Run again with --yes to apply."
 fi
@@ -358,7 +358,7 @@ if [[ " $* " == *" --yes "* ]]; then
     echo "  local: {c3_s} (was {c0_s})"
 else
     echo "upgrade to {c2_s} (main, {c2})"
-    echo "  server sai: {c0_s} (running {c0_s}) -> {c2_s}"
+    echo "  server board-server: {c0_s} (running {c0_s}) -> {c2_s}"
     echo "  device local: {c0_s} -> {c2_s}"
     echo "plan only: nothing changed. Run again with --yes to apply."
 fi
@@ -395,7 +395,7 @@ if [[ " $* " == *" --yes "* ]]; then
     exit 3
 else
     echo "upgrade to {c2_s} (main, {c2})"
-    echo "  server sai: {c0_s} (running {c0_s}) -> {c2_s}"
+    echo "  server board-server: {c0_s} (running {c0_s}) -> {c2_s}"
     echo "  device laptop-air: left out (ssh could not connect)"
     echo "plan only: nothing changed. Run again with --yes to apply."
     exit 3
@@ -436,7 +436,7 @@ fn min_commits_defers_and_records_trail_without_applying() {
     f.write_upgrade_stub(&format!(
         r#"
 echo "upgrade to {c2_s} (main, {c2})"
-echo "  server sai: {c0_s} (running {c0_s}) -> {c2_s}"
+echo "  server board-server: {c0_s} (running {c0_s}) -> {c2_s}"
 echo "plan only: nothing changed. Run again with --yes to apply."
 "#
     ));
@@ -461,11 +461,11 @@ fn lock_contention_defers_with_exit_75_without_filing_failure_task() {
     f.write_upgrade_stub(&format!(
         r#"
 if [[ " $* " == *" --yes "* ]]; then
-    echo "upgrade: could not take the upgrade lock on sai (other@host holds /opt/agent-board/.git/agent-board-upgrade.lock)" >&2
+    echo "upgrade: could not take the upgrade lock on board-server (other@host holds /opt/agent-board/.git/agent-board-upgrade.lock)" >&2
     exit 1
 else
     echo "upgrade to {c2_s} (main, {c2})"
-    echo "  server sai: {c0_s} (running {c0_s}) -> {c2_s}"
+    echo "  server board-server: {c0_s} (running {c0_s}) -> {c2_s}"
     echo "plan only: nothing changed. Run again with --yes to apply."
 fi
 "#
@@ -500,7 +500,7 @@ if [[ " $* " == *" --yes "* ]]; then
     exit 1
 else
     echo "upgrade to {c2_s} (main, {c2})"
-    echo "  server sai: {c0_s} (running {c0_s}) -> {c2_s}"
+    echo "  server board-server: {c0_s} (running {c0_s}) -> {c2_s}"
     echo "plan only: nothing changed. Run again with --yes to apply."
 fi
 "#
@@ -568,7 +568,7 @@ if [[ " $* " == *" --yes "* ]]; then
     echo "  local: {c2_s} (was {c0_s})"
 else
     echo "upgrade to {c2_s} (main, {c2})"
-    echo "  server sai: {c0_s} (running {c0_s}) -> {c2_s}"
+    echo "  server board-server: {c0_s} (running {c0_s}) -> {c2_s}"
     echo "plan only: nothing changed. Run again with --yes to apply."
 fi
 "#
@@ -662,7 +662,7 @@ if [[ " $* " == *" --yes "* ]]; then
     exit 1
 else
     echo "upgrade to {c2_s} (main, {c2})"
-    echo "  server sai: {c0_s} (running {c0_s}) -> {c2_s}"
+    echo "  server board-server: {c0_s} (running {c0_s}) -> {c2_s}"
     echo "  device local: {c0_s} -> {c2_s}"
     echo "plan only: nothing changed. Run again with --yes to apply."
 fi
@@ -713,7 +713,7 @@ if [[ " $* " == *" --yes "* ]]; then
     exit 1
 else
     echo "upgrade to {c_tricky_s} (main, {c_tricky})"
-    echo "  server sai: {c0_s} (running {c0_s}) -> {c_tricky_s}"
+    echo "  server board-server: {c0_s} (running {c0_s}) -> {c_tricky_s}"
     echo "  device local: {c0_s} -> {c_tricky_s}"
     echo "plan only: nothing changed. Run again with --yes to apply."
 fi
@@ -759,7 +759,7 @@ if [[ " $* " == *" --yes "* ]]; then
     echo "  local: {c3_s} (was {c3_s})"
 else
     echo "upgrade to {c3_s} (main, {c3})"
-    echo "  server sai: {c3_s} (already there)"
+    echo "  server board-server: {c3_s} (already there)"
     if [[ " $* " == *" --no-restart-local "* ]]; then
         echo "  device local: {c3_s} (already there; local board watch restart skipped)"
     else

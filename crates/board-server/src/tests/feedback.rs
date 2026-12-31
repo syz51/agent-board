@@ -712,7 +712,7 @@ async fn resolve_is_for_the_owner_or_the_user() {
     let item = report(
         &t,
         A,
-        json!({ "about": "storage", "text": "storagectl put hangs" }),
+        json!({ "about": "storage", "text": "archive upload command hangs" }),
     )
     .await["task"]["id"]
         .as_str()
@@ -3163,32 +3163,32 @@ async fn expedited_feedback_propagates_one_hop_on_routed_resolve() {
 #[tokio::test]
 async fn rerouting_a_done_item_from_a_dropped_task_succeeds_in_one_call_without_reopening() {
     let t = setup().await;
-    t.board("guwen", &[]).await;
+    t.board("classics", &[]).await;
     let dispatch = "dispatch:mac";
     let judge = "t3:verdict-judge";
     t.register(dispatch, None, None).await;
     t.register(judge, None, None).await;
     t.ok(
         "PATCH",
-        "/v1/boards/guwen",
+        "/v1/boards/classics",
         None,
         Some(json!({ "autopilot": true, "dispatch": "daemon" })),
     )
     .await;
     t.ok(
         "POST",
-        "/v1/boards/guwen/coordinator",
+        "/v1/boards/classics/coordinator",
         Some(dispatch),
         Some(json!({ "device": "mac", "agent": dispatch })),
     )
     .await;
 
-    let merge_target = t.task(A, "guwen", "Existing target proposal").await;
-    let dropped_proposal = t.task(A, "guwen", "Duplicate proposal to merge").await;
+    let merge_target = t.task(A, "classics", "Existing target proposal").await;
+    let dropped_proposal = t.task(A, "classics", "Duplicate proposal to merge").await;
     let (s, v) = t
         .call(
             "POST",
-            "/v1/boards/guwen/judges",
+            "/v1/boards/classics/judges",
             Some(dispatch),
             Some(json!({ "agent": judge, "kind": "verdict", "tasks": [dropped_proposal] })),
         )
@@ -3210,7 +3210,7 @@ async fn rerouting_a_done_item_from_a_dropped_task_succeeds_in_one_call_without_
     assert_eq!(s, 200, "{initial}");
     let original_done_at = initial["done_at"].clone();
 
-    // Verdict judge on `guwen` merges `dropped_proposal` into `merge_target` (drops it).
+    // Verdict judge on `classics` merges `dropped_proposal` into `merge_target` (drops it).
     let (s, v) = t
         .patch(
             judge,

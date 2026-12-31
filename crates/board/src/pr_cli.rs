@@ -88,7 +88,7 @@ pub enum PrCommand {
         /// Optional single PR URL to poll right now.
         pr_url: Option<String>,
     },
-    /// Ingest a `sai`-forwarded GitHub webhook payload (from `--payload` or stdin) and wake matching sessions immediately.
+    /// Ingest a server-forwarded GitHub webhook payload (from `--payload` or stdin) and wake matching sessions immediately.
     Notify {
         /// Raw JSON payload string, or `@<path>` to read from a file (defaults to stdin when omitted).
         #[arg(long, allow_hyphen_values = true)]

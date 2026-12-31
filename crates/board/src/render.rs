@@ -2738,23 +2738,17 @@ mod tests {
                 id,
                 agent: agent.parse().unwrap(),
                 task: task.map(|t| t.parse().unwrap()),
-                repo: "github.com/acme/guwen".into(),
+                repo: "github.com/acme/docs".into(),
                 glob: glob.into(),
                 expires_at: now + TimeDelta::minutes(30),
                 created_at: Some(now - TimeDelta::minutes(created_mins_ago)),
             };
         let result = LeaseResult {
-            leases: vec![make(
-                90,
-                "t3:me",
-                Some("guwen-29"),
-                "research/texts/*.md",
-                0,
-            )],
+            leases: vec![make(90, "t3:me", Some("docs-29"), "research/texts/*.md", 0)],
             conflicts: vec![
-                make(52, "t3:peer1", Some("guwen-33"), "research/**/search*", 10),
-                make(53, "t3:peer2", Some("guwen-34"), "research/**/notes*", 10),
-                make(54, "t3:peer3", Some("guwen-35"), "research/**/*.md", 10),
+                make(52, "t3:peer1", Some("docs-33"), "research/**/search*", 10),
+                make(53, "t3:peer2", Some("docs-34"), "research/**/notes*", 10),
+                make(54, "t3:peer3", Some("docs-35"), "research/**/*.md", 10),
             ],
             later_conflicts: vec![],
             warning: None,
@@ -2789,15 +2783,15 @@ mod tests {
         );
         let text = lease_result(&result, &holders);
         assert!(
-            text.contains("(possible overlap; no current file matches both) -> earlier lease holds (t3:peer1 on guwen-33): note the overlap and go on unless you will create a file matching their lease"),
+            text.contains("(possible overlap; no current file matches both) -> earlier lease holds (t3:peer1 on docs-33): note the overlap and go on unless you will create a file matching their lease"),
             "{text}"
         );
         assert!(
-            text.contains("(matching file: research/texts/notes.md) -> earlier lease holds (t3:peer2 on guwen-34): stop or narrow your globs"),
+            text.contains("(matching file: research/texts/notes.md) -> earlier lease holds (t3:peer2 on docs-34): stop or narrow your globs"),
             "{text}"
         );
         assert!(
-            text.contains("(matching 7 files: research/texts/a.md, research/texts/b.md, research/texts/c.md, research/texts/d.md, research/texts/e.md (+2 more)) -> earlier lease holds (t3:peer3 on guwen-35): stop or narrow your globs"),
+            text.contains("(matching 7 files: research/texts/a.md, research/texts/b.md, research/texts/c.md, research/texts/d.md, research/texts/e.md (+2 more)) -> earlier lease holds (t3:peer3 on docs-35): stop or narrow your globs"),
             "{text}"
         );
     }
@@ -3160,8 +3154,8 @@ mod tests {
         let now: Timestamp = "2026-11-21T12:00:00Z".parse().unwrap();
         let until: Timestamp = "2026-11-22T01:02:00Z".parse().unwrap();
         let mut board: Board = serde_json::from_value(json!({
-            "slug": "guwen",
-            "title": "Guwen",
+            "slug": "classics",
+            "title": "Classics",
             "goal": "",
             "status": "active",
             "repos": [],

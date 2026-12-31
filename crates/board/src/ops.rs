@@ -4330,6 +4330,7 @@ async fn load_run_transcript_raw(
     );
     let (raw, source) = crate::transcript::load_raw_transcript(
         &local_path,
+        ctx.config.archive.as_ref(),
         id.as_str(),
         run.transcript_uri.as_deref(),
         run.transcript_sha256.as_deref(),
@@ -4339,7 +4340,7 @@ async fn load_run_transcript_raw(
     Ok((raw, source, run.transcript_uri, run.transcript_sha256))
 }
 
-/// Reads an ACP run transcript locally or from `run.transcript_uri` via `storagectl get`,
+/// Reads an ACP run transcript locally or from `run.transcript_uri` via `[archive] fetch_command`,
 /// coalescing streaming chunks into numbered bounded entries (or printing entry `#N` unclipped).
 pub async fn run_logs_transcript(ctx: &Ctx, id: &RunId, entry: Option<usize>) -> Result<Output> {
     let (raw, source, uri, sha) = load_run_transcript_raw(ctx, id).await?;
