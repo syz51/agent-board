@@ -1723,4 +1723,53 @@ mod tests {
             "review prompt must explain out-of-board PR handling: {base}"
         );
     }
+
+    #[test]
+    fn live_ops_and_post_deploy_child_rules_stay_under_char_caps() {
+        let verdict_raw = judge_brief(JudgeKind::Verdict, &board(), &[task(7)]);
+        assert!(
+            verdict_raw.chars().count() < JUDGE_BRIEF_CHARS_MAX,
+            "verdict brief has {} chars (limit {JUDGE_BRIEF_CHARS_MAX})",
+            verdict_raw.chars().count()
+        );
+        let verdict = flat(&verdict_raw);
+        for rule in [
+            "live host/board config fixes take `auto=true` + `--requires device:<host>` if host-local",
+            "`--proposal=false` only when user action/decision is needed",
+            "live daemon/service config",
+        ] {
+            assert!(
+                verdict.contains(rule),
+                "verdict missing {rule:?}: {verdict}"
+            );
+        }
+
+        let review_raw = judge_brief(JudgeKind::Review, &board(), &[task(7)]);
+        assert!(
+            review_raw.chars().count() < JUDGE_BRIEF_CHARS_MAX,
+            "review brief has {} chars (limit {JUDGE_BRIEF_CHARS_MAX})",
+            review_raw.chars().count()
+        );
+        let review = flat(&review_raw);
+        for rule in [
+            "enable `auto=true` on non-user ops children (`proposal=true` if new scope)",
+            "Prefer `after merge:` over child tasks for one-off post-deploy commands",
+        ] {
+            assert!(review.contains(rule), "review missing {rule:?}: {review}");
+        }
+
+        let worker_raw = worker_brief(&board(), &task(7), WORKER_CLOSER);
+        assert!(
+            worker_raw.chars().count() < WORKER_BRIEF_CHARS_MAX,
+            "worker brief has {} chars (limit {WORKER_BRIEF_CHARS_MAX})",
+            worker_raw.chars().count()
+        );
+        let worker = flat(&worker_raw);
+        for rule in [
+            "Do not split one-off post-deploy commands into `auto=false` child tasks when the board's `after-merge` review handles them",
+            "For no-PR live host/board config tasks, back up the config before editing, validate with a dry-run/reload check, and park in `review` with `--skip-git-check` and `pr: none`",
+        ] {
+            assert!(worker.contains(rule), "worker missing {rule:?}: {worker}");
+        }
+    }
 }
