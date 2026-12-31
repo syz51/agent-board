@@ -479,8 +479,75 @@ async fn board_lease_conflicts_count_every_lease_on_the_boards_repos() {
         )
         .await;
     }
-    assert_eq!(board_stats(&t, "app").await["lease_conflicts"], 1);
-    assert_eq!(board_stats(&t, "site").await["lease_conflicts"], 0);
+    let stats = t.ok("GET", "/v1/stats?days=7", None, None).await;
+    let app = stats["boards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["board"] == "app")
+        .unwrap();
+    let site = stats["boards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["board"] == "site")
+        .unwrap();
+    assert_eq!(app["lease_conflicts"], 1);
+    assert_eq!(app["lease_created_conflicts"], 1);
+    assert_eq!(app["file_touch_overlaps"], 0);
+    assert_eq!(site["lease_conflicts"], 0);
+    assert_eq!(site["lease_created_conflicts"], 0);
+    assert_eq!(site["file_touch_overlaps"], 0);
+    let bd = &stats["lease_conflict_breakdown"];
+    assert_eq!(bd["lease_created_conflicts"], 1, "{bd}");
+    assert_eq!(bd["lease_created_events"], 1, "{bd}");
+    assert_eq!(bd["lease_created_broad_glob_conflicts"], 0, "{bd}");
+    assert_eq!(bd["file_touch_overlaps"], 0, "{bd}");
+    assert_eq!(bd["top_globs"][0]["glob"], "src/lib.rs", "{bd}");
+    assert_eq!(bd["top_globs"][0]["source"], "lease_created", "{bd}");
+
+    // Now have a peer lease a broad glob over src/lib.rs and touch it: breakdown separates
+    // broad-glob lease_created conflicts from files_touched overlaps.
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(a),
+        Some(json!({ "agent": a, "repo": APP, "globs": ["src/sub/**"] })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(b),
+        Some(json!({ "agent": b, "repo": APP, "globs": ["src/**"] })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/touches",
+        Some(b),
+        Some(json!({ "agent": b, "repo": APP, "paths": ["src/lib.rs"] })),
+    )
+    .await;
+
+    let stats2 = t.ok("GET", "/v1/stats?days=7", None, None).await;
+    let bd2 = &stats2["lease_conflict_breakdown"];
+    assert_eq!(bd2["lease_created_conflicts"], 3, "{bd2}");
+    assert_eq!(bd2["lease_created_events"], 2, "{bd2}");
+    assert_eq!(bd2["lease_created_broad_glob_conflicts"], 2, "{bd2}");
+    assert_eq!(bd2["lease_created_broad_glob_events"], 1, "{bd2}");
+    assert_eq!(bd2["file_touch_overlaps"], 1, "{bd2}");
+    assert_eq!(bd2["file_touch_overlap_events"], 1, "{bd2}");
+    assert_eq!(stats2["lease_conflicts"], 4, "{stats2}");
+    let app2 = stats2["boards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["board"] == "app")
+        .unwrap();
+    assert_eq!(app2["lease_conflicts"], 4, "{app2}");
+    assert_eq!(app2["lease_created_conflicts"], 3, "{app2}");
+    assert_eq!(app2["file_touch_overlaps"], 1, "{app2}");
 }
 
 #[tokio::test]
@@ -784,7 +851,7 @@ async fn local_repo_keys_record_list_match_and_refuse_absolute_paths() {
                 "agent": "t3:alpha",
                 "repo": "local://masters",
                 "task": task,
-                "globs": ["notes/**"],
+                "globs": ["notes/ch1.md"],
             })),
         )
         .await;

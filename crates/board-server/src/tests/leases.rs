@@ -567,7 +567,7 @@ async fn a_task_lease_outside_its_boards_repos_warns_and_stays_put() {
     let one = t.task(A, "factory", "One repo").await;
     let two = t.task(A, "pair", "Two repos").await;
     let free = t.task(A, "loose", "No repos").await;
-    let lease = |repo: &str, task: Option<&str>| json!({ "agent": A, "repo": repo, "globs": ["src/**"], "task": task });
+    let lease = |repo: &str, task: Option<&str>| json!({ "agent": A, "repo": repo, "globs": ["src/app/main.rs"], "task": task });
 
     // From a checkout of a repo the task's board does not list, the lease is still the
     // caller's, in the repo it named, and the answer warns, naming the board's repos.
@@ -1430,4 +1430,42 @@ async fn generic_parent_agent_lineage_suppresses_overlaps_across_non_t3_harnesse
     // Parallel sibling still conflicts with its sibling branch (CHILD + GRANDCHILD), not ROOT.
     let overlaps = touch(&t, SIBLING, &["src/lib.rs"]).await["overlaps"].clone();
     assert_eq!(agents_in(&overlaps), [CHILD, GRANDCHILD], "{overlaps}");
+}
+
+#[tokio::test]
+async fn broad_lease_globs_emit_advisory_warning() {
+    let t = T::new();
+    t.register(A, Some(REPO), None).await;
+    t.register(B, Some(REPO), None).await;
+
+    // Top-level broad wildcards always emit an advisory warning.
+    let broad = lease(&t, A, &["src/**", "**"]).await;
+    let warn = broad["warning"].as_str().expect("broad glob warning");
+    assert!(
+        warn.contains("src/**") && warn.contains("**"),
+        "expected broad globs named in warning: {warn}"
+    );
+
+    // A specific file lease produces no warning.
+    let specific = lease(&t, B, &["crates/board-server/src/ops/leases.rs"]).await;
+    assert!(
+        specific.get("warning").is_none(),
+        "specific file should not warn: {specific}"
+    );
+
+    // A depth-2 recursive glob without conflicts does not warn, but once it overlaps a peer
+    // lease it emits an advisory warning to narrow to specific files.
+    let clean_rec = lease(&t, A, &["infra/ci-egress/**"]).await;
+    assert!(
+        clean_rec.get("warning").is_none(),
+        "non-conflicting depth-2 recursive glob should not warn: {clean_rec}"
+    );
+    let conflicting_rec = lease(&t, A, &["crates/board-server/**"]).await;
+    let rec_warn = conflicting_rec["warning"]
+        .as_str()
+        .expect("conflicting depth-2 recursive glob should warn");
+    assert!(
+        rec_warn.contains("crates/board-server/**"),
+        "expected recursive glob in warning: {rec_warn}"
+    );
 }

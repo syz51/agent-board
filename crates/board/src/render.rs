@@ -1825,10 +1825,26 @@ pub fn stats(stats: &Stats, now: Timestamp) -> String {
         ),
         _ => format!("last {} {day}", stats.days),
     };
+    let conflict_detail = stats
+        .lease_conflict_breakdown
+        .as_ref()
+        .filter(|b| b.lease_created_conflicts > 0 || b.file_touch_overlaps > 0)
+        .map(|b| {
+            let broad_note = if b.lease_created_broad_glob_conflicts > 0 {
+                format!(" [{} broad-glob]", b.lease_created_broad_glob_conflicts)
+            } else {
+                String::new()
+            };
+            format!(
+                " ({} lease-create{broad_note}, {} touch-overlap)",
+                b.lease_created_conflicts, b.file_touch_overlaps
+            )
+        })
+        .unwrap_or_default();
     let mut out = format!(
         "stats, {window}\n\
          tasks: {} created · {} done ({} without a check, {} under a minute in doing) · median {} in doing\n\
-         claims: {} refused · {} stale owners taken over · {} lease conflicts\n\
+         claims: {} refused · {} stale owners taken over · {} lease conflicts{conflict_detail}\n\
          asks: {} created · {} answered · median {} to answer\n\
          feedback: {} reported · {} filed · resolved {} routed, {} duplicate, {} forwarded, {} declined, {} fixed",
         stats.tasks_created,
@@ -1852,7 +1868,50 @@ pub fn stats(stats: &Stats, now: Timestamp) -> String {
         stats.feedback.resolved.declined,
         stats.feedback.resolved.fixed,
     );
+    if let Some(ref b) = stats.lease_conflict_breakdown
+        && !b.top_globs.is_empty()
+    {
+        let top_list: Vec<String> = b
+            .top_globs
+            .iter()
+            .take(5)
+            .map(|g| {
+                let repo_short = g
+                    .repo
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&g.repo);
+                let tag = if g.source == "lease_created" {
+                    if g.broad { "lease/broad" } else { "lease" }
+                } else {
+                    "touch"
+                };
+                if repo_short.is_empty() {
+                    format!("{} ({}, {})", g.glob, g.conflicts, tag)
+                } else {
+                    format!("{repo_short}:{} ({}, {})", g.glob, g.conflicts, tag)
+                }
+            })
+            .collect();
+        let _ = write!(out, "\ntop conflict globs: {}", top_list.join(", "));
+    }
     for b in &stats.boards {
+        let board_conflict_str = match (b.lease_created_conflicts, b.file_touch_overlaps) {
+            (Some(lc), Some(ft)) if lc > 0 || ft > 0 => format!(
+                "{} ({lc} lease, {ft} touch)",
+                plural(
+                    b.lease_conflicts as usize,
+                    "lease conflict",
+                    "lease conflicts"
+                )
+            ),
+            _ => plural(
+                b.lease_conflicts as usize,
+                "lease conflict",
+                "lease conflicts",
+            ),
+        };
         let _ = write!(
             out,
             "\nboard {}: wait median {}, p90 {} over {} · {:.1} done a day, median {} in doing · \
@@ -1864,11 +1923,7 @@ pub fn stats(stats: &Stats, now: Timestamp) -> String {
             b.done_per_day,
             minutes(b.doing_minutes_median),
             b.reopened_after_review,
-            plural(
-                b.lease_conflicts as usize,
-                "lease conflict",
-                "lease conflicts"
-            ),
+            board_conflict_str,
             plural(b.pr_links as usize, "PR link", "PR links"),
             plural(b.limit_pauses as usize, "pause", "pauses"),
             b.limit_pauses_per_day,

@@ -314,6 +314,11 @@ pub struct Stats {
     pub claims_refused: u32,
     pub tasks_taken_stale: u32,
     pub lease_conflicts: u32,
+    /// Breakdown of [`Stats::lease_conflicts`] by event source (`lease_created` vs
+    /// `files_touched`), broad-glob share, and top conflicting globs/paths. Absent from
+    /// servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_conflict_breakdown: Option<LeaseConflictBreakdown>,
     pub asks_created: u32,
     pub asks_answered: u32,
     /// Median minutes from an ask's creation to its answer.
@@ -355,6 +360,14 @@ pub struct BoardStats {
     pub doing_minutes_median: Option<f64>,
     /// Lease conflicts and file-touch overlaps on the board's repos.
     pub lease_conflicts: u32,
+    /// `lease_created` conflicts on the board's repos (subset of [`BoardStats::lease_conflicts`]).
+    /// Absent from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_created_conflicts: Option<u32>,
+    /// `files_touched` overlaps on the board's repos (subset of [`BoardStats::lease_conflicts`]).
+    /// Absent from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_touch_overlaps: Option<u32>,
     /// Tasks moved from `review` back to `open` or `doing`; a move to `blocked` only
     /// parks the task on another wait.
     pub reopened_after_review: u32,
@@ -367,6 +380,46 @@ pub struct BoardStats {
     pub paused_hours: f64,
     /// The most member agents running at the moment one of them paused.
     pub peak_running_at_pause: Option<u32>,
+}
+
+/// Breakdown of [`Stats::lease_conflicts`] across the window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseConflictBreakdown {
+    /// Total conflicts recorded on `lease_created` events (`$.conflicts`).
+    pub lease_created_conflicts: u32,
+    /// Number of `lease_created` events with `conflicts > 0`.
+    pub lease_created_events: u32,
+    /// Total `lease_created` conflicts from events containing at least one broad wildcard
+    /// glob (`**` or wildcard at directory depth < 2).
+    pub lease_created_broad_glob_conflicts: u32,
+    /// Number of conflicting `lease_created` events containing at least one broad glob.
+    pub lease_created_broad_glob_events: u32,
+    /// Total overlaps recorded on `files_touched` events (`$.overlaps`).
+    pub file_touch_overlaps: u32,
+    /// Number of `files_touched` events with `overlaps > 0`.
+    pub file_touch_overlap_events: u32,
+    /// Top conflicting globs/paths in the window (at most 10), sorted by conflicts desc.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_globs: Vec<LeaseConflictGlobStat>,
+}
+
+/// One high-conflict glob or path in [`LeaseConflictBreakdown::top_globs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseConflictGlobStat {
+    /// Repository the conflicting event named (or empty when absent).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    /// Glob (for `lease_created`) or path (for `files_touched`).
+    pub glob: String,
+    /// Event source: `"lease_created"` or `"files_touched"`.
+    pub source: String,
+    /// Sum of conflicts/overlaps attributed to events containing this glob/path.
+    pub conflicts: u32,
+    /// Number of conflicting/overlapping events containing this glob/path.
+    pub events: u32,
+    /// Whether `glob` is a broad wildcard pattern (only true for `lease_created`).
+    #[serde(default)]
+    pub broad: bool,
 }
 
 /// Feedback counts in [`Stats`].
@@ -2425,6 +2478,7 @@ mod tests {
         .unwrap();
         assert_eq!(stats.feedback, FeedbackStats::default());
         assert_eq!(stats.done_under_a_minute, None);
+        assert_eq!(stats.lease_conflict_breakdown, None);
         assert_eq!((stats.since, stats.boards.len()), (None, 0));
         let create: CreateFeedback =
             serde_json::from_value(serde_json::json!({ "about": "board", "text": "Slow" }))

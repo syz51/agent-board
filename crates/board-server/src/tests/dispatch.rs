@@ -28033,3 +28033,218 @@ async fn scheduler_and_pathology_match_bare_owner_repo_against_canonical_device_
     expected.sort();
     assert_eq!(claimed_pairs, expected, "{resp}");
 }
+
+#[tokio::test]
+async fn conflict_yield_explicit_lease_release_preserves_prior_globs_for_next_peer() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-conflict-yield-prior").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register("t3:peer-a", Some(REPO), None).await;
+    t.register("t3:peer-b", Some(REPO), None).await;
+    autopilot_board(&t, "cyield", &[REPO], 4).await;
+
+    // Task body names NO paths (mirroring fleet-hub-12), so prior leases are the only way
+    // the scheduler learns it edits `src/main.blood` and `README.md`.
+    let target = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "cyield",
+                "title": "Add query interface",
+                "body": "Expose read-only anomalies query",
+                "priority": "p2"
+            }),
+        )
+        .await;
+
+    // Peer A holds `src/main.blood`.
+    let peer_a = t.task("t3:peer-a", "cyield", "Peer A").await;
+    assert_eq!(t.claim("t3:peer-a", &peer_a).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:peer-a"),
+        Some(json!({
+            "agent": "t3:peer-a",
+            "task": peer_a,
+            "repo": REPO,
+            "globs": ["src/main.blood"]
+        })),
+    )
+    .await;
+
+    // Target's worker leases `src/main.blood` and `README.md`, hits a conflict with Peer A,
+    // explicitly releases ALL of its leases, and yields back to `open`.
+    assert_eq!(t.claim(WORKER, &target).await.0, 200);
+    let leased = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(WORKER),
+            Some(json!({
+                "agent": WORKER,
+                "task": target,
+                "repo": REPO,
+                "globs": ["src/main.blood", "README.md"]
+            })),
+        )
+        .await;
+    assert_eq!(leased["conflicts"].as_array().unwrap().len(), 1, "{leased}");
+    for lease in leased["leases"].as_array().unwrap() {
+        let lid = lease["id"].as_i64().unwrap();
+        t.ok("DELETE", &format!("/v1/leases/{lid}"), Some(WORKER), None)
+            .await;
+    }
+    assert_eq!(
+        t.patch(WORKER, &target, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    // Now Peer A finishes and releases its lease, while Peer B ALREADY holds `src/main.blood`.
+    // `yield_suppression` by Peer A's lease ID has cleared, so `prior_globs_map` must still
+    // hold `target` via `lease_overlap` against Peer B instead of spawning into a repeat conflict.
+    let peer_b = t.task("t3:peer-b", "cyield", "Peer B").await;
+    assert_eq!(t.claim("t3:peer-b", &peer_b).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:peer-b"),
+        Some(json!({
+            "agent": "t3:peer-b",
+            "task": peer_b,
+            "repo": REPO,
+            "globs": ["src/main.blood"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.done(
+            "t3:peer-a",
+            &peer_a,
+            json!([{ "kind": "check", "value": "ok", "exit_code": 0 }])
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, r_held) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-conflict-yield-prior",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"]
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r_held}");
+    assert!(
+        r_held["claimed"].as_array().unwrap().is_empty(),
+        "conflict-yielded prior globs must hold against next peer holding src/main.blood: {r_held}"
+    );
+    assert_eq!(r_held["holds_summary"][0]["reason"], "lease_overlap");
+
+    // Once Peer B finishes too, `target` is claimed cleanly.
+    assert_eq!(
+        t.done(
+            "t3:peer-b",
+            &peer_b,
+            json!([{ "kind": "check", "value": "ok", "exit_code": 0 }])
+        )
+        .await
+        .0,
+        200
+    );
+    let (s2, r_ok) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-conflict-yield-prior",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"]
+        }),
+    )
+    .await;
+    assert_eq!(s2, 200, "{r_ok}");
+    assert_eq!(r_ok["claimed"].as_array().unwrap().len(), 1, "{r_ok}");
+    assert_eq!(r_ok["claimed"][0]["task_id"], target);
+}
+
+#[tokio::test]
+async fn non_rust_extensions_and_root_files_gate_lease_overlap() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-blood-root").await;
+    t.register("t3:peer-blood", Some(REPO), None).await;
+    autopilot_board(&t, "bloodb", &[REPO], 4).await;
+
+    let peer = t.task("t3:peer-blood", "bloodb", "Active Blood task").await;
+    assert_eq!(t.claim("t3:peer-blood", &peer).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:peer-blood"),
+        Some(json!({
+            "agent": "t3:peer-blood",
+            "task": peer,
+            "repo": REPO,
+            "globs": ["src/main.blood", "README.md"]
+        })),
+    )
+    .await;
+
+    let blood_task = t
+        .task_with(
+            "t3:peer-blood",
+            json!({
+                "board": "bloodb",
+                "title": "Add collector to src/main.blood",
+                "body": "Wire new subcommand in src/main.blood",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    let readme_task = t
+        .task_with(
+            "t3:peer-blood",
+            json!({
+                "board": "bloodb",
+                "title": "Document collector in README.md",
+                "body": "Update README.md with usage examples",
+                "priority": "p2"
+            }),
+        )
+        .await;
+
+    let (s, resp) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-blood-root",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert!(
+        resp["claimed"].as_array().unwrap().is_empty(),
+        "both .blood and root README.md tasks must be held by active lease_overlap: {resp}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(DISTINCT task_id) FROM scheduler_holds \
+             WHERE reason = 'lease_overlap' AND task_id IN ('{blood_task}', '{readme_task}')"
+        )),
+        2
+    );
+}
