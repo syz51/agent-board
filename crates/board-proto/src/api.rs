@@ -2201,6 +2201,29 @@ pub struct ReplayMetrics {
     /// across non-draining eligible runner devices (`0.0` = proportional to capacity, `1.0` = max skew).
     #[serde(default)]
     pub device_utilization_gini: f64,
+    /// Gini coefficient of per-device normalized utilization computed only across non-draining
+    /// eligible devices in the fleet's highest generic preference tier (`0.0` = proportional
+    /// LeastAllocated spreading within the primary tier).
+    #[serde(default)]
+    pub primary_tier_utilization_gini: f64,
+    /// Count of scheduled runs placed on a device in the item's highest eligible candidate tier.
+    #[serde(default)]
+    pub primary_tier_runs: u32,
+    /// Fraction of scheduled runs (`primary_tier_runs / tasks_scheduled`, in `0.0..=1.0`) handled
+    /// by each item's primary candidate tier.
+    #[serde(default)]
+    pub primary_tier_share: f64,
+    /// Count of scheduled runs that spilled over to a lower candidate tier (`dev_tier < max_tier`).
+    #[serde(default)]
+    pub spillover_runs: u32,
+    /// Median ready-to-scheduled wait latency (seconds) across spillover runs (`None` when
+    /// `spillover_runs == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spillover_p50_wait_secs: Option<f64>,
+    /// P90 ready-to-scheduled wait latency (seconds) across spillover runs (`None` when
+    /// `spillover_runs == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spillover_p90_wait_secs: Option<f64>,
     /// Per-device count of scheduled runs in this replay pass.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_runs: BTreeMap<DeviceName, u32>,
@@ -3134,11 +3157,20 @@ mod tests {
             serde_json::json!("load_spread")
         );
         assert_eq!(
+            serde_json::from_value::<DispatchHoldReason>(serde_json::json!("tier_yield")).unwrap(),
+            DispatchHoldReason::TierYield
+        );
+        assert_eq!(
+            serde_json::to_value(DispatchHoldReason::TierYield).unwrap(),
+            serde_json::json!("tier_yield")
+        );
+        assert_eq!(
             serde_json::from_value::<DispatchHoldReason>(serde_json::json!("future_reason"))
                 .unwrap(),
             DispatchHoldReason::Unknown
         );
-        // Older ReplayMetrics payloads without fleet-balance fields deserialize with defaults.
+        // Older ReplayMetrics payloads without fleet-balance or tiered-spillover fields
+        // deserialize cleanly with defaults.
         let legacy_replay: ReplayMetrics = serde_json::from_value(serde_json::json!({
             "policy_version": "v1-default",
             "tasks_scheduled": 12,
@@ -3149,6 +3181,12 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy_replay.device_utilization_gini, 0.0);
+        assert_eq!(legacy_replay.primary_tier_utilization_gini, 0.0);
+        assert_eq!(legacy_replay.primary_tier_runs, 0);
+        assert_eq!(legacy_replay.primary_tier_share, 0.0);
+        assert_eq!(legacy_replay.spillover_runs, 0);
+        assert_eq!(legacy_replay.spillover_p50_wait_secs, None);
+        assert_eq!(legacy_replay.spillover_p90_wait_secs, None);
         assert!(legacy_replay.device_runs.is_empty());
         assert_eq!(
             serde_json::from_value::<HousekeepingAction>(serde_json::json!({
