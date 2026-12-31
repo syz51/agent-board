@@ -3866,8 +3866,13 @@ struct PriorLeaseAttempt {
     has_lease_created: bool,
     closed: bool,
     reached_review: bool,
+    had_lease_conflict: bool,
     /// `(normalized_glob, repo)` entries still retained in this attempt.
     globs: Vec<(String, Option<String>)>,
+    /// Every `(normalized_glob, repo)` leased during this attempt before explicit releases.
+    /// Used as a fallback when the attempt hit a lease conflict and explicitly released all
+    /// of its leases purely to yield back to `open`.
+    all_globs: Vec<(String, Option<String>)>,
 }
 
 fn normalize_prior_glob(raw: &str) -> Option<String> {
@@ -4033,19 +4038,39 @@ fn load_prior_lease_globs(cx: &Ctx<'_>, tasks: &[Task]) -> Result<HashMap<TaskId
                     }
                 }
                 current.has_lease_created = true;
+                let had_conflict = payload
+                    .get("conflicts")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+                    || payload
+                        .get("conflict_lease_ids")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty());
+                if had_conflict {
+                    current.had_lease_conflict = true;
+                }
                 let repo = payload
                     .get("repo")
                     .and_then(serde_json::Value::as_str)
                     .map(ToOwned::to_owned);
                 if let Some(arr) = payload.get("globs").and_then(serde_json::Value::as_array) {
                     for g in arr.iter().filter_map(serde_json::Value::as_str) {
-                        if let Some(clean) = normalize_prior_glob(g)
-                            && !current
+                        if let Some(clean) = normalize_prior_glob(g) {
+                            if !current
                                 .globs
                                 .iter()
                                 .any(|(eg, er)| eg == &clean && er == &repo)
-                        {
-                            current.globs.push((clean, repo.clone()));
+                            {
+                                current.globs.push((clean.clone(), repo.clone()));
+                            }
+                            if !current
+                                .all_globs
+                                .iter()
+                                .any(|(eg, er)| eg == &clean && er == &repo)
+                            {
+                                current.all_globs.push((clean, repo.clone()));
+                            }
                         }
                     }
                 }
@@ -4097,15 +4122,25 @@ fn load_prior_lease_globs(cx: &Ctx<'_>, tasks: &[Task]) -> Result<HashMap<TaskId
         } else {
             last_with_leases
         };
-        if let Some(attempt) = chosen
-            && !attempt.globs.is_empty()
-        {
-            if attempt.reached_review
-                && let Some(ref actor) = attempt.actor
+        if let Some(mut attempt) = chosen {
+            // When a worker hits a lease conflict and explicitly releases every lease to
+            // yield back to `open`, preserve the attempted globs so subsequent dispatches
+            // still avoid overlapping any OTHER peer that later holds the same hot files.
+            if attempt.globs.is_empty()
+                && attempt.had_lease_conflict
+                && !attempt.reached_review
+                && !attempt.all_globs.is_empty()
             {
-                review_actors.insert(actor.clone());
+                attempt.globs = std::mem::take(&mut attempt.all_globs);
             }
-            chosen_by_task.insert(tid, attempt);
+            if !attempt.globs.is_empty() {
+                if attempt.reached_review
+                    && let Some(ref actor) = attempt.actor
+                {
+                    review_actors.insert(actor.clone());
+                }
+                chosen_by_task.insert(tid, attempt);
+            }
         }
     }
 
@@ -4268,13 +4303,31 @@ fn is_plausible_path_token(raw: &str) -> Option<String> {
     };
     let unwrapped = strip_markdown_wrappers(no_line);
     let clean = unwrapped.strip_prefix("./").unwrap_or(unwrapped);
-    if !clean.contains('/')
-        || clean.starts_with('/')
+    if clean.starts_with('/')
         || clean.starts_with("../")
         || clean.contains("..")
         || clean.contains("//")
     {
         return None;
+    }
+    if !clean.contains('/') {
+        const ROOT_FILENAMES: &[&str] = &[
+            "README.md",
+            "Cargo.toml",
+            "Cargo.lock",
+            "GEMINI.md",
+            "CLAUDE.md",
+            "AGENTS.md",
+            "package.json",
+            "package.blood",
+            "pyproject.toml",
+            "config.example.toml",
+            "Dockerfile",
+            "Containerfile",
+            "Makefile",
+            "Justfile",
+        ];
+        return ROOT_FILENAMES.contains(&clean).then(|| clean.to_owned());
     }
     if !clean
         .chars()
@@ -4301,12 +4354,83 @@ fn is_plausible_path_token(raw: &str) -> Option<String> {
         return is_scoped_glob_for_scheduling(clean).then(|| clean.to_owned());
     }
     const EXTS: &[&str] = &[
-        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".sql", ".toml",
-        ".md", ".mdx", ".json", ".yml", ".yaml", ".sh", ".zsh", ".bash", ".fish", ".ps1", ".bat",
-        ".py", ".css", ".scss", ".html", ".svg", ".svelte", ".vue", ".go", ".c", ".h", ".cpp",
-        ".hpp", ".swift", ".kt", ".java", ".rb", ".xml", ".txt", ".lock", ".proto", ".nix", ".hcl",
-        ".conf", ".cfg", ".ini", ".service", ".timer", ".socket", ".target", ".plist", ".j2",
-        ".jinja2", ".tmpl", ".tf", ".tfvars",
+        ".rs",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".mts",
+        ".cts",
+        ".sql",
+        ".toml",
+        ".md",
+        ".mdx",
+        ".json",
+        ".jsonl",
+        ".yml",
+        ".yaml",
+        ".sh",
+        ".zsh",
+        ".bash",
+        ".fish",
+        ".ps1",
+        ".bat",
+        ".py",
+        ".css",
+        ".scss",
+        ".html",
+        ".svg",
+        ".svelte",
+        ".vue",
+        ".go",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".swift",
+        ".kt",
+        ".java",
+        ".rb",
+        ".xml",
+        ".txt",
+        ".lock",
+        ".proto",
+        ".nix",
+        ".hcl",
+        ".conf",
+        ".cfg",
+        ".ini",
+        ".service",
+        ".timer",
+        ".socket",
+        ".target",
+        ".plist",
+        ".j2",
+        ".jinja2",
+        ".tmpl",
+        ".ctmpl",
+        ".tf",
+        ".tfvars",
+        ".blood",
+        ".lean",
+        ".cs",
+        ".unity",
+        ".prefab",
+        ".mat",
+        ".asset",
+        ".anim",
+        ".controller",
+        ".tex",
+        ".bib",
+        ".zig",
+        ".ex",
+        ".exs",
+        ".hs",
+        ".ml",
+        ".mli",
+        ".graphql",
     ];
     let clean_lower = clean.to_ascii_lowercase();
     if EXTS.iter().any(|ext| clean_lower.ends_with(ext)) {
@@ -4498,6 +4622,46 @@ fn is_lease_yield_note(text: &str) -> bool {
     YIELD_CUES.iter().any(|cue| lower.contains(cue))
 }
 
+/// Maximum lease IDs expanded from a single `#start-#end` range in a yield note.
+const MAX_LEASE_ID_RANGE_SPAN: i64 = 64;
+
+fn parse_lease_id_token(tok: &str, out: &mut Vec<i64>) -> bool {
+    let mut parsed_any = false;
+    for part in tok.split('/') {
+        let part = part.trim_matches([',', ';', '(', ')', '[', ']']);
+        if let Some((start_s, end_s)) = part.split_once('-').or_else(|| part.split_once('\u{2013}'))
+            && let Some(start_digits) = start_s.strip_prefix('#')
+            && !start_digits.is_empty()
+            && start_digits.bytes().all(|b| b.is_ascii_digit())
+            && let Some(end_digits) = end_s.strip_prefix('#').or(Some(end_s))
+            && !end_digits.is_empty()
+            && end_digits.bytes().all(|b| b.is_ascii_digit())
+            && let (Ok(start), Ok(end)) = (start_digits.parse::<i64>(), end_digits.parse::<i64>())
+            && start <= end
+            && end.saturating_sub(start) < MAX_LEASE_ID_RANGE_SPAN
+        {
+            for lid in start..=end {
+                if !out.contains(&lid) {
+                    out.push(lid);
+                }
+            }
+            parsed_any = true;
+            continue;
+        }
+        if let Some(digits) = part.strip_prefix('#')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(lid) = digits.parse::<i64>()
+        {
+            if !out.contains(&lid) {
+                out.push(lid);
+            }
+            parsed_any = true;
+        }
+    }
+    parsed_any
+}
+
 fn extract_referenced_task_ids_and_lease_ids(
     text: &str,
     self_id: &TaskId,
@@ -4511,19 +4675,15 @@ fn extract_referenced_task_ids_and_lease_ids(
                 '`', '"', '\'', '(', ')', '[', ']', '<', '>', ',', ';', ':', '*',
             ])
             .trim_end_matches(['.', '!', '?']);
-        let mut parsed_lease_id = false;
-        if prev_was_lease
-            && let Some(digits) = trimmed.strip_prefix('#')
-            && !digits.is_empty()
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(lid) = digits.parse::<i64>()
-        {
-            if !lease_ids.contains(&lid) {
-                lease_ids.push(lid);
-            }
-            parsed_lease_id = true;
-        }
+        let parsed_lease_id = if prev_was_lease {
+            parse_lease_id_token(trimmed, &mut lease_ids)
+        } else {
+            false
+        };
+        let keep_conjunction =
+            prev_was_lease && (trimmed.eq_ignore_ascii_case("and") || trimmed == "&");
         prev_was_lease = parsed_lease_id
+            || keep_conjunction
             || trimmed.eq_ignore_ascii_case("lease")
             || trimmed.eq_ignore_ascii_case("leases");
         let task_token = trimmed
@@ -10846,5 +11006,54 @@ mod path_token_tests {
         );
         assert_eq!(demo_tasks, vec!["demo-697".parse::<TaskId>().unwrap()]);
         assert_eq!(demo_leases, vec![142, 143]);
+
+        // Slash-separated lists, bounded ranges, and `and` conjunctions from real worker notes.
+        let self_fh: TaskId = "fleet-hub-12".parse().unwrap();
+        let (fh_tasks, fh_leases) = extract_referenced_task_ids_and_lease_ids(
+            "Yielding to earlier leases held by fleet-hub-24 (doing, leases #300/#302/#303/#306/#309 on src/main.blood, README.md).",
+            &self_fh,
+        );
+        assert_eq!(fh_tasks, vec!["fleet-hub-24".parse::<TaskId>().unwrap()]);
+        assert_eq!(fh_leases, vec![300, 302, 303, 306, 309]);
+
+        let (range_tasks, range_leases) = extract_referenced_task_ids_and_lease_ids(
+            "Yielding back to open due to fleet-hub-16 leases #480-#484 and #490 (not PR #999).",
+            &self_fh,
+        );
+        assert_eq!(range_tasks, vec!["fleet-hub-16".parse::<TaskId>().unwrap()]);
+        assert_eq!(range_leases, vec![480, 481, 482, 483, 484, 490]);
+
+        // Non-Rust extensions (.blood, .lean, .ctmpl, .jsonl) and root files (README.md, Cargo.toml).
+        let extracted = extract_task_text_paths(
+            "Update src/main.blood and README.md",
+            "Also touch lean/HilbertPolya.lean, infra/sai/env.ctmpl, research/trial.jsonl, Cargo.toml, and ignore random.txt-like words.",
+            "package.blood builds",
+            32,
+        );
+        assert!(
+            extracted.contains(&"src/main.blood".to_owned()),
+            "{extracted:?}"
+        );
+        assert!(extracted.contains(&"README.md".to_owned()), "{extracted:?}");
+        assert!(
+            extracted.contains(&"lean/HilbertPolya.lean".to_owned()),
+            "{extracted:?}"
+        );
+        assert!(
+            extracted.contains(&"infra/sai/env.ctmpl".to_owned()),
+            "{extracted:?}"
+        );
+        assert!(
+            extracted.contains(&"research/trial.jsonl".to_owned()),
+            "{extracted:?}"
+        );
+        assert!(
+            extracted.contains(&"Cargo.toml".to_owned()),
+            "{extracted:?}"
+        );
+        assert!(
+            extracted.contains(&"package.blood".to_owned()),
+            "{extracted:?}"
+        );
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use board_proto::{
     AgentState, BoardSchedulerStats, BoardSlug, BoardStats, DeviceName, DeviceRole,
@@ -924,7 +924,7 @@ pub(crate) fn stats(cx: &Ctx<'_>, days: u32) -> Result<Stats> {
             |r| r.get(0),
         )?)
     };
-    let conflicts = conflicts_by_repo(cx, from)?;
+    let conflicts = conflicts_summary(cx, from)?;
     let done_payloads = cx
         .db
         .prepare_cached(
@@ -1010,7 +1010,8 @@ pub(crate) fn stats(cx: &Ctx<'_>, days: u32) -> Result<Stats> {
             [from],
             |r| r.get(0),
         )?,
-        lease_conflicts: conflicts.iter().map(|(_, n)| n).sum(),
+        lease_conflicts: conflicts.total(),
+        lease_conflict_breakdown: Some(conflicts.breakdown),
         asks_created: cx.db.query_row(
             "SELECT COUNT(*) FROM asks WHERE created_at >= ?1",
             [from],
@@ -1023,32 +1024,146 @@ pub(crate) fn stats(cx: &Ctx<'_>, days: u32) -> Result<Stats> {
         done_under_a_minute: Some(under_a_minute),
         feedback: crate::ops::feedback::stats(cx, from)?,
         since: Some(ts(since)),
-        boards: board_stats(cx, from, since, done_by_board, &conflicts)?,
+        boards: board_stats(cx, from, since, done_by_board, &conflicts.by_repo)?,
     })
 }
 
-/// Lease conflicts and touch overlaps since `?1`, summed per repository: the scan that
-/// [`conflicts_by_repo`] runs once for the total and for every board.
-pub(crate) const CONFLICTS_BY_REPO: &str = "SELECT json_extract(payload, '$.repo'), \
-     COALESCE(SUM(json_extract(payload, CASE type WHEN 'lease_created' THEN '$.conflicts' \
-                                         ELSE '$.overlaps' END)), 0) \
-     FROM events WHERE type IN ('lease_created', 'files_touched') AND at >= ?1 GROUP BY 1";
+/// Maximum number of top conflicting globs/paths returned in [`LeaseConflictBreakdown::top_globs`].
+const MAX_TOP_CONFLICT_GLOBS: usize = 10;
 
-/// Lease conflicts and touch overlaps since `from`, by the repository their event names
-/// (`None` for an event that names none, which counts for no board).
-fn conflicts_by_repo(cx: &Ctx<'_>, from: i64) -> Result<Vec<(Option<String>, u32)>> {
-    Ok(cx
-        .db
-        .prepare_cached(CONFLICTS_BY_REPO)?
-        .query_map([from], |r| {
-            // A board's repositories are strings, so a `repo` of another type matches none.
-            let repo = match r.get_ref(0)? {
-                ValueRef::Text(repo) => Some(String::from_utf8_lossy(repo).into_owned()),
-                _ => None,
-            };
-            Ok((repo, r.get(1)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+/// Conflicting `lease_created` and overlapping `files_touched` events since `?1`: the
+/// single indexed scan that [`conflicts_summary`] runs once for the global total, the
+/// breakdown, and every board.
+pub(crate) const CONFLICTS_BY_REPO: &str = "SELECT type, json_extract(payload, '$.repo'), \
+     COALESCE(json_extract(payload, CASE type WHEN 'lease_created' THEN '$.conflicts' \
+                                         ELSE '$.overlaps' END), 0), \
+     json_extract(payload, CASE type WHEN 'lease_created' THEN '$.globs' \
+                                     ELSE '$.paths' END) \
+     FROM events WHERE type IN ('lease_created', 'files_touched') AND at >= ?1 \
+     AND COALESCE(json_extract(payload, CASE type WHEN 'lease_created' THEN '$.conflicts' \
+                                             ELSE '$.overlaps' END), 0) > 0";
+
+#[derive(Default)]
+struct RepoConflictCounts {
+    lease_created: u32,
+    file_touch: u32,
+}
+
+struct ConflictsSummary {
+    by_repo: Vec<(Option<String>, RepoConflictCounts)>,
+    breakdown: board_proto::LeaseConflictBreakdown,
+}
+
+impl ConflictsSummary {
+    fn total(&self) -> u32 {
+        self.breakdown.lease_created_conflicts + self.breakdown.file_touch_overlaps
+    }
+}
+
+/// Lease conflicts and touch overlaps since `from`, aggregated in a single indexed pass
+/// into per-repo splits and a global breakdown by source, broad-glob share, and top globs.
+fn conflicts_summary(cx: &Ctx<'_>, from: i64) -> Result<ConflictsSummary> {
+    let mut by_repo_map: HashMap<Option<String>, RepoConflictCounts> = HashMap::new();
+    let mut glob_stats: HashMap<(String, String, &'static str), (u32, u32, bool)> = HashMap::new();
+    let mut breakdown = board_proto::LeaseConflictBreakdown::default();
+
+    let mut stmt = cx.db.prepare_cached(CONFLICTS_BY_REPO)?;
+    let mut rows = stmt.query([from])?;
+    while let Some(r) = rows.next()? {
+        let ev_type: String = r.get(0)?;
+        // A board's repositories are strings, so a `repo` of another type matches none.
+        let repo = match r.get_ref(1)? {
+            ValueRef::Text(repo) => Some(String::from_utf8_lossy(repo).into_owned()),
+            _ => None,
+        };
+        let n: u32 = r.get(2)?;
+        if n == 0 {
+            continue;
+        }
+        let globs_raw: Option<String> = match r.get_ref(3)? {
+            ValueRef::Text(raw) => Some(String::from_utf8_lossy(raw).into_owned()),
+            _ => None,
+        };
+        let items: Vec<String> = globs_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
+
+        let repo_entry = by_repo_map.entry(repo.clone()).or_default();
+        let repo_key = repo.unwrap_or_default();
+        let mut seen_in_event: HashSet<&str> = HashSet::new();
+
+        if ev_type == "lease_created" {
+            repo_entry.lease_created = repo_entry.lease_created.saturating_add(n);
+            breakdown.lease_created_conflicts = breakdown.lease_created_conflicts.saturating_add(n);
+            breakdown.lease_created_events = breakdown.lease_created_events.saturating_add(1);
+            if items
+                .iter()
+                .any(|g| crate::ops::leases::is_broad_or_recursive_glob(g))
+            {
+                breakdown.lease_created_broad_glob_conflicts = breakdown
+                    .lease_created_broad_glob_conflicts
+                    .saturating_add(n);
+                breakdown.lease_created_broad_glob_events =
+                    breakdown.lease_created_broad_glob_events.saturating_add(1);
+            }
+            for glob in &items {
+                if !seen_in_event.insert(glob.as_str()) {
+                    continue;
+                }
+                let broad = crate::ops::leases::is_broad_or_recursive_glob(glob);
+                let entry = glob_stats
+                    .entry((repo_key.clone(), glob.clone(), "lease_created"))
+                    .or_insert((0, 0, broad));
+                entry.0 = entry.0.saturating_add(n);
+                entry.1 = entry.1.saturating_add(1);
+            }
+        } else {
+            repo_entry.file_touch = repo_entry.file_touch.saturating_add(n);
+            breakdown.file_touch_overlaps = breakdown.file_touch_overlaps.saturating_add(n);
+            breakdown.file_touch_overlap_events =
+                breakdown.file_touch_overlap_events.saturating_add(1);
+            for path in &items {
+                if !seen_in_event.insert(path.as_str()) {
+                    continue;
+                }
+                let entry = glob_stats
+                    .entry((repo_key.clone(), path.clone(), "files_touched"))
+                    .or_insert((0, 0, false));
+                entry.0 = entry.0.saturating_add(n);
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+    }
+
+    let mut top: Vec<board_proto::LeaseConflictGlobStat> = glob_stats
+        .into_iter()
+        .map(|((repo, glob, source), (conflicts, events, broad))| {
+            board_proto::LeaseConflictGlobStat {
+                repo,
+                glob,
+                source: source.to_owned(),
+                conflicts,
+                events,
+                broad,
+            }
+        })
+        .collect();
+    top.sort_by(|a, b| {
+        b.conflicts
+            .cmp(&a.conflicts)
+            .then_with(|| b.events.cmp(&a.events))
+            .then_with(|| a.repo.cmp(&b.repo))
+            .then_with(|| a.glob.cmp(&b.glob))
+            .then_with(|| a.source.cmp(&b.source))
+    });
+    top.truncate(MAX_TOP_CONFLICT_GLOBS);
+    breakdown.top_globs = top;
+
+    Ok(ConflictsSummary {
+        by_repo: by_repo_map.into_iter().collect(),
+        breakdown,
+    })
 }
 
 /// A `task_done` event of a board's task, as its board's stats read it.
@@ -1067,7 +1182,7 @@ fn board_stats(
     from: i64,
     since: i64,
     mut done: HashMap<String, Vec<DoneRow>>,
-    conflicts: &[(Option<String>, u32)],
+    conflicts: &[(Option<String>, RepoConflictCounts)],
 ) -> Result<Vec<BoardStats>> {
     let days = ((cx.now_ms() - since) as f64 / DAY_MS as f64).max(1.0 / 1440.0);
     // A board's newest event, by key, says whether it has any since `from`: one index
@@ -1089,6 +1204,15 @@ fn board_stats(
         let pauses = pauses(cx, &slug, from)?;
         let tasks_done = done.len() as u32;
         let limit_pauses = pauses.len() as u32;
+        let (board_lc, board_ft) = conflicts
+            .iter()
+            .filter(|(repo, _)| repo.as_ref().is_some_and(|repo| repos.contains(repo)))
+            .fold((0u32, 0u32), |(lc, ft), (_, c)| {
+                (
+                    lc.saturating_add(c.lease_created),
+                    ft.saturating_add(c.file_touch),
+                )
+            });
         out.push(BoardStats {
             board: parse_id(&slug)?,
             claims: waits.len() as u32,
@@ -1098,11 +1222,9 @@ fn board_stats(
             done_per_day: f64::from(tasks_done) / days,
             doing_minutes_median: median(doing),
             // On the board's repos, whichever board's task (if any) the lease names.
-            lease_conflicts: conflicts
-                .iter()
-                .filter(|(repo, _)| repo.as_ref().is_some_and(|repo| repos.contains(repo)))
-                .map(|(_, n)| n)
-                .sum(),
+            lease_conflicts: board_lc.saturating_add(board_ft),
+            lease_created_conflicts: Some(board_lc),
+            file_touch_overlaps: Some(board_ft),
             reopened_after_review: cx.db.query_row(
                 "SELECT COUNT(*) FROM events \
                  WHERE type IN ('task_released', 'task_updated') AND at >= ?2 AND board = ?1 \

@@ -1200,6 +1200,7 @@ fn stats_asks_for_the_days_and_prints_a_summary_or_the_stats_json() {
         claims_refused: 2,
         tasks_taken_stale: 1,
         lease_conflicts: 4,
+        lease_conflict_breakdown: None,
         asks_created: 2,
         asks_answered: 1,
         ask_answer_minutes_median: Some(4.0),
@@ -1227,6 +1228,8 @@ fn stats_asks_for_the_days_and_prints_a_summary_or_the_stats_json() {
             done_per_day: 9.0,
             doing_minutes_median: Some(30.0),
             lease_conflicts: 2,
+            lease_created_conflicts: None,
+            file_touch_overlaps: None,
             reopened_after_review: 1,
             pr_links: 1,
             limit_pauses: 1,
@@ -1294,6 +1297,57 @@ fn stats_asks_for_the_days_and_prints_a_summary_or_the_stats_json() {
     assert!(!out.status.success());
     assert_eq!(e.stub.requests_to("GET /v1/stats").len(), 4);
     assert!(e.stub.requests_to("POST /v1/agents").is_empty());
+
+    // When lease_conflict_breakdown and per-board splits are present, `board stats` renders them.
+    let mut with_bd = stats.clone();
+    with_bd.lease_conflicts = 12;
+    with_bd.lease_conflict_breakdown = Some(board_proto::LeaseConflictBreakdown {
+        lease_created_conflicts: 4,
+        lease_created_events: 2,
+        lease_created_broad_glob_conflicts: 3,
+        lease_created_broad_glob_events: 1,
+        file_touch_overlaps: 8,
+        file_touch_overlap_events: 5,
+        top_globs: vec![
+            board_proto::LeaseConflictGlobStat {
+                repo: "github.com/acme/app".into(),
+                glob: "src/**".into(),
+                source: "lease_created".into(),
+                conflicts: 3,
+                events: 1,
+                broad: true,
+            },
+            board_proto::LeaseConflictGlobStat {
+                repo: "github.com/acme/app".into(),
+                glob: "src/main.rs".into(),
+                source: "files_touched".into(),
+                conflicts: 8,
+                events: 5,
+                broad: false,
+            },
+        ],
+    });
+    with_bd.boards[0].lease_conflicts = 12;
+    with_bd.boards[0].lease_created_conflicts = Some(4);
+    with_bd.boards[0].file_touch_overlaps = Some(8);
+    e.stub.on("GET /v1/stats", &with_bd);
+    let out = e.run(&["stats"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let rendered = stdout(&out);
+    assert!(
+        rendered.contains("12 lease conflicts (4 lease-create [3 broad-glob], 8 touch-overlap)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "top conflict globs: app:src/** (3, lease/broad), app:src/main.rs (8, touch)"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("12 lease conflicts (4 lease, 8 touch)"),
+        "{rendered}"
+    );
 }
 
 #[test]

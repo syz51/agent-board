@@ -132,6 +132,27 @@ fn static_dir(glob: &str) -> &str {
     literal.rfind('/').map_or("", |i| &literal[..=i])
 }
 
+/// Number of literal directory segments before the first wildcard (`crates/board/src/*.rs` -> 3,
+/// `crates/board/**` -> 2, `src/**` -> 1, `**` -> 0).
+pub(crate) fn static_dir_depth(glob: &str) -> usize {
+    static_dir(glob)
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .count()
+}
+
+/// Whether a lease glob is a broad top-level or repo-root wildcard (`*`, `?`, `[`, `{` with
+/// fewer than 2 literal directory segments, such as `**`, `*`, `src/**`, `docs/**`).
+pub(crate) fn is_broad_lease_glob(glob: &str) -> bool {
+    glob.contains(['*', '?', '[', '{']) && static_dir_depth(glob) < 2
+}
+
+/// Whether a lease glob is either a top-level broad wildcard or a recursive `**` glob
+/// (e.g. `crates/board-server/**`, `web/src/**`), used for conflict telemetry breakdown.
+pub(crate) fn is_broad_or_recursive_glob(glob: &str) -> bool {
+    is_broad_lease_glob(glob) || glob.contains("**")
+}
+
 pub(crate) struct ValidLeases {
     pub req: CreateLeases,
 }
@@ -141,7 +162,7 @@ pub(crate) fn validate_create(mut req: CreateLeases) -> Result<ValidLeases> {
     if req.globs.is_empty() || req.globs.len() > 50 {
         return Err(invalid(
             "send 1 to 50 globs",
-            "lease the paths you are about to edit, such as crates/board-server/**",
+            "lease the specific files you are about to edit, such as crates/board-server/src/ops/leases.rs",
         ));
     }
     for glob in &req.globs {
@@ -335,6 +356,39 @@ pub(crate) fn create(cx: &mut Ctx<'_>, valid: ValidLeases) -> Result<LeaseResult
         .filter(|c| !later_conflicts.contains(&c.id))
         .map(|c| c.id)
         .collect();
+    let broad_globs: Vec<&str> = req
+        .globs
+        .iter()
+        .map(String::as_str)
+        .filter(|g| is_broad_lease_glob(g))
+        .collect();
+    if !broad_globs.is_empty() {
+        warnings.push(format!(
+            "broad lease glob(s) {} cover a top-level folder or repo root; lease the specific \
+             files you will edit instead to avoid false peer conflicts",
+            broad_globs.join(", ")
+        ));
+    }
+    if !conflicts.is_empty() {
+        let conflicting_recursive: Vec<&str> = req
+            .globs
+            .iter()
+            .zip(&globs)
+            .filter(|(raw, g)| {
+                raw.contains("**")
+                    && !is_broad_lease_glob(raw)
+                    && conflicts.iter().any(|c| g.overlaps(&Glob::new(&c.glob)))
+            })
+            .map(|(raw, _)| raw.as_str())
+            .collect();
+        if !conflicting_recursive.is_empty() {
+            warnings.push(format!(
+                "recursive lease glob(s) {} overlapped active peer lease(s); narrow to the \
+                 specific files you will edit",
+                conflicting_recursive.join(", ")
+            ));
+        }
+    }
     let mut payload = serde_json::json!({
         "repo": req.repo,
         "globs": req.globs,
