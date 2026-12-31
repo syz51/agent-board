@@ -14881,3 +14881,44 @@ async fn task_create_and_update_canonicalize_bare_owner_repo() {
         .await;
     assert_eq!((code, err_code.as_str()), (400, "invalid"));
 }
+
+#[tokio::test]
+async fn list_tasks_refuses_unknown_board_with_same_not_found_as_create_task() {
+    let t = setup().await;
+
+    let (create_status, create_err) = t
+        .call(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({ "board": "nosuch", "agent": A, "title": "Check missing board" })),
+        )
+        .await;
+    assert_eq!(create_status.as_u16(), 404, "{create_err}");
+    assert_eq!(create_err["code"], "not_found");
+    assert_eq!(create_err["message"], "board nosuch does not exist");
+    assert!(
+        create_err["next"]
+            .as_str()
+            .unwrap()
+            .contains("GET /v1/boards"),
+        "{create_err}"
+    );
+
+    // Plain list, search (`q=`), and `live=true` on an unknown board all return the exact
+    // same `not_found` error as `POST /v1/tasks`.
+    for path in [
+        "/v1/tasks?board=nosuch",
+        "/v1/tasks?board=nosuch&q=x",
+        "/v1/tasks?board=nosuch&closed=false",
+        "/v1/tasks?board=nosuch&live=true",
+    ] {
+        let (status, err) = t.call("GET", path, None, None).await;
+        assert_eq!(status, create_status, "{path}: {err}");
+        assert_eq!(err, create_err, "{path}");
+    }
+
+    // An existing empty board still succeeds with an empty list.
+    let empty = t.ok("GET", "/v1/tasks?board=factory", None, None).await;
+    assert_eq!(empty, json!([]));
+}

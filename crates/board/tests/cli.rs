@@ -10011,3 +10011,78 @@ fn log_since_accepts_duration_rfc3339_seq_and_defaults_to_newest() {
 
     server_handle.abort();
 }
+
+#[test]
+fn ls_refuses_unknown_board_with_same_not_found_as_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let device: board_proto::DeviceName = DEVICE.parse().unwrap();
+    let token = board_server::create_device(&db_path, &device, true).unwrap();
+    let srv_cfg = board_server::ServerConfig::new(&db_path);
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(at()));
+    let state = board_server::AppState::new(db, &srv_cfg, clock);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (addr, handle)
+    });
+
+    let url = format!("http://{addr}");
+    let home = home_for(dir.path(), &url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let run = |args: &[&str]| {
+        board(
+            &home,
+            &cwd,
+            &[("BOARD_AGENT", ME), ("BOARD_TOKEN", token.as_str())],
+            args,
+            "",
+        )
+    };
+
+    let created = run(&["board", "create", "factory", "--title", "Factory"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+
+    let add_err = run(&["add", "Missing board", "--board", "nosuch"]);
+    assert!(!add_err.status.success());
+    let add_stderr = stderr(&add_err);
+    assert!(add_stderr.contains("not_found"), "{add_stderr}");
+    assert!(
+        add_stderr.contains("board nosuch does not exist"),
+        "{add_stderr}"
+    );
+    assert!(add_stderr.contains("lists the boards"), "{add_stderr}");
+
+    for args in [
+        &["ls", "--board", "nosuch"][..],
+        &["ls", "--board", "nosuch", "--search", "x"][..],
+        &["ls", "nosuch"][..],
+    ] {
+        let out = run(args);
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for {args:?}, stdout: {}",
+            stdout(&out)
+        );
+        let err = stderr(&out);
+        assert_eq!(err, add_stderr, "args={args:?}");
+    }
+
+    // An existing empty board still exits 0 and prints "no tasks".
+    let empty = run(&["ls", "--board", "factory"]);
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    assert_eq!(stdout(&empty).trim(), "no tasks");
+
+    server_handle.abort();
+}
