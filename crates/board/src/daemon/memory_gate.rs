@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
 use board_proto::{DeviceMemorySnapshot, RunId, Timestamp};
@@ -15,8 +16,9 @@ use crate::deterministic_runner::DETERMINISTIC_RUNNER_KIND;
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const KIB_PER_GIB: f64 = 1024.0 * 1024.0;
 
-/// Maximum time allowed for a single OS memory probe subprocess so a stalled kernel/sysctl
-/// call can never stall the daemon reconcile or heartbeat loop.
+/// Maximum time allowed for a single OS memory probe subprocess or `/proc` read so a stalled
+/// kernel call can never stall the daemon reconcile or heartbeat loop.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const OS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Default minimum dwell (seconds) all clear thresholds must hold continuously before a
@@ -337,11 +339,15 @@ async fn probe_macos_memory() -> Option<OsMemoryReading> {
 #[cfg(target_os = "linux")]
 async fn probe_linux_memory() -> Option<OsMemoryReading> {
     let (meminfo, psi) = tokio::join!(
-        tokio::fs::read_to_string("/proc/meminfo"),
-        tokio::fs::read_to_string("/proc/pressure/memory"),
+        tokio::time::timeout(OS_PROBE_TIMEOUT, tokio::fs::read_to_string("/proc/meminfo")),
+        tokio::time::timeout(
+            OS_PROBE_TIMEOUT,
+            tokio::fs::read_to_string("/proc/pressure/memory"),
+        ),
     );
-    let meminfo_raw = meminfo.ok()?;
-    parse_linux_reading(&meminfo_raw, psi.ok().as_deref())
+    let meminfo_raw = meminfo.ok()?.ok()?;
+    let psi_raw = psi.ok().and_then(Result::ok);
+    parse_linux_reading(&meminfo_raw, psi_raw.as_deref())
 }
 
 fn round2(v: f64) -> f64 {
