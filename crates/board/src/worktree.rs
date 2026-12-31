@@ -860,6 +860,29 @@ impl TestClonePause {
     }
 }
 
+/// Verifies that `path` is a non-empty existing directory on disk.
+pub fn verify_workdir_exists(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("workdir path is empty");
+    }
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("workdir {} does not exist", path.display()))?;
+    if !meta.is_dir() {
+        bail!("workdir {} is not a directory", path.display());
+    }
+    Ok(())
+}
+
+/// Verifies that a git worktree directory `path` exists on disk as a directory and contains
+/// its `.git` metadata (linked worktree gitfile or `.git` directory).
+pub fn verify_worktree_dir(path: &Path) -> Result<()> {
+    verify_workdir_exists(path)?;
+    if !path.join(".git").exists() {
+        bail!("worktree {} is missing .git metadata", path.display());
+    }
+    Ok(())
+}
+
 /// Creates, tracks, and safely cleans up daemon-owned git worktrees under
 /// `$BOARD_HOME/worktrees/<repo-slug>/<run-or-task-id>`.
 #[derive(Clone)]
@@ -1140,6 +1163,17 @@ impl WorktreeManager {
         .await;
         match out {
             Ok(out) if out.ok => {
+                self.verify_created_worktree(
+                    project,
+                    &slug,
+                    &record_id,
+                    &path,
+                    &branch,
+                    &spec.base,
+                    "post_git_worktree_add",
+                    now,
+                )
+                .await?;
                 // Review worktrees (and any `review/*` branch as defense-in-depth) never run
                 // `orca.yaml` setup hooks. Worker worktrees run them only when explicitly
                 // opted in via `[orca_setup]`, reading `orca.yaml` and any executed script
@@ -1153,6 +1187,17 @@ impl WorktreeManager {
                 // Best-effort: pre-install git-ignored Bun dependencies so direct
                 // `bun --bun vp ...` calls work on turn 1 without dirtying the worktree.
                 self.seed_bun_deps(&path, now).await;
+                self.verify_created_worktree(
+                    project,
+                    &slug,
+                    &record_id,
+                    &path,
+                    &branch,
+                    &spec.base,
+                    "post_create_setup",
+                    now,
+                )
+                .await?;
                 Ok(WorktreeHandle {
                     id: record_id,
                     repo_slug: slug,
@@ -1181,6 +1226,45 @@ impl WorktreeManager {
                 Err(err)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_created_worktree(
+        &self,
+        project: &Path,
+        slug: &str,
+        record_id: &str,
+        path: &Path,
+        branch: &str,
+        base: &str,
+        stage: &str,
+        now: Timestamp,
+    ) -> Result<()> {
+        if let Err(err) = verify_worktree_dir(path) {
+            let error_msg = format!("{err:#}");
+            let _ = state::append_worktree_event(
+                &self.home,
+                &serde_json::json!({
+                    "at": now,
+                    "action": "create_verify_failed",
+                    "id": record_id,
+                    "repo_slug": slug,
+                    "repo_root": project,
+                    "path": path,
+                    "branch": branch,
+                    "base": base,
+                    "stage": stage,
+                    "error": error_msg,
+                }),
+            );
+            let _ = self.store.remove(record_id);
+            let _ = git(project, &["worktree", "prune"], LOCAL).await;
+            bail!(
+                "worktree {record_id} ({}) failed verification at {stage}: {error_msg}",
+                path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Resolves and creates a daemon-owned worktree for a worker of `task`; returns
@@ -11918,5 +12002,73 @@ scripts:
             1
         );
         assert!(!patch.exists());
+    }
+
+    #[test]
+    fn verify_workdir_and_worktree_dir_reject_empty_missing_file_and_missing_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = verify_workdir_exists(Path::new("")).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err:#}");
+
+        let missing = dir.path().join("does-not-exist");
+        let err = verify_workdir_exists(&missing).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err:#}");
+
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, "hi").unwrap();
+        let err = verify_workdir_exists(&file).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err:#}");
+
+        let plain_dir = dir.path().join("plain-dir");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        verify_workdir_exists(&plain_dir).unwrap();
+        let err = verify_worktree_dir(&plain_dir).unwrap_err();
+        assert!(err.to_string().contains(".git"), "{err:#}");
+
+        std::fs::write(plain_dir.join(".git"), "gitdir: /tmp/example\n").unwrap();
+        verify_worktree_dir(&plain_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_verifies_worktree_exists_after_setup_and_records_trail_when_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let repo_key = "github.com/example/demo";
+        // Opt-in trusted setup hook that deletes the worktree directory itself to prove
+        // `WorktreeManager::create` verifies existence after setup hooks run.
+        let policy = OrcaSetupPolicy::default().with_script(repo_key, "rm -rf \"$PWD\"");
+        let manager = WorktreeManager::for_home(home.clone()).with_orca_setup_policy(policy);
+        let spec = NewWorktree {
+            base: "origin/main".to_owned(),
+            branch: "task/demo-1209".to_owned(),
+        };
+        let err = manager
+            .create(
+                &repo,
+                Some(repo_key),
+                "run-deleted-in-setup",
+                &spec,
+                WorktreePurpose::Worker,
+                at(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("post_create_setup"),
+            "expected post_create_setup verification error, got: {err:#}"
+        );
+        assert!(
+            manager.records().unwrap().is_empty(),
+            "failed worktree creation must remove its store record"
+        );
+        let trail =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            trail.contains("\"action\":\"create_verify_failed\""),
+            "Trail Rule event must be recorded: {trail}"
+        );
+        assert!(trail.contains("\"stage\":\"post_create_setup\""), "{trail}");
     }
 }
