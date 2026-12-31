@@ -1987,6 +1987,26 @@ async fn sync_web_submit_with_open_uds_card_returns_saved_not_cancelled() {
     poller.abort();
 }
 
+async fn wait_for_active_poller(state: &board_server::AppState, device: &DeviceName) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.has_active_device_poller(device) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for active device RPC poller on {device}"));
+}
+
+async fn wait_for_secret_waiter(state: &board_server::AppState, request_id: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.has_secret_waiter(request_id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for secret /wait caller on {request_id}"));
+}
+
 #[tokio::test]
 async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retry() {
     let (base_url, state, _server_dir, _db_path, _server_handle) = start_test_server().await;
@@ -2005,6 +2025,8 @@ async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retr
     let vault = SecretVault::at(dir.path().join("secrets"));
 
     // Fake poller: first `secret.deliver` call fails, second succeeds, third fails.
+    // Spawn each call handler so the poll loop immediately re-enters `poll_device_rpc`
+    // (matching real `board watch`), and synchronize on server poller state before each submit.
     let attempt = Arc::new(Mutex::new(0usize));
     let attempt_bg = Arc::clone(&attempt);
     let daemon_bg = daemon_client.clone();
@@ -2017,38 +2039,46 @@ async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retr
             };
             for call in calls {
                 if call.method == "secret.deliver" {
-                    let n = {
-                        let mut g = attempt_bg.lock().unwrap();
-                        *g += 1;
-                        *g
-                    };
-                    let reply = if n == 2 {
-                        let result = device_rpc::handle_secret_deliver_with_vault(
-                            None,
-                            &Config::default(),
-                            call.params.clone(),
-                            &vault_bg,
-                        )
-                        .await
-                        .unwrap();
-                        DeviceRpcReply {
-                            ok: true,
-                            result: Some(result),
-                            error: None,
-                        }
-                    } else {
-                        DeviceRpcReply {
-                            ok: false,
-                            result: None,
-                            error: Some("simulated daemon failure".to_owned()),
-                        }
-                    };
-                    let _ = daemon_bg.reply_device_rpc(&dev_bg, &call.id, &reply).await;
+                    let attempt_call = Arc::clone(&attempt_bg);
+                    let daemon_call = daemon_bg.clone();
+                    let dev_call = dev_bg.clone();
+                    let vault_call = vault_bg.clone();
+                    tokio::spawn(async move {
+                        let n = {
+                            let mut g = attempt_call.lock().unwrap();
+                            *g += 1;
+                            *g
+                        };
+                        let reply = if n == 2 {
+                            let result = device_rpc::handle_secret_deliver_with_vault(
+                                None,
+                                &Config::default(),
+                                call.params.clone(),
+                                &vault_call,
+                            )
+                            .await
+                            .unwrap();
+                            DeviceRpcReply {
+                                ok: true,
+                                result: Some(result),
+                                error: None,
+                            }
+                        } else {
+                            DeviceRpcReply {
+                                ok: false,
+                                result: None,
+                                error: Some("simulated daemon failure".to_owned()),
+                            }
+                        };
+                        let _ = daemon_call
+                            .reply_device_rpc(&dev_call, &call.id, &reply)
+                            .await;
+                    });
                 }
             }
         }
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_active_poller(&state, &dev_name).await;
 
     // 1. No live `/wait` caller + daemon RPC error -> returns Refused, rolls back
     //    `submit_in_flight`, and a retry succeeds via daemon delivery.
@@ -2084,6 +2114,7 @@ async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retr
         .expect_err("first daemon failure with no waiter should return error");
     assert_eq!(error_code(&err), Some(ErrorCode::ClaimRefused));
 
+    wait_for_active_poller(&state, &dev_name).await;
     let retried = user_client
         .submit_secret(
             &prompt1.request_id,
@@ -2100,7 +2131,7 @@ async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retr
     let prompt2 = agent_client
         .create_secret(&CreateSecretPrompt {
             request_id: Some("sec-fallthrough-waiter".to_owned()),
-            device: dev_name,
+            device: dev_name.clone(),
             agent: Some(agent),
             session: "t3_thread-submit-fallback".to_owned(),
             label: "Fallback token".to_owned(),
@@ -2121,7 +2152,8 @@ async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retr
     let waiter_client = agent_client.clone();
     let req_id2 = prompt2.request_id.clone();
     let wait_task = tokio::spawn(async move { waiter_client.wait_secret(&req_id2, 5).await });
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_for_secret_waiter(&state, &prompt2.request_id).await;
+    wait_for_active_poller(&state, &dev_name).await;
 
     let saved = user_client
         .submit_secret(
@@ -2147,6 +2179,11 @@ async fn failed_daemon_submit_rolls_back_and_falls_back_to_waiter_or_allows_retr
             "value".to_owned(),
             "direct-fallthrough-77".to_owned()
         )]))
+    );
+    assert_eq!(
+        *attempt.lock().unwrap(),
+        3,
+        "all three submissions must have reached the device RPC poller"
     );
 
     poller.abort();

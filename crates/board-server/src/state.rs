@@ -214,6 +214,16 @@ impl AppState {
         self.inner.shutdown.send_replace(true);
     }
 
+    /// Whether `device` currently has an active `GET /v1/devices/{name}/rpc/poll` long-poll.
+    pub fn has_active_device_poller(&self, device: &DeviceName) -> bool {
+        self.inner.rpc.has_active_poller(device)
+    }
+
+    /// Whether a live `/wait` long-poll connection is currently waiting on secret `id`.
+    pub fn has_secret_waiter(&self, id: &str) -> bool {
+        self.inner.secrets.has_waiter(id)
+    }
+
     /// Resolves once [`AppState::shutdown`] has been called.
     pub(crate) async fn stopped(&self) {
         let mut rx = self.inner.shutdown.subscribe();
