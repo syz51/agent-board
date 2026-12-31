@@ -2548,3 +2548,541 @@ async fn heartbeat_persists_device_memory_snapshot_and_validates_bounds() {
         );
     }
 }
+
+#[tokio::test]
+async fn revoking_device_releases_file_leases_and_unlocks_tasks_for_immediate_take() {
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    t.board("rev-board", &[REPO]).await;
+    t.set_parallel_tasks("rev-board", 6).await;
+
+    // Create a second device (`laptop`) and authenticate as it.
+    let created = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "laptop" })),
+        )
+        .await
+        .1;
+    let laptop_tok = created["token"].as_str().unwrap().to_owned();
+    let laptop_auth = format!("Bearer {laptop_tok}");
+
+    let lap_worker = "t3:lap-worker";
+    let lap_paused = "t3:lap-paused";
+    let lap_managed = "acp:lap-managed";
+    let mac_taker = "t3:mac-taker";
+    let mac_managed = "acp:mac-managed";
+    t.register(mac_taker, Some(REPO), None).await;
+    t.register(mac_managed, Some(REPO), None).await;
+
+    for (agent, runtime) in [
+        (lap_worker, "claude"),
+        (lap_paused, "claude"),
+        (lap_managed, "acp"),
+    ] {
+        let (s, v) = t
+            .send(
+                "POST",
+                "/v1/agents",
+                &[
+                    ("authorization", laptop_auth.as_str()),
+                    ("x-board-agent", agent),
+                ],
+                Some(json!({
+                    "id": agent,
+                    "runtime": runtime,
+                    "device": "laptop",
+                    "repo": REPO
+                })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{agent}: {v}");
+    }
+
+    // Create four tasks on `rev-board`:
+    // - t1: doing by `lap_worker` (with a file lease)
+    // - t2: doing by `lap_paused` (paused with a future `paused_until`)
+    // - t3: doing by `lap_managed` with an active managed worker run + conflict lock
+    // - t4: open with `owner = lap_worker` (to verify `ready` flips true via `live_sql`)
+    let t1 = t.task(ME, "rev-board", "Active laptop worker task").await;
+    let t2 = t.task(ME, "rev-board", "Quota-paused laptop task").await;
+    let t3 = t.task(ME, "rev-board", "Managed worker laptop task").await;
+    let t4 = t.task(ME, "rev-board", "Open task owned by laptop").await;
+
+    for (agent, task_id) in [(lap_worker, &t1), (lap_paused, &t2), (lap_managed, &t3)] {
+        let (s, v) = t
+            .send(
+                "POST",
+                &format!("/v1/tasks/{task_id}/claim"),
+                &[
+                    ("authorization", laptop_auth.as_str()),
+                    ("x-board-agent", agent),
+                ],
+                Some(json!({ "agent": agent })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{task_id}: {v}");
+    }
+    // Assign ownership on open task t4 to verify `live_sql` parity for `ready=true`.
+    t.exec(&format!(
+        "UPDATE tasks SET owner = '{lap_worker}' WHERE id = '{t4}'"
+    ));
+
+    // `lap_worker` acquires a file lease on `src/main.rs`.
+    let (s, lease_resp) = t
+        .send(
+            "POST",
+            "/v1/leases",
+            &[
+                ("authorization", laptop_auth.as_str()),
+                ("x-board-agent", lap_worker),
+            ],
+            Some(json!({
+                "agent": lap_worker,
+                "repo": REPO,
+                "globs": ["src/main.rs"],
+                "task": t1
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{lease_resp}");
+
+    // `lap_paused` pauses with a future usage-limit reset (+2h).
+    let reset_at = (t.state.now() + TimeDelta::hours(2)).to_rfc3339();
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/agents/{}/state", lap_paused.replace(':', "%3A")),
+            &[
+                ("authorization", laptop_auth.as_str()),
+                ("x-board-agent", lap_paused),
+            ],
+            Some(json!({ "state": "paused", "paused_until": reset_at })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // Start an active managed worker run on `laptop` for `t3` holding a conflict lock.
+    let (s, managed_run) = t
+        .send(
+            "POST",
+            "/v1/runs",
+            &[
+                ("authorization", laptop_auth.as_str()),
+                ("x-board-agent", "dispatch:laptop"),
+            ],
+            Some(json!({
+                "origin": "managed",
+                "kind": "worker",
+                "board": "rev-board",
+                "task_id": t3,
+                "agent_id": lap_managed,
+                "device": "laptop",
+                "runner": "acp",
+                "state": "running",
+                "conflict_keys": [{ "key": "repo:lock:t3", "max": 1 }]
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{managed_run}");
+    let managed_run_id = managed_run["id"].as_str().unwrap().to_owned();
+
+    // Also start an active managed worker run on `mac` for `mac_managed` so we verify
+    // even a managed worker (not using interactive recovery) can take after revoke.
+    let mac_dummy = t.task(ME, "rev-board", "Mac managed dummy").await;
+    let (s, _) = t
+        .call(
+            "POST",
+            "/v1/runs",
+            Some("dispatch:mac"),
+            Some(json!({
+                "origin": "managed",
+                "kind": "worker",
+                "board": "rev-board",
+                "task_id": mac_dummy,
+                "agent_id": mac_managed,
+                "device": "mac",
+                "runner": "acp",
+                "state": "running"
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    // Before revoke: lease is live, owner_stale is false, t4 is not ready, take is refused.
+    let leases = t
+        .ok("GET", &format!("/v1/leases?repo={REPO}"), None, None)
+        .await;
+    assert_eq!(leases.as_array().unwrap().len(), 1, "{leases}");
+    assert_eq!(t.get_task(&t1).await["owner_stale"], false);
+    assert_eq!(t.get_task(&t2).await["owner_stale"], false);
+    assert_eq!(t.get_task(&t3).await["owner_stale"], false);
+    assert_eq!(t.get_task(&t4).await["ready"], false);
+    for (taker, tid) in [(mac_taker, &t1), (mac_managed, &t1), (mac_taker, &t3)] {
+        let (code, err, v) = t
+            .fail(
+                "POST",
+                &format!("/v1/tasks/{tid}/take"),
+                Some(taker),
+                Some(json!({ "agent": taker })),
+            )
+            .await;
+        assert_eq!((code, err.as_str()), (409, "claim_refused"), "{tid}: {v}");
+    }
+
+    // Revoke `laptop`.
+    let (s, _) = t.as_user("DELETE", "/v1/admin/devices/laptop", None).await;
+    assert_eq!(s.as_u16(), 204);
+
+    // 1. Revoked token immediately gets 401.
+    let (s, v) = t
+        .send(
+            "GET",
+            "/v1/boards",
+            &[("authorization", laptop_auth.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (401, Some("unauthorized"))
+    );
+
+    // 2. File leases are gone immediately.
+    let leases = t
+        .ok("GET", &format!("/v1/leases?repo={REPO}"), None, None)
+        .await;
+    assert_eq!(
+        leases,
+        json!([]),
+        "revoked device's file leases must be gone"
+    );
+
+    // 3. Managed run is orphaned immediately (releasing its conflict locks).
+    let run_after = t
+        .ok("GET", &format!("/v1/runs/{managed_run_id}"), None, None)
+        .await;
+    assert_eq!(run_after["state"], "orphaned", "{run_after}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM conflict_locks WHERE run_id = '{managed_run_id}'"
+        )),
+        0
+    );
+
+    // 4. Tasks immediately show owner_stale=true and open task becomes ready=true.
+    assert_eq!(t.get_task(&t1).await["owner_stale"], true);
+    assert_eq!(t.get_task(&t2).await["owner_stale"], true);
+    assert_eq!(t.get_task(&t3).await["owner_stale"], true);
+    assert_eq!(t.get_task(&t4).await["owner_stale"], true);
+    assert_eq!(t.get_task(&t4).await["ready"], true);
+    let ready_list = t
+        .ok("GET", "/v1/tasks?board=rev-board&ready=true", None, None)
+        .await;
+    assert!(
+        ready_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == t4),
+        "live_sql must match owner_stale for open task on revoked device: {ready_list}"
+    );
+
+    // 5. Even if `laptop` is recreated later, the old ended agent stays stale until re-registered.
+    t.advance(TimeDelta::seconds(5));
+    let (s, _) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "laptop" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    assert_eq!(t.get_task(&t1).await["owner_stale"], true);
+
+    // 6. Another agent — both interactive AND managed — takes the tasks at once.
+    let taken1 = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{t1}/take"),
+            Some(mac_managed),
+            Some(json!({ "agent": mac_managed })),
+        )
+        .await;
+    assert_eq!(taken1["owner"], mac_managed);
+    assert_eq!(taken1["status"], "doing");
+
+    for (taker, tid) in [(mac_taker, &t2), (ME, &t3)] {
+        let taken = t
+            .ok(
+                "POST",
+                &format!("/v1/tasks/{tid}/take"),
+                Some(taker),
+                Some(json!({ "agent": taker })),
+            )
+            .await;
+        assert_eq!(taken["owner"], taker);
+        assert_eq!(taken["status"], "doing");
+    }
+
+    // 7. Trail Rule: durable audit events recorded for lease release, run orphan, and revoke.
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=200", None, None)
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "lease_released" && e["actor"] == lap_worker),
+        "lease_released event expected"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e["type"] == "run_orphaned"
+                && e["payload"]["run_id"] == managed_run_id
+                && e["payload"]["cause"] == "device_revoked"
+        }),
+        "run_orphaned event expected"
+    );
+    let revoke_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "device_updated"
+                && e["payload"]["device"] == "laptop"
+                && e["payload"]["fields"] == json!(["revoked_at"])
+        })
+        .expect("device_updated revoke audit event expected");
+    assert_eq!(revoke_ev["payload"]["ended_agents"], 3);
+    assert_eq!(revoke_ev["payload"]["released_leases"], 1);
+    assert!(
+        revoke_ev["payload"]["orphaned_runs"].as_u64().unwrap() >= 1,
+        "{revoke_ev}"
+    );
+}
+
+#[tokio::test]
+async fn revoking_device_releases_coordinator_lease_ends_agents_and_ends_judges() {
+    let t = T::new();
+    let created = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "laptop" })),
+        )
+        .await
+        .1;
+    let laptop_tok = created["token"].as_str().unwrap().to_owned();
+    let laptop_auth = format!("Bearer {laptop_tok}");
+
+    let lap_coord = "t3:lap-coord";
+    let lap_judge = "t3:lap-judge";
+    let lap_pre_judge = "acp:lap-pre-judge";
+    let mac_coord = "t3:mac-coord";
+
+    t.register(mac_coord, Some(REPO), None).await;
+    for agent in [lap_coord, lap_judge] {
+        let (s, v) = t
+            .send(
+                "POST",
+                "/v1/agents",
+                &[
+                    ("authorization", laptop_auth.as_str()),
+                    ("x-board-agent", agent),
+                ],
+                Some(json!({
+                    "id": agent,
+                    "runtime": "claude",
+                    "device": "laptop",
+                    "repo": REPO
+                })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{agent}: {v}");
+    }
+
+    // Two autopilot boards: `auto-b` coordinated by `laptop`, `other-b` coordinated by `mac`.
+    for slug in ["auto-b", "other-b"] {
+        t.board(slug, &[REPO]).await;
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/boards/{slug}"),
+                Some(json!({ "autopilot": true, "home_devices": ["laptop", "mac"] })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{slug}: {v}");
+    }
+
+    // `laptop` claims `auto-b`'s coordinator lease and registers two judges (one registered
+    // agent on `laptop`, one pre-registered agent not yet in `agents`).
+    let (s, b) = t
+        .send(
+            "POST",
+            "/v1/boards/auto-b/coordinator",
+            &[
+                ("authorization", laptop_auth.as_str()),
+                ("x-board-agent", lap_coord),
+            ],
+            Some(json!({ "device": "laptop", "agent": lap_coord })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{b}");
+    assert_eq!(b["coordinator"], lap_coord);
+    assert_eq!(
+        t.strings("SELECT coordinator_device FROM boards WHERE slug = 'auto-b'"),
+        ["laptop"]
+    );
+
+    for judge_id in [lap_judge, lap_pre_judge] {
+        let (s, j) = t
+            .send(
+                "POST",
+                "/v1/boards/auto-b/judges",
+                &[
+                    ("authorization", laptop_auth.as_str()),
+                    ("x-board-agent", lap_coord),
+                ],
+                Some(json!({ "agent": judge_id, "kind": "verdict" })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{judge_id}: {j}");
+    }
+
+    // `mac` claims `other-b`'s coordinator lease and holds a file lease (must survive revoke).
+    let (s, ob) = t
+        .call(
+            "POST",
+            "/v1/boards/other-b/coordinator",
+            Some(mac_coord),
+            Some(json!({ "device": "mac", "agent": mac_coord })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ob}");
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(mac_coord),
+        Some(json!({
+            "agent": mac_coord,
+            "repo": REPO,
+            "globs": ["src/keep.rs"]
+        })),
+    )
+    .await;
+
+    // Before revoke: `mac` cannot claim `auto-b`'s coordinator lease, and judges are live.
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            "/v1/boards/auto-b/coordinator",
+            Some(mac_coord),
+            Some(json!({ "device": "mac", "agent": mac_coord })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    let judges = t.ok("GET", "/v1/boards/auto-b/judges", None, None).await;
+    assert_eq!(judges.as_array().unwrap().len(), 2, "{judges}");
+
+    // Revoke `laptop`.
+    let (s, _) = t.as_user("DELETE", "/v1/admin/devices/laptop", None).await;
+    assert_eq!(s.as_u16(), 204);
+
+    // 1. Coordinator lease on `auto-b` is released immediately.
+    let board_after = t.ok("GET", "/v1/boards/auto-b", None, None).await;
+    assert_eq!(board_after["coordinator"], Value::Null, "{board_after}");
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM boards WHERE slug = 'auto-b' \
+             AND (coordinator IS NOT NULL OR coordinator_device IS NOT NULL \
+                  OR coordinator_expires_at IS NOT NULL)"
+        ),
+        0
+    );
+
+    // 2. Judges on `auto-b` are ended immediately (even pre-registered ones).
+    let judges_after = t.ok("GET", "/v1/boards/auto-b/judges", None, None).await;
+    assert_eq!(judges_after, json!([]), "{judges_after}");
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM judges WHERE board = 'auto-b' AND ended_at IS NULL"),
+        0
+    );
+
+    // 3. `laptop`'s agents show `ended` immediately; `mac`'s agent stays `running`.
+    let agents = t.ok("GET", "/v1/agents", None, None).await;
+    let state_of = |id: &str| {
+        agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == id)
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(state_of(lap_coord), "ended");
+    assert_eq!(state_of(lap_judge), "ended");
+    assert_eq!(state_of(mac_coord), "running");
+
+    // 4. `mac` can claim `auto-b`'s coordinator lease right away.
+    let (s, claimed) = t
+        .call(
+            "POST",
+            "/v1/boards/auto-b/coordinator",
+            Some(mac_coord),
+            Some(json!({ "device": "mac", "agent": mac_coord })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{claimed}");
+    assert_eq!(claimed["coordinator"], mac_coord);
+    assert_eq!(
+        t.strings("SELECT coordinator_device FROM boards WHERE slug = 'auto-b'"),
+        ["mac"]
+    );
+
+    // 5. Unrelated device `mac`'s coordinator lease and file lease are untouched.
+    let other_after = t.ok("GET", "/v1/boards/other-b", None, None).await;
+    assert_eq!(other_after["coordinator"], mac_coord);
+    assert_eq!(
+        t.strings("SELECT coordinator_device FROM boards WHERE slug = 'other-b'"),
+        ["mac"]
+    );
+    let mac_leases = t
+        .ok("GET", &format!("/v1/leases?repo={REPO}"), None, None)
+        .await;
+    assert_eq!(mac_leases.as_array().unwrap().len(), 1, "{mac_leases}");
+
+    // 6. Trail Rule: `board_updated` and `agent_state_changed` events record `device_revoked`.
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=200", None, None)
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        events.iter().any(|e| {
+            e["type"] == "board_updated"
+                && e["board"] == "auto-b"
+                && e["payload"]["fields"] == json!(["coordinator"])
+                && e["payload"]["coordinator"] == Value::Null
+                && e["payload"]["device"] == "laptop"
+                && e["payload"]["cause"] == "device_revoked"
+        }),
+        "board_updated release event expected"
+    );
+    for agent in [lap_coord, lap_judge] {
+        assert!(
+            events.iter().any(|e| {
+                e["type"] == "agent_state_changed"
+                    && e["actor"] == agent
+                    && e["payload"]["to"] == "ended"
+                    && e["payload"]["cause"] == "device_revoked"
+                    && e["payload"]["device"] == "laptop"
+            }),
+            "agent_state_changed event expected for {agent}"
+        );
+    }
+}

@@ -2651,7 +2651,10 @@ async fn revoke_device(
 ) -> Result<StatusCode> {
     caller.require_user()?;
     let name: DeviceName = parse_path(&name)?;
-    state.write(move |cx| devices::revoke(cx, &name)).await?;
+    let actor = caller.actor();
+    state
+        .write(move |cx| devices::revoke(cx, &actor, &name))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

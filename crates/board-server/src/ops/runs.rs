@@ -4168,6 +4168,143 @@ pub(crate) fn end_interactive_for_agent(
     Ok(())
 }
 
+/// Orphans every active run hosted on a revoked device (except cross-device
+/// `waiting_external` deterministic merge runs), releasing held `conflict_locks`,
+/// expiring pending `sticky_wakes` on the device, recording `run_outcomes`, and emitting
+/// Trail Rule `run_orphaned` / `run_updated` events.
+pub(crate) fn orphan_for_revoked_device(cx: &mut Ctx<'_>, device: &DeviceName) -> Result<usize> {
+    let now = cx.now_ms();
+    let runs: Vec<Run> = cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {RUN_COLUMNS} FROM runs r \
+             WHERE r.device = ?1 \
+               AND r.state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
+               AND NOT (r.origin = 'managed' AND r.kind = 'merge' AND r.state = 'waiting_external') \
+             ORDER BY r.created_at, r.id"
+        ))?
+        .query_map([device.as_str()], run_row)?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let reason = format!("hosting device {device} was revoked");
+    for run in &runs {
+        let released = release_conflict_locks(cx, &run.id)?;
+        let expired_wakes = expire_run_wakes(cx, &run.id, now)?;
+        cx.db.execute(
+            "UPDATE runs SET \
+                 state = 'orphaned', \
+                 lease_expires_at = NULL, \
+                 reason = ?3, \
+                 ended_at = COALESCE(ended_at, ?2), \
+                 updated_at = ?2 \
+             WHERE id = ?1",
+            params![run.id.as_str(), now, &reason],
+        )?;
+        record_run_outcome(cx, &run.id)?;
+
+        let mut payload = serde_json::json!({
+            "run_id": run.id,
+            "kind": run.kind,
+            "origin": run.origin,
+            "from": run.state,
+            "to": RunState::Orphaned,
+            "device": run.device,
+            "runner": run.runner,
+            "cause": "device_revoked",
+            "reason": reason,
+            "revoked_at": ts(now),
+        });
+        if let Some(ref agent) = run.agent_id {
+            payload["agent_id"] = serde_json::json!(agent);
+        }
+        if let Some(ref branch) = run.worktree_branch {
+            payload["worktree_branch"] = serde_json::json!(branch);
+        }
+        if !released.is_empty() {
+            payload["released_locks"] = serde_json::json!(released);
+        }
+        if !expired_wakes.is_empty() {
+            payload["expired_wakes"] = serde_json::json!(expired_wakes);
+        }
+        cx.emit(
+            run.board.as_ref(),
+            "server",
+            EventType::RunOrphaned,
+            run.task_id.as_ref(),
+            payload,
+        )?;
+    }
+
+    // Expire any remaining pending sticky wakes targeting the revoked device.
+    struct PendingWake {
+        wake: StickyWake,
+        board: Option<BoardSlug>,
+        task_id: Option<TaskId>,
+    }
+    let pending_wakes: Vec<PendingWake> = cx
+        .db
+        .prepare_cached(
+            "SELECT sw.id, sw.run_id, sw.agent_id, sw.device, sw.kind, sw.payload_json, \
+                    sw.created_at, sw.delivered_at, sw.expires_at, \
+                    r.board, r.task_id \
+             FROM sticky_wakes sw \
+             LEFT JOIN runs r ON r.id = sw.run_id \
+             WHERE sw.device = ?1 \
+               AND sw.delivered_at IS NULL \
+               AND (sw.expires_at IS NULL OR sw.expires_at > ?2) \
+             ORDER BY sw.created_at, sw.id",
+        )?
+        .query_map(params![device.as_str(), now], |r| {
+            Ok(PendingWake {
+                wake: sticky_wake_row(r)?,
+                board: r
+                    .get::<_, Option<String>>(9)?
+                    .map(|s| parse_id(&s))
+                    .transpose()?,
+                task_id: r
+                    .get::<_, Option<String>>(10)?
+                    .map(|s| parse_id(&s))
+                    .transpose()?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for PendingWake {
+        wake,
+        board,
+        task_id,
+    } in &pending_wakes
+    {
+        cx.db.execute(
+            "UPDATE sticky_wakes SET expires_at = ?2 WHERE id = ?1",
+            params![wake.id, now],
+        )?;
+        let mut payload = serde_json::json!({
+            "wake_id": wake.id,
+            "device": wake.device,
+            "wake_kind": wake.kind,
+            "wake_payload": wake.payload,
+            "cause": "sticky_wake_device_revoked",
+            "revoked_at": ts(now),
+            "expired_at": ts(now),
+        });
+        if let Some(ref run_id) = wake.run_id {
+            payload["run_id"] = serde_json::json!(run_id);
+        }
+        if let Some(ref agent_id) = wake.agent_id {
+            payload["agent_id"] = serde_json::json!(agent_id);
+        }
+        cx.emit(
+            board.as_ref(),
+            "server",
+            EventType::RunUpdated,
+            task_id.as_ref(),
+            payload,
+        )?;
+    }
+
+    Ok(runs.len())
+}
+
 /// Atomically computes and upserts the `run_outcomes` telemetry row for a terminal `Run`.
 pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
     let run = get(cx, run_id)?;
