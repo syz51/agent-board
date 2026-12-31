@@ -1,8 +1,8 @@
-import { useQuery, type UseQueryResult } from "@tanstack/react-query";
+import { useQueries, useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type ComponentProps, type ReactNode, useEffect, useState } from "react";
+import { type ComponentProps, type ReactNode, useEffect, useMemo, useState } from "react";
 import type { ApiFailure } from "@/api/client.ts";
-import type { Agent, Priority, Task, TaskStatus } from "@/api/schema.ts";
+import type { Agent, Priority, Task, TaskDetail, TaskStatus } from "@/api/schema.ts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
@@ -321,6 +321,32 @@ export function Owner({
 
 export function useAgents() {
   return useQuery(queries.agents());
+}
+
+const EMPTY_TASKS: ReadonlyMap<string, Task> = new Map();
+
+function combineTaskDetails(
+  results: readonly UseQueryResult<TaskDetail, ApiFailure>[],
+): ReadonlyMap<string, Task> {
+  if (results.length === 0) return EMPTY_TASKS;
+  const map = new Map<string, Task>();
+  for (const result of results) {
+    if (result.data) map.set(result.data.task.id, result.data.task);
+  }
+  return map.size === 0 ? EMPTY_TASKS : map;
+}
+
+/**
+ * Fetch specific tasks by id (e.g. cross-board blockers or tasks outside a board's capped list).
+ * Reuses each task's `queries.task(id)` cache entry so SSE invalidations and navigation share it.
+ */
+export function useTasksById(ids: readonly string[]): ReadonlyMap<string, Task> {
+  const key = useMemo(() => [...new Set(ids)].sort().join("\0"), [ids]);
+  const list = useMemo(
+    () => (key === "" ? [] : key.split("\0").map((id) => queries.task(id))),
+    [key],
+  );
+  return useQueries({ queries: list, combine: combineTaskDetails });
 }
 
 /** Agents by id, for showing handles in place of full ids. */

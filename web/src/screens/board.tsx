@@ -8,6 +8,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { NativeSelectOption } from "@/components/ui/native-select.tsx";
+import { boardOfTask } from "@/lib/ids.ts";
 import { cn } from "@/lib/utils.ts";
 import { fetching, invalidateTags, queries } from "@/live/query.ts";
 import { tags } from "@/live/refresh.ts";
@@ -28,6 +29,7 @@ import {
   RelTime,
   StatePill,
   useAgents,
+  useTasksById,
   useTitle,
 } from "@/ui/common.tsx";
 import { FilterSelect, FilterToggle, SearchField } from "@/ui/filters.tsx";
@@ -224,15 +226,6 @@ export function BoardScreen() {
   const tasks = filters.parent ? childList : boardTasks;
   const agentList = useAgents().data;
   const agents = useMemo(() => agentIndex(agentList), [agentList]);
-  // One set per task list, so the memoized rows keep their identity between renders.
-  // Blockers come from anywhere on the board, so this set does too.
-  const done = useMemo(
-    () =>
-      new Set(
-        (boardTasks.data ?? []).filter((task) => task.status === "done").map((task) => task.id),
-      ),
-    [boardTasks.data],
-  );
   // Without the board list, as in an outage, the name last seen in this browser stands in,
   // or else the slug.
   useEffect(() => {
@@ -244,6 +237,112 @@ export function BoardScreen() {
   // independently so returning browsers with existing localStorage never expand old drops.
   const [collapsed, toggle] = useCollapsed("board-groups", ["done"]);
   const [droppedOpen, setDroppedOpen] = useState(false);
+
+  const tiers = useMemo(
+    () => (boardTasks.data ? partitionBoardTiers(boardTasks.data, filters, now) : null),
+    [boardTasks.data, filters, now],
+  );
+
+  // Merge lazily fetched Icebox tasks with any cooled tasks that arrived in the main list.
+  // Filter strictly to `status === "open" && cooled_at !== null` so servers predating `?icebox=true`
+  // (which ignore the param and return every task) never leak active/closed tasks into Icebox.
+  const iceboxTasks = useMemo(() => {
+    const byId = new Map<string, Task>();
+    for (const item of tiers?.iceboxInline ?? []) byId.set(item.id, item);
+    for (const item of iceboxQuery.data ?? []) {
+      if (
+        item.status === "open" &&
+        item.cooled_at !== null &&
+        matchesTaskFilters(item, { ...filters, readyOnly: false })
+      ) {
+        byId.set(item.id, item);
+      }
+    }
+    return [...byId.values()].sort(
+      (a, b) => Date.parse(b.cooled_at ?? b.updated_at) - Date.parse(a.cooled_at ?? a.updated_at),
+    );
+  }, [tiers?.iceboxInline, iceboxQuery.data, filters]);
+
+  const parentGroups = useMemo(
+    () =>
+      filters.parent && childList.data
+        ? groupTasks(childList.data, filters, now).filter((group) => group.tasks.length > 0)
+        : null,
+    [filters, childList.data, now],
+  );
+
+  const knownTasks = useMemo(() => {
+    const map = new Map<string, Task>();
+    for (const task of boardTasks.data ?? []) map.set(task.id, task);
+    for (const task of childList.data ?? []) map.set(task.id, task);
+    for (const task of iceboxQuery.data ?? []) map.set(task.id, task);
+    return map;
+  }, [boardTasks.data, childList.data, iceboxQuery.data]);
+
+  // Cross-board blockers (and any same-board blockers omitted from the capped/non-icebox board
+  // list) are fetched individually for the currently visible, non-collapsed rows.
+  const missingBlockerIds = useMemo(() => {
+    const visibleLists: readonly (readonly Task[])[] = filters.parent
+      ? (parentGroups ?? [])
+          .filter((group) => !collapsed.has(group.key))
+          .map((group) => group.tasks)
+      : activeTab === "icebox"
+        ? [iceboxTasks]
+        : !tiers
+          ? []
+          : activeTab === "proposals"
+            ? [tiers.proposals]
+            : activeTab === "backlog"
+              ? [
+                  ...(collapsed.has("backlog") ? [] : [tiers.backlogReady]),
+                  ...(collapsed.has("open") ? [] : [tiers.waiting]),
+                ]
+              : [
+                  ...(collapsed.has("doing") ? [] : [tiers.doing]),
+                  ...(collapsed.has("review") ? [] : [tiers.review]),
+                  ...(collapsed.has("blocked") ? [] : [tiers.blocked]),
+                  ...(collapsed.has("ready") ? [] : [tiers.upNext]),
+                  ...(collapsed.has("done") ? [] : [tiers.done]),
+                  ...(droppedOpen ? [tiers.dropped] : []),
+                ];
+    const missing = new Set<string>();
+    for (const list of visibleLists) {
+      for (const task of list) {
+        for (const blockerId of task.blockers) {
+          if (knownTasks.has(blockerId)) continue;
+          if (boardOfTask(blockerId) !== slug || boardTasks.data !== undefined) {
+            missing.add(blockerId);
+          }
+        }
+      }
+    }
+    return [...missing];
+  }, [
+    filters.parent,
+    parentGroups,
+    collapsed,
+    activeTab,
+    iceboxTasks,
+    tiers,
+    droppedOpen,
+    knownTasks,
+    slug,
+    boardTasks.data,
+  ]);
+  const externalBlockers = useTasksById(missingBlockerIds);
+
+  // One set per task list, so the memoized rows keep their identity between renders.
+  // Blockers may live on this board or another board, so this set includes both.
+  const done = useMemo(() => {
+    const set = new Set<string>();
+    for (const task of knownTasks.values()) {
+      if (task.status === "done") set.add(task.id);
+    }
+    for (const task of externalBlockers.values()) {
+      if (task.status === "done") set.add(task.id);
+    }
+    return set;
+  }, [knownTasks, externalBlockers]);
 
   // Mutation feedback state: optimistic busy set + dismissible inline error notice.
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
@@ -481,31 +580,6 @@ export function BoardScreen() {
 
   const filtered =
     filters.q || filters.priority || filters.owner || filters.readyOnly || filters.parent;
-
-  const tiers = useMemo(
-    () => (boardTasks.data ? partitionBoardTiers(boardTasks.data, filters, now) : null),
-    [boardTasks.data, filters, now],
-  );
-
-  // Merge lazily fetched Icebox tasks with any cooled tasks that arrived in the main list.
-  // Filter strictly to `status === "open" && cooled_at !== null` so servers predating `?icebox=true`
-  // (which ignore the param and return every task) never leak active/closed tasks into Icebox.
-  const iceboxTasks = useMemo(() => {
-    const byId = new Map<string, Task>();
-    for (const item of tiers?.iceboxInline ?? []) byId.set(item.id, item);
-    for (const item of iceboxQuery.data ?? []) {
-      if (
-        item.status === "open" &&
-        item.cooled_at !== null &&
-        matchesTaskFilters(item, { ...filters, readyOnly: false })
-      ) {
-        byId.set(item.id, item);
-      }
-    }
-    return [...byId.values()].sort(
-      (a, b) => Date.parse(b.cooled_at ?? b.updated_at) - Date.parse(a.cooled_at ?? a.updated_at),
-    );
-  }, [tiers?.iceboxInline, iceboxQuery.data, filters]);
 
   const handlePinTop = (task: Task) => {
     const allTasks = boardTasks.data ?? [];
@@ -781,8 +855,8 @@ export function BoardScreen() {
 
       {filters.parent ? (
         <QueryFrame query={tasks} label="Loading tasks">
-          {(list) => {
-            const groups = groupTasks(list, filters, now).filter((group) => group.tasks.length > 0);
+          {() => {
+            const groups = parentGroups ?? [];
             if (groups.length === 0) {
               return <Empty title="No tasks match these filters" icon="search" />;
             }
