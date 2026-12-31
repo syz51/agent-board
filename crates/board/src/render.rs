@@ -1669,6 +1669,64 @@ fn lease_line(lease: &Lease) -> String {
     )
 }
 
+/// Most tracked files named inline per lease overlap.
+pub const LEASE_OVERLAP_FILES_MAX: usize = 5;
+
+/// Tracked files in the local checkout matching both globs of a lease overlap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapFiles {
+    /// Up to [`LEASE_OVERLAP_FILES_MAX`] matching repo-relative paths.
+    pub files: Vec<String>,
+    /// Total number of tracked files matching both globs (may exceed `files.len()`).
+    pub total: usize,
+}
+
+impl OverlapFiles {
+    /// Formats the matched-files summary (`possible overlap; no current file matches both`
+    /// when `total == 0`, or up to [`LEASE_OVERLAP_FILES_MAX`] matched paths).
+    pub fn describe(&self) -> String {
+        if self.total == 0 {
+            return "possible overlap; no current file matches both".to_owned();
+        }
+        let shown: Vec<String> = self
+            .files
+            .iter()
+            .take(LEASE_OVERLAP_FILES_MAX)
+            .map(|p| display_path(p))
+            .collect();
+        let list = shown.join(", ");
+        if self.total > shown.len() {
+            format!(
+                "matching {} files: {list} (+{} more)",
+                self.total,
+                self.total - shown.len()
+            )
+        } else if self.total == 1 {
+            format!("matching file: {list}")
+        } else {
+            format!("matching files: {list}")
+        }
+    }
+}
+
+/// A repo-relative path for display: bare when it only uses ordinary ASCII path characters,
+/// otherwise JSON-quoted so spaces, quotes or control characters stay delimited.
+fn display_path(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '.' | '_' | '-' | '/' | '*' | '?' | '@' | '+' | '~' | ',' | '='
+                )
+        });
+    if plain {
+        path.to_owned()
+    } else {
+        json_line(&Value::String(path.to_owned()))
+    }
+}
+
 /// What a lease warning says about the overlapping leases' holders, looked up best effort:
 /// a task or agent missing here prints without its status, or by its full id.
 #[derive(Debug, Default)]
@@ -1677,6 +1735,10 @@ pub struct LeaseHolders {
     pub statuses: BTreeMap<TaskId, TaskStatus>,
     /// The short handle of each overlapping lease's agent, by agent id.
     pub handles: BTreeMap<String, String>,
+    /// Tracked files in the local checkout matching both the caller's lease globs and each
+    /// conflicting lease (keyed by conflict lease id). Absent when no local checkout was
+    /// inspected.
+    pub overlap_files: BTreeMap<i64, OverlapFiles>,
 }
 
 /// An overlapping lease, with its task and that task's status, so a peer can tell a lease
@@ -1728,10 +1790,14 @@ pub fn lease_result(result: &LeaseResult, holders: &LeaseHolders) -> String {
     let mut lines: Vec<String> = result.leases.iter().map(lease_line).collect();
     for conflict in &result.conflicts {
         let holder = short(&holders.handles, conflict.agent.as_str());
+        let matched = holders.overlap_files.get(&conflict.id);
+        let detail = matched
+            .map(|m| format!(" ({})", m.describe()))
+            .unwrap_or_default();
         if caller_lease_is_earlier(result, conflict) {
             let target = conflict.task.as_ref().map_or(holder, |t| t.as_str());
             lines.push(format!(
-                "! overlaps later {} -> your earlier lease holds; note {target} and go on",
+                "! overlaps later {}{detail} -> your earlier lease holds; note {target} and go on",
                 overlap_line(conflict, holders)
             ));
         } else {
@@ -1739,10 +1805,17 @@ pub fn lease_result(result: &LeaseResult, holders: &LeaseHolders) -> String {
                 Some(task) => format!("{holder} on {task}"),
                 None => holder.to_owned(),
             };
-            lines.push(format!(
-                "! overlaps earlier {} -> earlier lease holds ({owner}): stop or narrow your globs (unless the overlap is only append-only/generated paths or their diff touches only disjoint hunks)",
-                overlap_line(conflict, holders)
-            ));
+            if matched.is_some_and(|m| m.total == 0) {
+                lines.push(format!(
+                    "! overlaps earlier {}{detail} -> earlier lease holds ({owner}): note the overlap and go on unless you will create a file matching their lease",
+                    overlap_line(conflict, holders)
+                ));
+            } else {
+                lines.push(format!(
+                    "! overlaps earlier {}{detail} -> earlier lease holds ({owner}): stop or narrow your globs (unless the overlap is only append-only/generated paths or their diff touches only disjoint hunks)",
+                    overlap_line(conflict, holders)
+                ));
+            }
         }
     }
     if lines.is_empty() {
@@ -2641,6 +2714,78 @@ mod tests {
                 "-> earlier lease holds (t3:peer on acme-2): stop or narrow your globs (unless the overlap is only append-only/generated paths or their diff touches only disjoint hunks)"
             ),
             "{legacy_text}"
+        );
+    }
+
+    #[test]
+    fn lease_result_names_matched_tracked_files_or_reports_none_matching() {
+        let now = Utc::now();
+        let make =
+            |id: i64, agent: &str, task: Option<&str>, glob: &str, created_mins_ago: i64| Lease {
+                id,
+                agent: agent.parse().unwrap(),
+                task: task.map(|t| t.parse().unwrap()),
+                repo: "github.com/acme/guwen".into(),
+                glob: glob.into(),
+                expires_at: now + TimeDelta::minutes(30),
+                created_at: Some(now - TimeDelta::minutes(created_mins_ago)),
+            };
+        let result = LeaseResult {
+            leases: vec![make(
+                90,
+                "t3:me",
+                Some("guwen-29"),
+                "research/texts/*.md",
+                0,
+            )],
+            conflicts: vec![
+                make(52, "t3:peer1", Some("guwen-33"), "research/**/search*", 10),
+                make(53, "t3:peer2", Some("guwen-34"), "research/**/notes*", 10),
+                make(54, "t3:peer3", Some("guwen-35"), "research/**/*.md", 10),
+            ],
+            later_conflicts: vec![],
+            warning: None,
+        };
+        let mut holders = LeaseHolders::default();
+        holders.overlap_files.insert(
+            52,
+            OverlapFiles {
+                files: vec![],
+                total: 0,
+            },
+        );
+        holders.overlap_files.insert(
+            53,
+            OverlapFiles {
+                files: vec!["research/texts/notes.md".into()],
+                total: 1,
+            },
+        );
+        holders.overlap_files.insert(
+            54,
+            OverlapFiles {
+                files: vec![
+                    "research/texts/a.md".into(),
+                    "research/texts/b.md".into(),
+                    "research/texts/c.md".into(),
+                    "research/texts/d.md".into(),
+                    "research/texts/e.md".into(),
+                ],
+                total: 7,
+            },
+        );
+        let text = lease_result(&result, &holders);
+        assert!(
+            text.contains("(possible overlap; no current file matches both) -> earlier lease holds (t3:peer1 on guwen-33): note the overlap and go on unless you will create a file matching their lease"),
+            "{text}"
+        );
+        assert!(
+            text.contains("(matching file: research/texts/notes.md) -> earlier lease holds (t3:peer2 on guwen-34): stop or narrow your globs"),
+            "{text}"
+        );
+        assert!(
+            text.contains("(matching 7 files: research/texts/a.md, research/texts/b.md, research/texts/c.md, research/texts/d.md, research/texts/e.md (+2 more)) -> earlier lease holds (t3:peer3 on guwen-35): stop or narrow your globs"),
+            "{text}"
         );
     }
 

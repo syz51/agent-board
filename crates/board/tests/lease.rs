@@ -29,6 +29,18 @@ fn overlaps_name_the_task_its_status_and_the_holders_handle() {
     let stub = Stub::start();
     let home = home_for(dir.path(), &stub.url);
     let repo = git_repo(dir.path(), "git@github.com:acme/web.git");
+    for name in ["src/a.rs", "src/b.rs", "src/c.rs"] {
+        std::fs::write(repo.join(name), "// tracked\n").unwrap();
+    }
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "src/a.rs", "src/b.rs", "src/c.rs"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     stub.on(
         &format!("GET /v1/agents/{}", enc(ME)),
@@ -1589,4 +1601,233 @@ fn lease_task_infers_repo_from_another_checkout_or_errors_on_ambiguous_mismatch(
         stderr(&out)
     );
     assert!(stub.requests_to("POST /v1/leases").is_empty());
+}
+
+#[test]
+fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let home = home_for(dir.path(), &stub.url);
+    let repo = git_repo(dir.path(), "git@github.com:acme/guwen.git");
+
+    std::fs::create_dir_all(repo.join("research/texts")).unwrap();
+    std::fs::create_dir_all(repo.join("research/scripts")).unwrap();
+    std::fs::write(repo.join("research/texts/shiji.md"), "# shiji\n").unwrap();
+    std::fs::write(repo.join("research/scripts/search.py"), "# py\n").unwrap();
+    // Untracked file matching both globs must not be reported as a tracked match.
+    std::fs::write(repo.join("research/texts/search_untracked.md"), "# tmp\n").unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "add",
+                "research/texts/shiji.md",
+                "research/scripts/search.py"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    stub.on(
+        &format!("GET /v1/agents/{}", enc(ME)),
+        agent_fixture(ME, DEVICE, AgentState::Running),
+    );
+    let mut peer = agent_fixture(PEER, DEVICE, AgentState::Running);
+    peer.handle = "t3:3333".into();
+    stub.on(&format!("GET /v1/agents/{}", enc(PEER)), peer);
+    stub.on(
+        "GET /v1/boards/guwen",
+        board_fixture("guwen", &["github.com/acme/guwen"]),
+    );
+    for (id, title) in [("guwen-29", "Texts"), ("guwen-33", "Search")] {
+        stub.on(
+            &format!("GET /v1/tasks/{id}"),
+            TaskDetail {
+                task: task_fixture(id, title),
+                notes: vec![],
+                evidence: vec![],
+                blocks: vec![],
+                children: vec![],
+                child_tasks: vec![],
+                asks: vec![],
+                history: vec![],
+                handles: Default::default(),
+            },
+        );
+    }
+
+    let now = Utc::now();
+    let mut mine = lease(90, ME, Some("guwen-29"), "research/texts/*.md");
+    mine.repo = "github.com/acme/guwen".into();
+    mine.created_at = Some(now);
+    let mut theirs = lease(52, PEER, Some("guwen-33"), "research/**/search*");
+    theirs.repo = "github.com/acme/guwen".into();
+    theirs.created_at = Some(now - TimeDelta::minutes(5));
+    stub.on(
+        "POST /v1/leases",
+        LeaseResult {
+            leases: vec![mine],
+            conflicts: vec![theirs],
+            later_conflicts: vec![],
+            warning: None,
+        },
+    );
+
+    let call_mcp_lease_paths = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_board"))
+            .arg("mcp")
+            .current_dir(&repo)
+            .env("BOARD_HOME", &home)
+            .env("BOARD_DEVICE", DEVICE)
+            .env("BOARD_TOKEN", TOKEN)
+            .env("T3CODE_THREAD_ID", "thread-1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+        let init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}
+            }
+        });
+        writeln!(stdin, "{init}").unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "lease_paths",
+                    "arguments": {"globs": ["research/texts/*.md"], "task": "guwen-29"}
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        let mut line = String::new();
+        let mut mcp_text = String::new();
+        while stdout_reader.read_line(&mut line).unwrap() > 0 {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && v["id"] == 2
+            {
+                mcp_text = v["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                break;
+            }
+            line.clear();
+        }
+        let _ = child.wait();
+        mcp_text
+    };
+
+    // 1. No tracked file matches both globs (CLI + MCP lease_paths).
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "research/texts/*.md", "--task", "guwen-29"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("(possible overlap; no current file matches both)")
+            && text.contains(
+                "earlier lease holds (t3:3333 on guwen-33): note the overlap and go on unless you will create a file matching their lease"
+            ),
+        "{text}"
+    );
+    assert!(!text.contains("search_untracked.md"), "{text}");
+    let mcp_none = call_mcp_lease_paths();
+    assert!(
+        mcp_none.contains("(possible overlap; no current file matches both)"),
+        "{mcp_none}"
+    );
+
+    // 2. One tracked file matches both globs (CLI + MCP lease_paths).
+    std::fs::write(repo.join("research/texts/search.md"), "# search\n").unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "research/texts/search.md"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "research/texts/*.md", "--task", "guwen-29"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("(matching file: research/texts/search.md)")
+            && text
+                .contains("earlier lease holds (t3:3333 on guwen-33): stop or narrow your globs"),
+        "{text}"
+    );
+    let mcp_one = call_mcp_lease_paths();
+    assert!(
+        mcp_one.contains("(matching file: research/texts/search.md)"),
+        "{mcp_one}"
+    );
+
+    // 3. More than 5 tracked files match both globs -> names first 5 and summarizes the rest.
+    for i in 1..=6 {
+        let name = format!("research/texts/search_{i}.md");
+        std::fs::write(repo.join(&name), "# s\n").unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["add", &name])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "research/texts/*.md", "--task", "guwen-29"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(
+            "(matching 7 files: research/texts/search.md, research/texts/search_1.md, research/texts/search_2.md, research/texts/search_3.md, research/texts/search_4.md (+2 more))"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("search_5.md"), "{text}");
 }
