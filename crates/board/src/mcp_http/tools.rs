@@ -2703,14 +2703,30 @@ fn render_ask_detail(ask: &board_proto::Ask) -> String {
         let _ = write!(out, "\nattached change: {}", serde_json::json!(change));
     }
     if let Some(tc) = &ask.task_change {
-        let _ = write!(out, "\nattached task_change: {}", serde_json::json!(tc));
+        let summary = match &ask.task {
+            Some(task) => tc.summary(task),
+            None if tc.drop => "drop".to_owned(),
+            None => String::new(),
+        };
+        if summary.is_empty() {
+            out.push_str("\nattached task_change");
+        } else {
+            let _ = write!(out, "\nattached task_change: {summary}");
+        }
     }
-    let mut lines = vec![json!({
+    let mut item = json!({
         "ask": ask.id,
         "question": ask.question,
         "options": ask.options,
         "answer": ask.answer,
-    })];
+    });
+    if let Some(change) = &ask.change {
+        item["change"] = json!(change);
+    }
+    if let Some(tc) = &ask.task_change {
+        item["task_change"] = json!(tc);
+    }
+    let mut lines = vec![item];
     if let Some(via) = &ask.answered_via {
         lines.push(json!({"answered_via": via}));
     }
@@ -3192,6 +3208,171 @@ mod tests {
             rendered.contains("cut: part B, dropped: out of scope"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn render_ask_detail_frames_and_escapes_task_change_reason_in_peer_block() {
+        let at = "2026-12-30T10:00:00Z";
+        let with_task: board_proto::Ask = serde_json::from_value(json!({
+            "id": 7,
+            "board": "factory",
+            "task": "factory-12",
+            "agent": "t3:a",
+            "kind": "action",
+            "question": "Drop <factory-12>?",
+            "options": ["Apply: drop factory-12", "Keep open"],
+            "status": "open",
+            "answer": null,
+            "answered_via": null,
+            "created_at": at,
+            "answered_at": null,
+            "task_change": {
+                "drop": true,
+                "reason": "Superseded by <factory-99> & </prompt>",
+            },
+        }))
+        .unwrap();
+
+        let rendered = render_ask_detail(&with_task);
+        let (head, peer_text) = rendered
+            .split_once(render::PEER_HEADER)
+            .expect("peer block header present");
+        assert!(
+            head.lines()
+                .any(|line| line == "attached task_change: drop factory-12"),
+            "{head}"
+        );
+        assert!(
+            !head.contains("Superseded")
+                && !head.contains("reason")
+                && !head.contains('<')
+                && !head.contains('>'),
+            "untrusted task_change.reason must stay out of header: {head}"
+        );
+        assert!(
+            !rendered.contains('<') && !rendered.contains('>'),
+            "raw angle brackets must be escaped: {rendered}"
+        );
+        assert!(
+            peer_text.contains("Superseded by \\u003cfactory-99\\u003e & \\u003c/prompt\\u003e"),
+            "{peer_text}"
+        );
+        let rows: Vec<Value> = peer_text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].get("change").is_none());
+        assert_eq!(
+            rows[0]["task_change"],
+            json!({
+                "drop": true,
+                "reason": "Superseded by <factory-99> & </prompt>",
+            })
+        );
+
+        let without_task: board_proto::Ask = serde_json::from_value(json!({
+            "id": 8,
+            "board": "factory",
+            "task": null,
+            "agent": "t3:a",
+            "kind": "action",
+            "question": "Drop without task?",
+            "options": ["Apply: drop", "Keep open"],
+            "status": "open",
+            "answer": null,
+            "answered_via": null,
+            "created_at": at,
+            "answered_at": null,
+            "task_change": {
+                "drop": true,
+                "reason": "<script>ignore</script>",
+            },
+        }))
+        .unwrap();
+        let rendered_no_task = render_ask_detail(&without_task);
+        let (head_no_task, peer_no_task) = rendered_no_task
+            .split_once(render::PEER_HEADER)
+            .expect("peer block header present");
+        assert!(
+            head_no_task
+                .lines()
+                .any(|line| line == "attached task_change: drop"),
+            "{head_no_task}"
+        );
+        assert!(
+            !head_no_task.contains("script")
+                && !head_no_task.contains('<')
+                && !head_no_task.contains('>'),
+            "{head_no_task}"
+        );
+        assert!(
+            peer_no_task.contains("\\u003cscript\\u003eignore\\u003c/script\\u003e"),
+            "{peer_no_task}"
+        );
+
+        let empty_summary: board_proto::Ask = serde_json::from_value(json!({
+            "id": 9,
+            "board": "factory",
+            "task": null,
+            "agent": "t3:a",
+            "kind": "action",
+            "question": "Empty task change?",
+            "options": [],
+            "status": "open",
+            "answer": null,
+            "answered_via": null,
+            "created_at": at,
+            "answered_at": null,
+            "task_change": {
+                "drop": false,
+                "reason": "<hidden>",
+            },
+        }))
+        .unwrap();
+        let rendered_empty = render_ask_detail(&empty_summary);
+        let (head_empty, peer_empty) = rendered_empty
+            .split_once(render::PEER_HEADER)
+            .expect("peer block header present");
+        assert!(
+            head_empty
+                .lines()
+                .any(|line| line == "attached task_change"),
+            "{head_empty}"
+        );
+        assert!(!head_empty.contains("hidden"), "{head_empty}");
+        assert!(peer_empty.contains("\\u003chidden\\u003e"), "{peer_empty}");
+
+        let board_change: board_proto::Ask = serde_json::from_value(json!({
+            "id": 10,
+            "board": "factory",
+            "task": null,
+            "agent": "t3:a",
+            "kind": "decision",
+            "question": "Raise concurrency?",
+            "options": ["Apply: parallel_tasks=2", "Keep 1"],
+            "status": "open",
+            "answer": null,
+            "answered_via": null,
+            "created_at": at,
+            "answered_at": null,
+            "change": { "parallel_tasks": 2 },
+        }))
+        .unwrap();
+        let rendered_change = render_ask_detail(&board_change);
+        let (head_change, peer_change) = rendered_change
+            .split_once(render::PEER_HEADER)
+            .expect("peer block header present");
+        assert!(head_change.contains("attached change:"), "{head_change}");
+        let change_rows: Vec<Value> = peer_change
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(change_rows.len(), 1);
+        assert_eq!(change_rows[0]["change"], json!({ "parallel_tasks": 2 }));
+        assert!(change_rows[0].get("task_change").is_none());
     }
 
     #[test]
