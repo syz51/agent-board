@@ -111,6 +111,8 @@ export function createApi(fetchImpl: Fetch = (input, init) => fetch(input, init)
     board: (slug: string) => get(`/v1/boards/${seg(slug)}`, s.board),
     setAutopilot: (slug: string, autopilot: boolean) =>
       request("PATCH", `/v1/boards/${seg(slug)}`, s.board, { autopilot }),
+    setBoardStatus: (slug: string, status: s.BoardStatus) =>
+      request("PATCH", `/v1/boards/${seg(slug)}`, s.board, { status }),
     // The server defaults to 200 tasks; screens ask for its maximum so a busy board is complete.
     tasks: (params: {
       board?: string;
