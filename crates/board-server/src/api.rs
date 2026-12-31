@@ -1831,11 +1831,13 @@ async fn show_snapshot(
 
 #[derive(Deserialize)]
 struct EventsQuery {
-    since: Option<i64>,
+    since: Option<String>,
     board: Option<BoardSlug>,
     #[serde(rename = "type")]
     event_type: Option<String>,
     limit: Option<u32>,
+    #[serde(default)]
+    latest: bool,
 }
 
 fn parse_event_types(raw: Option<&str>) -> Result<Vec<EventType>> {
@@ -1878,11 +1880,18 @@ async fn show_events(
     Q(q): Q<EventsQuery>,
 ) -> Result<Response> {
     let types = parse_event_types(q.event_type.as_deref())?;
+    let since = tasks::parse_since(q.since.as_deref())?;
     let wants_stream = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/event-stream"));
     if wants_stream {
+        if q.latest {
+            return Err(invalid(
+                "latest is not supported on text/event-stream",
+                "omit latest for SSE streaming, or omit Accept: text/event-stream for a JSON page",
+            ));
+        }
         let resume = headers
             .get("last-event-id")
             .map(|v| {
@@ -1897,16 +1906,26 @@ async fn show_events(
                     })
             })
             .transpose()?;
-        let since = resume.or(q.since).unwrap_or(0);
-        return Ok(events::stream(state, since, q.board, types).into_response());
+        let since_seq = match (resume, since) {
+            (Some(seq), _) => seq,
+            (None, None) => 0,
+            (None, Some(tasks::Since::Seq(seq))) => seq,
+            (None, Some(tasks::Since::At(_))) => {
+                return Err(invalid(
+                    "event stream since must be an event sequence number",
+                    "send since=<seq> or Last-Event-ID=<seq> for text/event-stream, or omit Accept: text/event-stream for a JSON page",
+                ));
+            }
+        };
+        return Ok(events::stream(state, since_seq, q.board, types).into_response());
     }
-    let since = q.since.unwrap_or(0);
     let limit = q
         .limit
         .unwrap_or(events::DEFAULT_LIMIT)
         .clamp(1, events::MAX_LIMIT);
+    let latest = q.latest;
     let page = state
-        .read(move |cx| events::page(cx, since, q.board.as_ref(), &types, limit))
+        .read(move |cx| events::page_query(cx, since, q.board.as_ref(), &types, limit, latest))
         .await?;
     Ok(Json(page).into_response())
 }

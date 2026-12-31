@@ -713,9 +713,10 @@ fn add_feedback_ask_answer_log_and_snapshot_send_their_bodies() {
         (
             q["since"].as_str(),
             q["board"].as_str(),
-            q["limit"].as_str()
+            q["limit"].as_str(),
+            q.get("latest").map(String::as_str),
         ),
-        ("4", "factory", "50")
+        ("4", "factory", "50", None)
     );
 
     e.stub.on(
@@ -7862,7 +7863,10 @@ fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
         "--board <BOARD>",
         "Only events for this board",
         "--since <SINCE>",
-        "Only events with sequence number greater than this",
+        "event sequence number",
+        "RFC 3339",
+        "duration back from now",
+        "most recent events",
         "--type <TYPE>",
         "board_updated",
         "task_done",
@@ -7872,6 +7876,14 @@ fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
     ] {
         assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
     }
+    // `board snapshot --help` documents that `--since` takes an event sequence number.
+    let snap_help_out = e.run(&["snapshot", "--help"]);
+    assert!(snap_help_out.status.success(), "{}", stderr(&snap_help_out));
+    let snap_help = stdout(&snap_help_out);
+    assert!(
+        snap_help.contains("--since <SINCE>") && snap_help.contains("event sequence number"),
+        "snapshot --help missing --since unit:\n{snap_help}"
+    );
     assert!(e.stub.requests().is_empty(), "help sent a request");
 
     // Stub returns mixed events (like an older server that ignores `type=`).
@@ -7927,6 +7939,7 @@ fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
     let q = e.stub.requests_to("GET /v1/events")[0].query_pairs();
     assert_eq!(q["board"], "factory");
     assert_eq!(q["type"], "board_updated");
+    assert_eq!(q["latest"], "true");
 
     let text_out = e.run(&["log", "--type", "board_updated"]);
     assert!(text_out.status.success(), "{}", stderr(&text_out));
@@ -9715,6 +9728,196 @@ fn add_and_update_repeat_accept_flags_store_newline_joined_acceptance() {
         detail["task"]["acceptance"],
         "first updated check\nsecond updated check"
     );
+
+    server_handle.abort();
+}
+
+#[test]
+fn log_since_accepts_duration_rfc3339_seq_and_defaults_to_newest() {
+    use chrono::TimeDelta;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let device: board_proto::DeviceName = DEVICE.parse().unwrap();
+    let token = board_server::create_device(&db_path, &device, true).unwrap();
+    let srv_cfg = board_server::ServerConfig::new(&db_path);
+    let now = chrono::Utc::now();
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(now - TimeDelta::hours(5)));
+    let state = board_server::AppState::new(db, &srv_cfg, clock.clone());
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (addr, handle)
+    });
+
+    let url = format!("http://{addr}");
+    let home = home_for(dir.path(), &url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let run = |args: &[&str]| {
+        board(
+            &home,
+            &cwd,
+            &[("BOARD_AGENT", ME), ("BOARD_TOKEN", token.as_str())],
+            args,
+            "",
+        )
+    };
+
+    assert!(
+        run(&["board", "create", "factory", "--title", "Factory"])
+            .status
+            .success()
+    );
+    assert!(
+        run(&["add", "Old task", "--board", "factory"])
+            .status
+            .success()
+    );
+
+    // Move to 1h ago and record a recent task event.
+    clock.advance(TimeDelta::hours(4));
+    let recent_at = now - TimeDelta::hours(1);
+    assert!(
+        run(&["add", "Recent task", "--board", "factory"])
+            .status
+            .success()
+    );
+
+    // Move to 30m ago and record the newest task event.
+    clock.advance(TimeDelta::minutes(30));
+    assert!(
+        run(&["add", "Newest task", "--board", "factory"])
+            .status
+            .success()
+    );
+
+    // Without `--since`, `board log` returns the most recent events (ascending order), not oldest.
+    let newest_all = run(&["log", "--board", "factory", "--limit", "2", "--json"]);
+    assert!(newest_all.status.success(), "{}", stderr(&newest_all));
+    let newest_all_page: EventsPage = serde_json::from_str(&stdout(&newest_all)).unwrap();
+    assert_eq!(newest_all_page.events.len(), 2, "{newest_all_page:?}");
+    assert!(newest_all_page.events[0].seq < newest_all_page.events[1].seq);
+    assert_eq!(newest_all_page.events[1].payload["title"], "Newest task");
+    assert_eq!(newest_all_page.next_since, newest_all_page.events[1].seq);
+
+    let newest = run(&[
+        "log",
+        "--board",
+        "factory",
+        "--type",
+        "task_created",
+        "--limit",
+        "2",
+        "--json",
+    ]);
+    assert!(newest.status.success(), "{}", stderr(&newest));
+    let newest_page: EventsPage = serde_json::from_str(&stdout(&newest)).unwrap();
+    assert_eq!(newest_page.events.len(), 2, "{newest_page:?}");
+    assert_eq!(
+        newest_page.events[0].payload["title"], "Recent task",
+        "{newest_page:?}"
+    );
+    assert_eq!(newest_page.events[1].payload["title"], "Newest task");
+    assert!(newest_page.events[0].seq < newest_page.events[1].seq);
+    assert_eq!(newest_page.next_since, newest_page.events[1].seq);
+
+    // `--since 2h` returns only events from the last 2 hours (excluding the 5h-old events).
+    let two_hours = run(&["log", "--board", "factory", "--since", "2h", "--json"]);
+    assert!(two_hours.status.success(), "{}", stderr(&two_hours));
+    let two_hours_page: EventsPage = serde_json::from_str(&stdout(&two_hours)).unwrap();
+    assert!(
+        two_hours_page
+            .events
+            .iter()
+            .all(|e| e.at >= now - TimeDelta::hours(2) - TimeDelta::seconds(5)),
+        "{two_hours_page:?}"
+    );
+    let titles: Vec<&str> = two_hours_page
+        .events
+        .iter()
+        .filter(|e| e.event_type == EventType::TaskCreated)
+        .filter_map(|e| e.payload["title"].as_str())
+        .collect();
+    assert_eq!(titles, ["Recent task", "Newest task"]);
+
+    // `--since <RFC 3339>` returns events at or after that timestamp.
+    let cutoff = (now - TimeDelta::minutes(45)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let rfc_out = run(&[
+        "log",
+        "--board",
+        "factory",
+        "--type",
+        "task_created",
+        "--since",
+        &cutoff,
+        "--json",
+    ]);
+    assert!(rfc_out.status.success(), "{}", stderr(&rfc_out));
+    let rfc_page: EventsPage = serde_json::from_str(&stdout(&rfc_out)).unwrap();
+    assert_eq!(rfc_page.events.len(), 1, "{rfc_page:?}");
+    assert_eq!(rfc_page.events[0].payload["title"], "Newest task");
+
+    // Exact timestamp match is inclusive (`at >= since`).
+    let exact = recent_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let exact_out = run(&[
+        "log",
+        "--board",
+        "factory",
+        "--type",
+        "task_created",
+        "--since",
+        &exact,
+        "--json",
+    ]);
+    assert!(exact_out.status.success(), "{}", stderr(&exact_out));
+    let exact_page: EventsPage = serde_json::from_str(&stdout(&exact_out)).unwrap();
+    assert_eq!(exact_page.events.len(), 2, "{exact_page:?}");
+    assert_eq!(exact_page.events[0].payload["title"], "Recent task");
+    assert_eq!(exact_page.events[1].payload["title"], "Newest task");
+
+    // `--since 0 --limit 2` returns the oldest events from the start.
+    let oldest = run(&[
+        "log", "--board", "factory", "--since", "0", "--limit", "2", "--json",
+    ]);
+    assert!(oldest.status.success(), "{}", stderr(&oldest));
+    let oldest_page: EventsPage = serde_json::from_str(&stdout(&oldest)).unwrap();
+    assert_eq!(oldest_page.events.len(), 2);
+    assert_eq!(oldest_page.events[0].event_type, EventType::BoardCreated);
+    assert_eq!(oldest_page.events[1].event_type, EventType::BoardJoined);
+
+    // `--since <seq>` continues forward after that event sequence number.
+    let after_recent = run(&[
+        "log",
+        "--board",
+        "factory",
+        "--type",
+        "task_created",
+        "--since",
+        &newest_page.events[0].seq.to_string(),
+        "--json",
+    ]);
+    assert!(after_recent.status.success(), "{}", stderr(&after_recent));
+    let after_page: EventsPage = serde_json::from_str(&stdout(&after_recent)).unwrap();
+    assert_eq!(after_page.events.len(), 1, "{after_page:?}");
+    assert_eq!(after_page.events[0].payload["title"], "Newest task");
+
+    // Invalid `--since` fails locally with a clear format hint.
+    let bad = run(&["log", "--since", "bogus"]);
+    assert!(!bad.status.success());
+    let err = stderr(&bad);
+    assert!(err.contains("RFC 3339"), "{err}");
+    assert!(err.contains("event sequence number"), "{err}");
 
     server_handle.abort();
 }

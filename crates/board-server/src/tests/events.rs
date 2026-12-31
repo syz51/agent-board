@@ -65,6 +65,249 @@ async fn event_pages_follow_since_limit_and_board() {
     );
 }
 
+#[tokio::test]
+async fn event_pages_support_rfc3339_since_and_latest() {
+    use chrono::TimeDelta;
+
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    t.board("other", &[]).await;
+    t.board("empty", &[]).await;
+    let old_task = t.task(A, "factory", "Old").await;
+
+    t.advance(TimeDelta::hours(2));
+    let t1 = t.state.now();
+    let mid_task = t.task(A, "factory", "Mid").await;
+    let other_task = t.task(A, "other", "Other").await;
+
+    t.advance(TimeDelta::hours(2));
+    let t2 = t.state.now();
+    let new_task = t.task(A, "factory", "New").await;
+
+    let all = t
+        .ok("GET", "/v1/events?since=0&limit=100", None, None)
+        .await;
+    let all_events = all["events"].as_array().unwrap();
+    let max_seq = all_events.last().unwrap()["seq"].as_i64().unwrap();
+    let old_seq = all_events
+        .iter()
+        .find(|e| e["task"].as_str() == Some(old_task.as_str()))
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let mid_seq = all_events
+        .iter()
+        .find(|e| e["task"].as_str() == Some(mid_task.as_str()))
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let new_seq = all_events
+        .iter()
+        .find(|e| e["task"].as_str() == Some(new_task.as_str()))
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // RFC 3339 `since` returns events with `at >= since` in ascending seq order, inclusive of boundary.
+    let t1_str = t1.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let since_t1 = t
+        .ok("GET", &format!("/v1/events?since={t1_str}"), None, None)
+        .await;
+    let since_t1_events = since_t1["events"].as_array().unwrap();
+    assert!(
+        since_t1_events
+            .iter()
+            .all(|e| e["seq"].as_i64().unwrap() >= mid_seq),
+        "{since_t1}"
+    );
+    assert!(
+        since_t1_events
+            .iter()
+            .any(|e| e["task"].as_str() == Some(mid_task.as_str())),
+        "expected boundary event at t1: {since_t1}"
+    );
+    assert!(
+        since_t1_events
+            .iter()
+            .any(|e| e["task"].as_str() == Some(other_task.as_str())),
+        "{since_t1}"
+    );
+    assert!(
+        since_t1_events
+            .iter()
+            .any(|e| e["task"].as_str() == Some(new_task.as_str())),
+        "{since_t1}"
+    );
+    assert!(
+        !since_t1_events
+            .iter()
+            .any(|e| e["task"].as_str() == Some(old_task.as_str())),
+        "{since_t1}"
+    );
+    assert_eq!(since_t1["next_since"].as_i64(), Some(max_seq));
+
+    // RFC 3339 `since` combines with `board`, `type`, and `limit` and paginates via `next_since`.
+    let page1 = t
+        .ok(
+            "GET",
+            &format!("/v1/events?board=factory&type=task_created&since={t1_str}&limit=1"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(page1["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["events"][0]["task"], json!(mid_task));
+    assert_eq!(page1["next_since"].as_i64(), Some(mid_seq));
+    let page2 = t
+        .ok(
+            "GET",
+            &format!("/v1/events?board=factory&type=task_created&since={mid_seq}&limit=1"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(page2["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["events"][0]["task"], json!(new_task));
+    assert_eq!(page2["next_since"].as_i64(), Some(new_seq));
+
+    // Future RFC 3339 `since` matches no events and returns current head `max_seq` as `next_since`.
+    let future = (t2 + TimeDelta::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let empty_at = t
+        .ok("GET", &format!("/v1/events?since={future}"), None, None)
+        .await;
+    assert_eq!(empty_at["events"], json!([]));
+    assert_eq!(empty_at["next_since"].as_i64(), Some(max_seq));
+
+    // `latest=true` returns the newest `limit` events in ascending `seq` order.
+    let latest_two = t
+        .ok("GET", "/v1/events?latest=true&limit=2", None, None)
+        .await;
+    let latest_seqs: Vec<i64> = latest_two["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    let expected_tail: Vec<i64> = all_events[all_events.len() - 2..]
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(latest_seqs, expected_tail);
+    assert_eq!(latest_two["next_since"].as_i64(), Some(max_seq));
+
+    // `latest=true` scoped to a board returns that board's newest events, not its oldest.
+    let factory_latest = t
+        .ok(
+            "GET",
+            "/v1/events?board=factory&type=task_created&latest=true&limit=2",
+            None,
+            None,
+        )
+        .await;
+    let factory_tasks: Vec<&str> = factory_latest["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(factory_tasks, [mid_task.as_str(), new_task.as_str()]);
+    assert_eq!(factory_latest["next_since"].as_i64(), Some(new_seq));
+
+    // `latest=true` on a board with no matching events returns head `max_seq`.
+    let empty_latest = t
+        .ok(
+            "GET",
+            "/v1/events?board=empty&type=task_created&latest=true&limit=5",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(empty_latest["events"], json!([]));
+    assert_eq!(empty_latest["next_since"].as_i64(), Some(max_seq));
+
+    // `latest=true` combined with `since` returns the newest matching events after that point.
+    let latest_since_at = t
+        .ok(
+            "GET",
+            &format!(
+                "/v1/events?board=factory&type=task_created&since={t1_str}&latest=true&limit=1"
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(latest_since_at["events"].as_array().unwrap().len(), 1);
+    assert_eq!(latest_since_at["events"][0]["task"], json!(new_task));
+
+    let latest_since_seq = t
+        .ok(
+            "GET",
+            &format!(
+                "/v1/events?board=factory&type=task_created&since={old_seq}&latest=true&limit=1"
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(latest_since_seq["events"][0]["task"], json!(new_task));
+
+    let empty_latest_seq = t
+        .ok(
+            "GET",
+            "/v1/events?since=9999&latest=true&limit=5",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(empty_latest_seq["events"], json!([]));
+    assert_eq!(empty_latest_seq["next_since"].as_i64(), Some(9999));
+
+    // Invalid `since` returns 400 invalid with an actionable `next` hint.
+    for bad in ["bogus", "-1", "2h"] {
+        let (status, body) = t
+            .send(
+                "GET",
+                &format!("/v1/events?since={bad}"),
+                &[("authorization", &format!("Bearer {}", t.token))],
+                None,
+            )
+            .await;
+        assert_eq!(
+            (status.as_u16(), body["code"].as_str()),
+            (400, Some("invalid")),
+            "bad={bad}: {body}"
+        );
+        assert!(
+            body["next"].as_str().is_some_and(|n| !n.is_empty()),
+            "{body}"
+        );
+    }
+
+    // SSE rejects RFC 3339 `since` (without Last-Event-ID) and rejects `latest=true`.
+    for uri in [
+        format!("/v1/events?since={t1_str}"),
+        "/v1/events?latest=true".to_owned(),
+    ] {
+        let (status, body) = t
+            .send(
+                "GET",
+                &uri,
+                &[
+                    ("authorization", &format!("Bearer {}", t.token)),
+                    ("accept", "text/event-stream"),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(
+            (status.as_u16(), body["code"].as_str()),
+            (400, Some("invalid")),
+            "uri={uri}: {body}"
+        );
+    }
+}
+
 /// Reads server-sent events from `body` until `count` have arrived.
 async fn read_events(
     body: &mut (impl futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),

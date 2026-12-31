@@ -1008,14 +1008,16 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Show the event log.
+    /// Show the event log (most recent events by default; oldest-first from `--since`).
     Log {
         /// Only events for this board (omit for events across all boards).
         #[arg(long)]
         board: Option<BoardSlug>,
-        /// Only events with sequence number greater than this (`next_since` from an earlier page).
+        /// Only events from this point: an event sequence number (`next_since` from an earlier
+        /// page or the snapshot's `seq`), an RFC 3339 time, a date (`YYYY-MM-DD`, UTC), or a
+        /// duration back from now (`30m`, `2h`, `14d`). Omit to show the most recent events.
         #[arg(long)]
-        since: Option<i64>,
+        since: Option<String>,
         /// Only events of this type; repeat or comma-separate for several (e.g. `board_updated`
         /// for board pause/resume changes).
         #[arg(
@@ -1109,6 +1111,8 @@ pub enum Command {
         kind: SnapshotKind,
         #[arg(long, default_value = "lines", value_parser = enum_arg::<SnapshotFormat>())]
         format: SnapshotFormat,
+        /// Only changes after this event sequence number (the `seq` from an earlier snapshot
+        /// header, used with `--kind delta`).
         #[arg(long)]
         since: Option<i64>,
     },
@@ -3579,7 +3583,19 @@ async fn dispatch(cli: Cli) -> Result<()> {
             since,
             types,
             limit,
-        } => ops::log(&ctx()?, since, board.as_ref(), &types, Some(limit)).await?,
+        } => {
+            let since = since
+                .map(|s| ops::list_since(&s, chrono::Utc::now()))
+                .transpose()?;
+            ops::log(
+                &ctx()?,
+                since.as_deref(),
+                board.as_ref(),
+                &types,
+                Some(limit),
+            )
+            .await?
+        }
         Command::Snapshot {
             kind,
             format,
