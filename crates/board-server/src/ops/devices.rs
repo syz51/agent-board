@@ -904,24 +904,32 @@ fn unpark_tasks_waiting_for_device(
     Ok(unparked)
 }
 
-/// User-only update of device plane metadata (`PATCH /v1/admin/devices/{name}`).
-/// Emits a durable `device_updated` event recording the actor, changed fields, and values.
-pub(crate) fn admin_update(
-    cx: &mut Ctx<'_>,
-    actor: &str,
-    name: &DeviceName,
-    req: AdminUpdateDevice,
-) -> Result<DeviceEntry> {
-    let before = get_active_entry(cx, name)?;
-    let write_role = req.role.is_some();
-    let write_taints = req.taints.is_some();
-    let role = req.role.unwrap_or(before.role);
-    let taints = req.taints.unwrap_or_else(|| before.taints.clone());
-    let preference = req.preference.unwrap_or(before.preference);
-    let drain = req.drain.unwrap_or(before.drain);
-    let sleepable = req.sleepable.unwrap_or(before.sleepable);
+struct AppliedDeviceUpdate {
+    role: DeviceRole,
+    taints: Vec<Taint>,
+    preference: i32,
+    drain: bool,
+    sleepable: bool,
+    fields: Vec<&'static str>,
+}
 
-    let mut fields: Vec<&str> = Vec::new();
+/// Computes changed fields and executes the unknown-variant-preserving `UPDATE devices` for
+/// both `PATCH /v1/admin/devices/{name}` and `POST /v1/admin/devices/{name}/approved-update`.
+fn apply_device_update(
+    cx: &mut Ctx<'_>,
+    name: &DeviceName,
+    before: &DeviceEntry,
+    patch: AdminUpdateDevice,
+) -> Result<AppliedDeviceUpdate> {
+    let write_role = patch.role.is_some();
+    let write_taints = patch.taints.is_some();
+    let role = patch.role.unwrap_or(before.role);
+    let taints = patch.taints.unwrap_or_else(|| before.taints.clone());
+    let preference = patch.preference.unwrap_or(before.preference);
+    let drain = patch.drain.unwrap_or(before.drain);
+    let sleepable = patch.sleepable.unwrap_or(before.sleepable);
+
+    let mut fields: Vec<&'static str> = Vec::new();
     if write_role && role != before.role {
         fields.push("role");
     }
@@ -937,55 +945,89 @@ pub(crate) fn admin_update(
     if sleepable != before.sleepable {
         fields.push("sleepable");
     }
-    if fields.is_empty() {
-        return Ok(before);
+
+    if !fields.is_empty() {
+        let role_changed = fields.contains(&"role");
+        let taints_changed = fields.contains(&"taints");
+        let taints_json = serde_json::to_string(&taints).expect("taints serialize");
+        cx.db.execute(
+            "UPDATE devices SET \
+             role = CASE WHEN ?6 THEN ?2 ELSE role END, \
+             taints_json = CASE WHEN ?7 THEN ?3 ELSE taints_json END, \
+             preference = ?4, drain = ?5, sleepable = ?8 \
+             WHERE name = ?1 AND revoked_at IS NULL",
+            params![
+                name.as_str(),
+                enum_str(&role),
+                taints_json,
+                preference,
+                drain,
+                role_changed,
+                taints_changed,
+                sleepable,
+            ],
+        )?;
     }
 
-    let role_changed = fields.contains(&"role");
-    let taints_changed = fields.contains(&"taints");
-    let taints_json = serde_json::to_string(&taints).expect("taints serialize");
-    cx.db.execute(
-        "UPDATE devices SET \
-         role = CASE WHEN ?6 THEN ?2 ELSE role END, \
-         taints_json = CASE WHEN ?7 THEN ?3 ELSE taints_json END, \
-         preference = ?4, drain = ?5, sleepable = ?8 \
-         WHERE name = ?1 AND revoked_at IS NULL",
-        params![
-            name.as_str(),
-            enum_str(&role),
-            taints_json,
-            preference,
-            drain,
-            role_changed,
-            taints_changed,
-            sleepable,
-        ],
-    )?;
-    let mut payload = serde_json::json!({
-        "device": name,
-        "fields": fields,
-    });
-    if role_changed {
-        payload["role"] = serde_json::json!(role);
-    }
-    if taints_changed {
-        payload["taints"] = serde_json::json!(taints);
-    }
-    if fields.contains(&"preference") {
-        payload["preference"] = serde_json::json!(preference);
-    }
-    if fields.contains(&"drain") {
-        payload["drain"] = serde_json::json!(drain);
-    }
-    if fields.contains(&"sleepable") {
-        payload["sleepable"] = serde_json::json!(sleepable);
-    }
-    cx.emit(None, actor, EventType::DeviceUpdated, None, payload)?;
+    Ok(AppliedDeviceUpdate {
+        role,
+        taints,
+        preference,
+        drain,
+        sleepable,
+        fields,
+    })
+}
+
+/// Reloads `name` after a governance update and unparks any tasks waiting for it when an
+/// online device transitions from `drain=true` to `drain=false`.
+fn finish_device_update(
+    cx: &mut Ctx<'_>,
+    name: &DeviceName,
+    was_draining: bool,
+) -> Result<DeviceEntry> {
     let entry = get_active_entry(cx, name)?;
-    if before.drain && !entry.drain && entry.status == DeviceStatus::Online {
+    if was_draining && !entry.drain && entry.status == DeviceStatus::Online {
         unpark_tasks_waiting_for_device(cx, name, DeviceStatus::Online)?;
     }
     Ok(entry)
+}
+
+/// User-only update of device plane metadata (`PATCH /v1/admin/devices/{name}`).
+/// Emits a durable `device_updated` event recording the actor, changed fields, and values.
+pub(crate) fn admin_update(
+    cx: &mut Ctx<'_>,
+    actor: &str,
+    name: &DeviceName,
+    req: AdminUpdateDevice,
+) -> Result<DeviceEntry> {
+    let before = get_active_entry(cx, name)?;
+    let applied = apply_device_update(cx, name, &before, req)?;
+    if applied.fields.is_empty() {
+        return Ok(before);
+    }
+
+    let mut payload = serde_json::json!({
+        "device": name,
+        "fields": applied.fields,
+    });
+    if applied.fields.contains(&"role") {
+        payload["role"] = serde_json::json!(applied.role);
+    }
+    if applied.fields.contains(&"taints") {
+        payload["taints"] = serde_json::json!(applied.taints);
+    }
+    if applied.fields.contains(&"preference") {
+        payload["preference"] = serde_json::json!(applied.preference);
+    }
+    if applied.fields.contains(&"drain") {
+        payload["drain"] = serde_json::json!(applied.drain);
+    }
+    if applied.fields.contains(&"sleepable") {
+        payload["sleepable"] = serde_json::json!(applied.sleepable);
+    }
+    cx.emit(None, actor, EventType::DeviceUpdated, None, payload)?;
+    finish_device_update(cx, name, before.drain)
 }
 
 /// Checks the user's quoted words on an approved device drain change.
@@ -1055,55 +1097,22 @@ pub(crate) fn approved_update(
     let req_drain = req.drain.is_some();
     let req_sleepable = req.sleepable.is_some();
 
-    let role = req.role.unwrap_or(before.role);
-    let taints = req.taints.unwrap_or_else(|| before.taints.clone());
-    let preference = req.preference.unwrap_or(before.preference);
-    let drain = req.drain.unwrap_or(before.drain);
-    let sleepable = req.sleepable.unwrap_or(before.sleepable);
-
-    let mut fields: Vec<&str> = Vec::new();
-    if req_role && role != before.role {
-        fields.push("role");
-    }
-    if req_taints && taints != before.taints {
-        fields.push("taints");
-    }
-    if preference != before.preference {
-        fields.push("preference");
-    }
-    if drain != before.drain {
-        fields.push("drain");
-    }
-    if sleepable != before.sleepable {
-        fields.push("sleepable");
-    }
-
-    if !fields.is_empty() {
-        let role_changed = fields.contains(&"role");
-        let taints_changed = fields.contains(&"taints");
-        let taints_json = serde_json::to_string(&taints).expect("taints serialize");
-        cx.db.execute(
-            "UPDATE devices SET \
-             role = CASE WHEN ?6 THEN ?2 ELSE role END, \
-             taints_json = CASE WHEN ?7 THEN ?3 ELSE taints_json END, \
-             preference = ?4, drain = ?5, sleepable = ?8 \
-             WHERE name = ?1 AND revoked_at IS NULL",
-            params![
-                name.as_str(),
-                enum_str(&role),
-                taints_json,
-                preference,
-                drain,
-                role_changed,
-                taints_changed,
-                sleepable,
-            ],
-        )?;
-    }
+    let applied = apply_device_update(
+        cx,
+        name,
+        &before,
+        AdminUpdateDevice {
+            role: req.role,
+            taints: req.taints,
+            preference: req.preference,
+            drain: req.drain,
+            sleepable: req.sleepable,
+        },
+    )?;
 
     let mut payload = serde_json::json!({
         "device": name,
-        "fields": fields,
+        "fields": applied.fields,
         "approved": "said",
         "said": req.said,
     });
@@ -1111,23 +1120,23 @@ pub(crate) fn approved_update(
         payload["approver_device"] = approver_device.as_str().into();
     }
     if req_role {
-        payload["role"] = serde_json::json!(role);
+        payload["role"] = serde_json::json!(applied.role);
         payload["role_from"] = serde_json::json!(before.role);
     }
     if req_taints {
-        payload["taints"] = serde_json::json!(taints);
+        payload["taints"] = serde_json::json!(applied.taints);
         payload["taints_from"] = serde_json::json!(before.taints);
     }
     if req_preference {
-        payload["preference"] = serde_json::json!(preference);
+        payload["preference"] = serde_json::json!(applied.preference);
         payload["preference_from"] = serde_json::json!(before.preference);
     }
     if req_drain {
-        payload["drain"] = serde_json::json!(drain);
+        payload["drain"] = serde_json::json!(applied.drain);
         payload["drain_from"] = serde_json::json!(before.drain);
     }
     if req_sleepable {
-        payload["sleepable"] = serde_json::json!(sleepable);
+        payload["sleepable"] = serde_json::json!(applied.sleepable);
         payload["sleepable_from"] = serde_json::json!(before.sleepable);
     }
     cx.emit(
@@ -1137,11 +1146,7 @@ pub(crate) fn approved_update(
         None,
         payload,
     )?;
-    let entry = get_active_entry(cx, name)?;
-    if before.drain && !entry.drain && entry.status == DeviceStatus::Online {
-        unpark_tasks_waiting_for_device(cx, name, DeviceStatus::Online)?;
-    }
-    Ok(entry)
+    finish_device_update(cx, name, before.drain)
 }
 
 /// Sets or clears `drain` on `name` for `agent` when the user explicitly approved it in

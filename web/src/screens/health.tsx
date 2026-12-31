@@ -589,6 +589,7 @@ function HostHealthCard({
                     { onSuccess: onDone },
                   )
                 }
+                onCancel={() => updateMutation.reset()}
               />
               <DeviceDrainButton
                 device={drainableDevice}

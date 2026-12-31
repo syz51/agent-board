@@ -545,6 +545,17 @@ describe("Fleet redirect to HealthScreen", () => {
         expect(screen.getByText("only the user may do this")).toBeTruthy();
       });
 
+      // Cancelling after an error closes the editor and clears the stale error banner.
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => {
+        expect(screen.queryByText("only the user may do this")).toBeNull();
+      });
+
+      // Re-open and save cleanly.
+      fireEvent.click(screen.getByRole("button", { name: "Edit preference for mac-pro" }));
+      fireEvent.change(screen.getByLabelText("Preference for mac-pro"), {
+        target: { value: "20" },
+      });
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() => {
         expect(

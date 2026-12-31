@@ -441,6 +441,13 @@ export function FleetScreen() {
   );
 }
 
+function syncUpdatedDevice(queryClient: ReturnType<typeof useQueryClient>, updated: DeviceEntry) {
+  queryClient.setQueryData<DeviceEntry[]>(queries.devices().queryKey, (prev) =>
+    prev ? prev.map((d) => (d.name === updated.name ? updated : d)) : prev,
+  );
+  void invalidateTags(queryClient, [tags.devices, tags.scheduler, tags.health]);
+}
+
 export function useDeviceUpdate() {
   const queryClient = useQueryClient();
   return useMutation<
@@ -453,10 +460,7 @@ export function useDeviceUpdate() {
         api.updateDevice(name, patch),
     ),
     onSuccess(updated) {
-      queryClient.setQueryData<DeviceEntry[]>(queries.devices().queryKey, (prev) =>
-        prev ? prev.map((d) => (d.name === updated.name ? updated : d)) : prev,
-      );
-      void invalidateTags(queryClient, [tags.devices, tags.scheduler, tags.health]);
+      syncUpdatedDevice(queryClient, updated);
     },
   });
 }
@@ -468,10 +472,7 @@ export function useDeviceDrain() {
       api.setDeviceDrain(name, drain),
     ),
     onSuccess(updated) {
-      queryClient.setQueryData<DeviceEntry[]>(queries.devices().queryKey, (prev) =>
-        prev ? prev.map((d) => (d.name === updated.name ? updated : d)) : prev,
-      );
-      void invalidateTags(queryClient, [tags.devices, tags.scheduler, tags.health]);
+      syncUpdatedDevice(queryClient, updated);
     },
   });
 }
@@ -483,13 +484,20 @@ export function DevicePreferenceControl({
   device,
   pending,
   onSave,
+  onCancel,
 }: {
   device: DeviceEntry;
   pending: boolean;
   onSave: (preference: number, onDone: () => void) => void;
+  onCancel?: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(String(device.preference));
+
+  const cancel = () => {
+    setEditing(false);
+    onCancel?.();
+  };
 
   if (!editing) {
     return (
@@ -535,20 +543,14 @@ export function DevicePreferenceControl({
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Escape") {
-            setEditing(false);
+            cancel();
           }
         }}
       />
       <Button type="submit" size="xs" disabled={pending || !valid} aria-busy={pending}>
         {pending ? "Saving…" : "Save"}
       </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        size="xs"
-        disabled={pending}
-        onClick={() => setEditing(false)}
-      >
+      <Button type="button" variant="ghost" size="xs" disabled={pending} onClick={cancel}>
         Cancel
       </Button>
     </form>
@@ -672,6 +674,7 @@ export function DeviceCard({ device }: { device: DeviceEntry }) {
                     { onSuccess: onDone },
                   )
                 }
+                onCancel={() => updateMutation.reset()}
               />
               <DeviceDrainButton
                 device={device}
