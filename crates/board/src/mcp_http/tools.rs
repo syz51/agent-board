@@ -998,7 +998,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_update",
         title: "Update Task",
-        description: "Update a task's title, body, acceptance checks, priority, status, auto flag, blockers, or not_before time.",
+        description: "Update a task's title, body, acceptance checks, priority, status, auto flag, blockers, not_before, wait_for_device, or repo.",
         safety: ToolSafety::Write,
         params: || {
             vec![
@@ -1074,7 +1074,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "not_before",
                     s(
-                        "Defer until YYYY-MM-DD/RFC3339, or 'none' to clear.",
+                        "Defer until YYYY-MM-DD/RFC3339; 'none' or null clears.",
                         TIME_MAX,
                     ),
                     false,
@@ -1082,7 +1082,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "wait_for_device",
                     s(
-                        "Park waiting for this device name to heartbeat online, or 'none' to clear.",
+                        "Park waiting for this device name to heartbeat online; 'none' or null clears.",
                         SLUG_MAX,
                     ),
                     false,
@@ -1090,7 +1090,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "repo",
                     s(
-                        "Target repository URL or key (overrides board.repos), or 'none' to clear.",
+                        "Target repository URL or key (overrides board.repos); 'none' or null clears.",
                         board_proto::REPO_KEY_MAX,
                     ),
                     false,
@@ -2991,9 +2991,22 @@ struct TaskUpdateArgs {
     proposal: Option<bool>,
     blockers: Option<Vec<TaskId>>,
     requires: Option<Vec<String>>,
+    /// `null` clears it, as `none` does.
+    #[serde(default, deserialize_with = "null_as_none")]
     not_before: Option<String>,
+    /// `null` clears it, as `none` does.
+    #[serde(default, deserialize_with = "null_as_none")]
     wait_for_device: Option<String>,
+    /// `null` clears it, as `none` does.
+    #[serde(default, deserialize_with = "null_as_none")]
     repo: Option<String>,
+}
+
+/// Reads a present `null` as the string `none`, so it clears like the CLI's `none`.
+fn null_as_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Some(
+        Option::<String>::deserialize(d)?.unwrap_or_else(|| "none".to_owned()),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -3869,6 +3882,140 @@ mod tests {
                 .as_deref(),
             Some("github.com/acme/tool")
         );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn task_update_nullable_field_schemas_document_null_clearing() {
+        let all = tools();
+        let update = all
+            .iter()
+            .find(|t| t.name == "task_update")
+            .expect("task_update tool must exist");
+        let tool_desc = update.description.as_deref().unwrap();
+        assert!(
+            tool_desc.contains("not_before")
+                && tool_desc.contains("wait_for_device")
+                && tool_desc.contains("repo"),
+            "{tool_desc}"
+        );
+        for field in ["not_before", "wait_for_device", "repo"] {
+            let desc = update.input_schema["properties"][field]["description"]
+                .as_str()
+                .unwrap();
+            assert!(
+                desc.contains("'none'") && desc.contains("null"),
+                "{field}: {desc}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn task_update_null_clears_not_before_wait_for_device_and_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_db = dir.path().join("board.sqlite");
+        let db = board_server::Db::open(&server_db).unwrap();
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let token = board_server::create_device(&server_db, &device, true).unwrap();
+        let srv_cfg = board_server::ServerConfig::new(&server_db);
+        let clock = Arc::new(board_server::ManualClock::new(
+            "2026-12-30T12:00:00Z".parse().unwrap(),
+        ));
+        let state = board_server::AppState::new(db, &srv_cfg, clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        let server_url = format!("http://{addr}");
+
+        let user_client = Client::new(&server_url, token, None, None).unwrap();
+        user_client
+            .create_board(&board_proto::CreateBoard {
+                slug: "demo".parse().unwrap(),
+                title: "Demo".to_owned(),
+                goal: String::new(),
+                repos: vec!["github.com/acme/demo".to_owned()],
+                autopilot: true,
+                home_devices: Vec::new(),
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        let mcp = FleetMcp::new(
+            user_client.clone(),
+            "antigravity:mcp-http".parse().unwrap(),
+            device,
+        );
+
+        mcp.call(
+            "task_add",
+            json!({
+                "board": "demo",
+                "title": "Nullable fields task",
+                "not_before": "2027-01-15T00:00:00Z",
+                "wait_for_device": "test-mac",
+                "repo": "acme/demo"
+            }),
+        )
+        .await
+        .unwrap();
+
+        let id: TaskId = "demo-1".parse().unwrap();
+        let initial = user_client.task(&id).await.unwrap().task;
+        assert_eq!(
+            initial.not_before,
+            Some("2027-01-15T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(
+            initial.wait_for_device.as_ref().map(DeviceName::as_str),
+            Some("test-mac")
+        );
+        assert_eq!(initial.repo.as_deref(), Some("github.com/acme/demo"));
+
+        // Omitting all three leaves them untouched.
+        mcp.call(
+            "task_update",
+            json!({"id": "demo-1", "title": "Nullable fields task v2"}),
+        )
+        .await
+        .unwrap();
+        let untouched = user_client.task(&id).await.unwrap().task;
+        assert_eq!(untouched.not_before, initial.not_before);
+        assert_eq!(untouched.wait_for_device, initial.wait_for_device);
+        assert_eq!(untouched.repo, initial.repo);
+
+        // JSON null clears not_before without touching wait_for_device or repo.
+        mcp.call("task_update", json!({"id": "demo-1", "not_before": null}))
+            .await
+            .unwrap();
+        let after_nb = user_client.task(&id).await.unwrap().task;
+        assert_eq!(after_nb.not_before, None);
+        assert_eq!(after_nb.wait_for_device, initial.wait_for_device);
+        assert_eq!(after_nb.repo, initial.repo);
+
+        // JSON null clears wait_for_device without touching repo.
+        mcp.call(
+            "task_update",
+            json!({"id": "demo-1", "wait_for_device": null}),
+        )
+        .await
+        .unwrap();
+        let after_wfd = user_client.task(&id).await.unwrap().task;
+        assert_eq!(after_wfd.not_before, None);
+        assert_eq!(after_wfd.wait_for_device, None);
+        assert_eq!(after_wfd.repo, initial.repo);
+
+        // JSON null clears repo.
+        mcp.call("task_update", json!({"id": "demo-1", "repo": null}))
+            .await
+            .unwrap();
+        let after_repo = user_client.task(&id).await.unwrap().task;
+        assert_eq!(after_repo.not_before, None);
+        assert_eq!(after_repo.wait_for_device, None);
+        assert_eq!(after_repo.repo, None);
 
         server_task.abort();
     }

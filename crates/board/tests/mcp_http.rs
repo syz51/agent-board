@@ -2337,3 +2337,179 @@ async fn oauth_register_enforces_http_rate_limits_pruning_and_row_cap() {
         .unwrap();
     assert_eq!(refreshed.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn mcp_http_task_update_null_sends_explicit_null_patch_and_omitted_leaves_absent() {
+    let stub = common::Stub::start();
+    let agent = common::agent_fixture(
+        "antigravity:mcp-http",
+        "mcp-http",
+        board_proto::AgentState::Idle,
+    );
+    let task = common::task_fixture("demo-1", "Nullable HTTP MCP task");
+    let detail = board_proto::TaskDetail {
+        task: task.clone(),
+        notes: Vec::new(),
+        evidence: Vec::new(),
+        blocks: Vec::new(),
+        children: Vec::new(),
+        child_tasks: Vec::new(),
+        asks: Vec::new(),
+        history: Vec::new(),
+        handles: Default::default(),
+    };
+    stub.on("POST /v1/agents", &agent);
+    stub.on("GET /v1/tasks/demo-1", &detail);
+    stub.on("PATCH /v1/tasks/demo-1", &task);
+
+    let dir = tempfile::tempdir().unwrap();
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr: SocketAddr = gw_listener.local_addr().unwrap();
+    let gateway_url = format!("http://{gw_addr}");
+    let now = Arc::new(Mutex::new(Utc::now()));
+    let clock_ref = now.clone();
+    let clock: Clock = Arc::new(move || *clock_ref.lock().unwrap());
+    let gw_cfg = McpHttpConfig {
+        listen: gw_addr.to_string(),
+        public_url: gateway_url.clone(),
+        board_server: stub.url.clone(),
+        oauth_db: dir.path().join("mcp-oauth.db"),
+        device: "mcp-http".to_owned(),
+        agent_id: "antigravity:mcp-http".to_owned(),
+        allowed_redirect_prefixes: DEFAULT_REDIRECT_PREFIXES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        board_token: Some("stub-user-token".to_owned()),
+        passphrase: Some(PASSPHRASE.to_owned()),
+        static_client_id: Some("static-gemini-client".to_owned()),
+        static_client_secret: Some("static+gemini/secret=xyz".to_owned()),
+    };
+    let (router, _store) = build_router(&gw_cfg, clock).unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            gw_listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Obtain a bearer token via the static OAuth client authorization_code + PKCE flow.
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let verifier = "static_verifier_0123456789_abcdefghijklmnopqrstuvwxyz_99";
+    let challenge = pkce_challenge(verifier);
+    let auth_get = http
+        .get(format!("{gateway_url}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", "static-gemini-client"),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_get.status(), StatusCode::OK);
+    let req_id = extract_hidden_request_id(&auth_get.text().await.unwrap());
+    let auth_post = http
+        .post(format!("{gateway_url}/oauth/authorize"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_body(&[
+            ("request_id", req_id.as_str()),
+            ("passphrase", PASSPHRASE),
+            ("decision", "approve"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_post.status(), StatusCode::SEE_OTHER);
+    let loc = url::Url::parse(
+        auth_post
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let code = loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let basic = STANDARD.encode("static-gemini-client:static%2Bgemini%2Fsecret%3Dxyz");
+    let tok_resp = http
+        .post(format!("{gateway_url}/oauth/token"))
+        .header("Authorization", format!("Basic {basic}"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_body(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", verifier),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok_json: Value = tok_resp.json().await.unwrap();
+    let token = tok_json["access_token"].as_str().unwrap().to_owned();
+
+    let calls = [
+        (1, json!({"id": "demo-1", "not_before": null})),
+        (2, json!({"id": "demo-1", "wait_for_device": null})),
+        (3, json!({"id": "demo-1", "repo": null})),
+        (4, json!({"id": "demo-1", "priority": "p2"})),
+    ];
+    for (id, arguments) in calls {
+        let resp = http
+            .post(format!("{gateway_url}/mcp"))
+            .bearer_auth(&token)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "task_update", "arguments": arguments}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert!(
+            !body["result"]["isError"].as_bool().unwrap_or(false),
+            "{body}"
+        );
+    }
+
+    let patches = stub.requests_to("PATCH /v1/tasks/demo-1");
+    assert_eq!(patches.len(), 4);
+
+    // 1. not_before: null -> explicit null; other two omitted.
+    assert_eq!(patches[0].body.get("not_before"), Some(&Value::Null));
+    assert_eq!(patches[0].body.get("wait_for_device"), None);
+    assert_eq!(patches[0].body.get("repo"), None);
+
+    // 2. wait_for_device: null -> explicit null; other two omitted.
+    assert_eq!(patches[1].body.get("not_before"), None);
+    assert_eq!(patches[1].body.get("wait_for_device"), Some(&Value::Null));
+    assert_eq!(patches[1].body.get("repo"), None);
+
+    // 3. repo: null -> explicit null; other two omitted.
+    assert_eq!(patches[2].body.get("not_before"), None);
+    assert_eq!(patches[2].body.get("wait_for_device"), None);
+    assert_eq!(patches[2].body.get("repo"), Some(&Value::Null));
+
+    // 4. Omitting all three leaves all three keys absent from PATCH.
+    assert_eq!(patches[3].body.get("not_before"), None);
+    assert_eq!(patches[3].body.get("wait_for_device"), None);
+    assert_eq!(patches[3].body.get("repo"), None);
+
+    server.abort();
+}
