@@ -13,7 +13,7 @@ use board_proto::{
     ASK_OPTION_CHARS_MAX, AgentId, AgentSource, AskKind, BoardSlug, CreateFeedback,
     EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX, FEEDBACK_ABOUT_MAX, FeedbackActivity, NoteKind,
     PATH_CHARS_MAX, Priority, RESOLUTION_REASON_CHARS_MAX, ResolutionKind, ResolveFeedback,
-    SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, TaskId, TaskStatus,
+    SUMMARY_CHARS_MAX, SecretDelivery, SnapshotFormat, SnapshotKind, TaskId, TaskSize, TaskStatus,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage, ClientRequest,
@@ -32,7 +32,7 @@ use crate::client::TaskQuery;
 use crate::config::Home;
 use crate::host_tools::{
     self, HostProjectsListArgs, HostSessionLaunchArgs, HostSessionReadArgs, HostSessionSendArgs,
-    HostSessionsListArgs, StdioHostContext,
+    HostSessionStatusFilter, HostSessionsListArgs, StdioHostContext,
 };
 use crate::ops::{
     self, BODY_AIM_CHARS, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS,
@@ -143,9 +143,65 @@ fn strings(description: &str, max: usize) -> Value {
     })
 }
 
-fn one_of(values: &[&str], description: &str) -> Value {
+/// Wire spellings of a unit-variant enum, minus any `#[serde(other)]` catch-all variant
+/// and any `hidden` values kept out of MCP schemas on purpose.
+fn enum_schema_values<T>(hidden: &[&str]) -> Vec<&'static str>
+where
+    T: DeserializeOwned + PartialEq,
+{
+    let values = ops::enum_values::<T>();
+    debug_assert!(
+        !values.is_empty() && values.iter().all(|v| ops::parse_enum::<T>(v).is_ok()),
+        "{} is not a unit-variant enum with derived Deserialize",
+        std::any::type_name::<T>()
+    );
+    debug_assert!(
+        hidden.iter().all(|h| values.contains(h)),
+        "hidden value not found in {} ({values:?})",
+        std::any::type_name::<T>()
+    );
+    // An open enum's `#[serde(other)]` catch-all variant deserializes arbitrary unknown
+    // strings; detect it dynamically so no catch-all variant ever appears in an MCP schema.
+    let catch_all = serde_json::from_value::<T>(Value::String(
+        "\0__board_mcp_unknown_enum_probe__".to_owned(),
+    ))
+    .ok();
+    let filtered: Vec<&'static str> = values
+        .iter()
+        .copied()
+        .filter(|value| !hidden.contains(value))
+        .filter(|value| {
+            catch_all
+                .as_ref()
+                .is_none_or(|other| ops::parse_enum::<T>(value).ok().as_ref() != Some(other))
+        })
+        .collect();
+    debug_assert!(
+        !filtered.is_empty(),
+        "{} produced no visible enum values",
+        std::any::type_name::<T>()
+    );
+    filtered
+}
+
+fn one_of_values(values: &[&str], description: &str) -> Value {
     let max = values.iter().map(|v| v.len()).max().unwrap_or(0);
     json!({"type": "string", "enum": values, "maxLength": max, "description": description})
+}
+
+fn one_of<T: DeserializeOwned + PartialEq>(description: &str) -> Value {
+    one_of_hiding::<T>(&[], description)
+}
+
+fn one_of_hiding<T: DeserializeOwned + PartialEq>(hidden: &[&str], description: &str) -> Value {
+    let values = enum_schema_values::<T>(hidden);
+    one_of_values(&values, description)
+}
+
+fn one_of_or_none<T: DeserializeOwned + PartialEq>(description: &str) -> Value {
+    let mut values = enum_schema_values::<T>(&[]);
+    values.push("none");
+    one_of_values(&values, description)
 }
 
 /// A handoff field, its limit stated in words: `maxLength` alone does not stop every client.
@@ -164,14 +220,6 @@ fn task_arg(description: &str) -> Value {
     s(description, TASK_ID_MAX)
 }
 
-const STATUSES: &[&str] = &["open", "doing", "blocked", "review", "done", "dropped"];
-const PRIORITIES: &[&str] = &["p1", "p2", "p3"];
-const SIZES: &[&str] = &["xs", "s", "m", "l"];
-const SIZES_OR_NONE: &[&str] = &["xs", "s", "m", "l", "none"];
-const ACTIVITIES: &[&str] = &[
-    "explore", "research", "design", "plan", "build", "verify", "review", "operate", "other",
-];
-
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_snapshot",
@@ -182,8 +230,7 @@ const TOOLS: &[ToolSpec] = &[
             vec![
                 (
                     "kind",
-                    one_of(
-                        &["full", "delta", "alerts"],
+                    one_of::<SnapshotKind>(
                         "full (default), delta since last call, or alerts only.",
                     ),
                     false,
@@ -382,8 +429,8 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
-                ("priority", one_of(PRIORITIES, "Default p2."), false),
-                ("size", one_of(SIZES, "Size: xs|s|m|l."), false),
+                ("priority", one_of::<Priority>("Default p2."), false),
+                ("size", one_of::<TaskSize>("Size: xs|s|m|l."), false),
                 ("rank_top", b("Rank 1 (user work)."), false),
                 ("before", task_arg("Before this task."), false),
                 ("after", task_arg("After this task."), false),
@@ -453,7 +500,7 @@ const TOOLS: &[ToolSpec] = &[
         params: || {
             vec![
                 ("id", task_arg("Task id."), true),
-                ("status", one_of(STATUSES, "New status."), false),
+                ("status", one_of::<TaskStatus>("New status."), false),
                 (
                     "title",
                     s(
@@ -481,7 +528,7 @@ const TOOLS: &[ToolSpec] = &[
                     s("New acceptance checks.", limits().body_chars),
                     false,
                 ),
-                ("priority", one_of(PRIORITIES, "New priority."), false),
+                ("priority", one_of::<Priority>("New priority."), false),
                 (
                     "rank",
                     json!({
@@ -495,7 +542,7 @@ const TOOLS: &[ToolSpec] = &[
                 ("after", task_arg("Place after this task."), false),
                 (
                     "size",
-                    one_of(SIZES_OR_NONE, "Size xs|s|m|l; none clears."),
+                    one_of_or_none::<TaskSize>("Size xs|s|m|l; none clears."),
                     false,
                 ),
                 ("cooled", b("true cools to Icebox; false revives."), false),
@@ -685,7 +732,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "kind",
-                    one_of(&["note", "finding", "decision"], "Default note."),
+                    one_of_hiding::<NoteKind>(&["feedback"], "Default note."),
                     false,
                 ),
             ]
@@ -821,11 +868,7 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     true,
                 ),
-                (
-                    "kind",
-                    one_of(&["decision", "action"], "Default decision."),
-                    false,
-                ),
+                ("kind", one_of::<AskKind>("Default decision."), false),
                 (
                     "options",
                     strings(
@@ -906,7 +949,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "activity",
-                    one_of(ACTIVITIES, "What you were doing."),
+                    one_of::<FeedbackActivity>("What you were doing."),
                     false,
                 ),
             ]
@@ -922,10 +965,7 @@ const TOOLS: &[ToolSpec] = &[
                 ("id", task_arg("The feedback item."), true),
                 (
                     "kind",
-                    one_of(
-                        &["routed", "duplicate", "forwarded", "declined", "fixed"],
-                        "How it is resolved.",
-                    ),
+                    one_of::<ResolutionKind>("How it is resolved."),
                     true,
                 ),
                 (
@@ -960,11 +1000,7 @@ const TOOLS: &[ToolSpec] = &[
         ),
         params: || {
             vec![
-                (
-                    "action",
-                    one_of(&["watch", "unwatch", "list"], "Default: watch."),
-                    false,
-                ),
+                ("action", one_of::<PrWatchAction>("Default: watch."), false),
                 ("pr_url", s("GitHub PR URL.", 500), false),
                 ("session_id", s("Session id (default: yours).", 256), false),
                 ("task", task_arg("Linked task id."), false),
@@ -1013,7 +1049,7 @@ const TOOLS: &[ToolSpec] = &[
                     }),
                     false,
                 ),
-                ("delivery", one_of(&["file", "ref"], "Default file."), false),
+                ("delivery", one_of::<SecretDelivery>("Default file."), false),
                 (
                     "ttl_secs",
                     json!({
@@ -1092,10 +1128,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "status",
-                    one_of(
-                        &["all", "running", "idle"],
-                        "Session status (default: all).",
-                    ),
+                    one_of::<HostSessionStatusFilter>("Session status (default: all)."),
                     false,
                 ),
                 ("active", b("Only running sessions."), false),
@@ -1788,7 +1821,7 @@ impl BoardMcp {
             }
             "pr_watch" => {
                 let a: PrWatchArgs = parse(name, args)?;
-                let action = a.action.as_deref().unwrap_or("watch");
+                let action = a.action.unwrap_or_default();
                 let session = a.session_id.or_else(|| {
                     ctx.client.agent().map(|id| {
                         if matches!(
@@ -1816,7 +1849,7 @@ impl BoardMcp {
                 let hosts = crate::pr_watch::PrWatchHosts::new(host.as_deref(), &extra_refs);
                 let gh = crate::gh::GhCli::locate();
                 let cmd = match action {
-                    "watch" => {
+                    PrWatchAction::Watch => {
                         let pr_url = a.pr_url.ok_or_else(|| {
                             anyhow::anyhow!("pr_watch action=watch requires pr_url")
                         })?;
@@ -1831,19 +1864,16 @@ impl BoardMcp {
                             no_initial_fetch: false,
                         }
                     }
-                    "unwatch" => {
+                    PrWatchAction::Unwatch => {
                         let pr_url = a.pr_url.ok_or_else(|| {
                             anyhow::anyhow!("pr_watch action=unwatch requires pr_url")
                         })?;
                         crate::pr_cli::PrCommand::Unwatch { pr_url, session }
                     }
-                    "list" => crate::pr_cli::PrCommand::List {
+                    PrWatchAction::List => crate::pr_cli::PrCommand::List {
                         all: false,
                         session,
                     },
-                    other => anyhow::bail!(
-                        "invalid pr_watch action {other:?}; expected watch, unwatch, or list"
-                    ),
                 };
                 crate::pr_cli::execute_local_with_hosts(
                     &ctx.home,
@@ -2315,10 +2345,19 @@ struct AskIdArgs {
     id: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PrWatchAction {
+    #[default]
+    Watch,
+    Unwatch,
+    List,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrWatchArgs {
-    action: Option<String>,
+    action: Option<PrWatchAction>,
     pr_url: Option<String>,
     session_id: Option<String>,
     task: Option<TaskId>,
@@ -3264,6 +3303,159 @@ mod tests {
                 && add_claim_desc.contains("ancestor")
                 && add_claim_desc.contains("yours"),
             "task_add.claim description must name the review-blocker exception: {add_claim_desc}"
+        );
+    }
+
+    #[test]
+    fn mcp_enum_schemas_come_from_wire_types_and_exclude_unknown_catch_alls() {
+        let tools = tools();
+        let mut enum_count = 0usize;
+
+        fn walk(tool: &str, path: &str, schema: &Value, enum_count: &mut usize) {
+            if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+                *enum_count += 1;
+                assert!(!values.is_empty(), "{tool}.{path} enum must not be empty");
+                for val in values {
+                    let s = val.as_str().unwrap_or_else(|| {
+                        panic!("{tool}.{path} enum value is not a string: {val}")
+                    });
+                    assert!(
+                        !s.eq_ignore_ascii_case("unknown"),
+                        "{tool}.{path} MCP enum must not offer catch-all unknown variant: {values:?}"
+                    );
+                }
+            }
+            if let Some(items) = schema.get("items") {
+                walk(tool, &format!("{path}[]"), items, enum_count);
+            }
+            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                for (name, prop) in props {
+                    walk(tool, &format!("{path}.{name}"), prop, enum_count);
+                }
+            }
+        }
+
+        for tool in &tools {
+            walk(
+                &tool.name,
+                "",
+                &Value::Object((*tool.input_schema).clone()),
+                &mut enum_count,
+            );
+        }
+        assert_eq!(enum_count, 13, "expected 13 enum schemas across MCP tools");
+
+        // Open proto enums carry a `#[serde(other)] Unknown` variant in `ops::enum_values`,
+        // and `enum_schema_values` strips it while keeping every real variant (including
+        // `FeedbackActivity::Other`).
+        for (raw, filtered) in [
+            (
+                ops::enum_values::<TaskSize>(),
+                enum_schema_values::<TaskSize>(&[]),
+            ),
+            (
+                ops::enum_values::<FeedbackActivity>(),
+                enum_schema_values::<FeedbackActivity>(&[]),
+            ),
+            (
+                ops::enum_values::<ResolutionKind>(),
+                enum_schema_values::<ResolutionKind>(&[]),
+            ),
+            (
+                ops::enum_values::<SecretDelivery>(),
+                enum_schema_values::<SecretDelivery>(&[]),
+            ),
+        ] {
+            assert!(
+                raw.contains(&"unknown"),
+                "expected open proto enum to report unknown in raw enum_values: {raw:?}"
+            );
+            assert!(
+                !filtered.contains(&"unknown"),
+                "enum_schema_values must exclude catch-all unknown: {filtered:?}"
+            );
+            assert_eq!(filtered.len() + 1, raw.len());
+        }
+        assert!(
+            enum_schema_values::<FeedbackActivity>(&[]).contains(&"other"),
+            "FeedbackActivity::Other is a real value, not a #[serde(other)] catch-all"
+        );
+
+        // Even a catch-all variant with a spelling other than `"unknown"` is stripped
+        // dynamically without hardcoding variant names.
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum SyntheticOpen {
+            Alpha,
+            Beta,
+            #[serde(other)]
+            Unrecognized,
+        }
+        assert_eq!(
+            enum_schema_values::<SyntheticOpen>(&[]),
+            vec!["alpha", "beta"]
+        );
+
+        // Spot-check the generated MCP schemas against the wire types (and hidden/none rules).
+        let enum_for = |tool_name: &str, prop: &str| -> Vec<String> {
+            let t = tools.iter().find(|t| t.name == tool_name).unwrap();
+            t.input_schema["properties"][prop]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            enum_for("board_snapshot", "kind"),
+            enum_schema_values::<SnapshotKind>(&[])
+        );
+        assert_eq!(
+            enum_for("task_add", "priority"),
+            enum_schema_values::<Priority>(&[])
+        );
+        assert_eq!(
+            enum_for("task_add", "size"),
+            enum_schema_values::<TaskSize>(&[])
+        );
+        assert_eq!(
+            enum_for("task_update", "status"),
+            enum_schema_values::<TaskStatus>(&[])
+        );
+        assert_eq!(
+            enum_for("task_update", "priority"),
+            enum_schema_values::<Priority>(&[])
+        );
+        let mut expected_update_sizes = enum_schema_values::<TaskSize>(&[]);
+        expected_update_sizes.push("none");
+        assert_eq!(enum_for("task_update", "size"), expected_update_sizes);
+        assert_eq!(
+            enum_for("task_note", "kind"),
+            vec!["note", "finding", "decision"]
+        );
+        assert_eq!(
+            enum_for("ask_user", "kind"),
+            enum_schema_values::<AskKind>(&[])
+        );
+        assert_eq!(
+            enum_for("feedback", "activity"),
+            enum_schema_values::<FeedbackActivity>(&[])
+        );
+        assert_eq!(
+            enum_for("feedback_resolve", "kind"),
+            enum_schema_values::<ResolutionKind>(&[])
+        );
+        assert_eq!(
+            enum_for("pr_watch", "action"),
+            enum_schema_values::<PrWatchAction>(&[])
+        );
+        assert_eq!(
+            enum_for("request_secret", "delivery"),
+            enum_schema_values::<SecretDelivery>(&[])
+        );
+        assert_eq!(
+            enum_for("host_sessions_list", "status"),
+            enum_schema_values::<HostSessionStatusFilter>(&[])
         );
     }
 }

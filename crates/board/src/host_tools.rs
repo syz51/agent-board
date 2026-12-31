@@ -68,6 +68,16 @@ impl HostProjectsListArgs {
     }
 }
 
+/// Filter value for `host_sessions_list`'s `status` parameter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostSessionStatusFilter {
+    #[default]
+    All,
+    Running,
+    Idle,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostSessionsListArgs {
@@ -82,9 +92,12 @@ pub struct HostSessionsListArgs {
 impl HostSessionsListArgs {
     pub fn validate(&self) -> Result<()> {
         if let Some(status) = self.status.as_deref()
-            && !matches!(status, "all" | "running" | "idle")
+            && ops::parse_enum::<HostSessionStatusFilter>(status).is_err()
         {
-            bail!("invalid status {status:?}; use all, running, or idle");
+            bail!(
+                "invalid status {status:?}; use {}",
+                ops::enum_values::<HostSessionStatusFilter>().join(", ")
+            );
         }
         if let Some(limit) = self.limit
             && !(SESSIONS_LIMIT_MIN..=SESSIONS_LIMIT_MAX).contains(&limit)
