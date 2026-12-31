@@ -467,6 +467,58 @@ pub fn is_transient_unavailable(err: &anyhow::Error) -> bool {
     is_unreachable(err) || err.chain().any(|cause| cause.is::<TransientGatewayError>())
 }
 
+/// Whether `err` is any request/connect/body timeout.
+fn is_timeout_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<RequestTimeout>()
+            || cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+    })
+}
+
+fn format_timeout_duration(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{}s", d.as_secs())
+    } else if d < Duration::from_secs(1) {
+        format!("{}ms", d.as_millis())
+    } else {
+        format!("{:.1}s", d.as_secs_f64())
+    }
+}
+
+/// Adds actionable next-step guidance on top of a timeout error while keeping the underlying
+/// `reqwest::Error` / `RequestTimeout` in the error chain for `is_unreachable` and friends.
+fn annotate_timeout_error(
+    err: anyhow::Error,
+    timeout: Option<Duration>,
+    retry: Retry,
+) -> anyhow::Error {
+    if !is_timeout_error(&err) {
+        return err;
+    }
+    let waited = match timeout {
+        Some(limit) => format!("within {}", format_timeout_duration(limit)),
+        None => "in time".to_owned(),
+    };
+    if is_connect_timeout_error(&err) {
+        return err.context(format!(
+            "board server did not answer {waited} (connection timed out): \
+             no change was sent, so check your network and server health, then repeat the command"
+        ));
+    }
+    let advice = match retry {
+        Retry::Never => "check with a read whether this change took effect before you repeat it",
+        Retry::Idempotent => {
+            "this call is idempotent, so check server health or repeat it in a few seconds"
+        }
+        Retry::Unreached | Retry::Unanswered => {
+            "no change was sent, so check server health or repeat it in a few seconds"
+        }
+    };
+    err.context(format!("board server did not answer {waited}: {advice}"))
+}
+
 /// Whether `err` is a fast connection failure (`is_connect() && !is_timeout()`, e.g. TLS
 /// handshake EOF or transient reset) where no HTTP request bytes reached the server.
 fn is_fast_connect_error(err: &anyhow::Error) -> bool {
@@ -825,8 +877,8 @@ pub struct SchedulerHoldsQuery {
     pub limit: u32,
 }
 
-/// How long a long-running process (the daemon, the MCP server) waits for one answer, so a
-/// server that accepts and never answers cannot hold it up.
+/// How long the CLI, daemon, and MCP server wait for one answer, so a server that accepts
+/// and never answers cannot hold them up.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Minimum per-request timeout for [`Client::surface_task`] (`POST /v1/tasks/{id}/surface`),
@@ -1181,7 +1233,7 @@ impl Client {
                                 tokio::time::sleep(*delay).await;
                             }
                             if !has_retry_budget(Duration::ZERO, deadline) {
-                                return Err(err);
+                                return Err(annotate_timeout_error(err, self.timeout, retry));
                             }
                             connect_timeout_delays = rest;
                             continue;
@@ -1197,7 +1249,7 @@ impl Client {
                                 tokio::time::sleep(*delay).await;
                             }
                             if !has_retry_budget(Duration::ZERO, deadline) {
-                                return Err(err);
+                                return Err(annotate_timeout_error(err, self.timeout, retry));
                             }
                             send_delays = rest;
                             continue;
@@ -1214,16 +1266,19 @@ impl Client {
                                 tokio::time::sleep(*delay).await;
                             }
                             if !has_retry_budget(Duration::ZERO, deadline) {
-                                return Err(err);
+                                return Err(annotate_timeout_error(err, self.timeout, retry));
                             }
                             read_delays = rest;
                             continue;
                         }
-                        return Err(err);
+                        return Err(annotate_timeout_error(err, self.timeout, retry));
                     }
                 }
             } else {
-                break self.send_once(req, attempt_timeout).await?;
+                break self
+                    .send_once(req, attempt_timeout)
+                    .await
+                    .map_err(|err| annotate_timeout_error(err, self.timeout, retry))?;
             }
         };
         if status.is_success() {
@@ -1815,7 +1870,8 @@ impl Client {
                 .and_then(|sent| Ok(sent?)),
             None => Ok(req.send().await?),
         }
-        .context("board server unreachable")?;
+        .context("board server unreachable")
+        .map_err(|err| annotate_timeout_error(err, self.timeout, Retry::Unanswered))?;
         note_server_build(resp.headers());
         if !resp.status().is_success() {
             let status = resp.status();
@@ -2318,7 +2374,8 @@ impl Client {
                 .and_then(|sent| Ok(sent?)),
             None => Ok(req.send().await?),
         }
-        .context("board server unreachable")?;
+        .context("board server unreachable")
+        .map_err(|err| annotate_timeout_error(err, self.timeout, Retry::Unanswered))?;
         note_server_build(resp.headers());
         if !resp.status().is_success() {
             let status = resp.status();
@@ -3978,6 +4035,86 @@ mod tests {
                 "non-idempotent PATCH must never retry on {kind}"
             );
         }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn timeout_errors_include_actionable_next_steps_for_reads_writes_and_idempotent_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _hold = socket;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let agent: AgentId = "antigravity:test-timeout-msg".parse().unwrap();
+        let task_id: TaskId = "acme-1".parse().unwrap();
+        let client = Client::new(
+            &url,
+            "tok".into(),
+            Some(agent.clone()),
+            Some(Duration::from_millis(80)),
+        )
+        .unwrap();
+
+        // Read timeout says no change was sent and advises checking health / repeating.
+        let read_err = client.boards().await.unwrap_err();
+        let read_msg = format!("{read_err:#}");
+        assert!(is_unreachable(&read_err) && is_transient_unavailable(&read_err));
+        assert!(
+            read_msg.contains("board server did not answer within 80ms")
+                && read_msg.contains("no change was sent")
+                && read_msg.contains("repeat"),
+            "{read_msg}"
+        );
+
+        // Non-idempotent write timeout advises checking with a read before repeating.
+        let write_err = client.task_action(&task_id, "claim").await.unwrap_err();
+        let write_msg = format!("{write_err:#}");
+        assert!(is_unreachable(&write_err) && is_transient_unavailable(&write_err));
+        assert!(
+            write_msg.contains("board server did not answer within 80ms")
+                && write_msg.contains("check with a read whether this change took effect"),
+            "{write_msg}"
+        );
+
+        // Idempotent write (`POST /v1/leases`) advises that repeating is safe.
+        let lease_err = client
+            .lease(&CreateLeases {
+                agent,
+                repo: "github.com/acme/web".into(),
+                globs: vec!["src/lib.rs".into()],
+                task: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap_err();
+        let lease_msg = format!("{lease_err:#}");
+        assert!(is_unreachable(&lease_err) && is_transient_unavailable(&lease_err));
+        assert!(
+            lease_msg.contains("board server did not answer within 80ms")
+                && lease_msg.contains("idempotent")
+                && lease_msg.contains("repeat"),
+            "{lease_msg}"
+        );
+
+        // Stream opening timeout also carries actionable guidance and stays unreachable.
+        let stream_err = client.event_stream(None).await.unwrap_err();
+        let stream_msg = format!("{stream_err:#}");
+        assert!(is_unreachable(&stream_err));
+        assert!(
+            stream_msg.contains("board server did not answer within 80ms")
+                && stream_msg.contains("repeat"),
+            "{stream_msg}"
+        );
 
         srv.abort();
     }
