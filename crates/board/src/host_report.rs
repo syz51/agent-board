@@ -882,7 +882,9 @@ pub async fn run_cli(
             .context("no device token found: run `board login` or set `token_file` in --config")?,
     };
 
-    let client = Client::new(&server, token, None, Some(Duration::from_secs(30)))?;
+    let client = Client::new(&server, token, None, Some(Duration::from_secs(30)))?
+        .with_read_retries(crate::client::READ_RETRY_DELAYS)
+        .with_connect_retries(crate::client::CONNECT_RETRY_DELAYS);
     let summary = collect_and_push(&client, &host, Some(&telemetry), schedules.as_ref()).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&summary)?);

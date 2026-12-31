@@ -704,13 +704,19 @@ pub(crate) fn build_rpc_client(
                 "run `board login` with a --user token or set BOARD_TOKEN",
             )
         })?;
-    Client::new(server, token, None, Some(crate::client::REQUEST_TIMEOUT)).map_err(|err| {
-        HostError::new(
-            "client_error",
-            format!("{err:#}"),
-            "check `server` in config.toml and retry",
-        )
-    })
+    Client::new(server, token, None, Some(crate::client::REQUEST_TIMEOUT))
+        .map(|client| {
+            client
+                .with_read_retries(crate::client::READ_RETRY_DELAYS)
+                .with_connect_retries(crate::client::CONNECT_RETRY_DELAYS)
+        })
+        .map_err(|err| {
+            HostError::new(
+                "client_error",
+                format!("{err:#}"),
+                "check `server` in config.toml and retry",
+            )
+        })
 }
 
 pub(crate) fn require_local_host<'a>(

@@ -589,6 +589,11 @@ async fn execute_remote(
             )
         })?;
     let client = Client::new(server, token, None, Some(crate::client::REQUEST_TIMEOUT))
+        .map(|client| {
+            client
+                .with_read_retries(crate::client::READ_RETRY_DELAYS)
+                .with_connect_retries(crate::client::CONNECT_RETRY_DELAYS)
+        })
         .map_err(|err| HostError::new("client_error", format!("{err:#}"), "check board config"))?;
 
     let (method, params) = match command {

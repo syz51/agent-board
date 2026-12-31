@@ -400,14 +400,19 @@ impl fmt::Display for RequestTimeout {
 
 impl std::error::Error for RequestTimeout {}
 
-/// Whether `err` is the server not answering with a complete response (no connection, no
-/// answer in time, or a connection/body drop mid-stream), rather than a complete HTTP error
-/// answer or JSON decode error.
+/// Whether `err` is the server not answering with a complete response (no connection, DNS
+/// resolution failure, no answer in time, or a connection/body drop mid-stream), rather than a
+/// complete HTTP error answer or JSON decode error.
 pub fn is_unreachable(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.is::<RequestTimeout>()
             || cause.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-                e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
+                e.is_connect()
+                    || e.is_dns()
+                    || e.is_timeout()
+                    || e.is_request()
+                    || e.is_body()
+                    || e.is_decode()
             })
     })
 }
@@ -519,24 +524,25 @@ fn annotate_timeout_error(
     err.context(format!("board server did not answer {waited}: {advice}"))
 }
 
-/// Whether `err` is a fast connection failure (`is_connect() && !is_timeout()`, e.g. TLS
-/// handshake EOF or transient reset) where no HTTP request bytes reached the server.
+/// Whether `err` is a fast connection or DNS lookup failure
+/// (`(is_connect() || is_dns()) && !is_timeout()`, e.g. transient DNS resolution blip, TLS
+/// handshake EOF, or transient reset) where no HTTP request bytes reached the server.
 fn is_fast_connect_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_connect() && !e.is_timeout())
+            .is_some_and(|e| (e.is_connect() || e.is_dns()) && !e.is_timeout())
     })
 }
 
-/// Whether `err` is a connection timeout (`is_connect() && is_timeout()`, e.g. a stalled TCP
-/// or TLS handshake over a high-RTT/proxied link) where no HTTP request bytes reached the
-/// server.
+/// Whether `err` is a connection or DNS timeout (`(is_connect() || is_dns()) && is_timeout()`,
+/// e.g. a stalled DNS lookup or TCP/TLS handshake over a high-RTT/proxied link) where no HTTP
+/// request bytes reached the server.
 fn is_connect_timeout_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_connect() && e.is_timeout())
+            .is_some_and(|e| (e.is_connect() || e.is_dns()) && e.is_timeout())
     })
 }
 
@@ -548,7 +554,7 @@ fn has_retry_budget(delay: Duration, deadline: Option<tokio::time::Instant>) -> 
 /// Whether `err` is a transient `SendRequest` connection error (e.g. a stale pooled
 /// keep-alive socket reset by peer `Connection reset by peer` / `os error 54`, `EPIPE`,
 /// early EOF, or HTTP/2 connection closure before a response arrives), excluding timeouts
-/// and connect failures.
+/// and connect/DNS failures.
 ///
 /// Safe to retry only on idempotent requests (reads and idempotent writes such as
 /// `POST /v1/leases`), because `SendRequest` can also fail after a non-idempotent
@@ -557,7 +563,7 @@ fn is_transient_send_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_request() && !e.is_timeout() && !e.is_connect())
+            .is_some_and(|e| e.is_request() && !e.is_timeout() && !e.is_connect() && !e.is_dns())
     })
 }
 
@@ -900,10 +906,14 @@ pub const READ_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(1), Duration::f
 /// a stalled connect leaves time within the overall request deadline for a bounded retry.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The pauses before each repeat of a request whose connection failed fast before any HTTP
-/// bytes were sent (`is_connect() && !is_timeout()`, safe for reads and writes).
-pub const CONNECT_RETRY_DELAYS: &[Duration] =
-    &[Duration::from_millis(50), Duration::from_millis(200)];
+/// The pauses before each repeat of a request whose DNS lookup or connection failed fast
+/// before any HTTP bytes were sent (`(is_connect() || is_dns()) && !is_timeout()`, safe for
+/// reads and writes).
+pub const CONNECT_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+];
 
 /// The pause before repeating a request whose TCP/TLS connection timed out before any HTTP
 /// bytes were sent (`is_connect() && is_timeout()`, safe for reads and writes). Bounded to
@@ -1118,14 +1128,24 @@ impl Client {
         }
     }
 
-    /// The same client repeating any request whose connection failed fast before HTTP bytes
-    /// were sent (`is_connect() && !is_timeout()`) after each of `delays` in turn; safe for
-    /// both reads and writes. Empty tries once.
+    /// The same client repeating any request whose DNS lookup or connection failed fast before
+    /// HTTP bytes were sent (`(is_connect() || is_dns()) && !is_timeout()`) after each of
+    /// `delays` in turn; safe for both reads and writes. Empty tries once.
     pub fn with_connect_retries(self, delays: &'static [Duration]) -> Self {
         Self {
             connect_retries: delays,
             ..self
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_retries(&self) -> &'static [Duration] {
+        self.read_retries
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_retries(&self) -> &'static [Duration] {
+        self.connect_retries
     }
 
     /// The same client repeating any request whose connection timed out before HTTP bytes
@@ -4120,6 +4140,245 @@ mod tests {
             stream_msg.contains("board server did not answer within 80ms")
                 && stream_msg.contains("repeat"),
             "{stream_msg}"
+        );
+
+        srv.abort();
+    }
+
+    /// Test-only DNS resolver that fails the first `fail_first` lookups with a transient
+    /// resolver error matching `Name or service not known`, then resolves to `addr`.
+    struct FlakyDnsResolver {
+        fail_first: usize,
+        addr: std::net::SocketAddr,
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl reqwest::dns::Resolve for FlakyDnsResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let attempt = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt < self.fail_first {
+                return Box::pin(async {
+                    Err(BoxError::from(std::io::Error::other(
+                        "failed to lookup address information: Name or service not known",
+                    )))
+                });
+            }
+            let addr = self.addr;
+            Box::pin(async move {
+                let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(addr));
+                Ok(addrs)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_errors_retry_with_bounded_backoff_for_reads_leases_and_writes_without_duplicate_writes()
+     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        static FAST_DNS_RETRIES: &[Duration] = &[
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+        ];
+
+        assert_eq!(CONNECT_RETRY_DELAYS.len(), 3);
+        assert!(CONNECT_RETRY_DELAYS.iter().all(|d| !d.is_zero()));
+
+        let agent: AgentId = "antigravity:test-dns-retry".parse().unwrap();
+        let task_id: TaskId = "acme-1".parse().unwrap();
+        let task_body = test_task_json("acme-1");
+        let lease_req = CreateLeases {
+            agent: agent.clone(),
+            repo: "github.com/acme/app".into(),
+            globs: vec!["src/lib.rs".into()],
+            task: Some(task_id.clone()),
+            ttl_secs: None,
+        };
+        let lease_body = serde_json::to_string(&LeaseResult {
+            leases: vec![Lease {
+                id: 91,
+                agent: agent.clone(),
+                task: Some(task_id.clone()),
+                repo: "github.com/acme/app".into(),
+                glob: "src/lib.rs".into(),
+                expires_at: "2026-12-25T12:00:00Z".parse().unwrap(),
+                created_at: None,
+            }],
+            conflicts: vec![],
+            later_conflicts: vec![],
+            warning: None,
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://board.test:{}", addr.port());
+        let http_requests = Arc::new(AtomicUsize::new(0));
+        let reqs_bg = Arc::clone(&http_requests);
+        let task_body_bg = task_body.clone();
+        let lease_body_bg = lease_body.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let reqs_bg = Arc::clone(&reqs_bg);
+                let task_body_bg = task_body_bg.clone();
+                let lease_body_bg = lease_body_bg.clone();
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if socket.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    let Ok(req_bytes) = read_http_request(&mut socket, first[0]).await else {
+                        return;
+                    };
+                    reqs_bg.fetch_add(1, Ordering::SeqCst);
+                    let req_line = String::from_utf8_lossy(&req_bytes);
+                    let body = if req_line.starts_with("GET ") {
+                        "[]"
+                    } else if req_line.starts_with("POST /v1/leases ") {
+                        lease_body_bg.as_str()
+                    } else {
+                        task_body_bg.as_str()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let build_dns_client =
+            |fail_first: usize, delays: &'static [Duration], timeout: Option<Duration>| {
+                let dns_attempts = Arc::new(AtomicUsize::new(0));
+                let http = reqwest::Client::builder().dns_resolver(Arc::new(FlakyDnsResolver {
+                    fail_first,
+                    addr,
+                    attempts: Arc::clone(&dns_attempts),
+                }));
+                let client =
+                    Client::build(http, &url, Some("tok".into()), Some(agent.clone()), timeout)
+                        .unwrap()
+                        .with_connect_retries(delays);
+                (client, dns_attempts)
+            };
+
+        // 1. Without connect retries, a DNS lookup error fails on attempt 1 and classifies as
+        //    both `reqwest::Error::is_dns()` and `is_fast_connect_error` / `is_unreachable`.
+        http_requests.store(0, Ordering::SeqCst);
+        let (plain, dns_attempts) = build_dns_client(1, &[], None);
+        let err = plain.lease(&lease_req).await.unwrap_err();
+        let reqwest_err = err
+            .chain()
+            .find_map(|c| c.downcast_ref::<reqwest::Error>())
+            .expect("DNS failure must preserve reqwest::Error in chain");
+        assert!(
+            reqwest_err.is_dns(),
+            "DNS failure must have reqwest::Error::is_dns() == true: {err:#}"
+        );
+        assert!(
+            is_fast_connect_error(&err),
+            "DNS failure must classify as fast connect error: {err:#}"
+        );
+        assert!(
+            is_unreachable(&err) && is_transient_unavailable(&err),
+            "DNS failure must classify as unreachable/transient unavailable: {err:#}"
+        );
+        assert!(
+            !is_connect_timeout_error(&err) && !is_transient_send_error(&err),
+            "fast DNS failure must not classify as connect timeout or send error: {err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("Name or service not known"),
+            "{err:#}"
+        );
+        assert_eq!(dns_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(http_requests.load(Ordering::SeqCst), 0);
+
+        // 2. Transient DNS errors on GET (`GET /v1/boards`) retry and recover transparently.
+        http_requests.store(0, Ordering::SeqCst);
+        let (client, dns_attempts) =
+            build_dns_client(2, FAST_DNS_RETRIES, Some(Duration::from_secs(2)));
+        assert!(client.boards().await.unwrap().is_empty());
+        assert_eq!(dns_attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(http_requests.load(Ordering::SeqCst), 1);
+
+        // 3. Transient DNS errors on `board lease` (`POST /v1/leases`) retry and recover.
+        http_requests.store(0, Ordering::SeqCst);
+        let (client, dns_attempts) =
+            build_dns_client(2, FAST_DNS_RETRIES, Some(Duration::from_secs(2)));
+        let leased = client.lease(&lease_req).await.unwrap();
+        assert_eq!(leased.leases.len(), 1);
+        assert_eq!(leased.leases[0].id, 91);
+        assert_eq!(dns_attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(http_requests.load(Ordering::SeqCst), 1);
+
+        // 4. Non-idempotent writes (`POST /v1/tasks/{id}/claim` and `PATCH /v1/tasks/{id}`,
+        //    `Retry::Never`) safely retry DNS failures with ZERO duplicate server requests
+        //    because DNS fails before any TCP connection or HTTP bytes are sent.
+        http_requests.store(0, Ordering::SeqCst);
+        let (client, dns_attempts) =
+            build_dns_client(1, FAST_DNS_RETRIES, Some(Duration::from_secs(2)));
+        let claimed = client.task_action(&task_id, "claim").await.unwrap();
+        assert_eq!(claimed.id, task_id);
+        assert_eq!(dns_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(http_requests.load(Ordering::SeqCst), 1);
+
+        http_requests.store(0, Ordering::SeqCst);
+        let (client, dns_attempts) =
+            build_dns_client(1, FAST_DNS_RETRIES, Some(Duration::from_secs(2)));
+        let update: UpdateTask =
+            serde_json::from_value(serde_json::json!({"version": 1, "status": "review"})).unwrap();
+        let updated = client.update_task(&task_id, &update).await.unwrap();
+        assert_eq!(updated.id, task_id);
+        assert_eq!(dns_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(http_requests.load(Ordering::SeqCst), 1);
+
+        // 5. Persistent DNS failure is strictly bounded to `1 + delays.len()` attempts and
+        //    waits through the bounded backoff delays before failing.
+        http_requests.store(0, Ordering::SeqCst);
+        let (client, dns_attempts) =
+            build_dns_client(10, FAST_DNS_RETRIES, Some(Duration::from_secs(2)));
+        let started = std::time::Instant::now();
+        let err = client.lease(&lease_req).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(is_fast_connect_error(&err), "{err:#}");
+        assert_eq!(
+            dns_attempts.load(Ordering::SeqCst),
+            1 + FAST_DNS_RETRIES.len(),
+            "persistent DNS failure must stop after bounded retries"
+        );
+        assert_eq!(http_requests.load(Ordering::SeqCst), 0);
+        assert!(
+            elapsed >= Duration::from_millis(55),
+            "bounded DNS retries must pause across backoff delays; elapsed={elapsed:?}"
+        );
+
+        // 6. Tight overall request deadline prevents sleeping or retrying past `timeout`.
+        static LONG_DNS_BACKOFF: &[Duration] = &[Duration::from_millis(200)];
+        let (tight, dns_attempts) =
+            build_dns_client(10, LONG_DNS_BACKOFF, Some(Duration::from_millis(60)));
+        let started = std::time::Instant::now();
+        let err = tight.lease(&lease_req).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(is_fast_connect_error(&err), "{err:#}");
+        assert_eq!(
+            dns_attempts.load(Ordering::SeqCst),
+            1,
+            "DNS retry must not run when backoff exceeds remaining request timeout"
+        );
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "must not sleep past request timeout; elapsed={elapsed:?}"
         );
 
         srv.abort();
