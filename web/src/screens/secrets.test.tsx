@@ -251,4 +251,33 @@ describe("secret fallback card", () => {
     expect(container.querySelector(".link-target")).toBeNull();
     expect(container.querySelector('a[href^="javascript:"], a[href^="mailto:"]')).toBeNull();
   });
+
+  test("DevState serves synthetic /v1/secrets fixtures and handles submit and decline transitions", async () => {
+    const localState = new DevState(() => now);
+    const pending = localState.secrets();
+    expect(pending.length).toBeGreaterThanOrEqual(2);
+    expect(pending.every((item) => item.status === "pending")).toBe(true);
+
+    const first = pending[0]!;
+    const second = pending[1]!;
+    expect(localState.secret(first.request_id).request_id).toBe(first.request_id);
+    expect(() => localState.secret("bad..id")).toThrow();
+    expect(() => localState.submitSecret(first.request_id, { values: {} })).toThrow();
+
+    const submitted = localState.submitSecret(first.request_id, {
+      values: { password: "placeholder-not-real" },
+    });
+    expect(submitted.status).toBe("saved");
+    expect(localState.secret(first.request_id).status).toBe("saved");
+    expect(localState.secrets().map((item) => item.request_id)).not.toContain(first.request_id);
+    expect(() =>
+      localState.submitSecret(first.request_id, { values: { password: "again" } }),
+    ).toThrow();
+
+    const declined = localState.declineSecret(second.request_id);
+    expect(declined.status).toBe("declined");
+    expect(localState.secret(second.request_id).status).toBe("declined");
+    expect(localState.secrets().map((item) => item.request_id)).not.toContain(second.request_id);
+    expect(() => localState.declineSecret(second.request_id)).toThrow();
+  });
 });

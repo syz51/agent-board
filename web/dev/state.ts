@@ -22,6 +22,7 @@ import type {
   SchedulerEvaluationsResponse,
   SchedulerPolicyResponse,
   SchedulerStats,
+  SecretPrompt,
   SteerRunResponse,
   Task,
   TaskDetail,
@@ -199,6 +200,16 @@ export class DevState {
     const ask = this.data.asks.find((item) => item.id === id);
     if (!ask) throw notFound(`ask #${id}`, "open /asks for the current ones");
     return ask;
+  }
+
+  secrets(): SecretPrompt[] {
+    return this.data.secrets
+      .filter((item) => item.status === "pending")
+      .map((item) => cloneSecret(item));
+  }
+
+  secret(id: string): SecretPrompt {
+    return cloneSecret(this.findSecret(id));
   }
 
   said(agentId: string, params: URLSearchParams): Said[] {
@@ -600,6 +611,77 @@ export class DevState {
       payload: { ask: id, answered_via: "web" },
     });
     return ask;
+  }
+
+  submitSecret(id: string, body: unknown): SecretPrompt {
+    const prompt = this.findSecret(id);
+    if (prompt.status !== "pending") {
+      throw new DevApiError(
+        409,
+        "conflict",
+        `secret request ${id} is already ${prompt.status}`,
+        "no further submission is needed",
+      );
+    }
+    if (!isRecord(body) || !isRecord(body.values)) {
+      throw new DevApiError(
+        400,
+        "invalid",
+        "expected a JSON object with a values map",
+        'send {"values": {"value": "..."}}',
+      );
+    }
+    const effectiveFields =
+      prompt.fields.length > 0
+        ? prompt.fields
+        : [{ name: "value", label: prompt.label || "Secret", optional: false }];
+    const allowed = new Set(effectiveFields.map((field) => field.name));
+    for (const key of Object.keys(body.values)) {
+      if (!allowed.has(key)) {
+        throw new DevApiError(
+          400,
+          "invalid",
+          `unknown secret field ${JSON.stringify(key)}`,
+          "submit only the fields declared by this secret request",
+        );
+      }
+    }
+    for (const field of effectiveFields) {
+      const raw = body.values[field.name];
+      if (raw !== undefined && typeof raw !== "string") {
+        throw new DevApiError(
+          400,
+          "invalid",
+          `field ${JSON.stringify(field.name)} must be a string`,
+          `enter a text value for ${field.label}`,
+        );
+      }
+      if (!field.optional && (!raw || raw.length === 0)) {
+        throw new DevApiError(
+          400,
+          "invalid",
+          `field ${JSON.stringify(field.name)} is required`,
+          `enter a value for ${field.label}`,
+        );
+      }
+    }
+    // Discard submitted plaintext values immediately; dev fixtures never persist secret bytes.
+    prompt.status = "saved";
+    return cloneSecret(prompt);
+  }
+
+  declineSecret(id: string): SecretPrompt {
+    const prompt = this.findSecret(id);
+    if (prompt.status !== "pending") {
+      throw new DevApiError(
+        409,
+        "conflict",
+        `secret request ${id} is already ${prompt.status}`,
+        "no further action is needed",
+      );
+    }
+    prompt.status = "declined";
+    return cloneSecret(prompt);
   }
 
   updateTask(id: string, body: unknown): Task {
@@ -1118,6 +1200,15 @@ export class DevState {
     return task;
   }
 
+  private findSecret(id: string): SecretPrompt {
+    if (!isValidSecretRequestId(id)) {
+      throw notFound(`secret request ${id}`, "check the secret request id in the path");
+    }
+    const prompt = this.data.secrets.find((item) => item.request_id === id);
+    if (!prompt) throw notFound(`no secret request ${id}`, "the request may have expired");
+    return prompt;
+  }
+
   private ownerLive(owner: string | null): boolean {
     const agent = this.data.agents.find((item) => item.id === owner);
     return agent !== undefined && agent.state !== "ended" && !this.stale(agent);
@@ -1202,4 +1293,12 @@ function taskNumber(id: string): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidSecretRequestId(id: string): boolean {
+  return /^[A-Za-z0-9_.-]{1,64}$/.test(id) && id !== "." && id !== ".." && !id.includes("..");
+}
+
+function cloneSecret(prompt: SecretPrompt): SecretPrompt {
+  return { ...prompt, fields: prompt.fields.map((field) => ({ ...field })) };
 }

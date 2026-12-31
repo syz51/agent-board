@@ -21,6 +21,7 @@ import type {
   SchedulerEvaluationsResponse,
   SchedulerPolicyResponse,
   SchedulerStats,
+  SecretPrompt,
   Task,
   UsageBucket,
 } from "../src/api/schema.ts";
@@ -73,6 +74,7 @@ export interface Fixtures {
   agents: Agent[];
   handoffs: Handoff[];
   asks: Ask[];
+  secrets: SecretPrompt[];
   notes: Note[];
   evidence: EvidenceFixture[];
   events: BoardEvent[];
@@ -2264,12 +2266,66 @@ export function createFixtures(now: number): Fixtures {
     usage_buckets: usageBuckets,
   };
 
+  const secrets: SecretPrompt[] = [
+    {
+      request_id: "sec-dev-sudo-0001",
+      device: "laptop",
+      agent: id("t3:7f3a"),
+      label: "Sudo password for LaunchAgent install",
+      reason:
+        "Install the local board-watch LaunchAgent on laptop so managed runs can stream heartbeats.",
+      fields: [{ name: "password", label: "Password", optional: false }],
+      url: null,
+      sudo_scope: "alice@laptop",
+      ttl_secs: 86_400,
+      status: "pending",
+      created_at: ago(2),
+      expires_at: ago(-13),
+      web_url: "https://board.example.ts.net/secrets/sec-dev-sudo-0001",
+    },
+    {
+      request_id: "sec-dev-registry-0002",
+      device: "desktop",
+      agent: id("claude:5be1"),
+      label: "Package registry publish token",
+      reason:
+        "Authenticate bun publish for the web-view release package; token is written to a 0600 temp file and deleted on expiry.",
+      fields: [
+        { name: "token", label: "Registry token", optional: false },
+        { name: "otp", label: "One-time code", optional: true },
+      ],
+      url: "https://registry.example.com/settings/tokens",
+      sudo_scope: null,
+      ttl_secs: 900,
+      status: "pending",
+      created_at: ago(5),
+      expires_at: ago(-10),
+      web_url: "https://board.example.ts.net/secrets/sec-dev-registry-0002",
+    },
+    {
+      request_id: "sec-dev-done-0003",
+      device: "vps",
+      agent: id("t3:e4b7"),
+      label: "Staging webhook signing key",
+      reason: "Verify staging webhook signature rotation on vps.",
+      fields: [{ name: "signing_key", label: "Signing key", optional: false }],
+      url: null,
+      sudo_scope: null,
+      ttl_secs: 900,
+      status: "saved",
+      created_at: ago(18),
+      expires_at: ago(3),
+      web_url: "https://board.example.ts.net/secrets/sec-dev-done-0003",
+    },
+  ];
+
   return {
     boards,
     tasks,
     agents,
     handoffs,
     asks,
+    secrets,
     notes,
     evidence,
     events,
