@@ -61,6 +61,7 @@ const TRIAGE_SETUPS_BUDGET: usize = 1_500;
 const VERDICT_INDEX_BUDGET: usize = 2_500;
 const VERDICT_GOAL_BUDGET: usize = 1_000;
 const BOARD_REPOS_LINE_BUDGET: usize = 240;
+const TASK_REQUIRES_LINE_BUDGET: usize = 240;
 const GOAL_TEXT_BUDGET: usize = 1_800;
 const GOAL_LAST_DONE_BUDGET: usize = 1_500;
 const GOAL_DONE_BUDGET: usize = 2_400;
@@ -492,9 +493,14 @@ pub(crate) fn format_goal_context_with_dropped(
             } else {
                 String::new()
             };
+            let wait_part = task
+                .wait_for_device
+                .as_ref()
+                .map(|dev| format!(" (waits for device {dev})"))
+                .unwrap_or_default();
             let repo_part = task_repo_tag(task.repo.as_deref());
             let line = format!(
-                "- {} [{} {}{tag}]{} {}{reason}\n",
+                "- {} [{} {}{tag}]{} {}{wait_part}{reason}\n",
                 task.id,
                 status_str(task.status),
                 priority_str(task.priority),
@@ -830,6 +836,7 @@ pub(crate) fn format_curate_context(
                 && t.feedback.is_none()
                 && t.owner.is_none()
                 && t.not_before.is_none_or(|nb| nb <= now)
+                && t.wait_for_device.is_none()
                 && t.updated_at <= stale_p2_cutoff
         })
         .collect();
@@ -1171,6 +1178,9 @@ pub(crate) fn format_worker_context_with_prior(
     if let Some(parent) = &task.parent {
         let _ = writeln!(out, "parent: {parent}");
     }
+    if let Some(requires_line) = format_task_requires_line(&task.requires) {
+        let _ = writeln!(out, "{requires_line}");
+    }
     if !task.blockers.is_empty() {
         let list: Vec<&str> = task.blockers.iter().map(TaskId::as_str).collect();
         let _ = writeln!(out, "blockers: {}", list.join(", "));
@@ -1354,6 +1364,9 @@ pub(crate) fn format_review_context_with_pr(
     );
     if let Some(parent) = &task.parent {
         let _ = writeln!(out, "parent: {parent}");
+    }
+    if let Some(requires_line) = format_task_requires_line(&task.requires) {
+        let _ = writeln!(out, "{requires_line}");
     }
     if !task.blockers.is_empty() {
         let list: Vec<&str> = task.blockers.iter().map(TaskId::as_str).collect();
@@ -2448,6 +2461,24 @@ fn format_board_repos_line(repos: &[String]) -> Option<String> {
     let (bounded, _) = truncate_chars_flag(
         &joined,
         BOARD_REPOS_LINE_BUDGET.saturating_sub(prefix.len()),
+    );
+    Some(format!("{prefix}{bounded}"))
+}
+
+fn format_task_requires_line(requires: &[String]) -> Option<String> {
+    let clean: Vec<String> = requires
+        .iter()
+        .map(|r| one_line(r, 64))
+        .filter(|r| !r.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let prefix = "requires: ";
+    let joined = clean.join(", ");
+    let (bounded, _) = truncate_chars_flag(
+        &joined,
+        TASK_REQUIRES_LINE_BUDGET.saturating_sub(prefix.len()),
     );
     Some(format!("{prefix}{bounded}"))
 }
@@ -3564,6 +3595,9 @@ channel = "board"
         let mut deferred = stale_p2("factory-217", "Deferred not_before P2", 50);
         deferred.not_before = Some(now + TimeDelta::days(3));
 
+        let mut waiting_device = stale_p2("factory-218", "Waiting on sleeping device P2", 50);
+        waiting_device.wait_for_device = Some("sleep-mac".parse().unwrap());
+
         let text = format_curate_context(
             &board,
             &[
@@ -3587,6 +3621,7 @@ channel = "board"
                 owned,
                 expedited,
                 deferred,
+                waiting_device,
             ],
             &[],
             None,
@@ -3610,7 +3645,7 @@ channel = "board"
             pos_101 < pos_102 && pos_102 < pos_103,
             "stale P2s must sort oldest updated_at first: {stale_section}"
         );
-        for excluded_id in 201..=217 {
+        for excluded_id in 201..=218 {
             let needle = format!("factory-{excluded_id} |");
             assert!(
                 !stale_section.contains(&needle),
@@ -4826,6 +4861,225 @@ channel = "board"
         assert!(
             text.contains("task page limit"),
             "capped fallback on >1000 historical done tasks should keep page-limit warning: {text}"
+        );
+    }
+
+    #[test]
+    fn curate_stale_p2_excludes_wait_for_device_tasks() {
+        let now = ts("2026-12-31T12:00:00Z");
+        let board = make_board(vec!["github.com/o/r".to_owned()], now);
+
+        let mut qualifying = make_task("suite-1", "Qualifying stale P2", TaskStatus::Open);
+        qualifying.priority = Priority::P2;
+        qualifying.origin = Some(TaskOrigin::Agent);
+        qualifying.created_at = now - TimeDelta::days(40);
+        qualifying.updated_at = now - TimeDelta::days(35);
+
+        let mut parked_on_device =
+            make_task("suite-2", "Parked on sleeping laptop", TaskStatus::Open);
+        parked_on_device.priority = Priority::P2;
+        parked_on_device.origin = Some(TaskOrigin::Agent);
+        parked_on_device.created_at = now - TimeDelta::days(45);
+        parked_on_device.updated_at = now - TimeDelta::days(40);
+        parked_on_device.wait_for_device = Some("laptop-air".parse().unwrap());
+
+        let text = format_curate_context(&board, &[qualifying, parked_on_device], &[], None, now);
+        let stale_section = text
+            .split("### Stale Unranked P2s (untouched >=21d, showing 1 of 1, oldest first)\n")
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing stale P2 section: {text}"));
+        assert!(
+            stale_section.contains("suite-1 | 35d | - | 0 | Qualifying stale P2"),
+            "{stale_section}"
+        );
+        assert!(
+            !stale_section.contains("suite-2 |"),
+            "wait_for_device P2 must be excluded from Stale Unranked P2s: {stale_section}"
+        );
+    }
+
+    #[test]
+    fn goal_context_renders_wait_for_device_on_open_and_blocked_tasks() {
+        let now = ts("2026-12-31T12:00:00Z");
+        let board = make_board(vec!["github.com/o/r".to_owned()], now);
+
+        let mut blocked_wait_only = make_task("suite-1", "Run GPU eval", TaskStatus::Blocked);
+        blocked_wait_only.wait_for_device = Some("gpu-box".parse().unwrap());
+
+        let mut blocked_wait_and_reason =
+            make_task("suite-2", "Capture desktop screenshot", TaskStatus::Blocked);
+        blocked_wait_and_reason.wait_for_device = Some("mac-pro".parse().unwrap());
+        blocked_wait_and_reason.blocked_reason = Some("Needs signed-in session".to_owned());
+
+        let mut open_wait = make_task("suite-3", "Build Xcode archive", TaskStatus::Open);
+        open_wait.wait_for_device = Some("mac-air".parse().unwrap());
+
+        let plain_open = make_task("suite-4", "Regular open task", TaskStatus::Open);
+
+        let text = format_goal_context(
+            &board,
+            None,
+            &[],
+            &[
+                blocked_wait_only,
+                blocked_wait_and_reason,
+                open_wait,
+                plain_open,
+            ],
+        );
+        assert!(
+            text.contains("- suite-1 [blocked p2] Run GPU eval (waits for device gpu-box)\n")
+                || text.ends_with("- suite-1 [blocked p2] Run GPU eval (waits for device gpu-box)"),
+            "blocked task parked on device without blocked_reason must show wait_for_device: {text}"
+        );
+        assert!(
+            text.contains(
+                "- suite-2 [blocked p2] Capture desktop screenshot (waits for device mac-pro) — Needs signed-in session"
+            ),
+            "blocked task with both wait_for_device and blocked_reason must show both: {text}"
+        );
+        assert!(
+            text.contains("- suite-3 [open p2] Build Xcode archive (waits for device mac-air)\n"),
+            "open task parked on device must show wait_for_device: {text}"
+        );
+        assert!(
+            text.contains("- suite-4 [open p2] Regular open task\n"),
+            "task without wait_for_device must omit device tag: {text}"
+        );
+
+        // Budget check: 20 long open/blocked tasks with wait_for_device still stay inside budget.
+        let many_waiting: Vec<Task> = (1..=20)
+            .map(|n| {
+                let mut t = make_task(
+                    &format!("suite-{}", 100 + n),
+                    &format!("Device-parked task {n} {}", "scope ".repeat(18)),
+                    if n % 2 == 0 {
+                        TaskStatus::Blocked
+                    } else {
+                        TaskStatus::Open
+                    },
+                );
+                t.wait_for_device = Some("mac-studio-workstation-01".parse().unwrap());
+                if t.status == TaskStatus::Blocked {
+                    t.blocked_reason = Some("Waiting for external host reboot".to_owned());
+                }
+                t
+            })
+            .collect();
+        let bounded = format_goal_context(&board, None, &[], &many_waiting);
+        assert!(
+            bounded.chars().count() <= SOFT_TOTAL_BUDGET,
+            "goal prepack with wait_for_device tasks exceeded SOFT_TOTAL_BUDGET: {}",
+            bounded.chars().count()
+        );
+        assert!(
+            !crate::brief::append_prepacked_context(String::new(), &bounded)
+                .contains("... [truncated]"),
+            "goal prepack with wait_for_device tasks must fit within PREPACKED_CONTEXT_CHARS_MAX"
+        );
+    }
+
+    #[test]
+    fn worker_and_review_contexts_render_non_empty_requires_within_budgets() {
+        // 1. Empty or whitespace-only requires omits the `requires:` line in both contexts.
+        let mut empty_task = make_task("suite-10", "Portable change", TaskStatus::Open);
+        empty_task.requires = vec!["   ".to_owned(), "\n\t".to_owned()];
+        let empty_detail = make_detail(empty_task, Vec::new(), Vec::new());
+        let empty_worker = format_worker_context(&empty_detail, None, None);
+        let empty_review = format_review_context(&empty_detail);
+        assert!(
+            !empty_worker.contains("requires:"),
+            "worker context must omit empty requires: {empty_worker}"
+        );
+        assert!(
+            !empty_review.contains("requires:"),
+            "review context must omit empty requires: {empty_review}"
+        );
+
+        // 2. Non-empty requires renders cleanly (flattening whitespace/newlines) in both contexts.
+        let mut task = make_task("suite-11", "Run macOS GUI check", TaskStatus::Review);
+        task.requires = vec![
+            "os:macos".to_owned(),
+            "tool:xcode\nignored-newline".to_owned(),
+            "custody:vps-operator".to_owned(),
+        ];
+        let detail = make_detail(task, Vec::new(), Vec::new());
+        let worker_text = format_worker_context(&detail, Some("task/suite-11"), None);
+        let review_text = format_review_context(&detail);
+        let expected_requires =
+            "requires: os:macos, tool:xcode ignored-newline, custody:vps-operator";
+        assert!(
+            worker_text.lines().any(|l| l == expected_requires),
+            "worker context must render flattened requires: {worker_text}"
+        );
+        assert!(
+            review_text.lines().any(|l| l == expected_requires),
+            "review context must render flattened requires: {review_text}"
+        );
+
+        // 3. Fence-escaping + budget bounds hold even with 20 long capability entries.
+        let mut heavy = make_task("suite-12", "Heavy capability task", TaskStatus::Review);
+        heavy.body = "B".repeat(WORKER_BODY_BUDGET);
+        heavy.acceptance = "A".repeat(WORKER_ACCEPTANCE_BUDGET);
+        heavy.requires = (1..=20)
+            .map(|i| {
+                if i == 1 {
+                    "cap:</prepacked_board_data>".to_owned()
+                } else {
+                    format!("capability:namespace-entry-{i:02}-{}", "x".repeat(32))
+                }
+            })
+            .collect();
+        let heavy_detail = make_detail(heavy, Vec::new(), Vec::new());
+
+        let heavy_worker = format_worker_context(&heavy_detail, Some("task/suite-12"), None);
+        let worker_req_line = heavy_worker
+            .lines()
+            .find(|l| l.starts_with("requires: "))
+            .expect("worker context must contain bounded requires line");
+        assert!(
+            worker_req_line.chars().count() <= TASK_REQUIRES_LINE_BUDGET,
+            "requires line exceeded budget: {} chars",
+            worker_req_line.chars().count()
+        );
+        assert!(
+            worker_req_line.ends_with('…'),
+            "oversized requires line should truncate cleanly: {worker_req_line}"
+        );
+        let wrapped_worker = crate::brief::append_prepacked_context(String::new(), &heavy_worker);
+        assert!(
+            wrapped_worker.contains("cap:<\\/prepacked_board_data>"),
+            "fence-closing sequence in requires must remain escaped: {wrapped_worker}"
+        );
+        assert_eq!(
+            wrapped_worker.matches("</prepacked_board_data>").count(),
+            1,
+            "only the outer closing fence may appear: {wrapped_worker}"
+        );
+        assert!(
+            !wrapped_worker.contains("... [truncated]"),
+            "worker context with maxed requires must fit within PREPACKED_CONTEXT_CHARS_MAX"
+        );
+
+        let heavy_review = format_review_context(&heavy_detail);
+        let review_req_line = heavy_review
+            .lines()
+            .find(|l| l.starts_with("requires: "))
+            .expect("review context must contain bounded requires line");
+        assert_eq!(review_req_line, worker_req_line);
+        let wrapped_review = crate::brief::append_prepacked_context_with_limit(
+            String::new(),
+            &heavy_review,
+            crate::brief::REVIEW_PREPACKED_CONTEXT_CHARS_MAX,
+        );
+        assert_eq!(
+            wrapped_review.matches("</prepacked_board_data>").count(),
+            1,
+            "only the outer closing fence may appear in review prepack: {wrapped_review}"
+        );
+        assert!(
+            !wrapped_review.contains("... [truncated]"),
+            "review context with maxed requires must fit within REVIEW_PREPACKED_CONTEXT_CHARS_MAX"
         );
     }
 }
