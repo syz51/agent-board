@@ -160,11 +160,13 @@ fn alnum_segments(word: &str) -> impl Iterator<Item = &str> {
 /// - A task id is searched whole across all columns (`factory-12` does not find `factory-120`).
 /// - A word containing Han characters is folded and tokenized into `*_han` phrase queries so
 ///   words inside a longer Han run and in either Traditional or Simplified script match.
-/// - A non-Han word is searched as a stemmed prefix phrase in `{title body notes}` (skipping
-///   `id`, where a board's slug would match every task of that board).
+/// - A non-Han word is searched in `{title body notes}` (skipping `id`, where a board's slug
+///   would match every task of that board), as a stemmed prefix phrase when `prefix` is
+///   `true` or a whole stemmed word when `prefix` is `false`.
 /// - A word without a letter or digit holds nothing the index stores: it is left out, and a
 ///   search of such words alone is `None`, which finds nothing.
-pub(crate) fn search_query(words: &[String], any: bool) -> Option<String> {
+fn search_query_with(words: &[String], any: bool, prefix: bool) -> Option<String> {
+    let suffix = if prefix { "*" } else { "" };
     let terms: Vec<String> = words
         .iter()
         .filter(|w| w.chars().any(char::is_alphanumeric))
@@ -176,7 +178,7 @@ pub(crate) fn search_query(words: &[String], any: bool) -> Option<String> {
                     .map(|seg| {
                         let (phrase, trailing_non_han) = han_segment_phrase(seg);
                         let escaped = phrase.replace('"', "\"\"");
-                        if trailing_non_han {
+                        if trailing_non_han && prefix {
                             format!("\"{escaped}\"*")
                         } else {
                             format!("\"{escaped}\"")
@@ -193,13 +195,26 @@ pub(crate) fn search_query(words: &[String], any: bool) -> Option<String> {
                 }
             } else {
                 Some(format!(
-                    "{{title body notes}} : \"{}\"*",
+                    "{{title body notes}} : \"{}\"{suffix}",
                     w.replace('"', "\"\"")
                 ))
             }
         })
         .collect();
     (!terms.is_empty()).then(|| terms.join(if any { " OR " } else { " AND " }))
+}
+
+/// Builds the prefix-matching FTS5 query for search words.
+pub(crate) fn search_query(words: &[String], any: bool) -> Option<String> {
+    search_query_with(words, any, true)
+}
+
+/// Builds the whole-word FTS5 query for search words, returning `None` when it would match
+/// identically to [`search_query`] (for example pure Han or task-id searches with no `*`).
+pub(crate) fn exact_search_query(words: &[String], any: bool) -> Option<String> {
+    let prefix = search_query_with(words, any, true)?;
+    let exact = search_query_with(words, any, false)?;
+    (exact != prefix).then_some(exact)
 }
 
 /// 1-to-1 character folding used to map snippet matches back to original character indices.
@@ -439,6 +454,36 @@ mod tests {
             Some("{title_han body_han notes_han} : \"石 经 av2\"*")
         );
         assert_eq!(search_query(&["「」、。".into()], false), None);
+    }
+
+    #[test]
+    fn exact_search_query_drops_prefix_star_and_skips_unchanged_queries() {
+        assert_eq!(
+            exact_search_query(&["Pro".into()], false).as_deref(),
+            Some("{title body notes} : \"Pro\"")
+        );
+        assert_eq!(
+            exact_search_query(&["Pro".into(), "snap".into()], false).as_deref(),
+            Some("{title body notes} : \"Pro\" AND {title body notes} : \"snap\"")
+        );
+        assert_eq!(
+            exact_search_query(&["Pro".into(), "snap".into()], true).as_deref(),
+            Some("{title body notes} : \"Pro\" OR {title body notes} : \"snap\"")
+        );
+        assert_eq!(
+            exact_search_query(&["石經v2".into()], false).as_deref(),
+            Some("{title_han body_han notes_han} : \"石 经 av2\"")
+        );
+        assert_eq!(
+            exact_search_query(&["classics".into(), "石經".into()], false).as_deref(),
+            Some(
+                "{title body notes} : \"classics\" AND {title_han body_han notes_han} : \"石 经\""
+            )
+        );
+        // Pure Han, task ids, and punctuation-only queries carry no `*`, so exact == prefix.
+        assert_eq!(exact_search_query(&["石經".into()], false), None);
+        assert_eq!(exact_search_query(&["factory-12".into()], false), None);
+        assert_eq!(exact_search_query(&["「」、。".into()], false), None);
     }
 
     #[test]
