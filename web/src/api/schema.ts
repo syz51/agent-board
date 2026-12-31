@@ -467,6 +467,18 @@ export const deviceCapacity = object({
   cpu_cores: nullable(integer),
 });
 
+export const deviceMemorySnapshot = object({
+  total_gib: nullable(number),
+  avail_gib: nullable(number),
+  free_pct: nullable(number),
+  pressure_level: nullable(integer),
+  swap_used_gib: nullable(number),
+  psi_some_avg10: nullable(number),
+  psi_full_avg10: nullable(number),
+  gate_tripped: withDefault(boolean, false),
+  startup_reserved_gib: nullable(number),
+});
+
 export const deviceEntry = object({
   name: string,
   role: withDefault(oneOfOrUnknown(...DEVICE_ROLES), "runner"),
@@ -478,6 +490,7 @@ export const deviceEntry = object({
   arch: nullable(string),
   capacity: nullable(deviceCapacity),
   free_units: nullable(integer),
+  memory: nullable(deviceMemorySnapshot),
   capabilities: withDefault(array(string), []),
   runners: withDefault(array(string), []),
   repos: withDefault(array(string), []),
@@ -1135,6 +1148,7 @@ export type CancelRunResponse = Decoded<typeof cancelRunResponse>;
 export type Taint = Decoded<typeof taint>;
 export type TaintEffect = Taint["effect"];
 export type DeviceCapacity = Decoded<typeof deviceCapacity>;
+export type DeviceMemorySnapshot = Decoded<typeof deviceMemorySnapshot>;
 export type DeviceEntry = Decoded<typeof deviceEntry>;
 export type DeviceRole = DeviceEntry["role"];
 export type DeviceStatus = DeviceEntry["status"];

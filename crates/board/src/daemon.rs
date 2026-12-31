@@ -45,11 +45,11 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use board_proto::{
     AddNote, Agent, AgentId, AgentRole, AgentSource, AgentState, Board, BoardSlug, BoardStatus,
-    ClaimCoordinator, ClaimedRun, DeviceHeartbeat, DeviceName, DispatchClaimRequest, ErrorCode,
-    Event, EventType, JudgeKind, NewRunEvent, NoteKind, PushRunEvents, RUN_EVENTS_BATCH_MAX,
-    RUN_LEASE_TTL_SECS_DEFAULT, RegisterAgent, RunEventKind as ProtoRunEventKind, RunId, RunKind,
-    RunState, Runtime, StickyWake, T3ListHold, Task, TaskId, TaskStatus, Timestamp, UpdateRun,
-    UpdateTask, Usage, normalize_repo,
+    ClaimCoordinator, ClaimedRun, DeviceHeartbeat, DeviceMemorySnapshot, DeviceName,
+    DispatchClaimRequest, ErrorCode, Event, EventType, JudgeKind, NewRunEvent, NoteKind,
+    PushRunEvents, RUN_EVENTS_BATCH_MAX, RUN_LEASE_TTL_SECS_DEFAULT, RegisterAgent,
+    RunEventKind as ProtoRunEventKind, RunId, RunKind, RunState, Runtime, StickyWake, T3ListHold,
+    Task, TaskId, TaskStatus, Timestamp, UpdateRun, UpdateTask, Usage, normalize_repo,
 };
 use chrono::{TimeDelta, Utc};
 use futures_util::StreamExt as _;
@@ -87,6 +87,7 @@ use crate::worktree::WorktreeManager;
 pub mod device;
 pub mod device_rpc;
 pub mod judges;
+pub mod memory_gate;
 pub mod prepack;
 pub mod reachability;
 
@@ -320,6 +321,7 @@ struct HeartbeatKeepaliveState {
     payload: Option<DeviceHeartbeat>,
     weight_units: u32,
     reserve_units: u32,
+    mem_free_cap: Option<u32>,
     unsupported: bool,
 }
 
@@ -330,6 +332,7 @@ impl Default for HeartbeatKeepaliveState {
             payload: None,
             weight_units: 0,
             reserve_units: 0,
+            mem_free_cap: None,
             unsupported: false,
         }
     }
@@ -393,10 +396,16 @@ fn spawn_heartbeat_keepalive(
                     }
                     guard.payload.as_ref().map(|p| {
                         let mut body = p.clone();
-                        if guard.weight_units > 0
+                        if body.memory.as_ref().is_some_and(|m| m.gate_tripped) {
+                            body.free_units = Some(0);
+                        } else if guard.weight_units > 0
                             && let Ok(free) = db.free_units(guard.weight_units, guard.reserve_units)
                         {
-                            body.free_units = Some(free);
+                            let capped = match guard.mem_free_cap {
+                                Some(cap) => free.min(cap),
+                                None => free,
+                            };
+                            body.free_units = Some(capped);
                         }
                         body
                     })
@@ -639,6 +648,11 @@ pub struct Daemon {
     default_run_limit: Option<usize>,
     /// Host memory in bytes (read once at startup in `run`, or injected in tests).
     host_memory: Option<u64>,
+    /// Injectable async OS memory probe (`OsMemoryProbe` in `watch()`, `None` in tests unless
+    /// configured via [`Daemon::with_memory_probe`]).
+    memory_probe: Option<Arc<dyn memory_gate::MemoryProbe>>,
+    /// Live OS memory pressure gate with hysteresis and dwell tracking (`agent-board-1212`).
+    memory_gate: memory_gate::MemoryGate,
     /// Optional test override for auto-detected `deploy:upgrade-conf` capability (`None` probes
     /// `${XDG_CONFIG_HOME:-$HOME/.config}/agent-board/upgrade.conf` on disk).
     upgrade_conf_override: Option<bool>,
@@ -852,6 +866,8 @@ impl Daemon {
             dispatch_renewed: BTreeMap::new(),
             default_run_limit: None,
             host_memory: None,
+            memory_probe: None,
+            memory_gate: memory_gate::MemoryGate::default(),
             upgrade_conf_override: None,
             heartbeat_unsupported: false,
             server_device_draining: false,
@@ -898,6 +914,14 @@ impl Daemon {
     #[must_use]
     pub fn with_host_memory(mut self, bytes: Option<u64>) -> Self {
         self.host_memory = bytes;
+        self
+    }
+
+    /// Supplies the async live OS memory probe used for memory-pressure gating and startup
+    /// reservation (in production `watch()` wires [`memory_gate::OsMemoryProbe`]).
+    #[must_use]
+    pub fn with_memory_probe(mut self, probe: Arc<dyn memory_gate::MemoryProbe>) -> Self {
+        self.memory_probe = Some(probe);
         self
     }
 
@@ -1746,17 +1770,124 @@ impl Daemon {
         }
     }
 
-    /// Whether a run costing `needed_units` exceeds the weighted budget in `resource_ledger`.
+    /// Effective `[memory_gate]` settings resolved for the active probe platform (or current
+    /// host OS before the first probe).
+    pub(super) fn resolved_memory_gate_config(&self) -> memory_gate::ResolvedMemoryGateConfig {
+        let platform = self
+            .memory_gate
+            .last_reading()
+            .map_or_else(memory_gate::MemoryGatePlatform::current, |r| r.platform);
+        memory_gate::ResolvedMemoryGateConfig::resolve(
+            self.ctx.config.memory_gate.as_ref(),
+            platform,
+        )
+    }
+
+    /// Whether the hard OS memory pressure gate is currently enabled and tripped.
+    pub(super) fn memory_gate_tripped(&self) -> bool {
+        self.resolved_memory_gate_config().enabled && self.memory_gate.is_tripped()
+    }
+
+    /// Samples the live OS memory probe (non-blocking), updates the hysteresis/dwell gate
+    /// state machine, and emits a durable Trail Rule record whenever the gate trips or clears.
+    /// Returns `true` when the gate transitioned state so callers can refresh heartbeats.
+    pub async fn refresh_memory_gate(&mut self, now: Timestamp) -> bool {
+        let Some(probe) = self.memory_probe.clone() else {
+            return false;
+        };
+        let Some(reading) = probe.probe().await else {
+            return false;
+        };
+        let cfg = memory_gate::ResolvedMemoryGateConfig::resolve(
+            self.ctx.config.memory_gate.as_ref(),
+            reading.platform,
+        );
+        let Some(transition) = self.memory_gate.evaluate(reading, &cfg, now) else {
+            return false;
+        };
+        let cause = transition.cause(self.ctx.device.as_str());
+        let trail_path = self.record_drop(
+            transition.kind(),
+            None,
+            None,
+            None,
+            &cause,
+            transition.subject_json(),
+            now,
+        );
+        let trail_display = trail_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "write failed".to_owned());
+        match transition {
+            memory_gate::MemoryGateTransition::Tripped { .. } => {
+                tracing::warn!("{cause} (trail: {trail_display})");
+            }
+            memory_gate::MemoryGateTransition::Cleared { .. } => {
+                tracing::info!("{cause} (trail: {trail_display})");
+            }
+        }
+        true
+    }
+
+    /// Computes `(effective_free_units, mem_free_cap, memory_snapshot)` combining unit-ledger
+    /// headroom (`compute_free_units`), hard OS pressure gating, and in-flight startup memory
+    /// reservation for recently started managed runs.
+    pub(super) fn effective_free_units_and_memory(
+        &self,
+        now: Timestamp,
+    ) -> (u32, Option<u32>, Option<DeviceMemorySnapshot>) {
+        let capacity =
+            device::device_capacity(&self.ctx.config, self.default_run_limit, self.host_memory);
+        let reserve = device::reserve_units(&self.ctx.config);
+        let compute_free = self
+            .db
+            .free_units(capacity.weight_units, reserve)
+            .unwrap_or(0);
+        let cfg = self.resolved_memory_gate_config();
+        let startup_reserved =
+            memory_gate::startup_reserved_gib(&self.state.managed_runs, &cfg, now);
+        let avail_gib = self.memory_gate.last_reading().and_then(|r| r.avail_gib);
+        let (effective_free, mem_free_cap) = memory_gate::compute_effective_free_units(
+            compute_free,
+            self.memory_gate.is_tripped(),
+            avail_gib,
+            startup_reserved,
+            &cfg,
+        );
+        let snapshot = self.memory_gate.snapshot(startup_reserved, cfg.enabled);
+        (effective_free, mem_free_cap, snapshot)
+    }
+
+    /// Whether a run costing `needed_units` exceeds the weighted budget in `resource_ledger`
+    /// or the live OS memory gate/headroom.
     /// Always checked on any bounded device (`weight_units`, `runs_at_once`, or
     /// `default_run_limit`) so an active heavy run's 4 units cannot be over-committed by
     /// subsequent default-weight workers or judges.
     pub(super) fn weighted_full(&self, needed_units: u32) -> bool {
+        if needed_units > 0 && self.memory_gate_tripped() {
+            return true;
+        }
         let Some(max_units) = self.bounded_weight_units() else {
             return false;
         };
         let reserve = device::reserve_units(&self.ctx.config);
         match self.db.free_units(max_units, reserve) {
-            Ok(free) => needed_units > free,
+            Ok(free) => {
+                let now = (self.clock)();
+                let cfg = self.resolved_memory_gate_config();
+                let startup_reserved =
+                    memory_gate::startup_reserved_gib(&self.state.managed_runs, &cfg, now);
+                let avail_gib = self.memory_gate.last_reading().and_then(|r| r.avail_gib);
+                let (effective, _) = memory_gate::compute_effective_free_units(
+                    free,
+                    self.memory_gate.is_tripped(),
+                    avail_gib,
+                    startup_reserved,
+                    &cfg,
+                );
+                needed_units > effective
+            }
             Err(err) => {
                 tracing::warn!("reading free_units from resource_ledger: {err:#}");
                 false
@@ -1811,16 +1942,13 @@ impl Daemon {
     pub(crate) fn build_heartbeat_at(&self, now: Timestamp) -> DeviceHeartbeat {
         let capacity =
             device::device_capacity(&self.ctx.config, self.default_run_limit, self.host_memory);
-        let reserve = device::reserve_units(&self.ctx.config);
-        let free_units = self
-            .db
-            .free_units(capacity.weight_units, reserve)
-            .unwrap_or(0);
+        let (free_units, _, memory) = self.effective_free_units_and_memory(now);
         DeviceHeartbeat {
             os: Some(device::host_os().to_owned()),
             arch: Some(device::host_arch().to_owned()),
             capacity: Some(capacity),
             free_units: Some(free_units),
+            memory,
             capabilities: self.advertised_capabilities(),
             runners: self.available_advertised_runners(now),
             repos: self.available_repos(now),
@@ -1860,6 +1988,8 @@ impl Daemon {
             self.sync_t3_hold_warning(now);
         }
         self.sync_resource_ledger(now);
+        self.refresh_memory_gate(now).await;
+        let (_, mem_free_cap, _) = self.effective_free_units_and_memory(now);
         let body = self.build_heartbeat_at(now);
         let weight_units = body.capacity.as_ref().map_or(0, |c| c.weight_units);
         let reserve_units = device::reserve_units(&self.ctx.config);
@@ -1882,6 +2012,7 @@ impl Daemon {
                     keepalive.payload = Some(body);
                     keepalive.weight_units = weight_units;
                     keepalive.reserve_units = reserve_units;
+                    keepalive.mem_free_cap = mem_free_cap;
                     keepalive.unsupported = false;
                 }
                 Ok(true)
@@ -3077,6 +3208,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             .with_extra_interactive_hosts(secondary_interactive_hosts.clone())
             .with_default_run_limit(device::default_run_limit(host_memory))
             .with_host_memory(host_memory)
+            .with_memory_probe(Arc::new(memory_gate::OsMemoryProbe))
             .with_drain_control(drain)
             .with_reachability(reachability);
     daemon.config_tx = config_tx;

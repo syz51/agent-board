@@ -7,10 +7,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use board_proto::{
-    AgentId, Board, BoardKind, BoardSlug, ClaimedRun, ConflictKeySpec, DISPATCH_MAX_CLAIMS_DEFAULT,
-    DISPATCH_MAX_CLAIMS_LIMIT, DeployMode, DeviceEntry, DeviceName, DeviceRole, DeviceStatus,
-    DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DispatchHoldSummary,
-    EventType, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, HousekeepingAction, JudgeKind,
+    AgentId, Board, BoardKind, BoardSlug, ClaimedRun, ConflictKeySpec, DETERMINISTIC_RUNNER,
+    DISPATCH_MAX_CLAIMS_DEFAULT, DISPATCH_MAX_CLAIMS_LIMIT, DeployMode, DeviceEntry,
+    DeviceMemorySnapshot, DeviceName, DeviceRole, DeviceStatus, DispatchClaimRequest,
+    DispatchClaimResponse, DispatchHoldReason, DispatchHoldSummary, EventType,
+    GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, HousekeepingAction, JudgeKind,
     LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note, NoteKind, Priority, ResourceWeight, Run,
     RunId, RunKind, RunOrigin, RunState, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint,
     TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, Timestamp,
@@ -26,6 +27,7 @@ use crate::error::{Result, invalid};
 use crate::ops::devices::{
     check_token_list, get_active_entry,
     list_entries_with_free_updated as list_device_entries_with_free_updated,
+    validate_memory_snapshot,
 };
 use crate::ops::expires;
 use crate::ops::judges::LIVE as LIVE_JUDGE;
@@ -302,6 +304,7 @@ const PEER_YIELD_WINDOW_MS: i64 = 10 * 60 * 1000;
 pub(crate) struct ValidatedClaim {
     pub device: DeviceName,
     pub free_units: u32,
+    pub memory: Option<DeviceMemorySnapshot>,
     pub runners: Vec<String>,
     pub capabilities: Vec<String>,
     pub repos: Vec<String>,
@@ -319,6 +322,7 @@ pub(crate) fn validate_claim(req: DispatchClaimRequest) -> Result<ValidatedClaim
             format!("send free_units between 0 and {DEVICE_UNITS_MAX}"),
         ));
     }
+    let memory = req.memory.map(validate_memory_snapshot).transpose()?;
     let runners = check_token_list("runners", req.runners, DEVICE_RUNNERS_MAX, 40)?;
     let capabilities = check_token_list(
         "capabilities",
@@ -378,6 +382,7 @@ pub(crate) fn validate_claim(req: DispatchClaimRequest) -> Result<ValidatedClaim
     Ok(ValidatedClaim {
         device: req.device,
         free_units: req.free_units,
+        memory,
         runners,
         capabilities,
         repos,
@@ -1313,7 +1318,13 @@ pub(crate) fn commit_claim(
         )> = Vec::new();
         for (pc, runner, breakdown, aged_out) in eligible {
             let cand = &pc.cand;
-            if cand.cost_units > remaining_units {
+            // Zero-LLM deterministic control runs (`Merge`, `Housekeeping`) stay unblocked
+            // even when the requesting device's hard OS memory pressure gate clamped
+            // `free_units = 0` (`agent-board-1212`).
+            let deterministic_control_exempt = cand.zero_llm
+                && cand.preferred_runner.as_deref() == Some(DETERMINISTIC_RUNNER)
+                && req.memory.as_ref().is_some_and(|m| m.gate_tripped);
+            if cand.cost_units > remaining_units && !deterministic_control_exempt {
                 let total = breakdown.total();
                 if total > max_blocked_score {
                     max_blocked_score = total;
@@ -1401,6 +1412,15 @@ pub(crate) fn commit_claim(
                 stale_keys.insert(cand.key.clone());
                 continue;
             }
+            let spillover = collect_tier_spillover(
+                cand,
+                board,
+                &device,
+                &eff_taints,
+                &all_devices,
+                &active_managed_by_device,
+                &online_peers,
+            );
             let (granted, event_seq) = grant_candidate(
                 cx,
                 actor,
@@ -1410,6 +1430,7 @@ pub(crate) fn commit_claim(
                 breakdown,
                 &active_policy,
                 aged_out.as_ref(),
+                spillover.as_deref(),
             )?;
             granted_winner = Some((cand, granted, event_seq));
             break;
@@ -1500,24 +1521,36 @@ pub(crate) fn commit_claim(
         claimed.push(granted);
     }
 
-    // Refresh the requesting device's stored `free_units` and `free_units_updated_at` when it
-    // is already heartbeating (without touching `heartbeat_at` so staleness stays
-    // heartbeat-driven) so peers polling immediately after this call see fresh post-claim /
-    // interactive utilization without double-subtracting runs already reflected here.
+    // Refresh the requesting device's stored `free_units`, `free_units_updated_at`, and
+    // `memory_json` (when provided) when it is already heartbeating (without touching
+    // `heartbeat_at` so staleness stays heartbeat-driven) so peers polling immediately after
+    // this call see fresh post-claim / interactive utilization and live OS memory pressure
+    // without double-subtracting runs already reflected here.
     if device.heartbeat_at.is_some() {
         let updated_free = match device.capacity.map(|c| c.weight_units) {
             Some(cap) => remaining_units.min(cap),
             None => remaining_units,
         };
         let now_ms = cx.now_ms();
+        let memory_changed = req.memory.is_some() && device.memory != req.memory;
         if device.free_units != Some(updated_free)
             || req_free_updated_at.is_none_or(|at| at < now_ms)
+            || memory_changed
         {
-            cx.db.execute(
-                "UPDATE devices SET free_units = ?2, free_units_updated_at = ?3 \
-                 WHERE name = ?1 AND revoked_at IS NULL",
-                params![req.device.as_str(), updated_free, now_ms],
-            )?;
+            if let Some(ref mem) = req.memory {
+                let mem_json = serde_json::to_string(mem).expect("memory snapshot serializes");
+                cx.db.execute(
+                    "UPDATE devices SET free_units = ?2, free_units_updated_at = ?3, \
+                     memory_json = ?4 WHERE name = ?1 AND revoked_at IS NULL",
+                    params![req.device.as_str(), updated_free, now_ms, mem_json],
+                )?;
+            } else {
+                cx.db.execute(
+                    "UPDATE devices SET free_units = ?2, free_units_updated_at = ?3 \
+                     WHERE name = ?1 AND revoked_at IS NULL",
+                    params![req.device.as_str(), updated_free, now_ms],
+                )?;
+            }
         }
     }
 
@@ -1678,6 +1711,16 @@ fn build_online_peers(
                 .map(|(_, units)| *units)
                 .sum()
         });
+        // Treat any peer reporting OS memory pressure (`gate_tripped=true` or
+        // `pressure_level >= 2`) as immediately saturated (`effective_free = 0`) so
+        // lower-tier peers spill over at 0s and same-tier peers never yield to it.
+        if dev
+            .memory
+            .as_ref()
+            .is_some_and(DeviceMemorySnapshot::is_pressured)
+        {
+            continue;
+        }
         let effective_free = reported_free
             .saturating_sub(post_update)
             .min(cap_units.saturating_sub(all_active));
@@ -1970,6 +2013,130 @@ fn load_peer_yield_first_holds(cx: &Ctx<'_>, cand: &Candidate) -> Result<PeerYie
     Ok(out)
 }
 
+fn format_peer_memory_detail(mem: Option<&DeviceMemorySnapshot>) -> String {
+    let Some(m) = mem else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if let Some(pct) = m.free_pct {
+        parts.push(format!("free_pct={pct:.0}%"));
+    }
+    if let Some(avail) = m.avail_gib {
+        parts.push(format!("avail_gib={avail:.2}"));
+    }
+    if let Some(pressure) = m.pressure_level {
+        parts.push(format!("pressure_level={pressure}"));
+    }
+    if let Some(some) = m.psi_some_avg10 {
+        parts.push(format!("psi_some_avg10={some:.1}"));
+    }
+    if let Some(full) = m.psi_full_avg10 {
+        parts.push(format!("psi_full_avg10={full:.1}"));
+    }
+    if m.gate_tripped {
+        parts.push("gate_tripped=true".to_owned());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", parts.join(", "))
+    }
+}
+
+/// Trail Rule record attached to `run_created`/`run_updated` when a lower-tier runner claims
+/// work via spillover past one or more online higher-tier peers (e.g. saturated by OS memory
+/// pressure, saturated by unit capacity, or bypassed after `tier_yield` grace elapsed).
+struct TierSpilloverPeer {
+    device: DeviceName,
+    tier: CandidateTier,
+    reason: &'static str,
+    effective_free: u32,
+    memory: Option<DeviceMemorySnapshot>,
+}
+
+fn collect_tier_spillover(
+    cand: &Candidate,
+    board: &Board,
+    req_device: &DeviceEntry,
+    req_taints: &[Taint],
+    all_devices: &[(DeviceEntry, Option<i64>)],
+    active_managed_by_device: &HashMap<DeviceName, u32>,
+    online_peers: &[OnlinePeer],
+) -> Option<Vec<TierSpilloverPeer>> {
+    let self_tier = candidate_tier(
+        &req_device.name,
+        req_device.preference,
+        req_taints,
+        &board.home_devices,
+        cand.weight_tier,
+        &cand.tolerations,
+        cand.affinity.as_ref(),
+    );
+    let mut out = Vec::new();
+    for (dev, _) in all_devices {
+        if dev.name == req_device.name || dev.drain || dev.status != DeviceStatus::Online {
+            continue;
+        }
+        let eff_taints = effective_device_taints(dev);
+        let peer_tier = candidate_tier(
+            &dev.name,
+            dev.preference,
+            &eff_taints,
+            &board.home_devices,
+            cand.weight_tier,
+            &cand.tolerations,
+            cand.affinity.as_ref(),
+        );
+        if peer_tier <= self_tier {
+            continue;
+        }
+        if filter_candidate(
+            cand,
+            &dev.name,
+            &eff_taints,
+            &dev.capabilities,
+            &dev.runners,
+            &dev.repos,
+            &dev.protocol_features,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let pressured = dev
+            .memory
+            .as_ref()
+            .is_some_and(DeviceMemorySnapshot::is_pressured);
+        let effective_free = if pressured {
+            0
+        } else if let Some(p) = online_peers.iter().find(|p| p.entry.name == dev.name) {
+            p.effective_free
+        } else {
+            let cap = dev.capacity.map(|c| c.weight_units).unwrap_or(0);
+            let active = active_managed_by_device
+                .get(&dev.name)
+                .copied()
+                .unwrap_or(0);
+            dev.free_units.unwrap_or(0).min(cap.saturating_sub(active))
+        };
+        let reason = if pressured {
+            "memory_pressure"
+        } else if effective_free < cand.cost_units {
+            "capacity"
+        } else {
+            "grace_elapsed"
+        };
+        out.push(TierSpilloverPeer {
+            device: dev.name.clone(),
+            tier: peer_tier,
+            reason,
+            effective_free,
+            memory: dev.memory.clone(),
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_yield_to_peer(
     cx: &Ctx<'_>,
@@ -2114,10 +2281,11 @@ fn should_yield_to_peer(
         if grace_elapsed {
             return Ok(None);
         }
+        let peer_mem = format_peer_memory_detail(peer.entry.memory.as_ref());
         return Ok(Some((
             DispatchHoldReason::TierYield,
             format!(
-                "{} yielded by {} [{self_tier}] ({req_eff_free}/{req_cap}u free, {:.0}%, {req_active_managed_units}u active) to higher-tier peer {} [{peer_tier}] ({}/{}u free, {:.0}%, {}u active, cost {}u, grace {}s)",
+                "{} yielded by {} [{self_tier}] ({req_eff_free}/{req_cap}u free, {:.0}%, {req_active_managed_units}u active) to higher-tier peer {} [{peer_tier}] ({}/{}u free, {:.0}%, {}u active, cost {}u, grace {}s{peer_mem})",
                 cand.title,
                 device.name,
                 req_free_ratio * 100.0,
@@ -2148,10 +2316,11 @@ fn should_yield_to_peer(
         return Ok(None);
     }
 
+    let peer_mem = format_peer_memory_detail(peer.entry.memory.as_ref());
     Ok(Some((
         DispatchHoldReason::LoadSpread,
         format!(
-            "{} yielded by {} ({req_eff_free}/{req_cap}u free, {:.0}%, {req_active_managed_units}u active) to online peer {} ({}/{}u free, {:.0}%, {}u active, cost {}u)",
+            "{} yielded by {} ({req_eff_free}/{req_cap}u free, {:.0}%, {req_active_managed_units}u active) to online peer {} ({}/{}u free, {:.0}%, {}u active, cost {}u{peer_mem})",
             cand.title,
             device.name,
             req_free_ratio * 100.0,
@@ -10731,6 +10900,7 @@ fn grant_candidate(
     breakdown: ScoreBreakdown,
     policy: &SchedulerPolicy,
     aged_out: Option<&LeaseOverlapAgedOut>,
+    spillover: Option<&[TierSpilloverPeer]>,
 ) -> Result<(ClaimedRun, i64)> {
     let now = cx.now_ms();
     let lease_expires_at = expires(cx, crate::ops::policy::effective_lease_ms(cx, policy));
@@ -10877,6 +11047,33 @@ fn grant_candidate(
             "active_glob": aged.active_glob,
             "holder": aged.holder,
         });
+    }
+    if let Some(peers) = spillover {
+        let entries: Vec<serde_json::Value> = peers
+            .iter()
+            .map(|p| {
+                let mut obj = serde_json::json!({
+                    "device": p.device,
+                    "tier": p.tier.to_string(),
+                    "reason": p.reason,
+                    "effective_free": p.effective_free,
+                });
+                if let Some(ref mem) = p.memory {
+                    obj["free_pct"] = serde_json::json!(mem.free_pct);
+                    obj["avail_gib"] = serde_json::json!(mem.avail_gib);
+                    obj["pressure_level"] = serde_json::json!(mem.pressure_level);
+                    obj["gate_tripped"] = serde_json::json!(mem.gate_tripped);
+                    if let Some(some) = mem.psi_some_avg10 {
+                        obj["psi_some_avg10"] = serde_json::json!(some);
+                    }
+                    if let Some(full) = mem.psi_full_avg10 {
+                        obj["psi_full_avg10"] = serde_json::json!(full);
+                    }
+                }
+                obj
+            })
+            .collect();
+        payload["tier_spillover"] = serde_json::json!(entries);
     }
     let event_seq = cx.emit(
         Some(&cand.board),

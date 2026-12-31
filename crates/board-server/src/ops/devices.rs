@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use board_proto::{
     AdminUpdateDevice, AgentId, ApprovedDeviceDrain, ApprovedDeviceUpdate, BoardSlug,
-    DeviceCapacity, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRole, DeviceStatus,
-    DeviceStatusSource, DeviceToken, EventType, HarnessListHold, T3ListHold, Taint, TaintEffect,
-    TaskId, TaskStatus,
+    DeviceCapacity, DeviceEntry, DeviceHeartbeat, DeviceMemorySnapshot, DeviceName, DeviceRole,
+    DeviceStatus, DeviceStatusSource, DeviceToken, EventType, HarnessListHold, T3ListHold, Taint,
+    TaintEffect, TaskId, TaskStatus,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -41,7 +41,7 @@ const DEVICE_PREFERENCE_RANGE: std::ops::RangeInclusive<i32> = -1000..=1000;
 
 const DEVICE_ENTRY_COLUMNS: &str = "name, role, drain, sleepable, os, arch, capacity_json, \
      free_units, capabilities_json, runners_json, repos_json, taints_json, preference, \
-     protocol_features_json, heartbeat_at, user, approver";
+     protocol_features_json, heartbeat_at, user, approver, memory_json";
 
 /// Aggregated freshness of `host_health_snapshots` rows for one host, matching the TTL and
 /// 3x-TTL offline grace logic used by `ops::health::build_host_aggregates`.
@@ -194,6 +194,10 @@ fn device_entry_row(
             .map(|s| parse_json::<DeviceCapacity>(&s))
             .transpose()?,
         free_units: r.get(7)?,
+        memory: r
+            .get::<_, Option<String>>(17)?
+            .map(|s| parse_json::<DeviceMemorySnapshot>(&s))
+            .transpose()?,
         capabilities: parse_json(&r.get::<_, String>(8)?)?,
         runners: parse_json(&r.get::<_, String>(9)?)?,
         repos: parse_json(&r.get::<_, String>(10)?)?,
@@ -352,10 +356,53 @@ fn check_t3_hold_text(field: &str, value: &str, max: usize) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
+/// Validates a [`DeviceMemorySnapshot`] at the API boundary (heartbeats and dispatch claims).
+pub(crate) fn validate_memory_snapshot(snap: DeviceMemorySnapshot) -> Result<DeviceMemorySnapshot> {
+    let check_gib = |field: &str, v: Option<f64>| -> Result<()> {
+        if let Some(val) = v
+            && (!val.is_finite() || !(0.0..=1_000_000.0).contains(&val))
+        {
+            return Err(invalid(
+                format!("memory.{field} is out of range"),
+                format!("send memory.{field} as a finite non-negative GiB value (0..=1000000)"),
+            ));
+        }
+        Ok(())
+    };
+    let check_pct = |field: &str, v: Option<f64>| -> Result<()> {
+        if let Some(val) = v
+            && (!val.is_finite() || !(0.0..=100.0).contains(&val))
+        {
+            return Err(invalid(
+                format!("memory.{field} is out of range"),
+                format!("send memory.{field} as a finite percentage between 0 and 100"),
+            ));
+        }
+        Ok(())
+    };
+    check_gib("total_gib", snap.total_gib)?;
+    check_gib("avail_gib", snap.avail_gib)?;
+    check_gib("swap_used_gib", snap.swap_used_gib)?;
+    check_gib("startup_reserved_gib", snap.startup_reserved_gib)?;
+    check_pct("free_pct", snap.free_pct)?;
+    check_pct("psi_some_avg10", snap.psi_some_avg10)?;
+    check_pct("psi_full_avg10", snap.psi_full_avg10)?;
+    if let Some(level) = snap.pressure_level
+        && level > 16
+    {
+        return Err(invalid(
+            format!("memory.pressure_level={level} is out of range"),
+            "send memory.pressure_level as a macOS vm_pressure_level (1=normal, 2=warn, 4=critical)",
+        ));
+    }
+    Ok(snap)
+}
+
 /// Validates a device heartbeat (`PUT /v1/devices/{name}/heartbeat`).
 pub(crate) fn validate_heartbeat(mut req: DeviceHeartbeat) -> Result<DeviceHeartbeat> {
     req.os = req.os.map(|v| check_token("os", &v, 40)).transpose()?;
     req.arch = req.arch.map(|v| check_token("arch", &v, 40)).transpose()?;
+    req.memory = req.memory.map(validate_memory_snapshot).transpose()?;
     if let Some(cap) = req.capacity {
         if cap.weight_units > DEVICE_UNITS_MAX {
             return Err(invalid(
@@ -533,7 +580,7 @@ pub(crate) fn create(
          capacity_json = NULL, free_units = NULL, capabilities_json = '[]', \
          runners_json = '[]', repos_json = '[]', taints_json = '[]', preference = 0, \
          protocol_features_json = '[]', drain = 0, sleepable = 0, heartbeat_at = NULL, \
-         free_units_updated_at = NULL",
+         free_units_updated_at = NULL, memory_json = NULL",
         params![
             name.as_str(),
             hash_token(&token),
@@ -608,7 +655,7 @@ pub(crate) fn list_entries_with_free_updated(
         .query_map([], |r| {
             let name: String = r.get(0)?;
             let summary = telemetry.get(&name).copied();
-            Ok((device_entry_row(r, now_ms, stale_ms, summary)?, r.get(17)?))
+            Ok((device_entry_row(r, now_ms, stale_ms, summary)?, r.get(18)?))
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -626,6 +673,10 @@ pub(crate) fn heartbeat(
     let cap_json = req
         .capacity
         .map(|c| serde_json::to_string(&c).expect("capacity serializes"));
+    let memory_json = req
+        .memory
+        .as_ref()
+        .map(|m| serde_json::to_string(m).expect("memory snapshot serializes"));
     let caps_json = serde_json::to_string(&req.capabilities).expect("strings serialize");
     let runners_json = serde_json::to_string(&req.runners).expect("strings serialize");
     let repos_json = serde_json::to_string(&req.repos).expect("strings serialize");
@@ -634,7 +685,8 @@ pub(crate) fn heartbeat(
         "UPDATE devices SET os = ?2, arch = ?3, capacity_json = ?4, free_units = ?5, \
          capabilities_json = ?6, runners_json = ?7, repos_json = ?8, \
          protocol_features_json = ?9, heartbeat_at = ?10, \
-         free_units_updated_at = CASE WHEN ?5 IS NULL THEN NULL ELSE ?10 END \
+         free_units_updated_at = CASE WHEN ?5 IS NULL THEN NULL ELSE ?10 END, \
+         memory_json = ?11 \
          WHERE name = ?1 AND revoked_at IS NULL",
         params![
             name.as_str(),
@@ -647,6 +699,7 @@ pub(crate) fn heartbeat(
             repos_json,
             features_json,
             cx.now_ms(),
+            memory_json,
         ],
     )?;
     if updated == 0 {
