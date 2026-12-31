@@ -2995,6 +2995,83 @@ fn task_list_accepts_comma_separated_and_array_statuses_and_validates_entries() 
 }
 
 #[test]
+fn task_list_status_ready_matches_ready_true_and_rejects_mixed_statuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let mut me = agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running);
+    me.boards = vec!["factory".parse().unwrap()];
+    stub.on(&format!("GET /v1/agents/{}", enc("t3:thread-1")), me);
+    stub.on("GET /v1/boards", [board_fixture("factory", &[])]);
+    stub.on("GET /v1/tasks", [task_fixture("factory-12", "Ready task")]);
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Schema documents `ready` as an alias for `ready=true`.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let task_list = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "task_list")
+        .unwrap();
+    let desc = task_list["inputSchema"]["properties"]["status"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(desc.contains("ready (alias for ready=true)"), "{desc}");
+
+    // `status="ready"` sends the exact same query and returns the exact same output as `ready=true`.
+    let by_ready = mcp.call(3, "task_list", json!({"ready": true}));
+    assert_ne!(by_ready["isError"], true, "{by_ready}");
+    let ready_q = stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(ready_q.get("ready").map(String::as_str), Some("true"));
+    assert_eq!(ready_q.get("status"), None);
+
+    for (id, args) in [
+        (4, json!({"status": "ready"})),
+        (5, json!({"status": "ready, ready"})),
+        (6, json!({"status": ["ready"]})),
+        (7, json!({"status": "ready", "ready": true})),
+    ] {
+        let res = mcp.call(id, "task_list", args.clone());
+        assert_ne!(res["isError"], true, "{args}: {res}");
+        let q = stub
+            .requests_to("GET /v1/tasks")
+            .last()
+            .unwrap()
+            .query_pairs();
+        assert_eq!(q, ready_q, "{args}: {q:?} vs {ready_q:?}");
+        assert_eq!(text(&res), text(&by_ready), "{args}");
+    }
+
+    // Mixing `ready` with stored statuses fails before any HTTP request.
+    let before = stub.requests_to("GET /v1/tasks").len();
+    for (id, bad_args) in [
+        (8, json!({"status": "ready,doing"})),
+        (9, json!({"status": "open,ready"})),
+        (10, json!({"status": ["ready", "blocked"]})),
+    ] {
+        let err = mcp.call(id, "task_list", bad_args.clone());
+        assert_eq!(err["isError"], true, "{bad_args}: {err}");
+        let msg = text(&err);
+        assert!(msg.contains("cannot combine"), "{bad_args}: {msg}");
+    }
+    assert_eq!(stub.requests_to("GET /v1/tasks").len(), before);
+}
+
+#[test]
 fn task_show_displays_answered_asks_and_handles_missing_asks_field() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();

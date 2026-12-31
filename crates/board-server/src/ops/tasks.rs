@@ -74,28 +74,51 @@ fn parse_status_str(raw: &str) -> Option<TaskStatus> {
     }
 }
 
-/// Parses `status` from `GET /v1/tasks`: a single status or a comma-separated list of
-/// statuses, deduplicated in order. Empty or unknown entries fail with `400 invalid`.
-pub(crate) fn parse_statuses(raw: Option<&str>) -> Result<Vec<TaskStatus>> {
+/// Parses `status` from `GET /v1/tasks`: a single status, a comma-separated list of
+/// statuses (deduplicated in order), or `"ready"` as an alias for `ready=true`. Empty,
+/// unknown, mixed (`ready` with stored statuses), or conflicting (`status=ready` with
+/// `ready=false`) filters fail with `400 invalid`.
+pub(crate) fn parse_status_filter(
+    raw: Option<&str>,
+    ready: Option<bool>,
+) -> Result<(Vec<TaskStatus>, Option<bool>)> {
     let Some(raw) = raw else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), ready));
     };
     let mut statuses = Vec::new();
+    let mut saw_ready = false;
     for part in raw.split(',') {
         let trimmed = part.trim();
+        if trimmed == "ready" {
+            saw_ready = true;
+            continue;
+        }
         let status = parse_status_str(trimmed).ok_or_else(|| {
             invalid(
                 format!(
-                    "invalid status {trimmed:?}; expected one of open, doing, blocked, review, done, dropped"
+                    "invalid status {trimmed:?}; expected one of open, doing, blocked, review, done, dropped, or ready"
                 ),
-                "send status=<status> or a comma-separated list such as status=open,doing,blocked",
+                "send status=<status> (or a comma-separated list such as status=open,doing,blocked) or status=ready / ready=true",
             )
         })?;
         if !statuses.contains(&status) {
             statuses.push(status);
         }
     }
-    Ok(statuses)
+    if saw_ready && !statuses.is_empty() {
+        return Err(invalid(
+            "cannot combine status \"ready\" with other statuses: ready is a filter for ready open tasks, not a stored status",
+            "send status=ready (or ready=true) alone, or a comma-separated list of stored statuses such as status=open,doing,blocked",
+        ));
+    }
+    if saw_ready && ready == Some(false) {
+        return Err(invalid(
+            "status=ready conflicts with ready=false",
+            "send either status=ready (or ready=true) or ready=false, not both",
+        ));
+    }
+    let effective_ready = if saw_ready { Some(true) } else { ready };
+    Ok((statuses, effective_ready))
 }
 
 pub(crate) fn priority_str(priority: Priority) -> &'static str {

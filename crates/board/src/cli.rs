@@ -1323,6 +1323,25 @@ fn priority_arg() -> impl clap::builder::TypedValueParser<Value = Priority> {
     })
 }
 
+/// Parses `board ls --status`, accepting stored [`TaskStatus`] values plus `"ready"` as a
+/// hidden alias for `--ready` so `[possible values: ...]` lists only stored statuses.
+fn ls_status_arg() -> impl clap::builder::TypedValueParser<Value = crate::client::StatusFilterArg> {
+    let mut values: Vec<clap::builder::PossibleValue> = ops::enum_values::<TaskStatus>()
+        .iter()
+        .map(|value| clap::builder::PossibleValue::new(*value))
+        .collect();
+    values.push(clap::builder::PossibleValue::new("ready").hide(true));
+    clap::builder::PossibleValuesParser::new(values).map(|value| {
+        if value == "ready" {
+            crate::client::StatusFilterArg::Ready
+        } else {
+            crate::client::StatusFilterArg::Status(
+                parse_enum::<TaskStatus>(&value).expect("a listed value parses"),
+            )
+        }
+    })
+}
+
 /// Validates optional positional arguments on `board handoff`: an optional leading `set` alias
 /// (requiring `--now` and `--next`) and/or an optional ignored `TaskId`, emitting a clear
 /// per-agent usage error for missing `--now`/`--next` on `set` or any invalid/extra positionals.
@@ -1601,11 +1620,11 @@ pub struct LsArgs {
     /// `--board` and positional `[BOARD]`).
     #[arg(long)]
     all_boards: bool,
-    /// Only tasks with one of these statuses. Accepts comma-separated lists or repeated
-    /// flags (`--status open,doing,blocked`); use `--open` to list all non-closed statuses
-    /// or `--done` for done tasks.
-    #[arg(long, value_delimiter = ',', value_parser = enum_arg::<TaskStatus>())]
-    status: Vec<TaskStatus>,
+    /// Only tasks with one of these statuses (or `ready` as an alias for `--ready`). Accepts
+    /// comma-separated lists or repeated flags (`--status open,doing,blocked`); use `--open` to
+    /// list all non-closed statuses or `--done` for done tasks.
+    #[arg(long, value_delimiter = ',', value_parser = ls_status_arg())]
+    status: Vec<crate::client::StatusFilterArg>,
     #[arg(long)]
     owner: Option<board_proto::AgentId>,
     /// Only the direct children of this task.
@@ -3077,17 +3096,19 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Ls(a) => {
             let board = a.resolved_board();
-            let statuses = if a.done {
-                vec![TaskStatus::Done]
+            let (statuses, ready_from_status) = if a.done {
+                (vec![TaskStatus::Done], false)
             } else {
-                a.status
+                let filter = crate::client::resolve_status_filter_args(&a.status)
+                    .map_err(anyhow::Error::msg)?;
+                (filter.statuses, filter.ready)
             };
             let query = TaskQuery {
                 board,
                 status: None,
                 statuses,
                 owner: a.owner,
-                ready: a.ready.then_some(true),
+                ready: (a.ready || ready_from_status).then_some(true),
                 proposal: a.proposals.then_some(true),
                 mine: a.mine.then_some(true),
                 parent: a.parent,

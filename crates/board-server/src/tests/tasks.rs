@@ -11287,6 +11287,99 @@ async fn list_tasks_filters_by_comma_separated_statuses_with_accurate_pagination
 }
 
 #[tokio::test]
+async fn list_tasks_status_ready_matches_ready_true_and_rejects_conflicts() {
+    let t = setup().await;
+
+    let ready_task = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Ready task", "priority": "p1" }),
+        )
+        .await;
+    let blocker = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Blocker task", "priority": "p2" }),
+        )
+        .await;
+    let blocked_by_dep = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Blocked by dep",
+                "blockers": [blocker],
+            }),
+        )
+        .await;
+    let doing_task = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Doing task", "priority": "p1" }),
+        )
+        .await;
+    let (s, v) = t.claim(A, &doing_task).await;
+    assert_eq!(s, 200, "{v}");
+    let proposal_task = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: wait for verdict",
+                "auto": false,
+            }),
+        )
+        .await;
+
+    let by_ready_true = listed(
+        &t.ok("GET", "/v1/tasks?board=factory&ready=true", None, None)
+            .await,
+    );
+    let by_status_ready = listed(
+        &t.ok("GET", "/v1/tasks?board=factory&status=ready", None, None)
+            .await,
+    );
+    let by_both = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?board=factory&status=ready&ready=true",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(by_ready_true, vec![ready_task.clone(), blocker.clone()]);
+    assert_eq!(by_status_ready, by_ready_true);
+    assert_eq!(by_both, by_ready_true);
+    assert!(!by_status_ready.contains(&blocked_by_dep));
+    assert!(!by_status_ready.contains(&doing_task));
+    assert!(!by_status_ready.contains(&proposal_task));
+
+    // Combining status=ready with stored statuses or ready=false fails with 400 invalid.
+    for (query, needle) in [
+        ("status=ready,doing", "cannot combine"),
+        ("status=open,ready", "cannot combine"),
+        ("status=ready&ready=false", "conflicts with ready=false"),
+    ] {
+        let (status, code, body) = t
+            .fail(
+                "GET",
+                &format!("/v1/tasks?board=factory&{query}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!((status, code.as_str()), (400, "invalid"), "{query}: {body}");
+        let msg = body["message"].as_str().unwrap_or_default();
+        assert!(msg.contains(needle), "{query}: {body}");
+        assert!(
+            !body["next"].as_str().unwrap_or_default().is_empty(),
+            "{query}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn claim_with_accept_atomically_accepts_for_non_proposer_and_refuses_proposer() {
     let t = T::new();
     let c = "t3:ccc";
