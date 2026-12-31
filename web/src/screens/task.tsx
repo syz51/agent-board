@@ -53,6 +53,7 @@ import {
   reportCountOf,
   TaskSignalBadges,
 } from "@/ui/task-signals.tsx";
+import { AskCard, newestFirst } from "./asks.tsx";
 import { EventLine, Timeline } from "./events.tsx";
 
 const route = getRouteApi("/tasks/$id");
@@ -105,18 +106,24 @@ function Section({
   id,
   title,
   count,
+  icon,
   first,
   children,
 }: {
   id: string;
   title: string;
   count?: number;
+  icon?: ReactNode;
   first?: boolean;
   children: ReactNode;
 }) {
   return (
     <section className={first ? undefined : "mt-7"} aria-labelledby={id}>
-      <SectionTitle id={id} {...(count === undefined ? {} : { count })}>
+      <SectionTitle
+        id={id}
+        {...(count === undefined ? {} : { count })}
+        {...(icon === undefined ? {} : { icon })}
+      >
         {title}
       </SectionTitle>
       {children}
@@ -231,6 +238,15 @@ function TaskView({
     .map((line) => line.trim())
     .filter(Boolean);
   const summary = task.status === "done" ? task.summary : undefined;
+  const openAsks = useMemo(
+    () => newestFirst(detail.asks.filter((ask) => ask.status === "open")),
+    [detail.asks],
+  );
+  const closedAsks = useMemo(
+    () => newestFirst(detail.asks.filter((ask) => ask.status !== "open")),
+    [detail.asks],
+  );
+  const hasOpenAsks = openAsks.length > 0;
 
   return (
     <article>
@@ -616,19 +632,44 @@ function TaskView({
             </Alert>
           )}
 
+          {hasOpenAsks && (
+            <Section
+              id="task-open-asks"
+              title="Waiting on you"
+              count={openAsks.length}
+              icon={<Icon name="inbox" className="size-3.5 self-center text-amber" />}
+              first
+            >
+              <div className="grid gap-3">
+                {openAsks.map((ask) => (
+                  <AskCard key={ask.id} ask={ask} agents={agents} />
+                ))}
+              </div>
+            </Section>
+          )}
+
           {task.feedback && (
-            <FeedbackFacts feedback={task.feedback} agents={agents} related={related} />
+            <FeedbackFacts
+              feedback={task.feedback}
+              agents={agents}
+              related={related}
+              first={!hasOpenAsks}
+            />
           )}
 
           {summary && (
-            <Section id="task-summary" title="Summary" first={!task.feedback}>
+            <Section id="task-summary" title="Summary" first={!hasOpenAsks && !task.feedback}>
               <div className="max-w-[100ch] leading-relaxed">
                 <Markdown text={summary} />
               </div>
             </Section>
           )}
 
-          <Section id="task-description" title="Description" first={!summary && !task.feedback}>
+          <Section
+            id="task-description"
+            title="Description"
+            first={!hasOpenAsks && !summary && !task.feedback}
+          >
             {task.body.trim() ? (
               <div className="max-w-[100ch] leading-relaxed">
                 <Markdown text={task.body} />
@@ -706,6 +747,20 @@ function TaskView({
             )}
           </Section>
 
+          {closedAsks.length > 0 && (
+            <Section
+              id="task-asks"
+              title={hasOpenAsks ? "Past asks" : "Asks"}
+              count={closedAsks.length}
+            >
+              <div className="grid gap-3">
+                {closedAsks.map((ask) => (
+                  <AskCard key={ask.id} ask={ask} agents={agents} />
+                ))}
+              </div>
+            </Section>
+          )}
+
           <Section id="task-history" title="History">
             {detail.history.length > 0 ? (
               <Timeline>
@@ -729,14 +784,16 @@ function FeedbackFacts({
   feedback,
   agents,
   related,
+  first = true,
 }: {
   feedback: Feedback;
   agents: Map<string, Agent>;
   related: Map<string, Task>;
+  first?: boolean;
 }) {
   const { resolution } = feedback;
   return (
-    <Section id="task-feedback" title="Feedback" first>
+    <Section id="task-feedback" title="Feedback" first={first}>
       <Facts className="gap-2.5 rounded-lg border p-4 [&>div]:grid-cols-[100px_minmax(0,1fr)] max-[520px]:[&>div]:grid-cols-[96px_minmax(0,1fr)]">
         <div>
           <dt>About</dt>
