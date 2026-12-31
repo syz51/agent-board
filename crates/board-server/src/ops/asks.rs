@@ -140,8 +140,12 @@ pub(crate) fn create(cx: &mut Ctx<'_>, mut req: CreateAsk) -> Result<CreatedAsk>
                 "ask on the task's board",
             ));
         }
-        if let Some(tc) = &req.task_change {
-            if task.status.is_closed() {
+        if task.status.is_closed() {
+            // TaskChange currently only supports drop (no reopening action); revisit if a
+            // reopening task_change is added.
+            if let Some(tc) = &req.task_change
+                && tc.drop
+            {
                 return Err(bad_transition(
                     format!(
                         "cannot attach drop to {} task {}",
@@ -151,6 +155,20 @@ pub(crate) fn create(cx: &mut Ctx<'_>, mut req: CreateAsk) -> Result<CreatedAsk>
                     "only open, doing, blocked, or review tasks can be dropped",
                 ));
             }
+            return Err(bad_transition(
+                format!(
+                    "cannot create an ask on {} task {}",
+                    crate::ops::tasks::status_str(task.status),
+                    task.id
+                ),
+                format!(
+                    "reopen {} first (task_update {} status=open) if it needs more work, \
+                     or ask on board {} without a task",
+                    task.id, task.id, req.board
+                ),
+            ));
+        }
+        if let Some(tc) = &req.task_change {
             options.insert(0, tc.approving_option(&task.id));
         }
     }
@@ -302,11 +320,19 @@ fn answer_inner(
     if let Some((agent, _, _)) = approved {
         touch_agent(cx, agent)?;
     }
-    cx.db.execute(
+    let updated = cx.db.execute(
         "UPDATE asks SET status = 'answered', answer = ?2, answered_via = ?3, answered_at = ?4 \
-         WHERE id = ?1",
+         WHERE id = ?1 AND status = 'open'",
         params![id, answer, via, cx.now_ms()],
     )?;
+    if updated == 0 {
+        let current = get_ask(cx, id)?;
+        require_open(&current)?;
+        return Err(bad_transition(
+            format!("ask {} is no longer open", current.id),
+            "nothing to do; open asks are listed by GET /v1/asks?status=open",
+        ));
+    }
     let (actor, payload) = match approved {
         None => (
             "user",
@@ -394,8 +420,18 @@ pub(crate) fn withdraw(cx: &mut Ctx<'_>, id: i64, agent: &AgentId) -> Result<Ask
     }
     require_open(&ask)?;
     touch_agent(cx, agent)?;
-    cx.db
-        .execute("UPDATE asks SET status = 'withdrawn' WHERE id = ?1", [id])?;
+    let updated = cx.db.execute(
+        "UPDATE asks SET status = 'withdrawn' WHERE id = ?1 AND status = 'open'",
+        [id],
+    )?;
+    if updated == 0 {
+        let current = get_ask(cx, id)?;
+        require_open(&current)?;
+        return Err(bad_transition(
+            format!("ask {} is no longer open", current.id),
+            "nothing to do; open asks are listed by GET /v1/asks?status=open",
+        ));
+    }
     cx.emit(
         Some(&ask.board),
         agent.as_str(),

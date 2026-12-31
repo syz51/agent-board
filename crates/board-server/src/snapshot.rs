@@ -2431,7 +2431,7 @@ fn closed_blockers(
 /// judge or dispatcher merges the PR).
 fn unrun_review_action(then: &str) -> String {
     format!(
-        "check its PR (no judge runs—merge it once checks pass, or ask the user); once merged, {then}"
+        "check its PR and acceptance checks (no judge runs—merge the PR once checks pass, or ask the user); once merged and every acceptance check passes, {then}"
     )
 }
 
@@ -2441,8 +2441,8 @@ const LEFT_REVIEWS_SHOWN: usize = 5;
 /// Adds to a full snapshot an alert for each task in `review` on `board` that nobody is
 /// left to close and `agent` may ([`unrun_review`]). The sweeper announces such a task
 /// once a quiet day, and a session that starts later never reads that event, so the state
-/// itself is shown: whoever works on the board next closes what has merged. A task the
-/// event scan already alerted on is not named twice.
+/// itself is shown: whoever works on the board next closes what has merged and passed its
+/// acceptance checks. A task the event scan already alerted on is not named twice.
 fn left_reviews(cx: &Ctx<'_>, model: &mut Model, agent: &Agent, board: &BoardSlug) -> Result<()> {
     if !nobody_runs(&get_board_uncounted(cx, board)?)
         || is_stood_down(cx, board, agent.id.as_str())?

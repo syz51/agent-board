@@ -1738,3 +1738,102 @@ async fn board_requires_updates_validates_clears_and_audits() {
     assert_eq!(events[1]["payload"]["fields"], json!(["requires"]));
     assert_eq!(events[1]["payload"]["requires"], json!([]));
 }
+
+#[tokio::test]
+async fn board_status_transitions_refuse_closed_to_paused_and_allow_legal_moves() {
+    let t = T::new();
+    let status = |s: &str| Some(json!({ "status": s }));
+    t.board("factory", &[]).await;
+    t.board("board-feedback", &[]).await;
+
+    // active <-> paused works and manages paused_at.
+    let paused = t
+        .ok("PATCH", "/v1/boards/factory", None, status("paused"))
+        .await;
+    assert_eq!(paused["status"], "paused");
+    assert!(!paused["paused_at"].is_null());
+
+    let resumed = t
+        .ok("PATCH", "/v1/boards/factory", None, status("active"))
+        .await;
+    assert_eq!(resumed["status"], "active");
+    assert!(resumed["paused_at"].is_null());
+
+    // paused -> closed works.
+    t.ok("PATCH", "/v1/boards/factory", None, status("paused"))
+        .await;
+    let closed = t
+        .ok("PATCH", "/v1/boards/factory", None, status("closed"))
+        .await;
+    assert_eq!(closed["status"], "closed");
+    assert!(closed["paused_at"].is_null());
+
+    // closed -> paused is refused for both agent/device and user callers with an actionable
+    // next hint, leaving other fields untouched and emitting no board_updated event.
+    let events_before = status_events(&t, "factory").await.len();
+    let (code, err_code, err) = t
+        .fail(
+            "PATCH",
+            "/v1/boards/factory",
+            None,
+            Some(json!({ "status": "paused", "goal": "should not apply" })),
+        )
+        .await;
+    assert_eq!(
+        (code, err_code.as_str()),
+        (400, "invalid_transition"),
+        "{err}"
+    );
+    assert!(
+        err["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("--status active")),
+        "expected actionable reopen hint: {err}"
+    );
+    let (user_status, user_err) = t
+        .as_user("PATCH", "/v1/boards/factory", status("paused"))
+        .await;
+    assert_eq!(
+        (user_status.as_u16(), user_err["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{user_err}"
+    );
+    let still_closed = t.ok("GET", "/v1/boards/factory", None, None).await;
+    assert_eq!(still_closed["status"], "closed");
+    assert_eq!(still_closed["goal"], "");
+    assert_eq!(status_events(&t, "factory").await.len(), events_before);
+
+    // Same-status closed -> closed is an allowed no-op; closed -> active reopens; active -> closed works.
+    let same = t
+        .ok("PATCH", "/v1/boards/factory", None, status("closed"))
+        .await;
+    assert_eq!(same["status"], "closed");
+    assert_eq!(status_events(&t, "factory").await.len(), events_before);
+
+    let reopened = t
+        .ok("PATCH", "/v1/boards/factory", None, status("active"))
+        .await;
+    assert_eq!(reopened["status"], "active");
+    let reclosed = t
+        .ok("PATCH", "/v1/boards/factory", None, status("closed"))
+        .await;
+    assert_eq!(reclosed["status"], "closed");
+
+    // Closing the feedback board and then attempting closed -> paused is also refused.
+    t.ok("PATCH", "/v1/boards/board-feedback", None, status("closed"))
+        .await;
+    let (code, err_code, err) = t
+        .fail("PATCH", "/v1/boards/board-feedback", None, status("paused"))
+        .await;
+    assert_eq!(
+        (code, err_code.as_str()),
+        (400, "invalid_transition"),
+        "{err}"
+    );
+    assert!(
+        err["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("--status active")),
+        "expected actionable reopen hint: {err}"
+    );
+}
