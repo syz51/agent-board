@@ -1251,6 +1251,16 @@ pub struct Overlap {
     /// no lease on `path`, for touches, or from servers that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub your_lease_earlier: Option<bool>,
+    /// True when the peer works in another checkout/worktree (or on another device) of the
+    /// same repo rather than sharing the caller's local working tree, so re-reading local
+    /// files shows nothing new and the risk is a merge conflict later. Absent when false
+    /// (same checkout, unknown, or older servers).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_checkout: bool,
+    /// The peer's registered branch for this repo when known; absent when unknown, on a
+    /// different repo, or from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// `POST /v1/asks`: ask the user for a decision or action. Notifies the user.
@@ -1489,12 +1499,17 @@ pub struct StoodDownHold {
     pub reason: String,
 }
 
-/// What ends the alert line (`! <alert> -> <action>`) of a peer's edit that overlaps the
-/// agent's lease or edit. The hooks give a subagent only the alert lines that end with this
-/// or [`LEASE_OVERLAP_ACTION`].
+/// What ends the alert line (`! <alert> -> <action>`) of a peer's edit in the same
+/// checkout that overlaps the agent's lease or edit. The hooks give a subagent only the
+/// alert lines that end with this, [`LEASE_OVERLAP_ACTION`], or
+/// [`MERGE_RISK_OVERLAP_ACTION`].
 pub const EDIT_OVERLAP_ACTION: &str = "re-read before editing";
 /// What ends the alert line of a peer's lease that overlaps the agent's lease or edit.
 pub const LEASE_OVERLAP_ACTION: &str = "coordinate before editing those files";
+/// What ends the alert line of a peer's edit or lease in another checkout/worktree of the
+/// same repo, where re-reading the local file shows nothing new and the risk is a merge
+/// conflict later.
+pub const MERGE_RISK_OVERLAP_ACTION: &str = "another checkout; may conflict at merge";
 
 /// Answer to `GET /v1/events?since=&board=&type=&limit=`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3504,7 +3519,7 @@ mod tests {
         assert!(serialized_lr.get("later_conflicts").is_none());
         assert!(serialized_lr["leases"][0].get("created_at").is_none());
 
-        // Legacy Overlap without `task` or `your_lease_earlier`.
+        // Legacy Overlap without `task`, `your_lease_earlier`, `other_checkout`, or `branch`.
         let legacy_overlap: Overlap = serde_json::from_value(serde_json::json!({
             "path": "src/a.rs",
             "agent": "t3:b",
@@ -3515,14 +3530,20 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_overlap.task, None);
         assert_eq!(legacy_overlap.your_lease_earlier, None);
+        assert!(!legacy_overlap.other_checkout);
+        assert_eq!(legacy_overlap.branch, None);
         let serialized_ov = serde_json::to_value(&legacy_overlap).unwrap();
         assert!(serialized_ov.get("task").is_none());
         assert!(serialized_ov.get("your_lease_earlier").is_none());
+        assert!(serialized_ov.get("other_checkout").is_none());
+        assert!(serialized_ov.get("branch").is_none());
 
         // Populated fields round-trip cleanly.
         let full_overlap = Overlap {
             task: Some("acme-7".parse().unwrap()),
             your_lease_earlier: Some(true),
+            other_checkout: true,
+            branch: Some("task/acme-7".into()),
             ..legacy_overlap
         };
         let round: Overlap =

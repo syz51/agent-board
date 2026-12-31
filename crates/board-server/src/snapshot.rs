@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use crate::db::{Ctx, parse_enum, parse_id, parse_json, ts};
 use crate::error::Result;
 use crate::ops::agents::boards_for_repo;
-use crate::ops::leases::{Glob, delegation_family, shared_scan};
+use crate::ops::leases::{
+    AgentCheckout, Glob, agent_checkout, delegation_family, peer_checkout_context, shared_scan,
+};
 use crate::ops::tasks::{
     done_take_hint, drop_hint, nobody_runs, open_ask, owner_left, owner_session_ended,
     priority_str, status_str,
@@ -1549,6 +1551,13 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
 
     let mut handles = HashMap::new();
     let mut live = HashMap::<String, bool>::new();
+    let mut checkouts = HashMap::<String, Option<AgentCheckout>>::new();
+    let my_checkout = AgentCheckout {
+        device: agent.device.to_string(),
+        repo: agent.repo.clone(),
+        branch: agent.branch.clone(),
+        cwd: agent.cwd.clone(),
+    };
     let family = delegation_family(cx, me)?;
     // Keyed so a repeated event yields one alert (the latest).
     let mut out: BTreeMap<(u8, String), Alert> = BTreeMap::new();
@@ -1834,6 +1843,27 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
                 let Some(repo) = event_repo(event) else {
                     continue;
                 };
+                if !checkouts.contains_key(&event.actor) {
+                    checkouts.insert(event.actor.clone(), agent_checkout(cx, &event.actor)?);
+                }
+                let (other_checkout, peer_branch) = checkouts
+                    .get(&event.actor)
+                    .and_then(Option::as_ref)
+                    .map_or((false, None), |peer| {
+                        peer_checkout_context(&my_checkout, peer, repo)
+                    });
+                let branch_tag = if other_checkout {
+                    peer_branch
+                        .as_deref()
+                        .map_or(String::new(), |b| format!(" (branch {})", path(b)))
+                } else {
+                    String::new()
+                };
+                let action = if other_checkout {
+                    board_proto::MERGE_RISK_OVERLAP_ACTION
+                } else {
+                    board_proto::EDIT_OVERLAP_ACTION
+                };
                 let when = ago(cx.now - event.at);
                 for touched in str_list(&event.payload, "paths") {
                     let still_theirs: bool = cx
@@ -1850,7 +1880,7 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
                         .max();
                     let alert = if let Some(at) = mine_touch {
                         format!(
-                            "{actor} edited {} {when} ago; you edited it {} ago",
+                            "{actor} edited {}{branch_tag} {when} ago; you edited it {} ago",
                             path(&touched),
                             since_ms(cx, at)
                         )
@@ -1859,7 +1889,7 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
                         .find(|(r, _, g, _, _)| *r == repo && g.matches(&touched))
                     {
                         format!(
-                            "{actor} edited {} {when} ago, inside your lease {}",
+                            "{actor} edited {}{branch_tag} {when} ago, inside your lease {}",
                             path(&touched),
                             path(glob)
                         )
@@ -1870,7 +1900,7 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
                         (OVERLAP, format!("{}|{touched}", event.actor)),
                         Alert {
                             alert,
-                            action: board_proto::EDIT_OVERLAP_ACTION.to_owned(),
+                            action: action.to_owned(),
                             rank: rank(OVERLAP),
                         },
                     );
@@ -1879,6 +1909,22 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
             EventType::LeaseCreated if actor_live => {
                 let Some(repo) = event_repo(event) else {
                     continue;
+                };
+                if !checkouts.contains_key(&event.actor) {
+                    checkouts.insert(event.actor.clone(), agent_checkout(cx, &event.actor)?);
+                }
+                let (other_checkout, peer_branch) = checkouts
+                    .get(&event.actor)
+                    .and_then(Option::as_ref)
+                    .map_or((false, None), |peer| {
+                        peer_checkout_context(&my_checkout, peer, repo)
+                    });
+                let branch_tag = if other_checkout {
+                    peer_branch
+                        .as_deref()
+                        .map_or(String::new(), |b| format!(" (branch {})", path(b)))
+                } else {
+                    String::new()
                 };
                 let when = ago(cx.now - event.at);
                 for glob in str_list(&event.payload, "globs") {
@@ -1903,33 +1949,42 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
                         .iter()
                         .filter(|(r, _, g, _, _)| *r == repo && g.overlaps(&theirs))
                         .collect();
-                    let alert = if !overlapping_mine.is_empty() {
-                        if let Some((_, mine, _, _, _)) = overlapping_mine
+                    let (alert, action) = if !overlapping_mine.is_empty() {
+                        let alert = if let Some((_, mine, _, _, _)) = overlapping_mine
                             .iter()
                             .find(|(_, _, _, my_at, my_id)| (their_at, their_id) < (*my_at, *my_id))
                         {
                             format!(
-                                "{actor} leased {}{task_tag} {when} ago (earlier than your lease {}; earlier lease holds — stop or narrow your globs (unless the overlap is only append-only/generated paths or their diff touches only disjoint hunks))",
+                                "{actor} leased {}{task_tag}{branch_tag} {when} ago (earlier than your lease {}; earlier lease holds — stop or narrow your globs (unless the overlap is only append-only/generated paths or their diff touches only disjoint hunks))",
                                 path(&glob),
                                 path(mine)
                             )
                         } else {
                             let (_, mine, _, _, _) = overlapping_mine[0];
                             format!(
-                                "{actor} leased {}{task_tag} {when} ago (later than your lease {}; your earlier lease holds — note the later task and go on)",
+                                "{actor} leased {}{task_tag}{branch_tag} {when} ago (later than your lease {}; your earlier lease holds — note the later task and go on)",
                                 path(&glob),
                                 path(mine)
                             )
-                        }
+                        };
+                        (alert, board_proto::LEASE_OVERLAP_ACTION)
                     } else if let Some((_, p, at)) = my_touches
                         .iter()
                         .find(|(r, p, _)| r == repo && theirs.matches(p))
                     {
-                        format!(
-                            "{actor} leased {}{task_tag} {when} ago; you edited {} {} ago",
-                            path(&glob),
-                            path(p),
-                            since_ms(cx, *at)
+                        let action = if other_checkout {
+                            board_proto::MERGE_RISK_OVERLAP_ACTION
+                        } else {
+                            board_proto::LEASE_OVERLAP_ACTION
+                        };
+                        (
+                            format!(
+                                "{actor} leased {}{task_tag}{branch_tag} {when} ago; you edited {} {} ago",
+                                path(&glob),
+                                path(p),
+                                since_ms(cx, *at)
+                            ),
+                            action,
                         )
                     } else {
                         continue;
@@ -1938,7 +1993,7 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
                         (OVERLAP, format!("{}|{glob}", event.actor)),
                         Alert {
                             alert,
-                            action: board_proto::LEASE_OVERLAP_ACTION.to_owned(),
+                            action: action.to_owned(),
                             rank: rank(OVERLAP),
                         },
                     );

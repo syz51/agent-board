@@ -142,12 +142,15 @@ image_repo=${image#ghcr.io/}
 ci_poll_secs=${BOARD_CI_POLL_SECS:-10}
 ci_discovery_timeout_secs=${BOARD_CI_DISCOVERY_TIMEOUT_SECS:-60}
 ci_timeout_secs=${BOARD_CI_TIMEOUT_SECS:-2700}
+ci_poll_max_errors=${BOARD_CI_POLL_MAX_ERRORS:-5}
 [[ $ci_poll_secs =~ ^[0-9]+$ ]] ||
     die "BOARD_CI_POLL_SECS must be a non-negative integer number of seconds"
 [[ $ci_discovery_timeout_secs =~ ^[0-9]+$ ]] ||
     die "BOARD_CI_DISCOVERY_TIMEOUT_SECS must be a non-negative integer number of seconds"
 [[ $ci_timeout_secs =~ ^[0-9]+$ ]] ||
     die "BOARD_CI_TIMEOUT_SECS must be a non-negative integer number of seconds"
+[[ $ci_poll_max_errors =~ ^[1-9][0-9]*$ ]] ||
+    die "BOARD_CI_POLL_MAX_ERRORS must be a positive integer"
 
 require_gh_auth() {
     command -v gh >/dev/null ||
@@ -196,7 +199,7 @@ ensure_ci_image() {
     if [ "$sha" != "$main_tip" ] && [ "$kind" != main ] && [ $at_least = 0 ]; then
         die "no attested image exists for $short, and --ci runs ci.yml on main HEAD (${main_tip:0:12}) rather than an earlier commit; pass 'main' or --at-least to deploy main HEAD, or --build to build $short on the server"
     fi
-    local prev_max run_info run_id run_sha status conclusion discovery_deadline deadline polls
+    local prev_max run_info run_id run_sha status conclusion discovery_deadline deadline polls consec_errors poll_ok discovery_poll_cap status_poll_cap
     prev_max=$(gh api "repos/$image_repo/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&per_page=10" \
         --jq '[.workflow_runs[].id] | max // 0') ||
         die "could not list ci.yml workflow runs on $image_repo; nothing was changed"
@@ -210,17 +213,33 @@ ensure_ci_image() {
     run_sha=""
     discovery_deadline=$((SECONDS + ci_discovery_timeout_secs))
     polls=0
+    consec_errors=0
+    discovery_poll_cap=$((ci_poll_max_errors + 5))
     while true; do
-        run_info=$(gh api "repos/$image_repo/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&per_page=10" \
-            --jq "[.workflow_runs[] | select(.id > ${prev_max})] | sort_by(.id) | last | if . == null then \"\" else \"\(.id) \(.head_sha)\" end") ||
-            die "could not poll ci.yml workflow runs on $image_repo; nothing was changed"
-        if [ -n "$run_info" ]; then
-            read -r run_id run_sha <<<"$run_info"
-            break
+        poll_ok=0
+        if run_info=$(gh api "repos/$image_repo/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&per_page=10" \
+            --jq "[.workflow_runs[] | select(.id > ${prev_max})] | sort_by(.id) | last | if . == null then \"\" else \"\(.id) \(.head_sha)\" end"); then
+            poll_ok=1
+            consec_errors=0
+            if [ -n "$run_info" ]; then
+                read -r run_id run_sha <<<"$run_info"
+                break
+            fi
+        else
+            consec_errors=$((consec_errors + 1))
+            if [ "$consec_errors" -ge "$ci_poll_max_errors" ]; then
+                die "could not poll ci.yml workflow runs on $image_repo after $consec_errors consecutive errors; nothing was changed"
+            fi
         fi
         polls=$((polls + 1))
-        if [ "$SECONDS" -ge "$discovery_deadline" ] || { [ "$ci_poll_secs" = 0 ] && [ "$polls" -ge 5 ]; }; then
+        if [ "$SECONDS" -ge "$discovery_deadline" ] || { [ "$ci_poll_secs" = 0 ] && [ "$polls" -ge "$discovery_poll_cap" ]; }; then
+            if [ "$poll_ok" = 0 ]; then
+                die "timed out waiting for dispatched ci.yml run on main to appear (last poll failed); nothing was changed"
+            fi
             die "timed out waiting for dispatched ci.yml run on main to appear; nothing was changed"
+        fi
+        if [ "$poll_ok" = 0 ]; then
+            echo "ci: warning: transient gh api error polling ci.yml workflow runs on $image_repo ($consec_errors/$ci_poll_max_errors); retrying" >&2
         fi
         [ "$ci_poll_secs" = 0 ] || sleep "$ci_poll_secs"
     done
@@ -228,19 +247,37 @@ ensure_ci_image() {
     [[ $run_sha =~ $sha_re ]] || die "unexpected head_sha '$run_sha' for workflow run $run_id; nothing was changed"
     echo "ci: waiting for run $run_id (${run_sha:0:12}, https://github.com/$image_repo/actions/runs/$run_id)"
 
+    status="unknown"
+    conclusion=""
     deadline=$((SECONDS + ci_timeout_secs))
     polls=0
+    consec_errors=0
+    status_poll_cap=$((ci_poll_max_errors + 15))
     while true; do
-        run_info=$(gh api "repos/$image_repo/actions/runs/$run_id" \
-            --jq '"\(.status) \(.conclusion // "none") \(.head_sha)"') ||
-            die "could not read status of workflow run $run_id; nothing was changed"
-        read -r status conclusion run_sha <<<"$run_info"
-        if [ "$status" = completed ]; then
-            break
+        poll_ok=0
+        if run_info=$(gh api "repos/$image_repo/actions/runs/$run_id" \
+            --jq '"\(.status) \(.conclusion // "none") \(.head_sha)"'); then
+            poll_ok=1
+            consec_errors=0
+            read -r status conclusion run_sha <<<"$run_info"
+            if [ "$status" = completed ]; then
+                break
+            fi
+        else
+            consec_errors=$((consec_errors + 1))
+            if [ "$consec_errors" -ge "$ci_poll_max_errors" ]; then
+                die "could not read status of workflow run $run_id after $consec_errors consecutive errors; nothing was changed"
+            fi
         fi
         polls=$((polls + 1))
-        if [ "$SECONDS" -ge "$deadline" ] || { [ "$ci_poll_secs" = 0 ] && [ "$polls" -ge 20 ]; }; then
-            die "timed out waiting for CI workflow run $run_id (last status: $status); nothing was changed"
+        if [ "$SECONDS" -ge "$deadline" ] || { [ "$ci_poll_secs" = 0 ] && [ "$polls" -ge "$status_poll_cap" ]; }; then
+            if [ "$poll_ok" = 0 ]; then
+                die "timed out waiting for CI workflow run $run_id (last status: ${status:-unknown}; last poll failed); nothing was changed"
+            fi
+            die "timed out waiting for CI workflow run $run_id (last status: ${status:-unknown}); nothing was changed"
+        fi
+        if [ "$poll_ok" = 0 ]; then
+            echo "ci: warning: transient gh api error reading status of workflow run $run_id ($consec_errors/$ci_poll_max_errors); retrying" >&2
         fi
         [ "$ci_poll_secs" = 0 ] || sleep "$ci_poll_secs"
     done

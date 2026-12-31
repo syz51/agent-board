@@ -18,7 +18,7 @@ handoff (yours):
   blockers: "factory-9 (stream parser)"
 alerts:
   ! factory-9 done: your blocker is cleared -> task_update factory-12 blockers=[]
-  ! t3:a91c edited claude/tests/lib/stream.js 3m ago; you edited it 25m ago -> re-read before editing
+  ! t3:a91c edited claude/tests/lib/stream.js (branch main) 3m ago; you edited it 25m ago -> another checkout; may conflict at merge
 peers (same repo):
   t3:a91c codex idle · factory-9 done "Fix CRLF split in stream parser"
   t3:c2d0 claude running · factory-14 doing "Board web view skeleton"
@@ -216,7 +216,7 @@ async fn delta_and_alerts_render_the_same_alerts() {
 counts: open 14 · doing 3 · blocked 1 · ready 4 (auto 2)
 alerts:
   ! factory-9 done: your blocker is cleared -> task_update factory-12 blockers=[]
-  ! t3:a91c edited claude/tests/lib/stream.js 3m ago; you edited it 25m ago -> re-read before editing
+  ! t3:a91c edited claude/tests/lib/stream.js (branch main) 3m ago; you edited it 25m ago -> another checkout; may conflict at merge
 </board>";
     assert_eq!(text(&delta).trim_end(), expected, "\n{}", text(&delta));
 
@@ -228,7 +228,7 @@ alerts:
     let expected = "\
 <board agent=\"t3:7f3a\" board=\"factory\" src=\"board server\" seq=\"812\">
 ! factory-9 done: your blocker is cleared -> task_update factory-12 blockers=[]
-! t3:a91c edited claude/tests/lib/stream.js 3m ago; you edited it 25m ago -> re-read before editing
+! t3:a91c edited claude/tests/lib/stream.js (branch main) 3m ago; you edited it 25m ago -> another checkout; may conflict at merge
 </board>";
     assert_eq!(text(&alerts).trim_end(), expected, "\n{}", text(&alerts));
 }
@@ -3577,6 +3577,138 @@ async fn snapshot_lease_overlap_alerts_say_which_lease_is_older() {
             board_proto::LEASE_OVERLAP_ACTION
         )),
         "{alpha_mixed_text}"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_overlap_alerts_distinguish_same_checkout_from_other_worktree() {
+    let t = T::new();
+    t.board("acme", &[REPO]).await;
+    for (id, branch, cwd) in [
+        ("t3:me", "task/acme-1", "/Users/dev/wt/acme-1"),
+        (
+            "t3:same",
+            "task/acme-1",
+            "/Users/dev/wt/acme-1/crates/board",
+        ),
+        ("t3:other", "task/acme-2", "/Users/dev/wt/acme-2"),
+    ] {
+        t.ok(
+            "POST",
+            "/v1/agents",
+            Some(id),
+            Some(json!({
+                "id": id,
+                "runtime": "claude",
+                "device": "mac",
+                "repo": REPO,
+                "branch": branch,
+                "cwd": cwd,
+            })),
+        )
+        .await;
+    }
+
+    // `t3:me` edits `src/shared.rs` and leases `src/leased.rs`.
+    t.ok(
+        "POST",
+        "/v1/touches",
+        Some("t3:me"),
+        Some(json!({ "agent": "t3:me", "repo": REPO, "paths": ["src/shared.rs"] })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:me"),
+        Some(json!({ "agent": "t3:me", "repo": REPO, "globs": ["src/leased.rs"] })),
+    )
+    .await;
+    let _ = snapshot(&t, "t3:me", "").await;
+
+    // 1. Same-checkout peer edits `src/shared.rs` -> keeps `re-read before editing`.
+    t.advance(TimeDelta::minutes(1));
+    t.ok(
+        "POST",
+        "/v1/touches",
+        Some("t3:same"),
+        Some(json!({ "agent": "t3:same", "repo": REPO, "paths": ["src/shared.rs"] })),
+    )
+    .await;
+    let same_edit = text(&snapshot(&t, "t3:me", "kind=alerts").await).to_owned();
+    assert!(
+        same_edit.contains(&format!(
+            "edited src/shared.rs <1m ago; you edited it 1m ago -> {}",
+            board_proto::EDIT_OVERLAP_ACTION
+        )),
+        "same-checkout edit must keep re-read wording:\n{same_edit}"
+    );
+    assert!(
+        !same_edit.contains(board_proto::MERGE_RISK_OVERLAP_ACTION),
+        "{same_edit}"
+    );
+
+    // 2. Other-worktree peer edits `src/shared.rs` (touch overlap) and `src/leased.rs`
+    //    (inside caller's lease) -> both show merge-risk wording naming the peer's branch,
+    //    not `re-read before editing`.
+    t.advance(TimeDelta::minutes(1));
+    t.ok(
+        "POST",
+        "/v1/touches",
+        Some("t3:other"),
+        Some(json!({ "agent": "t3:other", "repo": REPO, "paths": ["src/shared.rs", "src/leased.rs"] })),
+    )
+    .await;
+    let other_edit_alerts = text(&snapshot(&t, "t3:me", "kind=alerts").await).to_owned();
+    assert!(
+        other_edit_alerts.contains(&format!(
+            "edited src/shared.rs (branch task/acme-2) <1m ago; you edited it 2m ago -> {}",
+            board_proto::MERGE_RISK_OVERLAP_ACTION
+        )),
+        "other-worktree edit overlap must show merge-risk wording:\n{other_edit_alerts}"
+    );
+    assert!(
+        other_edit_alerts.contains(&format!(
+            "edited src/leased.rs (branch task/acme-2) <1m ago, inside your lease src/leased.rs -> {}",
+            board_proto::MERGE_RISK_OVERLAP_ACTION
+        )),
+        "other-worktree edit inside lease must show merge-risk wording:\n{other_edit_alerts}"
+    );
+    assert!(
+        !other_edit_alerts.contains(board_proto::EDIT_OVERLAP_ACTION),
+        "other-worktree edit alerts must not say re-read before editing:\n{other_edit_alerts}"
+    );
+
+    // 3. Lease-over-touch overlaps: other-worktree lease shows merge-risk wording, while
+    //    same-checkout lease keeps `LEASE_OVERLAP_ACTION`.
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:other"),
+        Some(json!({ "agent": "t3:other", "repo": REPO, "globs": ["src/shared.rs"] })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:same"),
+        Some(json!({ "agent": "t3:same", "repo": REPO, "globs": ["src/shared.rs"] })),
+    )
+    .await;
+    let lease_alerts = text(&snapshot(&t, "t3:me", "kind=alerts").await).to_owned();
+    assert!(
+        lease_alerts.contains(&format!(
+            "leased src/shared.rs (branch task/acme-2) <1m ago; you edited src/shared.rs 2m ago -> {}",
+            board_proto::MERGE_RISK_OVERLAP_ACTION
+        )),
+        "other-worktree lease-over-touch overlap must show merge-risk wording:\n{lease_alerts}"
+    );
+    assert!(
+        lease_alerts.contains(&format!(
+            "leased src/shared.rs <1m ago; you edited src/shared.rs 2m ago -> {}",
+            board_proto::LEASE_OVERLAP_ACTION
+        )),
+        "same-checkout lease-over-touch overlap must keep coordinate wording:\n{lease_alerts}"
     );
 }
 
