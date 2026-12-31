@@ -12,11 +12,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use board_proto::{
     AGENT_TITLE_CHARS_MAX, AddNote, AdminUpdateDevice, AgentId, AgentRole, ApprovedBoardChange,
-    Ask, Board, BoardChange, BoardSlug, BoardStatus, CancelRunRequest, CreateRun, CreateTask,
-    DeviceEntry, DeviceName, DeviceRole, NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX,
-    RankTasks, RegisterAgent, ResolutionKind, ResolveFeedback, ResourceWeight, Run, RunFilter,
-    RunId, RunKind, RunOrigin, RunState, Runtime, SteerRunRequest, TaskAffinity, TaskId,
-    TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageReserve,
+    Ask, AskStatus, Board, BoardChange, BoardSlug, BoardStatus, CancelRunRequest, CreateRun,
+    CreateTask, DeployMode, DeviceEntry, DeviceName, DeviceRole, NoteKind, Priority,
+    RESOLUTION_REASON_CHARS_MAX, RankTasks, RegisterAgent, ResolutionKind, ResolveFeedback,
+    ResourceWeight, Run, RunFilter, RunId, RunKind, RunOrigin, RunState, Runtime, SteerRunRequest,
+    TaskAffinity, TaskId, TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageReserve,
 };
 use chrono::Utc;
 use rmcp::model::{
@@ -26,17 +26,18 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::client::{Client, ErrorsQuery, TaskQuery};
 use crate::host_tools::{
     self, HostProjectsListArgs, HostSessionLaunchArgs, HostSessionReadArgs, HostSessionSendArgs,
-    HostSessionsListArgs,
+    HostSessionStatusFilter, HostSessionsListArgs,
 };
 use crate::interactive_host::remote::{DEVICE_RPC_FEATURE, RemoteInteractiveHost};
+use crate::mcp::{PrWatchAction, enum_schema_values, one_of, one_of_hiding, one_of_values};
 use crate::ops;
 use crate::render;
 
@@ -55,9 +56,6 @@ const THREAD_ID_MAX: usize = 128;
 const DEVICE_MAX: usize = 64;
 const TIME_MAX: usize = 40;
 const PROMPT_MAX: usize = 16_000;
-
-const STATUSES: &[&str] = &["open", "doing", "blocked", "review", "done", "dropped"];
-const PRIORITIES: &[&str] = &["p1", "p2", "p3"];
 
 #[derive(Clone, Copy)]
 enum ToolSafety {
@@ -116,9 +114,10 @@ fn strings(description: &str, max: usize) -> Value {
     })
 }
 
-fn one_of(values: &[&str], description: &str) -> Value {
-    let max = values.iter().map(|v| v.len()).max().unwrap_or(0);
-    json!({"type": "string", "enum": values, "maxLength": max, "description": description})
+fn one_of_or_all<T: DeserializeOwned + PartialEq>(description: &str) -> Value {
+    let mut values = enum_schema_values::<T>(&[]);
+    values.push("all");
+    one_of_values(&values, description)
 }
 
 const TOOLS: &[ToolSpec] = &[
@@ -258,10 +257,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "status",
-                    one_of(
-                        &["open", "answered", "withdrawn", "all"],
-                        "Filter status (default: open).",
-                    ),
+                    one_of_or_all::<AskStatus>("Filter status (default: open)."),
                     false,
                 ),
                 (
@@ -315,48 +311,13 @@ const TOOLS: &[ToolSpec] = &[
                 ("board", s("Filter by board slug.", SLUG_MAX), false),
                 ("task", s("Filter by task id.", TASK_ID_MAX), false),
                 ("device", s("Filter by device name.", DEVICE_MAX), false),
-                (
-                    "kind",
-                    one_of(
-                        &[
-                            "worker",
-                            "review",
-                            "verdict",
-                            "triage",
-                            "goal",
-                            "merge",
-                            "housekeeping",
-                            "command",
-                            "interactive",
-                        ],
-                        "Filter by run kind.",
-                    ),
-                    false,
-                ),
+                ("kind", one_of::<RunKind>("Filter by run kind."), false),
                 (
                     "origin",
-                    one_of(&["managed", "interactive"], "Filter by run origin."),
+                    one_of::<RunOrigin>("Filter by run origin."),
                     false,
                 ),
-                (
-                    "state",
-                    one_of(
-                        &[
-                            "queued",
-                            "leased",
-                            "starting",
-                            "running",
-                            "waiting_external",
-                            "succeeded",
-                            "failed",
-                            "preempted",
-                            "orphaned",
-                            "cancelled",
-                        ],
-                        "Filter by run state.",
-                    ),
-                    false,
-                ),
+                ("state", one_of::<RunState>("Filter by run state."), false),
                 (
                     "active",
                     b("Only active non-terminal runs (default: true)."),
@@ -472,10 +433,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "status",
-                    one_of(
-                        &["all", "running", "idle"],
-                        "Filter by session status (default: all).",
-                    ),
+                    one_of::<HostSessionStatusFilter>("Filter by session status (default: all)."),
                     false,
                 ),
                 ("active", b("Only active/running sessions."), false),
@@ -569,10 +527,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "status",
-                    one_of(
-                        &["all", "running", "idle"],
-                        "Filter by thread status (default: all).",
-                    ),
+                    one_of::<HostSessionStatusFilter>("Filter by thread status (default: all)."),
                     false,
                 ),
                 (
@@ -734,11 +689,7 @@ const TOOLS: &[ToolSpec] = &[
         safety: ToolSafety::Write,
         params: || {
             vec![
-                (
-                    "action",
-                    one_of(&["watch", "unwatch", "list"], "Default: watch."),
-                    false,
-                ),
+                ("action", one_of::<PrWatchAction>("Default: watch."), false),
                 ("pr_url", s("Full GitHub PR URL.", 500), false),
                 (
                     "session_id",
@@ -900,7 +851,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "priority",
-                    one_of(PRIORITIES, "Priority: p1, p2 (default), or p3."),
+                    one_of::<Priority>("Priority: p1, p2 (default), or p3."),
                     false,
                 ),
                 (
@@ -949,10 +900,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "weight",
-                    one_of(
-                        &["light", "normal", "heavy"],
-                        "Optional resource weight hint.",
-                    ),
+                    one_of::<ResourceWeight>("Optional resource weight hint."),
                     false,
                 ),
                 (
@@ -1001,10 +949,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "kind",
-                    one_of(
-                        &["note", "finding", "decision"],
-                        "Note kind (default: note).",
-                    ),
+                    one_of_hiding::<NoteKind>(&["feedback"], "Note kind (default: note)."),
                     false,
                 ),
             ]
@@ -1047,8 +992,8 @@ const TOOLS: &[ToolSpec] = &[
                     s("New acceptance checks.", crate::ops::limits().body_chars),
                     false,
                 ),
-                ("priority", one_of(PRIORITIES, "New priority."), false),
-                ("status", one_of(STATUSES, "New status."), false),
+                ("priority", one_of::<Priority>("New priority."), false),
+                ("status", one_of::<TaskStatus>("New status."), false),
                 (
                     "blocked_reason",
                     s(
@@ -1187,14 +1132,7 @@ const TOOLS: &[ToolSpec] = &[
                     s("Feedback task id (e.g. board-feedback-123).", TASK_ID_MAX),
                     true,
                 ),
-                (
-                    "kind",
-                    one_of(
-                        &["duplicate", "routed", "forwarded", "fixed", "declined"],
-                        "Resolution kind.",
-                    ),
-                    true,
-                ),
+                ("kind", one_of::<ResolutionKind>("Resolution kind."), true),
                 (
                     "task",
                     s(
@@ -1253,7 +1191,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "runner",
-                    one_of(&["t3", "acp"], "Runner kind (default: t3)."),
+                    one_of::<CommandRunner>("Runner kind (default: t3)."),
                     false,
                 ),
                 (
@@ -1287,10 +1225,7 @@ const TOOLS: &[ToolSpec] = &[
                 ("board", s("Board slug.", SLUG_MAX), true),
                 (
                     "status",
-                    one_of(
-                        &["active", "paused", "closed"],
-                        "Board status (active/paused/closed).",
-                    ),
+                    one_of::<BoardStatus>("Board status (active/paused/closed)."),
                     false,
                 ),
                 ("autopilot", b("Turn autopilot on or off."), false),
@@ -1328,8 +1263,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "deploy_mode",
-                    one_of(
-                        &["auto", "manual"],
+                    one_of::<DeployMode>(
                         "Post-merge deploy handling (auto: run after-merge checks/deploy train; manual: close tasks on PR merge without deploying).",
                     ),
                     false,
@@ -1394,11 +1328,7 @@ const TOOLS: &[ToolSpec] = &[
                     i("Scheduling preference weight (-1000 to 1000).", -1000, 1000),
                     false,
                 ),
-                (
-                    "role",
-                    one_of(&["control", "runner", "service_host"], "Fleet plane role."),
-                    false,
-                ),
+                ("role", one_of::<DeviceRole>("Fleet plane role."), false),
                 (
                     "taints",
                     strings(
@@ -1954,7 +1884,7 @@ impl FleetMcp {
                     kind: RunKind::Command,
                     origin: RunOrigin::Managed,
                     device: a.device,
-                    runner: a.runner.unwrap_or_else(|| "t3".to_owned()),
+                    runner: render::enum_str(&a.runner.unwrap_or_default()).to_owned(),
                     agent_id: None,
                     state: Some(RunState::Queued),
                     lease_ttl_secs: None,
@@ -2132,9 +2062,9 @@ impl FleetMcp {
             Some(d) => d,
             None => self.remote_host().info(None).await?.0,
         };
-        let action = a.action.as_deref().unwrap_or("watch");
+        let action = a.action.unwrap_or_default();
         let (method, params) = match action {
-            "watch" => {
+            PrWatchAction::Watch => {
                 let pr_url = a
                     .pr_url
                     .ok_or_else(|| anyhow::anyhow!("pr_watch action=watch requires pr_url"))?;
@@ -2150,7 +2080,7 @@ impl FleetMcp {
                 }
                 ("pr.watch", p)
             }
-            "unwatch" => {
+            PrWatchAction::Unwatch => {
                 let pr_url = a
                     .pr_url
                     .ok_or_else(|| anyhow::anyhow!("pr_watch action=unwatch requires pr_url"))?;
@@ -2160,14 +2090,13 @@ impl FleetMcp {
                 }
                 ("pr.unwatch", p)
             }
-            "list" => {
+            PrWatchAction::List => {
                 let mut p = json!({ "all": false });
                 if let Some(s) = a.session_id {
                     p["session_id"] = json!(s);
                 }
                 ("pr.list", p)
             }
-            other => bail!("invalid pr_watch action {other:?}; expected watch, unwatch, or list"),
         };
         let resp = self
             .user_client
@@ -2912,13 +2841,22 @@ struct RunSteerArgs {
     message: String,
 }
 
+/// Runner kind accepted by `command_run`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CommandRunner {
+    #[default]
+    T3,
+    Acp,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CommandRunArgs {
     board: BoardSlug,
     device: DeviceName,
     prompt: String,
-    runner: Option<String>,
+    runner: Option<CommandRunner>,
     task_id: Option<TaskId>,
 }
 
@@ -2941,7 +2879,7 @@ struct BoardUpdateArgs {
     parallel_tasks: Option<u32>,
     usage_stop_at: Option<u32>,
     reserve_exempt: Option<bool>,
-    deploy_mode: Option<board_proto::DeployMode>,
+    deploy_mode: Option<DeployMode>,
     requires: Option<Vec<String>>,
 }
 
@@ -2983,7 +2921,7 @@ fn normalize_legacy_thread_id(tool_name: &str, mut args: Value) -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrWatchToolArgs {
-    action: Option<String>,
+    action: Option<PrWatchAction>,
     pr_url: Option<String>,
     session_id: Option<String>,
     device: Option<DeviceName>,
@@ -3980,5 +3918,192 @@ mod tests {
         assert_eq!(after_repo.repo, None);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn mcp_http_enum_schemas_come_from_wire_types_and_exclude_unknown_catch_alls() {
+        let tools = tools();
+        let mut enum_count = 0usize;
+
+        fn walk(tool: &str, path: &str, schema: &Value, enum_count: &mut usize) {
+            if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+                *enum_count += 1;
+                assert!(!values.is_empty(), "{tool}.{path} enum must not be empty");
+                for val in values {
+                    let s = val.as_str().unwrap_or_else(|| {
+                        panic!("{tool}.{path} enum value is not a string: {val}")
+                    });
+                    assert!(
+                        !s.eq_ignore_ascii_case("unknown"),
+                        "{tool}.{path} HTTP MCP enum must not offer catch-all unknown variant: {values:?}"
+                    );
+                }
+            }
+            if let Some(items) = schema.get("items") {
+                walk(tool, &format!("{path}[]"), items, enum_count);
+            }
+            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                for (name, prop) in props {
+                    walk(tool, &format!("{path}.{name}"), prop, enum_count);
+                }
+            }
+        }
+
+        for tool in &tools {
+            walk(
+                &tool.name,
+                "",
+                &Value::Object((*tool.input_schema).clone()),
+                &mut enum_count,
+            );
+        }
+        assert_eq!(
+            enum_count, 17,
+            "expected 17 enum schemas across HTTP MCP tools"
+        );
+
+        // Open proto enums carry a `#[serde(other)] Unknown` variant in `ops::enum_values`,
+        // and `enum_schema_values` strips it while keeping every real variant.
+        for (raw, filtered) in [
+            (
+                ops::enum_values::<RunKind>(),
+                enum_schema_values::<RunKind>(&[]),
+            ),
+            (
+                ops::enum_values::<RunOrigin>(),
+                enum_schema_values::<RunOrigin>(&[]),
+            ),
+            (
+                ops::enum_values::<RunState>(),
+                enum_schema_values::<RunState>(&[]),
+            ),
+            (
+                ops::enum_values::<ResourceWeight>(),
+                enum_schema_values::<ResourceWeight>(&[]),
+            ),
+            (
+                ops::enum_values::<ResolutionKind>(),
+                enum_schema_values::<ResolutionKind>(&[]),
+            ),
+            (
+                ops::enum_values::<DeployMode>(),
+                enum_schema_values::<DeployMode>(&[]),
+            ),
+            (
+                ops::enum_values::<DeviceRole>(),
+                enum_schema_values::<DeviceRole>(&[]),
+            ),
+        ] {
+            assert!(
+                raw.contains(&"unknown"),
+                "expected open proto enum to report unknown in raw enum_values: {raw:?}"
+            );
+            assert!(
+                !filtered.contains(&"unknown"),
+                "enum_schema_values must exclude catch-all unknown: {filtered:?}"
+            );
+            assert_eq!(filtered.len() + 1, raw.len());
+        }
+
+        let enum_for = |tool_name: &str, prop: &str| -> Vec<String> {
+            let t = tools.iter().find(|t| t.name == tool_name).unwrap();
+            t.input_schema["properties"][prop]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let mut expected_ask_statuses = enum_schema_values::<AskStatus>(&[]);
+        expected_ask_statuses.push("all");
+        assert_eq!(enum_for("asks_list", "status"), expected_ask_statuses);
+        assert_eq!(
+            enum_for("runs_list", "kind"),
+            enum_schema_values::<RunKind>(&[])
+        );
+        assert_eq!(
+            enum_for("runs_list", "origin"),
+            enum_schema_values::<RunOrigin>(&[])
+        );
+        assert_eq!(
+            enum_for("runs_list", "state"),
+            enum_schema_values::<RunState>(&[])
+        );
+        assert_eq!(
+            enum_for("host_sessions_list", "status"),
+            enum_schema_values::<HostSessionStatusFilter>(&[])
+        );
+        assert_eq!(
+            enum_for("t3_threads_list", "status"),
+            enum_schema_values::<HostSessionStatusFilter>(&[])
+        );
+        assert_eq!(
+            enum_for("pr_watch", "action"),
+            enum_schema_values::<PrWatchAction>(&[])
+        );
+        assert_eq!(
+            enum_for("task_add", "priority"),
+            enum_schema_values::<Priority>(&[])
+        );
+        assert_eq!(
+            enum_for("task_add", "weight"),
+            enum_schema_values::<ResourceWeight>(&[])
+        );
+        assert_eq!(
+            enum_for("task_note", "kind"),
+            enum_schema_values::<NoteKind>(&["feedback"])
+        );
+        assert_eq!(
+            enum_for("task_update", "priority"),
+            enum_schema_values::<Priority>(&[])
+        );
+        assert_eq!(
+            enum_for("task_update", "status"),
+            enum_schema_values::<TaskStatus>(&[])
+        );
+        assert_eq!(
+            enum_for("feedback_resolve", "kind"),
+            enum_schema_values::<ResolutionKind>(&[])
+        );
+        assert_eq!(
+            enum_for("command_run", "runner"),
+            enum_schema_values::<CommandRunner>(&[])
+        );
+        assert_eq!(
+            enum_for("board_update", "status"),
+            enum_schema_values::<BoardStatus>(&[])
+        );
+        assert_eq!(
+            enum_for("board_update", "deploy_mode"),
+            enum_schema_values::<DeployMode>(&[])
+        );
+        assert_eq!(
+            enum_for("device_update", "role"),
+            enum_schema_values::<DeviceRole>(&[])
+        );
+
+        // Verify previously stale/drifted values are now aligned with wire types.
+        assert!(enum_for("runs_list", "kind").contains(&"curate".to_owned()));
+        assert!(enum_for("task_add", "weight").contains(&"standard".to_owned()));
+        assert!(!enum_for("task_add", "weight").contains(&"normal".to_owned()));
+
+        // Typed local argument enums reject values outside their advertised schema.
+        let cmd: CommandRunArgs = parse(
+            "command_run",
+            json!({"board": "demo", "device": "mac", "prompt": "hi", "runner": "acp"}),
+        )
+        .unwrap();
+        assert_eq!(cmd.runner, Some(CommandRunner::Acp));
+        assert!(
+            parse::<CommandRunArgs>(
+                "command_run",
+                json!({"board": "demo", "device": "mac", "prompt": "hi", "runner": "unknown"}),
+            )
+            .is_err()
+        );
+        let pw: PrWatchToolArgs = parse("pr_watch", json!({"action": "list"})).unwrap();
+        assert_eq!(pw.action, Some(PrWatchAction::List));
+        assert!(parse::<PrWatchToolArgs>("pr_watch", json!({"action": "unknown"})).is_err());
     }
 }
