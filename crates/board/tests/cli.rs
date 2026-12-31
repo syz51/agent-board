@@ -7955,6 +7955,93 @@ fn ls_done_shorthand_matches_status_done_and_rejects_conflicting_flags() {
 }
 
 #[test]
+fn ls_status_ready_matches_ready_flag_including_json_and_rejects_mixed_statuses() {
+    let e = env();
+    e.stub
+        .on("GET /v1/tasks", [task_fixture("factory-12", "Ready task")]);
+
+    // `board ls --status ready` sends the exact same request and prints the same output as `--ready`.
+    let by_ready = e.run(&["ls", "--board", "factory", "--ready"]);
+    assert!(by_ready.status.success(), "{}", stderr(&by_ready));
+    let ready_query = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(ready_query.get("ready").map(String::as_str), Some("true"));
+    assert_eq!(ready_query.get("status"), None);
+
+    let by_status = e.run(&["ls", "--board", "factory", "--status", "ready"]);
+    assert!(by_status.status.success(), "{}", stderr(&by_status));
+    let status_query = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(status_query, ready_query);
+    assert_eq!(stdout(&by_status), stdout(&by_ready));
+
+    // `board ls --status ready --json` exits 0 and prints valid JSON on stdout matching `--ready --json`.
+    let json_ready = e.run(&["ls", "--board", "factory", "--ready", "--json"]);
+    assert!(json_ready.status.success(), "{}", stderr(&json_ready));
+    let json_status = e.run(&["ls", "--board", "factory", "--status", "ready", "--json"]);
+    assert!(json_status.status.success(), "{}", stderr(&json_status));
+    assert_eq!(stdout(&json_status), stdout(&json_ready));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&json_status))
+        .expect("board ls --status ready --json must print valid JSON on stdout");
+    assert_eq!(parsed.as_array().map(Vec::len), Some(1));
+
+    // Combining `--status ready` with `--ready` or duplicate `ready` also matches `--ready`.
+    for args in [
+        &["ls", "--board", "factory", "--status", "ready", "--ready"][..],
+        &["ls", "--board", "factory", "--status", "ready,ready"],
+    ] {
+        let out = e.run(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        let q = e
+            .stub
+            .requests_to("GET /v1/tasks")
+            .last()
+            .unwrap()
+            .query_pairs();
+        assert_eq!(q, ready_query, "{args:?}");
+    }
+
+    // Mixing `ready` with stored statuses fails locally before any HTTP request.
+    let before = e.stub.requests().len();
+    for args in [
+        &["ls", "--status", "ready,doing"][..],
+        &["ls", "--status", "open,ready"],
+        &["ls", "--status", "ready", "--status", "doing"],
+    ] {
+        let out = e.run(args);
+        assert!(!out.status.success(), "{args:?}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("cannot combine"), "{args:?}: {err}");
+    }
+    for args in [
+        &["ls", "--status", "ready", "--open"][..],
+        &["ls", "--status", "ready", "--done"],
+    ] {
+        let out = e.run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stdout(&out));
+    }
+    assert_eq!(e.stub.requests().len(), before);
+
+    // `board ls --help` documents `ready` as an alias for `--ready` while keeping stored statuses
+    // in `[possible values: ...]`.
+    let help = stdout(&e.run(&["ls", "--help"]));
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("`ready` as an alias for `--ready`")
+            && help.contains("[possible values: open, doing, blocked, review, done, dropped]"),
+        "{help}"
+    );
+}
+
+#[test]
 fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
     let e = env();
 

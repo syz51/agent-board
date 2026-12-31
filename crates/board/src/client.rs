@@ -567,48 +567,95 @@ fn parse_task_status(raw: &str) -> Option<TaskStatus> {
     }
 }
 
-/// Parses a single status or a comma-separated list of statuses, deduplicating in order.
-pub fn parse_status_list(raw: &str) -> std::result::Result<Vec<TaskStatus>, String> {
-    let mut statuses = Vec::new();
-    for part in raw.split(',') {
-        let trimmed = part.trim();
-        let status = parse_task_status(trimmed).ok_or_else(|| {
-            format!(
-                "invalid status {trimmed:?}; expected one of open, doing, blocked, review, done, dropped (comma-separated allowed)"
-            )
-        })?;
-        if !statuses.contains(&status) {
-            statuses.push(status);
+/// Parsed status filter for task listing (`task_list`, `tasks_list`, `board ls --status`).
+/// `"ready"` is an alias for the `ready=true` filter and stays out of [`TaskStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusFilter {
+    pub statuses: Vec<TaskStatus>,
+    pub ready: bool,
+}
+
+/// One token accepted by `board ls --status`: either a stored [`TaskStatus`] or the `ready`
+/// filter alias (`--ready`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusFilterArg {
+    Status(TaskStatus),
+    Ready,
+}
+
+const READY_STATUS_COMBINE_ERR: &str = "cannot combine status \"ready\" with other statuses: \
+    ready is a filter for ready open tasks, not a stored status; pass status=ready \
+    (or ready=true / --ready) alone, or filter by stored statuses \
+    (open, doing, blocked, review, done, dropped)";
+
+/// Combines parsed status filter tokens into a [`StatusFilter`], deduplicating statuses
+/// in order and rejecting mixing `"ready"` with stored statuses.
+pub fn resolve_status_filter_args(
+    args: &[StatusFilterArg],
+) -> std::result::Result<StatusFilter, String> {
+    let mut filter = StatusFilter::default();
+    for &arg in args {
+        match arg {
+            StatusFilterArg::Ready => filter.ready = true,
+            StatusFilterArg::Status(status) => {
+                if !filter.statuses.contains(&status) {
+                    filter.statuses.push(status);
+                }
+            }
         }
     }
-    Ok(statuses)
+    if filter.ready && !filter.statuses.is_empty() {
+        return Err(READY_STATUS_COMBINE_ERR.to_owned());
+    }
+    Ok(filter)
+}
+
+/// Parses a single status, a comma-separated list of statuses, or `"ready"` (alias for the
+/// ready filter), deduplicating in order and rejecting mixing `"ready"` with stored statuses.
+pub fn parse_status_filter(raw: &str) -> std::result::Result<StatusFilter, String> {
+    let mut args = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed == "ready" {
+            args.push(StatusFilterArg::Ready);
+            continue;
+        }
+        let status = parse_task_status(trimmed).ok_or_else(|| {
+            format!(
+                "invalid status {trimmed:?}; expected one of open, doing, blocked, review, done, dropped (comma-separated allowed), or ready"
+            )
+        })?;
+        args.push(StatusFilterArg::Status(status));
+    }
+    resolve_status_filter_args(&args)
 }
 
 /// Deserializes a status filter from `null`/absent, a status or comma-separated status
-/// string (`"open"` or `"open,doing,blocked"`), or a non-empty array of status strings.
-pub fn deserialize_status_list<'de, D>(
+/// string (`"open"`, `"open,doing,blocked"`, or `"ready"`), or a non-empty array of
+/// status strings.
+pub fn deserialize_status_filter<'de, D>(
     deserializer: D,
-) -> std::result::Result<Vec<TaskStatus>, D::Error>
+) -> std::result::Result<StatusFilter, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct StatusListVisitor;
+    struct StatusFilterVisitor;
 
-    impl<'de> serde::de::Visitor<'de> for StatusListVisitor {
-        type Value = Vec<TaskStatus>;
+    impl<'de> serde::de::Visitor<'de> for StatusFilterVisitor {
+        type Value = StatusFilter;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str(
-                "a status (open, doing, blocked, review, done, dropped), a comma-separated list of statuses, or an array of statuses",
+                "a status (open, doing, blocked, review, done, dropped), a comma-separated list of statuses, an array of statuses, or \"ready\"",
             )
         }
 
         fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
-            Ok(Vec::new())
+            Ok(StatusFilter::default())
         }
 
         fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
-            Ok(Vec::new())
+            Ok(StatusFilter::default())
         }
 
         fn visit_some<D: serde::Deserializer<'de>>(
@@ -619,33 +666,35 @@ where
         }
 
         fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-            parse_status_list(v).map_err(E::custom)
+            parse_status_filter(v).map_err(E::custom)
         }
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
             self,
             mut seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
-            let mut statuses = Vec::new();
+            let mut args = Vec::new();
             let mut saw_any = false;
             while let Some(item) = seq.next_element::<String>()? {
                 saw_any = true;
-                for status in parse_status_list(&item).map_err(serde::de::Error::custom)? {
-                    if !statuses.contains(&status) {
-                        statuses.push(status);
-                    }
+                let parsed = parse_status_filter(&item).map_err(serde::de::Error::custom)?;
+                if parsed.ready {
+                    args.push(StatusFilterArg::Ready);
+                }
+                for status in parsed.statuses {
+                    args.push(StatusFilterArg::Status(status));
                 }
             }
             if !saw_any {
                 return Err(serde::de::Error::custom(
-                    "invalid status: empty list; expected one of open, doing, blocked, review, done, dropped",
+                    "invalid status: empty list; expected one of open, doing, blocked, review, done, dropped, or ready",
                 ));
             }
-            Ok(statuses)
+            resolve_status_filter_args(&args).map_err(serde::de::Error::custom)
         }
     }
 
-    deserializer.deserialize_option(StatusListVisitor)
+    deserializer.deserialize_option(StatusFilterVisitor)
 }
 
 /// Query filters for `GET /v1/tasks`.

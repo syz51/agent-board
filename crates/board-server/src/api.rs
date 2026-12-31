@@ -1041,11 +1041,12 @@ async fn list_tasks(
         q.owner
     };
     let search = tasks::search_words(q.q.as_deref())?;
+    let (statuses, ready) = tasks::parse_status_filter(q.status.as_deref(), q.ready)?;
     let filter = TaskFilter {
         board: q.board,
-        statuses: tasks::parse_statuses(q.status.as_deref())?,
+        statuses,
         owner,
-        ready: q.ready,
+        ready,
         proposal: q.proposal,
         parent: q.parent,
         live: q.live,

@@ -232,7 +232,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "status",
                     s(
-                        "Status or comma-separated list (open, doing, blocked, review, done, dropped); omit for non-closed (CLI --open).",
+                        "Status or comma-separated list (open, doing, blocked, review, done, dropped), or ready (alias for ready=true); omit for non-closed (CLI --open).",
                         crate::client::STATUS_LIST_MAX,
                     ),
                     false,
@@ -1564,16 +1564,16 @@ impl BoardMcp {
                     board => board,
                 };
                 let open = !a.include_closed
-                    && a.status.is_empty()
+                    && a.status.statuses.is_empty()
                     && a.parent.is_none()
                     && !a.live
                     && a.q.is_none();
                 let query = TaskQuery {
                     board,
                     status: None,
-                    statuses: a.status,
+                    statuses: a.status.statuses,
                     owner: a.owner,
-                    ready: a.ready.then_some(true),
+                    ready: (a.ready || a.status.ready).then_some(true),
                     proposal: a.proposals.then_some(true),
                     mine: a.mine.then_some(true),
                     parent: a.parent,
@@ -2046,8 +2046,8 @@ struct ListArgs {
     board: Option<BoardSlug>,
     #[serde(default)]
     all_boards: bool,
-    #[serde(default, deserialize_with = "crate::client::deserialize_status_list")]
-    status: Vec<TaskStatus>,
+    #[serde(default, deserialize_with = "crate::client::deserialize_status_filter")]
+    status: crate::client::StatusFilter,
     #[serde(default)]
     include_closed: bool,
     #[serde(default)]

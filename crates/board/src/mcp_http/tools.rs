@@ -168,7 +168,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "status",
                     s(
-                        "Filter by status or comma-separated statuses (open, doing, blocked, review, done, dropped); omit for non-closed (CLI --open).",
+                        "Filter by status or comma-separated statuses (open, doing, blocked, review, done, dropped), or ready (alias for ready=true); omit for non-closed (CLI --open).",
                         crate::client::STATUS_LIST_MAX,
                     ),
                     false,
@@ -1518,13 +1518,13 @@ impl FleetMcp {
             }
             "tasks_list" => {
                 let a: TasksListArgs = parse(name, args)?;
-                let closed = (!a.include_closed && a.status.is_empty()).then_some(false);
+                let closed = (!a.include_closed && a.status.statuses.is_empty()).then_some(false);
                 let q = TaskQuery {
                     board: a.board,
                     status: None,
-                    statuses: a.status,
+                    statuses: a.status.statuses,
                     owner: None,
-                    ready: a.ready.then_some(true),
+                    ready: (a.ready || a.status.ready).then_some(true),
                     proposal: a.proposal.then_some(true),
                     mine: None,
                     parent: a.parent,
@@ -2708,8 +2708,8 @@ struct BoardStatusArgs {
 #[serde(deny_unknown_fields)]
 struct TasksListArgs {
     board: Option<BoardSlug>,
-    #[serde(default, deserialize_with = "crate::client::deserialize_status_list")]
-    status: Vec<TaskStatus>,
+    #[serde(default, deserialize_with = "crate::client::deserialize_status_filter")]
+    status: crate::client::StatusFilter,
     #[serde(default)]
     ready: bool,
     #[serde(default)]
@@ -3302,6 +3302,31 @@ mod tests {
             "{desc}"
         );
         assert_eq!(q["maxLength"], board_proto::TASKS_Q_CHARS_MAX);
+    }
+
+    #[test]
+    fn tasks_list_status_ready_alias_parses_and_rejects_mixed_statuses() {
+        let all = tools();
+        let list = all
+            .iter()
+            .find(|t| t.name == "tasks_list")
+            .expect("tasks_list tool must exist");
+        let desc = list.input_schema["properties"]["status"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            desc.contains("ready (alias for ready=true)"),
+            "tasks_list status description should document ready alias: {desc}"
+        );
+
+        let parsed: TasksListArgs = parse("tasks_list", json!({"status": "ready"})).unwrap();
+        assert!(parsed.status.ready);
+        assert!(parsed.status.statuses.is_empty());
+
+        let err = parse::<TasksListArgs>("tasks_list", json!({"status": "ready,doing"}))
+            .err()
+            .expect("combining ready with stored status must fail");
+        assert!(err.to_string().contains("cannot combine"), "{err}");
     }
 
     #[test]
