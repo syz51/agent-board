@@ -312,8 +312,33 @@ impl Output {
     }
 }
 
+/// Parses an RFC 3339 timestamp, including minute-precision forms such as
+/// `YYYY-MM-DDTHH:MMZ`, `YYYY-MM-DD HH:MMZ`, and `YYYY-MM-DDTHH:MM+08:00`
+/// (taking omitted seconds as `00`).
+fn parse_rfc3339_or_minute(value: &str) -> Option<Timestamp> {
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(at.to_utc());
+    }
+    if !value.is_ascii() || value.len() < 17 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    if !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if !matches!(bytes[16], b'Z' | b'z' | b'+' | b'-') {
+        return None;
+    }
+    let (prefix, tz) = value.split_at(16);
+    let expanded = format!("{prefix}:00{tz}");
+    chrono::DateTime::parse_from_rfc3339(&expanded)
+        .ok()
+        .map(|at| at.to_utc())
+}
+
 /// A `not_before` argument: absent leaves it alone (`None`); `none`, `null`, or empty clears
-/// it (`Some(None)`); otherwise a date (`YYYY-MM-DD`, midnight UTC) or an RFC 3339 time.
+/// it (`Some(None)`); otherwise a date (`YYYY-MM-DD`, midnight UTC) or an RFC 3339 time
+/// (including minute-precision forms such as `YYYY-MM-DDTHH:MMZ` and `YYYY-MM-DD HH:MMZ`).
 pub fn parse_not_before(value: Option<&str>) -> Result<Option<Option<Timestamp>>> {
     let Some(value) = value.map(str::trim) else {
         return Ok(None);
@@ -322,8 +347,8 @@ pub fn parse_not_before(value: Option<&str>) -> Result<Option<Option<Timestamp>>
     {
         return Ok(Some(None));
     }
-    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(value) {
-        return Ok(Some(Some(at.to_utc())));
+    if let Some(at) = parse_rfc3339_or_minute(value) {
+        return Ok(Some(Some(at)));
     }
     match chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d") {
         Ok(date) => Ok(Some(Some(date.and_time(chrono::NaiveTime::MIN).and_utc()))),
@@ -3717,7 +3742,8 @@ pub async fn log(
     Ok(Output::new(render::event_list(&page.events), &page))
 }
 
-/// A `--since` argument: an RFC 3339 time, a date (`YYYY-MM-DD`, midnight UTC), or a
+/// A `--since` argument: an RFC 3339 time (including minute-precision forms such as
+/// `YYYY-MM-DDTHH:MMZ` and `YYYY-MM-DD HH:MMZ`), a date (`YYYY-MM-DD`, midnight UTC), or a
 /// duration back from `now` (`30m`, `12h`, `14d`).
 pub fn parse_since(value: &str, now: Timestamp) -> Result<Timestamp> {
     let value = value.trim();
@@ -3742,7 +3768,8 @@ pub fn parse_since(value: &str, now: Timestamp) -> Result<Timestamp> {
     }
 }
 
-/// An `--until` argument: a future RFC 3339 time, a date (`YYYY-MM-DD`, midnight UTC), or
+/// An `--until` argument: a future RFC 3339 time (including minute-precision forms such as
+/// `YYYY-MM-DDTHH:MMZ` and `YYYY-MM-DD HH:MMZ`), a date (`YYYY-MM-DD`, midnight UTC), or
 /// a positive duration ahead of `now` (`30m`, `2h`, `1d`).
 pub fn parse_until(value: &str, now: Timestamp) -> Result<Timestamp> {
     let value = value.trim();
@@ -4842,6 +4869,10 @@ mod tests {
             ("14d", "2026-10-25T12:00:00Z"),
             ("2026-11-07", "2026-11-07T00:00:00Z"),
             ("2026-11-07T07:45:00Z", "2026-11-07T07:45:00Z"),
+            ("2026-11-07T07:45Z", "2026-11-07T07:45:00Z"),
+            ("2026-11-07 07:45Z", "2026-11-07T07:45:00Z"),
+            ("2026-11-07t07:45z", "2026-11-07T07:45:00Z"),
+            ("2026-11-07T15:45+08:00", "2026-11-07T07:45:00Z"),
         ] {
             assert_eq!(parse_since(since, now).unwrap(), at(want), "{since}");
         }
@@ -4854,6 +4885,9 @@ mod tests {
             "null",
             "yesterday",
             "100000000d",
+            "2026-11-07T07:45",
+            "2026-11-07 07:45",
+            "2026-11-07T25:00Z",
         ] {
             assert!(parse_since(bad, now).is_err(), "{bad}");
         }
@@ -4867,6 +4901,14 @@ mod tests {
         assert_eq!(list_since("2h", now).unwrap(), "2026-11-08T10:00:00.000Z");
         assert_eq!(
             list_since("2026-11-07T22:00:00Z", now).unwrap(),
+            "2026-11-07T22:00:00.000Z"
+        );
+        assert_eq!(
+            list_since("2026-11-07T22:00Z", now).unwrap(),
+            "2026-11-07T22:00:00.000Z"
+        );
+        assert_eq!(
+            list_since("2026-11-07 22:00Z", now).unwrap(),
             "2026-11-07T22:00:00.000Z"
         );
         assert_eq!(
@@ -4888,6 +4930,8 @@ mod tests {
             ("1d", "2026-11-09T12:00:00Z"),
             ("2026-11-09", "2026-11-09T00:00:00Z"),
             ("2026-11-08T12:01:00Z", "2026-11-08T12:01:00Z"),
+            ("2026-11-08T12:01Z", "2026-11-08T12:01:00Z"),
+            ("2026-11-08 12:01Z", "2026-11-08T12:01:00Z"),
         ] {
             assert_eq!(parse_until(until, now).unwrap(), at(want), "{until}");
         }
@@ -5419,7 +5463,35 @@ mod tests {
             parse_not_before(Some("2099-11-21T09:30:00+08:00")).unwrap(),
             Some(Some("2099-11-21T01:30:00Z".parse().unwrap()))
         );
-        for bad in ["next week", "2099-99-99", "nullish"] {
+        for (input, want) in [
+            ("2026-11-15T01:00Z", "2026-11-15T01:00:00Z"),
+            ("2026-11-15 01:00Z", "2026-11-15T01:00:00Z"),
+            ("2026-11-15t01:00z", "2026-11-15T01:00:00Z"),
+            ("2026-11-15 01:00z", "2026-11-15T01:00:00Z"),
+            ("2099-11-21T09:30+08:00", "2099-11-21T01:30:00Z"),
+            ("2099-11-21 09:30-05:00", "2099-11-21T14:30:00Z"),
+        ] {
+            assert_eq!(
+                parse_not_before(Some(input)).unwrap(),
+                Some(Some(want.parse().unwrap())),
+                "{input:?}"
+            );
+        }
+        for bad in [
+            "next week",
+            "2099-99-99",
+            "nullish",
+            "2026-11-15T01:00",
+            "2026-11-15 01:00",
+            "2026-11-15T01:00:00",
+            "2026-11-15T25:00Z",
+            "2026-11-15T01:60Z",
+            "2026-11-15T01:00ZZ",
+            "2026-11-15  01:00Z",
+            "2026-11-15T1:00Z",
+            "2026-11-15T01:00+08",
+            "2026-11-15T01:00🚀",
+        ] {
             let err = parse_not_before(Some(bad)).unwrap_err().to_string();
             assert!(
                 err.contains(
@@ -6127,6 +6199,142 @@ mod tests {
         assert_eq!(
             registered_valid.cwd.as_deref(),
             Some(dir.path().to_string_lossy().as_ref())
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn task_add_and_update_accept_minute_precision_not_before_and_round_trip_waits_until() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_db = dir.path().join("board.sqlite");
+        let db = board_server::Db::open(&server_db).unwrap();
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let token = board_server::create_device(&server_db, &device, true).unwrap();
+        let srv_cfg = board_server::ServerConfig::new(&server_db);
+        let clock = std::sync::Arc::new(board_server::ManualClock::new(
+            "2026-11-14T12:00:00Z".parse().unwrap(),
+        ));
+        let state = board_server::AppState::new(db, &srv_cfg, clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        let server_url = format!("http://{addr}");
+
+        let agent: AgentId = "antigravity:test-nb".parse().unwrap();
+        let client = Client::new(&server_url, token, Some(agent), None).unwrap();
+        let config = Config {
+            server: Some(server_url),
+            device: Some(device.clone()),
+            ..Config::default()
+        };
+        let ctx = Ctx {
+            home: Home::at(dir.path().join("home")),
+            config,
+            device,
+            client,
+            repo: RepoInfo {
+                cwd: dir.path().to_path_buf(),
+                ..RepoInfo::default()
+            },
+            known: None,
+        };
+        ctx.ensure_registered(None).await.unwrap();
+
+        let slug: BoardSlug = "demo".parse().unwrap();
+        ctx.client
+            .create_board(&CreateBoard {
+                slug: slug.clone(),
+                title: "Demo".to_owned(),
+                goal: String::new(),
+                repos: Vec::new(),
+                autopilot: true,
+                home_devices: Vec::new(),
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        // 1. task_add accepts "2026-11-15T01:00Z" and stores 2026-11-15T01:00:00Z.
+        let added = task_add(
+            &ctx,
+            NewTask {
+                board: Some(slug.clone()),
+                title: "Minute precision add".to_owned(),
+                not_before: parse_not_before(Some("2026-11-15T01:00Z"))
+                    .unwrap()
+                    .flatten(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+        let added_task: Task = serde_json::from_value(added.json).unwrap();
+        let want_2026: Timestamp = "2026-11-15T01:00:00Z".parse().unwrap();
+        assert_eq!(added_task.not_before, Some(want_2026));
+        assert_eq!(
+            ctx.client
+                .task(&added_task.id)
+                .await
+                .unwrap()
+                .task
+                .not_before,
+            Some(want_2026)
+        );
+
+        // 2. task_update accepts "2099-11-15T01:00Z", renders "waits until 2099-11-15 01:00Z",
+        //    and feeding that exact printed string back through parse_not_before round-trips.
+        let updated = task_update(
+            &ctx,
+            &added_task.id,
+            TaskChanges {
+                not_before: parse_not_before(Some("2099-11-15T01:00Z")).unwrap(),
+                ..TaskChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+        let want_2099: Timestamp = "2099-11-15T01:00:00Z".parse().unwrap();
+        let updated_task: Task = serde_json::from_value(updated.json).unwrap();
+        assert_eq!(updated_task.not_before, Some(want_2099));
+        let printed_until = updated
+            .text
+            .split("waits until ")
+            .nth(1)
+            .expect("rendered task line should contain `waits until <time>`")
+            .lines()
+            .next()
+            .unwrap()
+            .trim();
+        assert_eq!(printed_until, "2099-11-15 01:00Z");
+
+        let round_tripped = task_update(
+            &ctx,
+            &added_task.id,
+            TaskChanges {
+                not_before: parse_not_before(Some(printed_until)).unwrap(),
+                ..TaskChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+        let round_tripped_task: Task = serde_json::from_value(round_tripped.json).unwrap();
+        assert_eq!(round_tripped_task.not_before, Some(want_2099));
+        assert_eq!(
+            ctx.client
+                .task(&added_task.id)
+                .await
+                .unwrap()
+                .task
+                .not_before,
+            Some(want_2099)
+        );
+        assert!(
+            round_tripped.text.contains("waits until 2099-11-15 01:00Z"),
+            "{}",
+            round_tripped.text
         );
 
         server_task.abort();
