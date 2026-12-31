@@ -2992,6 +2992,15 @@ fn cli_request_timeout() -> std::time::Duration {
     }
 }
 
+/// Configures a one-shot CLI [`crate::client::Client`] to retry safe reads/idempotent calls
+/// across reverse-proxy restart blips and fast transient DNS/connect failures (before any TCP
+/// connection or HTTP bytes are sent) with bounded backoff.
+fn with_cli_retries(client: crate::client::Client) -> crate::client::Client {
+    client
+        .with_read_retries(crate::client::READ_RETRY_DELAYS)
+        .with_connect_retries(crate::client::CONNECT_RETRY_DELAYS)
+}
+
 #[allow(clippy::disallowed_methods)] // CLI wall-clock boundary
 async fn dispatch(cli: Cli) -> Result<()> {
     let home = Home::from_env()?;
@@ -3001,7 +3010,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
     let agent = || agent_from_env(cli.agent.as_deref());
     let request_timeout = cli_request_timeout();
-    let load_user_ctx = || Ctx::load_user_login(agent()?, Some(request_timeout));
+    let load_user_ctx = || -> Result<Ctx> {
+        let mut ctx = Ctx::load_user_login(agent()?, Some(request_timeout))?;
+        ctx.client = with_cli_retries(ctx.client);
+        Ok(ctx)
+    };
     // --agent naming the identity the environment proves acts as that identity.
     let named_own = std::cell::Cell::new(false);
     let loaded = std::cell::OnceCell::new();
@@ -3020,10 +3033,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             named_own.set(own.is_some());
         }
         let mut ctx = Ctx::load(home.clone(), agent()?, Some(request_timeout))?;
-        // A read the proxy fails while the server restarts is sent again, not left to the agent.
-        ctx.client = ctx
-            .client
-            .with_read_retries(crate::client::READ_RETRY_DELAYS);
+        ctx.client = with_cli_retries(ctx.client);
         Ok(loaded.get_or_init(|| ctx).clone())
     };
     cli.command.check_cli_guards()?;
@@ -7406,6 +7416,27 @@ mod tests {
         assert_eq!(
             parse_cli_timeout_override(Some("999999")),
             crate::client::REQUEST_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn cli_client_enables_read_and_connect_dns_retries() {
+        let client = crate::client::Client::new(
+            "http://127.0.0.1:9",
+            "tok".into(),
+            None,
+            Some(crate::client::REQUEST_TIMEOUT),
+        )
+        .unwrap();
+        let configured = with_cli_retries(client);
+        assert_eq!(configured.read_retries(), crate::client::READ_RETRY_DELAYS);
+        assert_eq!(
+            configured.connect_retries(),
+            crate::client::CONNECT_RETRY_DELAYS
+        );
+        assert!(
+            !configured.connect_retries().is_empty(),
+            "CLI client must retry transient DNS/connect errors"
         );
     }
 }

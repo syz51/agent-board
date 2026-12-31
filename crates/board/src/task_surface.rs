@@ -235,7 +235,11 @@ fn build_client(home: &Home, config: &Config) -> Result<Client> {
         .context("no board server configured; run `board login`")?;
     let token = load_token(home)?
         .context("no board token available; run `board login` or set BOARD_TOKEN")?;
-    Client::new(server, token, None, Some(crate::client::REQUEST_TIMEOUT))
+    Ok(
+        Client::new(server, token, None, Some(crate::client::REQUEST_TIMEOUT))?
+            .with_read_retries(crate::client::READ_RETRY_DELAYS)
+            .with_connect_retries(crate::client::CONNECT_RETRY_DELAYS),
+    )
 }
 
 fn is_forbidden(err: &anyhow::Error) -> bool {
