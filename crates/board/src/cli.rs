@@ -1058,7 +1058,7 @@ pub enum Command {
         /// Only holds recorded by this device.
         #[arg(long)]
         device: Option<DeviceName>,
-        /// Only holds with this reason (e.g. quota, capacity, conflict_key, requires, load_spread).
+        /// Only holds with this reason (e.g. quota, capacity, conflict_key, requires, load_spread, tier_yield).
         #[arg(
             long,
             value_parser = enum_arg_excluding::<board_proto::DispatchHoldReason>(&["unknown"]),
@@ -2496,9 +2496,49 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
+                let fmt_opt_s = |v: Option<f64>| match v {
+                    Some(s) => format!("{s:.1}s"),
+                    None => "-".to_owned(),
+                };
                 if let Some(ref c) = cmp.candidate {
                     println!(
-                        "device_util_gini:  {:>16.4} {:>16.4} {:>+12.4}",
+                        "{:<18} {:>15.1}% {:>15.1}% {:>+11.1}%",
+                        "primary_tier_share",
+                        cmp.baseline.primary_tier_share * 100.0,
+                        c.primary_tier_share * 100.0,
+                        (c.primary_tier_share - cmp.baseline.primary_tier_share) * 100.0
+                    );
+                    println!(
+                        "{:<18} {:>16} {:>16} {:>+12}",
+                        "spillover_runs",
+                        cmp.baseline.spillover_runs,
+                        c.spillover_runs,
+                        i64::from(c.spillover_runs) - i64::from(cmp.baseline.spillover_runs)
+                    );
+                    println!(
+                        "{:<18} {:>16} {:>16} {:>12}",
+                        "spillover_p90",
+                        fmt_opt_s(cmp.baseline.spillover_p90_wait_secs),
+                        fmt_opt_s(c.spillover_p90_wait_secs),
+                        match (
+                            cmp.baseline.spillover_p90_wait_secs,
+                            c.spillover_p90_wait_secs
+                        ) {
+                            (Some(b), Some(x)) => format!("{:+.1}s", x - b),
+                            _ => "-".to_owned(),
+                        }
+                    );
+                    println!(
+                        "{:<18} {:>16.4} {:>16.4} {:>+12.4}",
+                        "primary_tier_gini",
+                        cmp.baseline.primary_tier_utilization_gini,
+                        c.primary_tier_utilization_gini,
+                        c.primary_tier_utilization_gini
+                            - cmp.baseline.primary_tier_utilization_gini
+                    );
+                    println!(
+                        "{:<18} {:>16.4} {:>16.4} {:>+12.4}",
+                        "device_util_gini",
                         cmp.baseline.device_utilization_gini,
                         c.device_utilization_gini,
                         c.device_utilization_gini - cmp.baseline.device_utilization_gini
@@ -2517,11 +2557,30 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                     }
                 } else {
                     println!(
-                        "  device_util_gini: {:.4}",
+                        "  primary_tier_share: {:.1}% ({}/{})",
+                        cmp.baseline.primary_tier_share * 100.0,
+                        cmp.baseline.primary_tier_runs,
+                        cmp.baseline.tasks_scheduled
+                    );
+                    println!(
+                        "  spillover_runs:     {} (p50 {}, p90 {})",
+                        cmp.baseline.spillover_runs,
+                        fmt_opt_s(cmp.baseline.spillover_p50_wait_secs),
+                        fmt_opt_s(cmp.baseline.spillover_p90_wait_secs)
+                    );
+                    println!(
+                        "  primary_tier_gini:  {:.4}",
+                        cmp.baseline.primary_tier_utilization_gini
+                    );
+                    println!(
+                        "  device_util_gini:   {:.4}",
                         cmp.baseline.device_utilization_gini
                     );
                     if !cmp.baseline.device_runs.is_empty() {
-                        println!("  device_runs:     {}", fmt_runs(&cmp.baseline.device_runs));
+                        println!(
+                            "  device_runs:        {}",
+                            fmt_runs(&cmp.baseline.device_runs)
+                        );
                     }
                 }
             }

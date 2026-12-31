@@ -188,7 +188,7 @@ const server = Bun.serve({
     "/v1/boards": api(() => state.boards()),
     "/v1/boards/:slug": {
       GET: api((req) => state.board(req.params.slug ?? "")),
-      PATCH: api(async (req) => state.setAutopilot(req.params.slug ?? "", await body(req))),
+      PATCH: api(async (req) => state.updateBoard(req.params.slug ?? "", await body(req))),
     },
     "/v1/boards/:slug/rank": {
       POST: api(async (req) => state.rankTasks(req.params.slug ?? "", await body(req))),

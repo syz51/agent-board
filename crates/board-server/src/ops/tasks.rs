@@ -2667,8 +2667,15 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId, by_user: bool
                 "take refused: {} owns {id} ({reason_desc}); owners count as stale after {hours}h unseen",
                 owner_desc(cx, &owner)?,
             ),
-            // A take starts work, so it waits even when the owner has left for managed workers.
-            if left_unrun(cx, &task, &owner, agent)? {
+            // The board's coordinator (or a live judge) and the user can hand a live owner's
+            // task over directly; other callers wait (even when the owner left on an unrun
+            // board, since a take starts work).
+            if by_user || crate::ops::judges::has_coordinator_rights(cx, &task.board, agent)? {
+                format!(
+                    "to take it over before the owner is stale, hand it to yourself: \
+                     task_update {id} owner={agent}, or board update {id} --owner {agent}"
+                )
+            } else if left_unrun(cx, &task, &owner, agent)? {
                 format!(
                     "{}; to work on it yourself, take it once the owner is stale",
                     left_owner_hint(id)

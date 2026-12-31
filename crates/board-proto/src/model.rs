@@ -1150,6 +1150,7 @@ pub enum DispatchHoldReason {
     Repo,
     SpawnBackoff,
     LoadSpread,
+    TierYield,
     #[serde(other)]
     Unknown,
 }

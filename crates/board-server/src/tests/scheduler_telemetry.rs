@@ -2451,7 +2451,9 @@ async fn replay_spreads_work_across_heterogeneous_runners_and_reports_fleet_bala
     autopilot_board(&t, "beta", &[repo_b], 4).await;
     autopilot_board(&t, "gamma", &[repo_c], 4).await;
 
-    for (dev, pref) in [("runner-a", 10), ("runner-b", 5)] {
+    // Same-tier heterogeneous runners (24u vs 8u, both pref=20) share work proportionally via
+    // LeastAllocated spreading within the primary tier.
+    for (dev, pref) in [("runner-a", 20), ("runner-b", 20)] {
         let (s, v) = t
             .as_user(
                 "PATCH",
@@ -2515,6 +2517,96 @@ async fn replay_spreads_work_across_heterogeneous_runners_and_reports_fleet_bala
         cmp.baseline.device_utilization_gini,
         cmp.baseline.device_runs
     );
+    assert!(
+        cmp.baseline.primary_tier_utilization_gini < 0.15,
+        "expected balanced primary_tier_utilization_gini < 0.15, got {:.4}",
+        cmp.baseline.primary_tier_utilization_gini
+    );
+    assert!((cmp.baseline.primary_tier_share - 1.0).abs() < 1e-9);
+    assert_eq!(cmp.baseline.spillover_runs, 0);
+}
+
+#[tokio::test]
+async fn replay_evaluates_tiered_spillover_primary_share_and_zero_wait_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tiered-spillover-replay.db");
+    let db = Db::open(&db_path).unwrap();
+    let t = T::over(db, |_| {});
+    let air_tok = create_device(&t, "laptop-air").await;
+    let mbp_tok = create_device(&t, "laptop-mbp").await;
+    let pro_tok = create_device(&t, "laptop-pro").await;
+    t.register(WORKER, Some(REPO), None).await;
+    let repo_a = "github.com/example/tier-alpha";
+    let repo_b = "github.com/example/tier-beta";
+    let repo_c = "github.com/example/tier-gamma";
+    autopilot_board(&t, "alpha", &[repo_a], 4).await;
+    autopilot_board(&t, "beta", &[repo_b], 4).await;
+    autopilot_board(&t, "gamma", &[repo_c], 4).await;
+
+    for (dev, pref) in [("laptop-air", 20), ("laptop-mbp", 20), ("laptop-pro", 5)] {
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/admin/devices/{dev}"),
+                Some(json!({ "preference": pref })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+    let all_repos = [repo_a, repo_b, repo_c];
+    // Primary tier capacity = 8u (Air) + 4u (laptop-mbp) = 12u (6 x 2u tasks).
+    // Spillover tier capacity = 8u (Pro, 4 x 2u tasks).
+    heartbeat_device(&t, &air_tok, "laptop-air", &[], &all_repos, 8).await;
+    heartbeat_device(&t, &mbp_tok, "laptop-mbp", &[], &all_repos, 4).await;
+    heartbeat_device(&t, &pro_tok, "laptop-pro", &[], &all_repos, 8).await;
+
+    let base_ms = t.state.now().timestamp_millis();
+    let boards = ["alpha", "beta", "gamma"];
+    // Seed 9 simultaneous-ish 2u runs (18u total > 12u primary cap): 6 primary + 3 immediate spillover.
+    for i in 0..9_i64 {
+        let board = boards[(i % 3) as usize];
+        let tid = t.task(WORKER, board, &format!("Tiered task {i}")).await;
+        let run_id = format!("run-tier-{i}");
+        let start = base_ms + i * 5_000;
+        let end = start + 300_000;
+        t.exec(&format!(
+            "INSERT INTO runs ( \
+                 id, task_id, board, kind, origin, device, runner, state, cost_units, \
+                 policy_version, created_at, started_at, ended_at, updated_at \
+             ) VALUES ( \
+                 '{run_id}', '{tid}', '{board}', 'worker', 'managed', 'laptop-air', 'acp', \
+                 'succeeded', 2, 'v1-default', {start}, {start}, {end}, {end} \
+             );"
+        ));
+    }
+
+    let cmp = replay_schedule(
+        &db_path,
+        ReplayOptions {
+            since: None,
+            until: t.state.now() + TimeDelta::minutes(30),
+            days: 1,
+            candidate: None,
+        },
+    )
+    .unwrap();
+    let b = &cmp.baseline;
+    assert_eq!(b.tasks_scheduled, 9);
+    assert_eq!(b.primary_tier_runs, 6, "{b:?}");
+    assert_eq!(b.spillover_runs, 3, "{b:?}");
+    assert!((b.primary_tier_share - (6.0 / 9.0)).abs() < 1e-6, "{b:?}");
+    assert_eq!(b.spillover_p50_wait_secs, Some(0.0), "{b:?}");
+    assert_eq!(b.spillover_p90_wait_secs, Some(0.0), "{b:?}");
+    assert!(
+        b.primary_tier_utilization_gini < 0.10,
+        "primary tier (Air 8u + laptop-mbp 4u) should spread evenly: {b:?}"
+    );
+    let air: board_proto::DeviceName = "laptop-air".parse().unwrap();
+    let mbp: board_proto::DeviceName = "laptop-mbp".parse().unwrap();
+    let pro: board_proto::DeviceName = "laptop-pro".parse().unwrap();
+    assert_eq!(b.device_runs.get(&air), Some(&4), "{b:?}");
+    assert_eq!(b.device_runs.get(&mbp), Some(&2), "{b:?}");
+    assert_eq!(b.device_runs.get(&pro), Some(&3), "{b:?}");
 }
 
 #[tokio::test]

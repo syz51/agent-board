@@ -467,6 +467,8 @@ describe("api client parsing", () => {
     expect(dispatchHoldReason("spawn_backoff", "reason")).toBe("spawn_backoff");
     expect(DISPATCH_HOLD_REASONS).toContain("load_spread");
     expect(dispatchHoldReason("load_spread", "reason")).toBe("load_spread");
+    expect(DISPATCH_HOLD_REASONS).toContain("tier_yield");
+    expect(dispatchHoldReason("tier_yield", "reason")).toBe("tier_yield");
     expect(dispatchHoldReason("future_hold", "reason")).toBe("unknown");
   });
 
@@ -754,5 +756,50 @@ describe("api client parsing", () => {
     expect((await failure(badTaskChange.api.ask(7))).message).toContain(
       "task_change.drop: expected a boolean",
     );
+  });
+
+  test("decodes board paused_at (present, null, or omitted) and sends setBoardStatus patches", async () => {
+    const activeBoard = state.board("factory");
+    const pausedBoard = state.board("sandbox");
+    const { paused_at: _omitted, ...legacyBoard } = activeBoard;
+    const pausedAt = "2026-11-05T10:30:00Z";
+
+    const { api, calls } = fakeFetch((url, init) => {
+      if (url === "/v1/boards") {
+        return json([
+          legacyBoard,
+          { ...activeBoard, slug: "null-paused", paused_at: null },
+          { ...pausedBoard, status: "paused", paused_at: pausedAt },
+        ]);
+      }
+      if (url === "/v1/boards/factory" && init?.method === "PATCH") {
+        const raw = typeof init.body === "string" ? init.body : "{}";
+        const body = JSON.parse(raw) as { status?: "active" | "paused" | "closed" };
+        return json({
+          ...activeBoard,
+          status: body.status ?? activeBoard.status,
+          paused_at: body.status === "paused" ? pausedAt : null,
+        });
+      }
+      return json({}, 404);
+    });
+
+    const decoded = await api.boards();
+    expect(decoded.map((b) => b.paused_at)).toEqual([null, null, pausedAt]);
+
+    const badPausedAt = fakeFetch(() => json([{ ...pausedBoard, paused_at: "not-a-timestamp" }]));
+    expect((await failure(badPausedAt.api.boards())).message).toContain(
+      "[0].paused_at: expected an RFC 3339 time",
+    );
+
+    const paused = await api.setBoardStatus("factory", "paused");
+    expect(paused).toMatchObject({ status: "paused", paused_at: pausedAt });
+    const resumed = await api.setBoardStatus("factory", "active");
+    expect(resumed).toMatchObject({ status: "active", paused_at: null });
+
+    expect(calls.slice(1).map((c) => [c.init?.method, c.url, c.init?.body])).toEqual([
+      ["PATCH", "/v1/boards/factory", '{"status":"paused"}'],
+      ["PATCH", "/v1/boards/factory", '{"status":"active"}'],
+    ]);
   });
 });
