@@ -2954,3 +2954,340 @@ async fn pull_dispatch_verifies_run_worktree_exists_before_spawning_worker_and_r
 
     mock_handle.abort();
 }
+
+#[tokio::test]
+async fn prepare_claimed_review_worktree_logs_warning_on_default_base_fallback() {
+    use reachability::test_capture::LogCapture;
+    use std::collections::HashMap;
+    use tracing::Level;
+    use tracing::instrument::WithSubscriber as _;
+
+    struct FakeFallbackGh {
+        responses: HashMap<String, std::result::Result<crate::gh::PullRequest, String>>,
+    }
+
+    impl crate::gh::Gh for FakeFallbackGh {
+        fn view<'a>(
+            &'a self,
+            _project: &'a Path,
+            url: &'a str,
+        ) -> BoxFuture<'a, Result<crate::gh::PullRequest>> {
+            let resp = self.responses.get(url).cloned();
+            let url = url.to_owned();
+            Box::pin(async move {
+                match resp {
+                    Some(Ok(pr)) => Ok(pr),
+                    Some(Err(msg)) => anyhow::bail!("{msg}"),
+                    None => anyhow::bail!("unexpected PR lookup {url}"),
+                }
+            })
+        }
+
+        fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn update_branch<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr: &'a str,
+        ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+            Box::pin(async { Ok(crate::gh::Updated::Done) })
+        }
+
+        fn merge<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr: &'a str,
+            _head: &'a str,
+        ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+            Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let origin = dir.path().join("origin.git");
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&origin).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&origin, &["init", "--bare", "-b", "main"]);
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(
+        &repo_dir,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    std::fs::write(repo_dir.join("README.md"), "# demo\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+    run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+    let repo_key = "github.com/example/demo";
+    let pr_read_err = "https://github.com/example/demo/pull/101";
+    let pr_fork = "https://github.com/example/demo/pull/102";
+    let pr_no_head = "https://github.com/example/demo/pull/103";
+    let pr_merged_no_base = "https://github.com/example/demo/pull/104";
+    let pr_missing_ref = "https://github.com/example/demo/pull/105";
+
+    let base_pr = |url: &str| crate::gh::PullRequest {
+        url: url.to_owned(),
+        state: PrState::Open,
+        draft: true,
+        base_ref: "main".to_owned(),
+        head_ref: "task/demo-1".to_owned(),
+        head_oid: "1111111111111111111111111111111111111111".to_owned(),
+        cross_repository: false,
+        merge_commit: None,
+        merge_state: crate::gh::MergeState::Clean,
+        draft_mergeable: false,
+        review_decision: crate::gh::ReviewDecision::None,
+        checks: crate::gh::Checks::Passed,
+        passed_checks: Vec::new(),
+        billing_refused_checks: Vec::new(),
+    };
+
+    let mut responses = HashMap::new();
+    responses.insert(pr_read_err.to_owned(), Err("gh api 502".to_owned()));
+    responses.insert(
+        pr_fork.to_owned(),
+        Ok(crate::gh::PullRequest {
+            head_ref: "task/demo-2".to_owned(),
+            cross_repository: true,
+            ..base_pr(pr_fork)
+        }),
+    );
+    responses.insert(
+        pr_no_head.to_owned(),
+        Ok(crate::gh::PullRequest {
+            head_ref: String::new(),
+            ..base_pr(pr_no_head)
+        }),
+    );
+    responses.insert(
+        pr_merged_no_base.to_owned(),
+        Ok(crate::gh::PullRequest {
+            state: PrState::Merged,
+            base_ref: String::new(),
+            head_ref: "task/demo-4".to_owned(),
+            ..base_pr(pr_merged_no_base)
+        }),
+    );
+    responses.insert(
+        pr_missing_ref.to_owned(),
+        Ok(crate::gh::PullRequest {
+            head_ref: "task/demo-5".to_owned(),
+            ..base_pr(pr_missing_ref)
+        }),
+    );
+
+    let now: Timestamp = "2026-12-31T12:00:00Z".parse().unwrap();
+    let after_wait = now + judges::REVIEW_PR_WAIT + TimeDelta::seconds(5);
+    let board_slug: BoardSlug = "demo".parse().unwrap();
+    let board = Board {
+        slug: board_slug.clone(),
+        title: "Demo".to_owned(),
+        goal: String::new(),
+        status: BoardStatus::Active,
+        autopilot: true,
+        temporary: false,
+        repos: vec![repo_key.to_owned()],
+        home_devices: vec!["test-mac".parse().unwrap()],
+        coordinator: None,
+        parallel_tasks: 1,
+        parallel_tasks_until: None,
+        parallel_tasks_prev: None,
+        usage_stop_at: 90,
+        usage_stop_at_until: None,
+        usage_stop_at_prev: None,
+        reserve_exempt: false,
+        verdict_judges: true,
+        goal_review_every_secs: None,
+        kind: board_proto::BoardKind::Project,
+        curate_every_secs: None,
+        deploy_mode: board_proto::DeployMode::Auto,
+        requires: Vec::new(),
+        dispatch: board_proto::Dispatch::Daemon,
+        counts: board_proto::StatusCounts::default(),
+        open_asks: 0,
+        paused_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let mut daemon_cfg = Config::default();
+    daemon_cfg
+        .projects
+        .insert(repo_key.into(), repo_dir.clone());
+    let ctx = Ctx {
+        home: Home::at(dir.path().join("home")),
+        config: daemon_cfg,
+        client: Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap(),
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+    };
+    let daemon = Daemon::new_headless(ctx).with_gh(FakeFallbackGh { responses });
+
+    let make_detail = |id: &str, notes: Vec<(&str, String)>| {
+        let tid: TaskId = id.parse().unwrap();
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": tid,
+            "board": board_slug,
+            "title": format!("Task {id}"),
+            "body": "Body",
+            "acceptance": "Tests pass",
+            "status": "review",
+            "priority": "p3",
+            "size": "xs",
+            "auto": true,
+            "proposal": false,
+            "created_by": "t3:user",
+            "owner_stale": false,
+            "blockers": [],
+            "blockers_closed": true,
+            "ready": false,
+            "version": 1,
+            "created_at": now.to_rfc3339(),
+            "updated_at": now.to_rfc3339(),
+        }))
+        .unwrap();
+        let notes = notes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (agent, text))| board_proto::Note {
+                id: (i + 1) as i64,
+                task: tid.clone(),
+                agent: agent.parse().unwrap(),
+                kind: NoteKind::Note,
+                text,
+                at: now,
+            })
+            .collect();
+        board_proto::TaskDetail {
+            task,
+            children: Vec::new(),
+            child_tasks: Vec::new(),
+            blocks: Vec::new(),
+            notes,
+            asks: Vec::new(),
+            evidence: Vec::new(),
+            history: Vec::new(),
+            handles: BTreeMap::new(),
+        }
+    };
+
+    let cases = [
+        (
+            "demo-1",
+            vec![("antigravity:worker", format!("pr: {pr_read_err}"))],
+            now,
+            format!("reading {pr_read_err}: gh api 502"),
+        ),
+        (
+            "demo-2",
+            vec![("antigravity:worker", format!("pr: {pr_fork}"))],
+            now,
+            format!("pull request {pr_fork} is from a fork and not on origin"),
+        ),
+        (
+            "demo-3",
+            vec![("antigravity:worker", format!("pr: {pr_no_head}"))],
+            now,
+            format!("pull request {pr_no_head} has no head branch"),
+        ),
+        (
+            "demo-4",
+            vec![("antigravity:worker", format!("pr: {pr_merged_no_base}"))],
+            now,
+            format!("merged pull request {pr_merged_no_base} has no base branch"),
+        ),
+        (
+            "demo-5",
+            vec![("antigravity:worker", format!("pr: {pr_missing_ref}"))],
+            now,
+            "fetching task/demo-5".to_owned(),
+        ),
+        (
+            "demo-6",
+            vec![("antigravity:worker", "pr: none".to_owned())],
+            now,
+            "task notes declare pr: none".to_owned(),
+        ),
+        (
+            "demo-7",
+            vec![("dispatch:test-mac", format!("{WORKER_NOTE_IN_PLACE}run-1"))],
+            after_wait,
+            "no PR or worker branch resolved".to_owned(),
+        ),
+        (
+            "demo-8",
+            vec![],
+            after_wait,
+            "fetching task/demo-8".to_owned(),
+        ),
+    ];
+
+    for (task_id, notes, ts, expected_reason) in cases {
+        let detail = make_detail(task_id, notes);
+        let (capture, subscriber) = LogCapture::new();
+        let prep = daemon
+            .prepare_claimed_review_worktree(&board, &detail, Some(repo_key), &repo_dir, ts)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        match prep {
+            ReviewPrep::Ready(Some(wt), Some(note), _) => {
+                assert_eq!(wt.base, "origin/main", "case {task_id}");
+                assert!(note.contains("origin/main"), "case {task_id}: {note}");
+            }
+            other => panic!("case {task_id}: expected Ready on DefaultBase, got {other:?}"),
+        }
+        let warns = capture.messages_at(Level::WARN);
+        assert!(
+            warns.iter().any(|msg| {
+                msg.contains(&format!("review of {task_id}:"))
+                    && msg.contains(&expected_reason)
+                    && msg.contains("starting from origin/main")
+            }),
+            "case {task_id}: expected WARN naming task, `{expected_reason}`, and `origin/main`, got {warns:?}"
+        );
+    }
+
+    // While still within `REVIEW_PR_WAIT`, `prepare_claimed_review_worktree` defers with
+    // `WaitForPr` and must not emit the DefaultBase fallback warning yet.
+    let wait_detail = make_detail(
+        "demo-9",
+        vec![("dispatch:test-mac", format!("{WORKER_NOTE_IN_PLACE}run-2"))],
+    );
+    let (wait_capture, wait_sub) = LogCapture::new();
+    let wait_prep = daemon
+        .prepare_claimed_review_worktree(&board, &wait_detail, Some(repo_key), &repo_dir, now)
+        .with_subscriber(wait_sub)
+        .await
+        .unwrap();
+    assert!(
+        matches!(wait_prep, ReviewPrep::WaitForPr(_)),
+        "expected WaitForPr within REVIEW_PR_WAIT, got {wait_prep:?}"
+    );
+    assert!(
+        wait_capture.messages_at(Level::WARN).is_empty(),
+        "unexpected WARN during WaitForPr: {:?}",
+        wait_capture.messages_at(Level::WARN)
+    );
+}
