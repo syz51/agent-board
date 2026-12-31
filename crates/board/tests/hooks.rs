@@ -6782,6 +6782,96 @@ fn paused_board_launch_hook_respects_held_by_slugs_prefers_paused_task_and_unwra
             "{tool_name} note must quote unwrapped title: {note_text}"
         );
     }
+
+    // 5. `host_session_launch` is recognized and refused on a paused board across
+    //    `mcp__board__*`, `mcp_board_*`, `mcp_copilot_*`, and Antigravity `call_mcp_tool`.
+    for tool_name in [
+        "mcp__board__host_session_launch",
+        "mcp_board_host_session_launch",
+        "mcp_copilot_host_session_launch",
+    ] {
+        let e = env();
+        e.stub.on("GET /v1/boards", vec![paused_board("factory")]);
+        let mut doing = task_fixture("factory-4", "Paused work");
+        doing.status = TaskStatus::Doing;
+        e.stub.on("GET /v1/tasks", vec![doing]);
+        e.stub.on(
+            "POST /v1/tasks/factory-4/notes",
+            json!({
+                "id": 97, "task": "factory-4", "agent": CLAUDE_AGENT, "kind": "note",
+                "text": "x", "at": at(),
+            }),
+        );
+        let (reply, _) = e.hook(
+            "pre-tool-use",
+            "claude",
+            launch(
+                &e,
+                tool_name,
+                json!({
+                    "project": "factory",
+                    "prompt": "Run work",
+                    "title": format!("Launch via {tool_name}")
+                }),
+            ),
+        );
+        let reason = reply
+            .unwrap_or_else(|| panic!("no deny for {tool_name}"))["hookSpecificOutput"]
+            ["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            reason.contains("Board factory is paused") && reason.contains("Note #97 on factory-4"),
+            "{tool_name}: {reason}"
+        );
+    }
+    {
+        let e = env();
+        e.stub.on("GET /v1/boards", vec![paused_board("factory")]);
+        let mut doing = task_fixture("factory-4", "Paused AGY host launch");
+        doing.status = TaskStatus::Doing;
+        e.stub.on("GET /v1/tasks", vec![doing]);
+        e.stub.on(
+            "POST /v1/tasks/factory-4/notes",
+            json!({
+                "id": 98, "task": "factory-4", "agent": AGY_AGENT, "kind": "note",
+                "text": "x", "at": at(),
+            }),
+        );
+        let (reply, _) = e.hook(
+            "pre-tool-use",
+            "antigravity",
+            agy_base(
+                &e,
+                "PreToolUse",
+                json!({
+                    "toolCall": {
+                        "id": "call-host-1",
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "board",
+                            "ToolName": "host_session_launch",
+                            "Arguments": {
+                                "project": "factory",
+                                "prompt": "Start session",
+                                "title": "AGY host launch"
+                            }
+                        }
+                    }
+                }),
+            ),
+        );
+        let reply = reply.expect("Antigravity deny for call_mcp_tool host_session_launch");
+        assert_eq!(reply["decision"], "deny", "{reply}");
+        assert!(
+            reply["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Board factory is paused"),
+            "{reply}"
+        );
+    }
 }
 
 const AGY_SESSION: &str = "conv-agy-1";

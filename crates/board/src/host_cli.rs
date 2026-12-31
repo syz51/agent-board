@@ -678,7 +678,10 @@ pub async fn execute_remote_with_host(
     }
 }
 
-fn build_rpc_client(home: &Home, config: &Config) -> std::result::Result<Client, HostError> {
+pub(crate) fn build_rpc_client(
+    home: &Home,
+    config: &Config,
+) -> std::result::Result<Client, HostError> {
     let server = config.server.as_deref().ok_or_else(|| {
         HostError::new(
             "not_logged_in",
@@ -710,7 +713,7 @@ fn build_rpc_client(home: &Home, config: &Config) -> std::result::Result<Client,
     })
 }
 
-fn require_local_host<'a>(
+pub(crate) fn require_local_host<'a>(
     host: Option<&'a dyn InteractiveHost>,
     config: &Config,
 ) -> std::result::Result<&'a dyn InteractiveHost, HostError> {

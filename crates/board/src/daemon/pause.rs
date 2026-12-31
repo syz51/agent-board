@@ -691,10 +691,13 @@ impl Daemon {
         let mut cur = agent.clone();
         for _ in 0..MAX_DELEGATION_HOPS {
             let parent_id = cur.effective_parent_agent().or_else(|| {
-                (cur.id.source() == AgentSource::T3)
-                    .then(|| state::load_launched_thread(&self.ctx.home, cur.id.native()))
-                    .flatten()
-                    .and_then(|l| format!("t3:{}", l.parent).parse::<AgentId>().ok())
+                state::load_launched_thread(&self.ctx.home, cur.id.native()).and_then(|l| {
+                    l.parent_agent.or_else(|| {
+                        (cur.id.source() == AgentSource::T3)
+                            .then(|| format!("t3:{}", l.parent).parse::<AgentId>().ok())
+                            .flatten()
+                    })
+                })
             });
             let Some(parent_id) = parent_id else {
                 break;

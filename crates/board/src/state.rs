@@ -928,13 +928,17 @@ pub fn prune_launched(home: &Home, age: std::time::Duration) -> Result<()> {
     prune_dir(&home.state_dir().join("subagents"), age)
 }
 
-/// Parent linkage saved locally when a T3 thread launches a top-level child thread via
-/// `t3_thread_launch` or `create_threads` (local launches carry neither `parentThreadId`
-/// nor `delegatedFrom` in `t3 thread show`).
+/// Parent linkage saved locally when an agent launches a top-level child session/thread
+/// via `t3_thread_launch`, `create_threads`, or `host_session_launch` (local launches carry
+/// neither `parentThreadId` nor `delegatedFrom` in `t3 thread show`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchedThread {
-    /// The launching parent's T3 thread id.
+    /// The launching parent's native session/thread id (legacy `t3_parent` value).
     pub parent: String,
+    /// Full canonical parent `AgentId` (`<source>:<native id>`) when recorded by
+    /// harness-agnostic launchers such as `host_session_launch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent: Option<AgentId>,
     /// When the parent launched the child thread.
     pub at: Timestamp,
 }
@@ -1276,6 +1280,7 @@ mod tests {
         let at: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
         let rec = LaunchedThread {
             parent: "parent-thread-1".into(),
+            parent_agent: None,
             at,
         };
         let child = "mcp:launch:846b30e21bd540f85257e41cd620356146c40fcf0679cd595deac9a5c42377e9";

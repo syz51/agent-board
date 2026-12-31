@@ -32,10 +32,11 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::client::{Client, ErrorsQuery, TaskQuery};
-use crate::interactive_host::remote::{
-    DEVICE_RPC_FEATURE, RemoteInteractiveHost, RemoteSessionLaunchRequest,
-    RemoteSessionReadRequest, RemoteSessionSendRequest, RemoteSessionsRequest,
+use crate::host_tools::{
+    self, HostProjectsListArgs, HostSessionLaunchArgs, HostSessionReadArgs, HostSessionSendArgs,
+    HostSessionsListArgs,
 };
+use crate::interactive_host::remote::{DEVICE_RPC_FEATURE, RemoteInteractiveHost};
 use crate::ops;
 use crate::render;
 
@@ -2059,23 +2060,25 @@ impl FleetMcp {
             }
             "host_projects_list" | "t3_projects_list" => {
                 let a: HostProjectsListArgs = parse(name, args)?;
-                self.host_projects_list(a).await
+                host_tools::remote_projects_list(&self.remote_host(), a).await
             }
             "host_sessions_list" | "t3_threads_list" => {
                 let a: HostSessionsListArgs = parse(name, args)?;
-                self.host_sessions_list(a, now).await
+                host_tools::remote_sessions_list(&self.remote_host(), a, now).await
             }
             "host_session_read" | "t3_thread_read" => {
+                let args = normalize_legacy_thread_id(name, args);
                 let a: HostSessionReadArgs = parse(name, args)?;
-                self.host_session_read(a).await
+                host_tools::remote_session_read(&self.remote_host(), a).await
             }
             "host_session_launch" | "t3_thread_launch" => {
                 let a: HostSessionLaunchArgs = parse(name, args)?;
-                self.host_session_launch(a).await
+                host_tools::remote_session_launch(&self.remote_host(), a).await
             }
             "host_session_send" | "t3_thread_send" => {
+                let args = normalize_legacy_thread_id(name, args);
                 let a: HostSessionSendArgs = parse(name, args)?;
-                self.host_session_send(a).await
+                host_tools::remote_session_send(&self.remote_host(), a).await
             }
             "pr_watch" => {
                 let a: PrWatchToolArgs = parse(name, args)?;
@@ -2155,184 +2158,6 @@ impl FleetMcp {
             .map(str::to_owned)
             .unwrap_or_else(|| serde_json::to_string_pretty(&val).unwrap_or_default());
         Ok(format!("device {device}: {summary}"))
-    }
-
-    async fn host_projects_list(&self, a: HostProjectsListArgs) -> Result<String> {
-        let listed = self.remote_host().list_projects(a.device).await?;
-        let device = listed.device;
-        if listed.projects.is_empty() {
-            return Ok(format!("device {device}: no projects configured"));
-        }
-        let mut lines = vec![format!(
-            "device {device} ({} projects)",
-            listed.projects.len()
-        )];
-        for p in listed.projects {
-            let mut line = format!("{} · {}", p.name, p.path);
-            if !p.key.is_empty() && p.key != p.name {
-                let _ = write!(line, " ({})", p.key);
-            }
-            if !p.exists {
-                line.push_str(" [missing]");
-            }
-            lines.push(line);
-        }
-        Ok(lines.join("\n"))
-    }
-
-    async fn host_sessions_list(&self, a: HostSessionsListArgs, now: Timestamp) -> Result<String> {
-        let listed = self
-            .remote_host()
-            .list_sessions(RemoteSessionsRequest {
-                device: a.device,
-                project: a.project,
-                status: a.status,
-                active: a.active,
-                limit: a.limit,
-            })
-            .await?;
-        let device = listed.device;
-        let unread = listed.unread_projects;
-        if listed.sessions.is_empty() {
-            return if unread > 0 {
-                Ok(format!(
-                    "device {device}: no threads ({unread} project(s) could not be read)"
-                ))
-            } else {
-                Ok(format!("device {device}: no threads"))
-            };
-        }
-        let mut lines = vec![format!(
-            "device {device} ({}/{} threads)",
-            listed.sessions.len(),
-            listed.total
-        )];
-        for t in listed.sessions {
-            let title = render::title(&t.title);
-            let age = t
-                .updated_at
-                .parse::<Timestamp>()
-                .ok()
-                .map(|ts| render::ago_at(ts, now))
-                .unwrap_or_default();
-            let mut line = format!("{} · {} · {}", t.session_id, t.status, t.project);
-            if !age.is_empty() {
-                let _ = write!(line, " · {age}");
-            }
-            let _ = write!(line, " · {title}");
-            if t.settled {
-                line.push_str(" · settled");
-            }
-            if t.open_prs > 0 {
-                let _ = write!(line, " · {}pr", t.open_prs);
-            }
-            lines.push(line);
-        }
-        if unread > 0 {
-            lines.push(format!("({unread} project(s) could not be read)"));
-        }
-        Ok(lines.join("\n"))
-    }
-
-    async fn host_session_read(&self, a: HostSessionReadArgs) -> Result<String> {
-        let read = self
-            .remote_host()
-            .read_session(RemoteSessionReadRequest {
-                session_id: a.session_id,
-                device: a.device,
-                messages: a.messages,
-                max_chars: a.max_chars,
-            })
-            .await?;
-        let title = render::title(&read.title);
-        let mut out = format!(
-            "thread {} on {} · {}",
-            read.session_id, read.device, read.status
-        );
-        if let Some(runs) = read.run_count {
-            let _ = write!(out, " · runs {runs}");
-        }
-        if let Some(br) = read.branch.as_deref() {
-            let _ = write!(out, " · branch {br}");
-        }
-        if read.settled {
-            out.push_str(" · settled");
-        }
-        if read.archived {
-            out.push_str(" · archived");
-        }
-        let _ = write!(out, " · {title}");
-        let block = render::peer_block(&read.messages);
-        if !block.is_empty() {
-            out.push('\n');
-            out.push_str(&block);
-        }
-        if read.omitted_messages > 0 {
-            let _ = write!(
-                out,
-                "\n({} older message(s) omitted; raise max_chars/messages to inspect)",
-                read.omitted_messages
-            );
-        }
-        Ok(out)
-    }
-
-    async fn host_session_launch(&self, a: HostSessionLaunchArgs) -> Result<String> {
-        let launched = self
-            .remote_host()
-            .launch_session(RemoteSessionLaunchRequest {
-                project: a.project,
-                prompt: a.prompt,
-                device: a.device,
-                title: a.title,
-                worktree: a.worktree,
-                worktree_base: a.worktree_base,
-                branch: a.branch,
-                local: a.local,
-                wait_secs: a.wait_secs,
-            })
-            .await?;
-        let mut out = format!(
-            "launched {} on {} ({}) · {}",
-            launched.session_id, launched.device, launched.project, launched.status
-        );
-        if let Some(reply) = launched.reply.as_deref() {
-            out.push('\n');
-            out.push_str(&render::peer_block(&[json!({
-                "session_id": launched.session_id,
-                "thread_id": launched.session_id,
-                "role": "assistant",
-                "text": reply,
-            })]));
-        }
-        Ok(out)
-    }
-
-    async fn host_session_send(&self, a: HostSessionSendArgs) -> Result<String> {
-        let sent = self
-            .remote_host()
-            .send_message(RemoteSessionSendRequest {
-                session_id: a.session_id,
-                message: a.message,
-                device: a.device,
-                steer: a.steer,
-                wait_secs: a.wait_secs,
-            })
-            .await?;
-        let mut out = format!(
-            "sent to {} on {} · {}",
-            sent.session_id, sent.device, sent.status
-        );
-        if let Some(reply) = sent.reply.as_deref() {
-            out.push('\n');
-            out.push_str(&render::peer_block(&[json!({
-                "session_id": sent.session_id,
-                "thread_id": sent.session_id,
-                "role": "assistant",
-                "text": reply,
-            })]));
-        }
-        Ok(out)
     }
 
     async fn fleet_overview(&self, now: Timestamp) -> Result<String> {
@@ -3102,58 +2927,17 @@ struct DeviceUpdateArgs {
     taints: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostProjectsListArgs {
-    device: Option<DeviceName>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostSessionsListArgs {
-    device: Option<DeviceName>,
-    project: Option<String>,
-    status: Option<String>,
-    #[serde(default)]
-    active: bool,
-    limit: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostSessionReadArgs {
-    #[serde(alias = "thread_id")]
-    session_id: String,
-    device: Option<DeviceName>,
-    messages: Option<u32>,
-    max_chars: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostSessionLaunchArgs {
-    project: String,
-    prompt: String,
-    device: Option<DeviceName>,
-    title: Option<String>,
-    worktree: Option<String>,
-    worktree_base: Option<String>,
-    branch: Option<String>,
-    #[serde(default)]
-    local: bool,
-    wait_secs: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostSessionSendArgs {
-    #[serde(alias = "thread_id")]
-    session_id: String,
-    message: String,
-    device: Option<DeviceName>,
-    #[serde(default)]
-    steer: bool,
-    wait_secs: Option<u64>,
+/// Maps legacy `t3_thread_read` / `t3_thread_send` `thread_id` argument onto canonical
+/// `session_id` without exposing `thread_id` on canonical `HostSession*Args`.
+fn normalize_legacy_thread_id(tool_name: &str, mut args: Value) -> Value {
+    if matches!(tool_name, "t3_thread_read" | "t3_thread_send")
+        && let Some(map) = args.as_object_mut()
+        && !map.contains_key("session_id")
+        && let Some(tid) = map.remove("thread_id")
+    {
+        map.insert("session_id".to_owned(), tid);
+    }
+    args
 }
 
 #[derive(Deserialize)]

@@ -30,6 +30,10 @@ use tokio::sync::Mutex;
 
 use crate::client::TaskQuery;
 use crate::config::Home;
+use crate::host_tools::{
+    self, HostProjectsListArgs, HostSessionLaunchArgs, HostSessionReadArgs, HostSessionSendArgs,
+    HostSessionsListArgs, StdioHostContext,
+};
 use crate::ops::{
     self, BODY_AIM_CHARS, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS,
     Output, SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, limits,
@@ -125,6 +129,10 @@ fn s(description: &str, max: usize) -> Value {
 
 fn b(description: &str) -> Value {
     json!({"type": "boolean", "description": description})
+}
+
+fn u(description: &str, min: u64, max: u64) -> Value {
+    json!({"type": "integer", "minimum": min, "maximum": max, "description": description})
 }
 
 fn strings(description: &str, max: usize) -> Value {
@@ -1018,6 +1026,200 @@ const TOOLS: &[ToolSpec] = &[
             ]
         },
     },
+    ToolSpec {
+        name: "host_projects_list",
+        description: ToolDescription::Static(
+            "List interactive-host projects on this device (in-process) or a named remote device.",
+        ),
+        params: || {
+            vec![(
+                "device",
+                s(
+                    "Device alias (default: this device).",
+                    host_tools::DEVICE_MAX,
+                ),
+                false,
+            )]
+        },
+    },
+    ToolSpec {
+        name: "host_sessions_list",
+        description: ToolDescription::Static(
+            "List recent interactive sessions on this device or a remote device (newest first).",
+        ),
+        params: || {
+            vec![
+                (
+                    "device",
+                    s(
+                        "Device alias (default: this device).",
+                        host_tools::DEVICE_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "project",
+                    s(
+                        "Project name, repo key, board slug, or path.",
+                        host_tools::PROJECT_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "status",
+                    one_of(
+                        &["all", "running", "idle"],
+                        "Session status (default: all).",
+                    ),
+                    false,
+                ),
+                ("active", b("Only running sessions."), false),
+                (
+                    "limit",
+                    u(
+                        "Max sessions (1-50, default 15).",
+                        u64::from(host_tools::SESSIONS_LIMIT_MIN),
+                        u64::from(host_tools::SESSIONS_LIMIT_MAX),
+                    ),
+                    false,
+                ),
+            ]
+        },
+    },
+    ToolSpec {
+        name: "host_session_read",
+        description: ToolDescription::Static(
+            "Read an interactive session's state and latest bounded messages (peer-framed).",
+        ),
+        params: || {
+            vec![
+                (
+                    "session_id",
+                    s("Interactive session id.", host_tools::SESSION_ID_MAX),
+                    true,
+                ),
+                (
+                    "device",
+                    s(
+                        "Device alias (default: this device).",
+                        host_tools::DEVICE_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "messages",
+                    u(
+                        "Latest messages (1-30, default 6).",
+                        u64::from(host_tools::READ_MESSAGES_MIN),
+                        u64::from(host_tools::READ_MESSAGES_MAX),
+                    ),
+                    false,
+                ),
+                (
+                    "max_chars",
+                    u(
+                        "Max total chars (500-20000, default 6000).",
+                        u64::from(host_tools::READ_MAX_CHARS_MIN),
+                        u64::from(host_tools::READ_MAX_CHARS_MAX),
+                    ),
+                    false,
+                ),
+            ]
+        },
+    },
+    ToolSpec {
+        name: "host_session_launch",
+        description: ToolDescription::Static(
+            "Start an interactive session on this or a remote device; refused for managed workers, paused boards, or full local device.",
+        ),
+        params: || {
+            vec![
+                (
+                    "project",
+                    s(
+                        "Project name, repo key, board slug, or path.",
+                        host_tools::PROJECT_MAX,
+                    ),
+                    true,
+                ),
+                ("prompt", s("Initial prompt.", host_tools::PROMPT_MAX), true),
+                (
+                    "device",
+                    s(
+                        "Device alias (default: this device).",
+                        host_tools::DEVICE_MAX,
+                    ),
+                    false,
+                ),
+                ("title", s("Session title.", host_tools::TITLE_MAX), false),
+                (
+                    "worktree",
+                    s(
+                        "auto, none/local, or git base ref.",
+                        host_tools::WORKTREE_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "worktree_base",
+                    s("Git base ref for a new worktree.", host_tools::WORKTREE_MAX),
+                    false,
+                ),
+                (
+                    "branch",
+                    s(
+                        "New branch name (needs worktree_base).",
+                        host_tools::WORKTREE_MAX,
+                    ),
+                    false,
+                ),
+                ("local", b("Run in project folder without worktree."), false),
+                (
+                    "wait_secs",
+                    u(
+                        "Wait up to Ns (0-25, default 0) for reply.",
+                        0,
+                        host_tools::WAIT_SECS_MAX,
+                    ),
+                    false,
+                ),
+            ]
+        },
+    },
+    ToolSpec {
+        name: "host_session_send",
+        description: ToolDescription::Static(
+            "Send a message to reply to, steer, or wake an interactive session; refused for managed workers.",
+        ),
+        params: || {
+            vec![
+                (
+                    "session_id",
+                    s("Interactive session id.", host_tools::SESSION_ID_MAX),
+                    true,
+                ),
+                ("message", s("Message text.", host_tools::PROMPT_MAX), true),
+                (
+                    "device",
+                    s(
+                        "Device alias (default: this device).",
+                        host_tools::DEVICE_MAX,
+                    ),
+                    false,
+                ),
+                ("steer", b("Steer running turn when supported."), false),
+                (
+                    "wait_secs",
+                    u(
+                        "Wait up to Ns (0-25, default 0) for reply.",
+                        0,
+                        host_tools::WAIT_SECS_MAX,
+                    ),
+                    false,
+                ),
+            ]
+        },
+    },
 ];
 
 fn tool(spec: &ToolSpec) -> Tool {
@@ -1644,6 +1846,51 @@ impl BoardMcp {
                     json: json_val,
                 }
             }
+            "host_projects_list" => {
+                let a: HostProjectsListArgs = parse(name, args)?;
+                let host_ctx = StdioHostContext::from_ctx(&ctx, chrono::Utc::now());
+                let text = host_tools::stdio_projects_list(&host_ctx, a).await?;
+                Output {
+                    text,
+                    json: Value::Null,
+                }
+            }
+            "host_sessions_list" => {
+                let a: HostSessionsListArgs = parse(name, args)?;
+                let host_ctx = StdioHostContext::from_ctx(&ctx, chrono::Utc::now());
+                let text = host_tools::stdio_sessions_list(&host_ctx, a).await?;
+                Output {
+                    text,
+                    json: Value::Null,
+                }
+            }
+            "host_session_read" => {
+                let a: HostSessionReadArgs = parse(name, args)?;
+                let host_ctx = StdioHostContext::from_ctx(&ctx, chrono::Utc::now());
+                let text = host_tools::stdio_session_read(&host_ctx, a).await?;
+                Output {
+                    text,
+                    json: Value::Null,
+                }
+            }
+            "host_session_launch" => {
+                let a: HostSessionLaunchArgs = parse(name, args)?;
+                let host_ctx = StdioHostContext::from_ctx(&ctx, chrono::Utc::now());
+                let text = host_tools::stdio_session_launch(&host_ctx, a).await?;
+                Output {
+                    text,
+                    json: Value::Null,
+                }
+            }
+            "host_session_send" => {
+                let a: HostSessionSendArgs = parse(name, args)?;
+                let host_ctx = StdioHostContext::from_ctx(&ctx, chrono::Utc::now());
+                let text = host_tools::stdio_session_send(&host_ctx, a).await?;
+                Output {
+                    text,
+                    json: Value::Null,
+                }
+            }
             other => anyhow::bail!("unknown tool {other:?}; see tools/list"),
         };
         Ok(out.text)
@@ -2114,6 +2361,11 @@ mod tests {
                 "board_join",
                 "pr_watch",
                 "request_secret",
+                "host_projects_list",
+                "host_sessions_list",
+                "host_session_read",
+                "host_session_launch",
+                "host_session_send",
             ]
         );
         for tool in &tools {
@@ -2194,6 +2446,11 @@ mod tests {
             "{:?}",
             resolve.description
         );
+        // No legacy t3_* aliases on stdio board mcp.
+        assert!(
+            !tools.iter().any(|t| t.name.starts_with("t3_")),
+            "stdio board mcp must expose only canonical host_* tools, not legacy t3_* aliases"
+        );
     }
 
     /// What every session is given at its start stays small, and each rule is said once:
@@ -2204,7 +2461,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 22_200, "tool list: {schemas}");
+        assert!(schemas < 26_500, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -2410,6 +2667,11 @@ mod tests {
             "board_join" => parse::<JoinArgs>(tool, args).map(drop),
             "pr_watch" => parse::<PrWatchArgs>(tool, args).map(drop),
             "request_secret" => parse::<RequestSecretArgs>(tool, args).map(drop),
+            "host_projects_list" => parse::<HostProjectsListArgs>(tool, args).map(drop),
+            "host_sessions_list" => parse::<HostSessionsListArgs>(tool, args).map(drop),
+            "host_session_read" => parse::<HostSessionReadArgs>(tool, args).map(drop),
+            "host_session_launch" => parse::<HostSessionLaunchArgs>(tool, args).map(drop),
+            "host_session_send" => parse::<HostSessionSendArgs>(tool, args).map(drop),
             other => panic!("no argument type for {other}"),
         }
     }
