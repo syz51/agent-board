@@ -1469,3 +1469,213 @@ async fn broad_lease_globs_emit_advisory_warning() {
         "expected recursive glob in warning: {rec_warn}"
     );
 }
+
+#[tokio::test]
+async fn touch_overlaps_distinguish_same_checkout_from_other_worktrees_and_devices() {
+    let t = T::new();
+    let studio = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "studio" })),
+        )
+        .await
+        .1;
+    let studio_bearer = format!("Bearer {}", studio["token"].as_str().unwrap());
+
+    let reg = |id: &'static str,
+               device: &'static str,
+               repo: &'static str,
+               branch: Option<&'static str>,
+               cwd: Option<&'static str>| {
+        let t = &t;
+        let studio_bearer = studio_bearer.clone();
+        async move {
+            let mut body = json!({
+                "id": id,
+                "runtime": "claude",
+                "device": device,
+                "repo": repo,
+            });
+            if let Some(b) = branch {
+                body["branch"] = json!(b);
+            }
+            if let Some(c) = cwd {
+                body["cwd"] = json!(c);
+            }
+            if device == "mac" {
+                t.ok("POST", "/v1/agents", Some(id), Some(body)).await;
+            } else {
+                let (s, v) = t
+                    .send(
+                        "POST",
+                        "/v1/agents",
+                        &[
+                            ("authorization", studio_bearer.as_str()),
+                            ("x-board-agent", id),
+                        ],
+                        Some(body),
+                    )
+                    .await;
+                assert!(s.is_success(), "{s} {v}");
+            }
+        }
+    };
+
+    const MAIN_A: &str = "t3:main-a";
+    const SAME_SUBDIR: &str = "t3:same-subdir";
+    const OTHER_WT: &str = "t3:other-wt";
+    const NESTED_WT: &str = "t3:nested-wt";
+    const DETACHED_WT: &str = "t3:detached-wt";
+    const OTHER_DEV: &str = "t3:other-dev";
+    const FOREIGN_PEER: &str = "t3:foreign-peer";
+
+    reg(MAIN_A, "mac", REPO, Some("main"), Some("/Users/dev/app")).await;
+    reg(
+        SAME_SUBDIR,
+        "mac",
+        REPO,
+        Some("main"),
+        Some("/Users/dev/app/crates/board"),
+    )
+    .await;
+    reg(
+        OTHER_WT,
+        "mac",
+        REPO,
+        Some("task/app-42"),
+        Some("/Users/dev/.local/share/agent-board/worktrees/app/run-42"),
+    )
+    .await;
+    reg(
+        NESTED_WT,
+        "mac",
+        REPO,
+        None,
+        Some("/Users/dev/app/.claude/worktrees/shijing"),
+    )
+    .await;
+    reg(
+        DETACHED_WT,
+        "mac",
+        REPO,
+        None,
+        Some("/Users/dev/app-wt-detached"),
+    )
+    .await;
+    reg(
+        OTHER_DEV,
+        "studio",
+        REPO,
+        Some("main"),
+        Some("/Users/dev/app"),
+    )
+    .await;
+    reg(
+        FOREIGN_PEER,
+        "mac",
+        "github.com/acme/other",
+        Some("other-branch"),
+        Some("/Users/dev/other"),
+    )
+    .await;
+
+    // Each peer both leases and edits `src/lib.rs` in `REPO`.
+    for peer in [SAME_SUBDIR, OTHER_WT, NESTED_WT, DETACHED_WT, FOREIGN_PEER] {
+        t.ok(
+            "POST",
+            "/v1/leases",
+            Some(peer),
+            Some(json!({ "agent": peer, "repo": REPO, "globs": ["src/lib.rs"] })),
+        )
+        .await;
+        t.ok(
+            "POST",
+            "/v1/touches",
+            Some(peer),
+            Some(json!({ "agent": peer, "repo": REPO, "paths": ["src/lib.rs"] })),
+        )
+        .await;
+    }
+    for (path, body) in [
+        (
+            "/v1/leases",
+            json!({ "agent": OTHER_DEV, "repo": REPO, "globs": ["src/lib.rs"] }),
+        ),
+        (
+            "/v1/touches",
+            json!({ "agent": OTHER_DEV, "repo": REPO, "paths": ["src/lib.rs"] }),
+        ),
+    ] {
+        let (s, v) = t
+            .send(
+                "POST",
+                path,
+                &[
+                    ("authorization", studio_bearer.as_str()),
+                    ("x-board-agent", OTHER_DEV),
+                ],
+                Some(body),
+            )
+            .await;
+        assert!(s.is_success(), "{s} {v}");
+    }
+
+    let answer = t
+        .ok(
+            "POST",
+            "/v1/touches",
+            Some(MAIN_A),
+            Some(json!({ "agent": MAIN_A, "repo": REPO, "paths": ["src/lib.rs"] })),
+        )
+        .await;
+    let overlaps = answer["overlaps"].as_array().unwrap();
+
+    let find = |agent: &str, via: &str| -> &Value {
+        overlaps
+            .iter()
+            .find(|o| o["agent"] == agent && o["via"] == via)
+            .unwrap_or_else(|| panic!("missing overlap for {agent}/{via} in {overlaps:?}"))
+    };
+
+    for via in ["touch", "lease"] {
+        // Subdirectory of the same checkout -> same checkout (other_checkout omitted).
+        let same = find(SAME_SUBDIR, via);
+        assert!(
+            same.get("other_checkout").is_none(),
+            "{via} same-checkout subdir should omit other_checkout: {same}"
+        );
+        assert_eq!(same["branch"], "main");
+
+        // Separate worktree with another branch -> other_checkout = true + peer branch.
+        let other = find(OTHER_WT, via);
+        assert_eq!(other["other_checkout"], true, "{via}: {other}");
+        assert_eq!(other["branch"], "task/app-42", "{via}: {other}");
+
+        // Nested `.claude/worktrees/...` even with detached HEAD -> other_checkout = true.
+        let nested = find(NESTED_WT, via);
+        assert_eq!(nested["other_checkout"], true, "{via}: {nested}");
+        assert!(nested.get("branch").is_none(), "{via}: {nested}");
+
+        // Disjoint worktree with detached HEAD -> other_checkout = true.
+        let detached = find(DETACHED_WT, via);
+        assert_eq!(detached["other_checkout"], true, "{via}: {detached}");
+
+        // Different device with identical path and branch -> other_checkout = true.
+        let other_dev = find(OTHER_DEV, via);
+        assert_eq!(other_dev["other_checkout"], true, "{via}: {other_dev}");
+        assert_eq!(other_dev["branch"], "main", "{via}: {other_dev}");
+
+        // Same-device peer registered on a different repo -> conservative same-checkout,
+        // and never reports the unrelated repo's branch name.
+        let foreign = find(FOREIGN_PEER, via);
+        assert!(
+            foreign.get("other_checkout").is_none(),
+            "{via} foreign-repo peer on same device should stay conservative: {foreign}"
+        );
+        assert!(
+            foreign.get("branch").is_none(),
+            "{via} foreign-repo peer must not attach unrelated branch: {foreign}"
+        );
+    }
+}

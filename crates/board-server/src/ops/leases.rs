@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use board_proto::{
@@ -845,10 +846,130 @@ pub(crate) fn touch(cx: &mut Ctx<'_>, req: Touches) -> Result<TouchResult> {
     Ok(TouchResult { overlaps })
 }
 
+/// Registered checkout metadata for an agent, used to distinguish same-checkout vs
+/// other-checkout/worktree overlaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentCheckout {
+    pub device: String,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub cwd: Option<String>,
+}
+
+/// Looks up an agent's registered `(device, repo, branch, cwd)`.
+pub(crate) fn agent_checkout(cx: &Ctx<'_>, agent: &str) -> Result<Option<AgentCheckout>> {
+    cx.db
+        .prepare_cached("SELECT device, repo, branch, cwd FROM agents WHERE id = ?1")?
+        .query_row([agent], |r| {
+            Ok(AgentCheckout {
+                device: r.get(0)?,
+                repo: r.get(1)?,
+                branch: r.get(2)?,
+                cwd: r.get(3)?,
+            })
+        })
+        .optional()
+        .map_err(Into::into)
+}
+
+fn normalize_checkout_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+/// True when a relative subpath between an enclosing directory and a nested directory enters
+/// a nested git worktree container (such as `.claude/worktrees/...`, `.codex/worktrees/...`,
+/// or `.worktrees/...`).
+fn is_nested_worktree_tail(tail: &Path) -> bool {
+    let comps: Vec<_> = tail
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    comps.contains(&".worktrees")
+        || comps
+            .windows(2)
+            .any(|w| w[0].starts_with('.') && w[1] == "worktrees")
+}
+
+/// Determines whether `peer` is working in a different checkout/worktree from `me` for
+/// `overlap_repo`, and returns the peer's registered branch when it belongs to `overlap_repo`.
+///
+/// Conservative on ambiguity: returns `false` (same checkout -> `re-read before editing`)
+/// unless there is positive evidence that the two agents do not share a working tree:
+/// - different devices,
+/// - both registered on `overlap_repo` with non-equal paths and different branches,
+/// - both registered on `overlap_repo` with disjoint `cwd` paths (neither encloses the other)
+///   or a nested worktree subpath (`.claude/worktrees/...` or `.worktrees/...`), or
+/// - both registered on `overlap_repo` with different branches when either `cwd` is absent.
+pub(crate) fn peer_checkout_context(
+    me: &AgentCheckout,
+    peer: &AgentCheckout,
+    overlap_repo: &str,
+) -> (bool, Option<String>) {
+    let peer_branch = peer
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && peer.repo.as_deref() == Some(overlap_repo))
+        .map(str::to_owned);
+    if me.device != peer.device {
+        return (true, peer_branch);
+    }
+    if me.repo.as_deref() != Some(overlap_repo) || peer.repo.as_deref() != Some(overlap_repo) {
+        return (false, peer_branch);
+    }
+    let my_branch = me
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty());
+    let their_branch = peer_branch.as_deref();
+    let branches_differ = matches!((my_branch, their_branch), (Some(a), Some(b)) if a != b);
+    let my_cwd = me.cwd.as_deref().and_then(normalize_checkout_path);
+    let their_cwd = peer.cwd.as_deref().and_then(normalize_checkout_path);
+    let other_checkout = match (my_cwd, their_cwd) {
+        (Some(a), Some(b)) => {
+            if a == b {
+                false
+            } else if branches_differ {
+                true
+            } else if let Ok(tail) = b.strip_prefix(&a) {
+                is_nested_worktree_tail(tail)
+            } else if let Ok(tail) = a.strip_prefix(&b) {
+                is_nested_worktree_tail(tail)
+            } else {
+                true
+            }
+        }
+        _ => branches_differ,
+    };
+    (other_checkout, peer_branch)
+}
+
 /// Live peers' leases covering `paths`, and peers' touches of them within the window.
 fn overlaps(cx: &Ctx<'_>, me: &AgentId, repo: &str, paths: &[String]) -> Result<Vec<Overlap>> {
     let mut out = Vec::new();
     let now = cx.now_ms();
+    let my_checkout = agent_checkout(cx, me.as_str())?;
+    let mut peer_checkouts: HashMap<String, Option<AgentCheckout>> = HashMap::new();
     let leases: Vec<(String, String, i64, i64, Option<String>)> = cx
         .db
         .prepare_cached(
@@ -873,6 +994,21 @@ fn overlaps(cx: &Ctx<'_>, me: &AgentId, repo: &str, paths: &[String]) -> Result<
     let my_globs: Vec<Glob<'_>> = my_leases.iter().map(|(g, _, _)| Glob::new(g)).collect();
     let family = delegation_family(cx, me.as_str())?;
     let window_start = now - cx.s.touch_ms();
+    let mut checkout_for = |agent: &str| -> Result<(bool, Option<String>)> {
+        let Some(mine) = my_checkout.as_ref() else {
+            return Ok((false, None));
+        };
+        if !peer_checkouts.contains_key(agent) {
+            let loaded = agent_checkout(cx, agent)?;
+            peer_checkouts.insert(agent.to_owned(), loaded);
+        }
+        Ok(peer_checkouts
+            .get(agent)
+            .and_then(Option::as_ref)
+            .map_or((false, None), |peer| {
+                peer_checkout_context(mine, peer, repo)
+            }))
+    };
     for path in paths {
         let my_earliest = my_leases
             .iter()
@@ -881,6 +1017,7 @@ fn overlaps(cx: &Ctx<'_>, me: &AgentId, repo: &str, paths: &[String]) -> Result<
             .map(|((_, created_at, id), _)| (*created_at, *id));
         for ((agent, _, at, id, task), glob) in leases.iter().zip(&globs) {
             if glob.matches(path) && is_live(cx, agent)? && !family.contains(agent) {
+                let (other_checkout, branch) = checkout_for(agent)?;
                 out.push(Overlap {
                     path: path.clone(),
                     agent: parse_id(agent)?,
@@ -889,6 +1026,8 @@ fn overlaps(cx: &Ctx<'_>, me: &AgentId, repo: &str, paths: &[String]) -> Result<
                     at: ts(*at),
                     task: task.as_deref().map(parse_id).transpose()?,
                     your_lease_earlier: my_earliest.map(|mine| mine < (*at, *id)),
+                    other_checkout,
+                    branch,
                 });
             }
         }
@@ -903,6 +1042,7 @@ fn overlaps(cx: &Ctx<'_>, me: &AgentId, repo: &str, paths: &[String]) -> Result<
             if family.contains(&agent) {
                 continue;
             }
+            let (other_checkout, branch) = checkout_for(&agent)?;
             out.push(Overlap {
                 path: path.clone(),
                 agent: parse_id(&agent)?,
@@ -911,6 +1051,8 @@ fn overlaps(cx: &Ctx<'_>, me: &AgentId, repo: &str, paths: &[String]) -> Result<
                 at: ts(at),
                 task: None,
                 your_lease_earlier: None,
+                other_checkout,
+                branch,
             });
         }
     }

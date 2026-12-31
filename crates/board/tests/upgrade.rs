@@ -54,10 +54,22 @@ case "$1 $2" in
     *"/actions/workflows/ci.yml/runs"*)
         if [ ! -f "$STATE/ci-dispatched" ]; then
             printf '%s\n' "${STUB_CI_PREV_MAX:-100}"
-        elif [ -n "${STUB_CI_NO_RUN:-}" ]; then
-            printf ''
         else
-            printf '%s %s\n' "${STUB_CI_RUN_ID:-101}" "${STUB_CI_RUN_SHA}"
+            disc_polls=0
+            [ -f "$STATE/ci-discovery-polls" ] && disc_polls=$(cat "$STATE/ci-discovery-polls")
+            disc_polls=$((disc_polls + 1))
+            echo "$disc_polls" > "$STATE/ci-discovery-polls"
+            case " ${STUB_CI_DISCOVERY_FAIL_POLLS:-} " in
+            *" all "*|*" $disc_polls "*)
+                echo "Get \"https://api.github.com/$endpoint\": net/http: TLS handshake timeout" >&2
+                exit 1
+                ;;
+            esac
+            if [ -n "${STUB_CI_NO_RUN:-}" ]; then
+                printf ''
+            else
+                printf '%s %s\n' "${STUB_CI_RUN_ID:-101}" "${STUB_CI_RUN_SHA}"
+            fi
         fi
         ;;
     *"/actions/runs/"*)
@@ -65,6 +77,12 @@ case "$1 $2" in
         [ -f "$STATE/ci-polls" ] && polls=$(cat "$STATE/ci-polls")
         polls=$((polls + 1))
         echo "$polls" > "$STATE/ci-polls"
+        case " ${STUB_CI_STATUS_FAIL_POLLS:-} " in
+        *" all "*|*" $polls "*)
+            echo "Get \"https://api.github.com/$endpoint\": net/http: TLS handshake timeout" >&2
+            exit 1
+            ;;
+        esac
         want_polls="${STUB_CI_POLLS:-1}"
         if [ "$polls" -lt "$want_polls" ]; then
             printf 'in_progress none %s\n' "${STUB_CI_RUN_SHA}"
@@ -641,6 +659,10 @@ impl Env {
         for var in [
             "BOARD_HOME",
             "BOARD_IMAGE",
+            "BOARD_CI_POLL_SECS",
+            "BOARD_CI_DISCOVERY_TIMEOUT_SECS",
+            "BOARD_CI_TIMEOUT_SECS",
+            "BOARD_CI_POLL_MAX_ERRORS",
             "BOARD_WATCH_DRAIN_SECS",
             "BOARD_WATCH_DRAIN_POLL_SECS",
             "BOARD_WATCH_DRAIN_GRACE_SECS",
@@ -648,6 +670,8 @@ impl Env {
             "STUB_GH_LOGGED_OUT",
             "STUB_GH_OFFLINE",
             "STUB_GH_VERIFY_FAIL",
+            "STUB_CI_DISCOVERY_FAIL_POLLS",
+            "STUB_CI_STATUS_FAIL_POLLS",
             "STUB_FAIL_PULL",
             "STUB_FAIL_TAG",
             "STUB_FAIL_BUILD",
@@ -3618,6 +3642,171 @@ fn main_rev_shows_pending_commits_and_ci_dispatches_before_locking() {
         "remote install=image pull=yes must trigger --ci even when server already runs tip:\n{out}\n{}",
         env.read("log")
     );
+}
+
+#[test]
+fn ci_polling_tolerates_transient_gh_api_errors_and_respects_caps() {
+    let env = Env::new();
+    let (old, tip) = (&env.main[0], &env.main[1]);
+    env.at(old);
+
+    let reset_ci_state = || {
+        let _ = fs::remove_file(env.state("ci-dispatched"));
+        let _ = fs::remove_file(env.state("ci-discovery-polls"));
+        let _ = fs::remove_file(env.state("ci-polls"));
+        env.clear_log();
+    };
+
+    // 1. Transient gh api failures during both run-discovery and run-status polling log warnings
+    //    and recover; a successful status poll resets the consecutive-error counter so subsequent
+    //    short failures still recover.
+    reset_ci_state();
+    let out = env.run(
+        &["--yes", "--ci", "main"],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("BOARD_CI_POLL_MAX_ERRORS", "3"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_CI_DISCOVERY_FAIL_POLLS", "1 2"),
+            ("STUB_CI_STATUS_FAIL_POLLS", "1 2 4 5"),
+            ("STUB_CI_POLLS", "6"),
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("ci: workflow run 101 succeeded")
+            && stdout.contains(&format!("done: the server runs {}", &tip[..12])),
+        "expected CI recovery and upgrade:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("TLS handshake timeout")
+            && stderr.contains(
+                "ci: warning: transient gh api error polling ci.yml workflow runs on syz51/agent-board (1/3); retrying"
+            )
+            && stderr.contains(
+                "ci: warning: transient gh api error polling ci.yml workflow runs on syz51/agent-board (2/3); retrying"
+            )
+            && stderr
+                .matches(
+                    "ci: warning: transient gh api error reading status of workflow run 101 (1/3); retrying",
+                )
+                .count()
+                == 2
+            && stderr
+                .matches(
+                    "ci: warning: transient gh api error reading status of workflow run 101 (2/3); retrying",
+                )
+                .count()
+                == 2,
+        "expected transient warning logs with consecutive-error reset:\n{stderr}"
+    );
+    assert_eq!(env.read("ci-discovery-polls").trim(), "3");
+    assert_eq!(env.read("ci-polls").trim(), "6");
+    assert_eq!(env.server_head(), *tip);
+
+    // 2. Persistent gh api failure during run-discovery aborts at the consecutive-error cap
+    //    before locking or modifying any host.
+    env.at(old);
+    reset_ci_state();
+    let err = fails(env.run(
+        &["--yes", "--ci", "main"],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("BOARD_CI_POLL_MAX_ERRORS", "3"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_CI_DISCOVERY_FAIL_POLLS", "all"),
+        ],
+    ));
+    assert!(
+        err.contains(
+            "could not poll ci.yml workflow runs on syz51/agent-board after 3 consecutive errors; nothing was changed"
+        ) && err.contains("(1/3); retrying")
+            && err.contains("(2/3); retrying")
+            && !err.contains("(3/3); retrying"),
+        "unexpected discovery error-cap stderr:\n{err}"
+    );
+    assert_eq!(env.read("ci-discovery-polls").trim(), "3");
+    assert!(!env.read("log").contains("server-lock"));
+    assert_eq!(env.server_head(), *old);
+
+    // 3. Persistent gh api failure during run-status polling aborts at the consecutive-error cap
+    //    before locking or modifying any host.
+    reset_ci_state();
+    let err = fails(env.run(
+        &["--yes", "--ci", "main"],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("BOARD_CI_POLL_MAX_ERRORS", "3"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_CI_STATUS_FAIL_POLLS", "all"),
+        ],
+    ));
+    assert!(
+        err.contains(
+            "could not read status of workflow run 101 after 3 consecutive errors; nothing was changed"
+        ) && err.contains("(1/3); retrying")
+            && err.contains("(2/3); retrying")
+            && !err.contains("(3/3); retrying"),
+        "unexpected status error-cap stderr:\n{err}"
+    );
+    assert_eq!(env.read("ci-polls").trim(), "3");
+    assert!(!env.read("log").contains("server-lock"));
+    assert_eq!(env.server_head(), *old);
+
+    // 4. Discovery and status polling abort on deadline even below the consecutive-error cap,
+    //    without printing a misleading retry warning.
+    reset_ci_state();
+    let err = fails(env.run(
+        &["--yes", "--ci", "main"],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("BOARD_CI_DISCOVERY_TIMEOUT_SECS", "0"),
+            ("BOARD_CI_POLL_MAX_ERRORS", "5"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_CI_DISCOVERY_FAIL_POLLS", "all"),
+        ],
+    ));
+    assert!(
+        err.contains(
+            "timed out waiting for dispatched ci.yml run on main to appear (last poll failed); nothing was changed"
+        ) && !err.contains("; retrying"),
+        "unexpected discovery deadline stderr:\n{err}"
+    );
+    assert_eq!(env.read("ci-discovery-polls").trim(), "1");
+
+    reset_ci_state();
+    let err = fails(env.run(
+        &["--yes", "--ci", "main"],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("BOARD_CI_TIMEOUT_SECS", "0"),
+            ("BOARD_CI_POLL_MAX_ERRORS", "5"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_CI_STATUS_FAIL_POLLS", "all"),
+        ],
+    ));
+    assert!(
+        err.contains(
+            "timed out waiting for CI workflow run 101 (last status: unknown; last poll failed); nothing was changed"
+        ) && !err.contains("; retrying"),
+        "unexpected status deadline stderr:\n{err}"
+    );
+    assert_eq!(env.read("ci-polls").trim(), "1");
+
+    // 5. BOARD_CI_POLL_MAX_ERRORS rejects zero and non-integers.
+    for bad in ["0", "-1", "abc"] {
+        let err = fails(env.run(&["main"], &[("BOARD_CI_POLL_MAX_ERRORS", bad)]));
+        assert!(
+            err.contains("BOARD_CI_POLL_MAX_ERRORS must be a positive integer"),
+            "{bad}: {err}"
+        );
+    }
 }
 
 #[test]
