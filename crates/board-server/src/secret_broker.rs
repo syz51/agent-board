@@ -282,6 +282,9 @@ pub(crate) struct ValidatedCreateSecret {
 
 /// Validates a `POST /v1/secrets` request at the API boundary.
 pub(crate) fn validate_create(req: CreateSecretPrompt) -> Result<ValidatedCreateSecret> {
+    if let Some(agent) = &req.agent {
+        crate::auth::check_known_agent_id("agent", agent)?;
+    }
     let request_id = match req.request_id.as_deref() {
         Some(raw) => validate_secret_request_id(raw)
             .map_err(|msg| invalid(msg, "send a path-safe request_id or omit it"))?,

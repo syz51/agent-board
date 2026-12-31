@@ -6,7 +6,7 @@ use board_proto::{
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use crate::auth::{cross_device_agent_forbidden, hex};
+use crate::auth::{check_known_agent_id, cross_device_agent_forbidden, hex};
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, ts};
 use crate::error::{Result, conflict, invalid};
 use crate::ops::{expires, join_board, note_agent_seen, touch_agent};
@@ -20,6 +20,13 @@ pub(crate) struct Registration {
 }
 
 pub(crate) fn validate_register(req: RegisterAgent) -> Result<Registration> {
+    check_known_agent_id("id", &req.id)?;
+    if let Some(forked_from) = &req.forked_from {
+        check_known_agent_id("forked_from", forked_from)?;
+    }
+    if let Some(parent_agent) = &req.parent_agent {
+        check_known_agent_id("parent_agent", parent_agent)?;
+    }
     if req.runtime == Runtime::Unknown {
         return Err(invalid(
             "unknown runtime",

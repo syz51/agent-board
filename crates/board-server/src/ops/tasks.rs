@@ -301,6 +301,7 @@ fn json_vec_opt<T: serde::Serialize>(items: &[T]) -> Option<String> {
 }
 
 pub(crate) fn validate_create(mut req: CreateTask, s: &Settings) -> Result<CreateTask> {
+    crate::auth::check_known_agent_id("agent", &req.agent)?;
     check_line("title", &req.title, s.title_chars)?;
     check_body(s, &req.body, &req.acceptance)?;
     resolve_create_proposal(req.proposal, &req.title, &req.body)?;
@@ -342,6 +343,9 @@ pub(crate) fn validate_create(mut req: CreateTask, s: &Settings) -> Result<Creat
 /// Checks a `PATCH` body and returns it as `update` takes it: a blank `blocked_reason`,
 /// which clients send for "no reason", is read as absent, so it changes nothing.
 pub(crate) fn validate_update(mut req: UpdateTask, s: &Settings) -> Result<UpdateTask> {
+    if let Some(owner) = &req.owner {
+        crate::auth::check_known_agent_id("owner", owner)?;
+    }
     if let Some(title) = &req.title {
         check_line("title", title, s.title_chars)?;
     }
