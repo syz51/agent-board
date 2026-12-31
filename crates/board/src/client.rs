@@ -477,6 +477,22 @@ fn is_fast_connect_error(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether `err` is a connection timeout (`is_connect() && is_timeout()`, e.g. a stalled TCP
+/// or TLS handshake over a high-RTT/proxied link) where no HTTP request bytes reached the
+/// server.
+fn is_connect_timeout_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() && e.is_timeout())
+    })
+}
+
+/// Whether `deadline` (if set) leaves strictly more than `delay` remaining for a retry.
+fn has_retry_budget(delay: Duration, deadline: Option<tokio::time::Instant>) -> bool {
+    deadline.is_none_or(|d| d.saturating_duration_since(tokio::time::Instant::now()) > delay)
+}
+
 /// Whether `err` is a transient `SendRequest` connection error (e.g. a stale pooled
 /// keep-alive socket reset by peer `Connection reset by peer` / `os error 54`, `EPIPE`,
 /// early EOF, or HTTP/2 connection closure before a response arrives), excluding timeouts
@@ -772,10 +788,19 @@ pub const SURFACE_TASK_TIMEOUT: Duration = Duration::from_secs(DEVICE_RPC_TIMEOU
 /// where safe), as it does for a few seconds while the server restarts.
 pub const READ_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(1), Duration::from_secs(2)];
 
+/// Default TCP+TLS connect timeout for [`Client::new`]. Capped below [`REQUEST_TIMEOUT`] so
+/// a stalled connect leaves time within the overall request deadline for a bounded retry.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The pauses before each repeat of a request whose connection failed fast before any HTTP
 /// bytes were sent (`is_connect() && !is_timeout()`, safe for reads and writes).
 pub const CONNECT_RETRY_DELAYS: &[Duration] =
     &[Duration::from_millis(50), Duration::from_millis(200)];
+
+/// The pause before repeating a request whose TCP/TLS connection timed out before any HTTP
+/// bytes were sent (`is_connect() && is_timeout()`, safe for reads and writes). Bounded to
+/// one retry within the client's overall request deadline.
+pub const CONNECT_TIMEOUT_RETRY_DELAYS: &[Duration] = &[Duration::from_millis(200)];
 
 /// The pauses before each repeat of a safe/idempotent request that failed with a transient
 /// `SendRequest` connection error (e.g. a stale pooled keep-alive socket reset by peer).
@@ -844,6 +869,12 @@ pub struct Client {
     /// bytes were sent (`is_connect() && !is_timeout()`, safe for reads and writes); empty
     /// tries once.
     connect_retries: &'static [Duration],
+    /// The pauses before repeating a request whose connection timed out before any HTTP
+    /// bytes were sent (`is_connect() && is_timeout()`, safe for reads and writes); bounded
+    /// by `timeout` when set. Enabled by default on [`Client::new`]
+    /// ([`CONNECT_TIMEOUT_RETRY_DELAYS`]); empty on [`Client::with_connect_limit`] and
+    /// [`Client::relayed`].
+    connect_timeout_retries: &'static [Duration],
     /// The pauses before repeating a safe/idempotent request that failed with a transient
     /// `SendRequest` connection error (e.g. stale pooled keep-alive socket reset); empty
     /// tries once.
@@ -861,17 +892,21 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    /// A client for `base`; `timeout` bounds each whole request, and only the opening of
-    /// the event stream, whose events arrive for as long as it stays open.
+    /// A client for `base`; `timeout` bounds each whole request (including any connect
+    /// timeout retry), and only the opening of the event stream, whose events arrive for as
+    /// long as it stays open.
     pub fn new(
         base: &str,
         token: String,
         agent: Option<AgentId>,
         timeout: Option<Duration>,
     ) -> Result<Self> {
-        let http =
-            reqwest::Client::builder().connect_timeout(timeout.unwrap_or(Duration::from_secs(10)));
-        Self::build(http, base, Some(token), agent, timeout)
+        let connect_timeout =
+            timeout.map_or(DEFAULT_CONNECT_TIMEOUT, |t| t.min(DEFAULT_CONNECT_TIMEOUT));
+        let http = reqwest::Client::builder().connect_timeout(connect_timeout);
+        let mut client = Self::build(http, base, Some(token), agent, timeout)?;
+        client.connect_timeout_retries = CONNECT_TIMEOUT_RETRY_DELAYS;
+        Ok(client)
     }
 
     /// A client from `http`, which gets the user agent; each request gets `timeout`.
@@ -895,6 +930,7 @@ impl Client {
             timeout,
             read_retries: &[],
             connect_retries: &[],
+            connect_timeout_retries: &[],
             send_retries: STALE_SEND_RETRY_DELAYS,
         })
     }
@@ -984,6 +1020,17 @@ impl Client {
         }
     }
 
+    /// The same client repeating any request whose connection timed out before HTTP bytes
+    /// were sent (`is_connect() && is_timeout()`) after each of `delays` in turn, as long as
+    /// time remains within `timeout` (when set); safe for both reads and writes. Enabled by
+    /// default on [`Client::new`] ([`CONNECT_TIMEOUT_RETRY_DELAYS`]). Empty tries once.
+    pub fn with_connect_timeout_retries(self, delays: &'static [Duration]) -> Self {
+        Self {
+            connect_timeout_retries: delays,
+            ..self
+        }
+    }
+
     /// The same client repeating a safe/idempotent request that failed with a transient
     /// `SendRequest` connection error (e.g. a stale pooled socket reset by peer) after each
     /// of `delays` in turn ([`STALE_SEND_RETRY_DELAYS`] by default). Non-idempotent writes
@@ -1012,9 +1059,10 @@ impl Client {
     }
 
     /// Sends `req`, repeating on transient fast connect errors (`connect_retries`, safe for
-    /// all methods), transient `SendRequest` stale-connection errors (`send_retries` on
-    /// safe/idempotent requests), and proxy status or mid-body transport errors (`read_retries`
-    /// while `retry` allows them).
+    /// all methods), transient connect timeouts (`connect_timeout_retries`, safe for all
+    /// methods within the overall `timeout` deadline), transient `SendRequest`
+    /// stale-connection errors (`send_retries` on safe/idempotent requests), and proxy status
+    /// or mid-body transport errors (`read_retries` while `retry` allows them).
     async fn send<T: DeserializeOwned>(&self, req: RequestBuilder, retry: Retry) -> Result<T> {
         let mut read_delays = if retry == Retry::Never {
             &[]
@@ -1022,24 +1070,35 @@ impl Client {
             self.read_retries
         };
         let mut connect_delays = self.connect_retries;
+        let mut connect_timeout_delays = self.connect_timeout_retries;
         let mut send_delays = if retry.allows_send_retry() {
             self.send_retries
         } else {
             &[]
         };
+        let deadline = self.timeout.map(|t| tokio::time::Instant::now() + t);
         let mut status_tries = 1;
         let (status, bytes) = loop {
-            if (!read_delays.is_empty() || !connect_delays.is_empty() || !send_delays.is_empty())
+            let attempt_timeout =
+                deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+            if (!read_delays.is_empty()
+                || !connect_delays.is_empty()
+                || !connect_timeout_delays.is_empty()
+                || !send_delays.is_empty())
                 && let Some(copy) = req.try_clone()
             {
-                match self.send_once(copy).await {
+                match self.send_once(copy, attempt_timeout).await {
                     Ok(answer) => {
                         if retry.covers(answer.0)
                             && let Some((delay, rest)) = read_delays.split_first()
+                            && has_retry_budget(*delay, deadline)
                         {
                             tracing::debug!("server answered {}; repeating in {delay:?}", answer.0);
                             if !delay.is_zero() {
                                 tokio::time::sleep(*delay).await;
+                            }
+                            if !has_retry_budget(Duration::ZERO, deadline) {
+                                break answer;
                             }
                             read_delays = rest;
                             status_tries += 1;
@@ -1050,16 +1109,35 @@ impl Client {
                     Err(err) => {
                         if is_fast_connect_error(&err)
                             && let Some((delay, rest)) = connect_delays.split_first()
+                            && has_retry_budget(*delay, deadline)
                         {
                             tracing::debug!("connect failed ({err:#}); repeating in {delay:?}");
                             if !delay.is_zero() {
                                 tokio::time::sleep(*delay).await;
                             }
+                            if !has_retry_budget(Duration::ZERO, deadline) {
+                                return Err(err);
+                            }
                             connect_delays = rest;
+                            continue;
+                        }
+                        if is_connect_timeout_error(&err)
+                            && let Some((delay, rest)) = connect_timeout_delays.split_first()
+                            && has_retry_budget(*delay, deadline)
+                        {
+                            tracing::debug!("connect timed out ({err:#}); repeating in {delay:?}");
+                            if !delay.is_zero() {
+                                tokio::time::sleep(*delay).await;
+                            }
+                            if !has_retry_budget(Duration::ZERO, deadline) {
+                                return Err(err);
+                            }
+                            connect_timeout_delays = rest;
                             continue;
                         }
                         if is_transient_send_error(&err)
                             && let Some((delay, rest)) = send_delays.split_first()
+                            && has_retry_budget(*delay, deadline)
                         {
                             tracing::debug!(
                                 "request send failed ({err:#}); repeating on a fresh connection in {delay:?}"
@@ -1067,18 +1145,25 @@ impl Client {
                             if !delay.is_zero() {
                                 tokio::time::sleep(*delay).await;
                             }
+                            if !has_retry_budget(Duration::ZERO, deadline) {
+                                return Err(err);
+                            }
                             send_delays = rest;
                             continue;
                         }
                         if retry.allows_body_retry()
                             && is_transient_body_error(&err)
                             && let Some((delay, rest)) = read_delays.split_first()
+                            && has_retry_budget(*delay, deadline)
                         {
                             tracing::debug!(
                                 "response body read failed ({err:#}); repeating in {delay:?}"
                             );
                             if !delay.is_zero() {
                                 tokio::time::sleep(*delay).await;
+                            }
+                            if !has_retry_budget(Duration::ZERO, deadline) {
+                                return Err(err);
                             }
                             read_delays = rest;
                             continue;
@@ -1087,7 +1172,7 @@ impl Client {
                     }
                 }
             } else {
-                break self.send_once(req).await?;
+                break self.send_once(req, attempt_timeout).await?;
             }
         };
         if status.is_success() {
@@ -1127,8 +1212,12 @@ impl Client {
     }
 
     /// Sends `req` once: the answer's status and body.
-    async fn send_once(&self, mut req: RequestBuilder) -> Result<(StatusCode, Vec<u8>)> {
-        if let Some(timeout) = self.timeout {
+    async fn send_once(
+        &self,
+        mut req: RequestBuilder,
+        timeout: Option<Duration>,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        if let Some(timeout) = timeout {
             req = req.timeout(timeout);
         }
         let resp = req.send().await.context("board server unreachable")?;
@@ -3383,5 +3472,450 @@ mod tests {
             "body-read timeout must not be retried"
         );
         stall_srv.abort();
+    }
+
+    /// Test-only connector layer that forces the first `timeout_first` connect attempts to
+    /// time out in the connector (`is_connect() && is_timeout()`, before any TCP connection
+    /// or HTTP bytes are sent) and lets subsequent attempts connect normally.
+    #[derive(Clone)]
+    struct TimeoutFirstConnects {
+        timeout_first: usize,
+        limit: Duration,
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<S> tower_layer::Layer<S> for TimeoutFirstConnects {
+        type Service = TimeoutFirstConnectsService<S>;
+
+        fn layer(&self, inner: S) -> Self::Service {
+            TimeoutFirstConnectsService {
+                inner,
+                timeout_first: self.timeout_first,
+                limit: self.limit,
+                attempts: std::sync::Arc::clone(&self.attempts),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct TimeoutFirstConnectsService<S> {
+        inner: S,
+        timeout_first: usize,
+        limit: Duration,
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<S, R> tower_service::Service<R> for TimeoutFirstConnectsService<S>
+    where
+        S: tower_service::Service<R, Error = BoxError>,
+        S::Response: Send + 'static,
+        S::Future: Send + 'static,
+    {
+        type Response = S::Response;
+        type Error = BoxError;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<S::Response, BoxError>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), BoxError>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, req: R) -> Self::Future {
+            let attempt = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt < self.timeout_first {
+                let limit = self.limit;
+                return Box::pin(async move {
+                    tokio::time::sleep(limit).await;
+                    Err(BoxError::from(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("connection not open within {limit:?}"),
+                    )))
+                });
+            }
+            Box::pin(self.inner.call(req))
+        }
+    }
+
+    fn test_task_json(id: &str) -> String {
+        let ts = "2026-12-26T18:45:00Z";
+        serde_json::json!({
+            "id": id,
+            "board": "acme",
+            "parent": null,
+            "title": "Test task",
+            "body": "",
+            "acceptance": "",
+            "status": "doing",
+            "priority": "p2",
+            "blocked_reason": null,
+            "owner": "antigravity:test-connect-timeout",
+            "owner_stale": false,
+            "blockers": [],
+            "ready": false,
+            "auto": true,
+            "created_by": "antigravity:test-connect-timeout",
+            "version": 2,
+            "created_at": ts,
+            "updated_at": ts
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_retries_recover_reads_and_writes_without_duplicate_writes_and_respect_bounds()
+     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        static RETRY_ONCE: &[Duration] = &[Duration::from_millis(15)];
+
+        let agent: AgentId = "antigravity:test-connect-timeout".parse().unwrap();
+        let task_id: TaskId = "acme-1".parse().unwrap();
+        let task_body = test_task_json("acme-1");
+
+        // 1. Default wiring: `Client::new` enables bounded connect-timeout retries, while
+        //    `Client::with_connect_limit` keeps them off so tight hook budgets never double.
+        let default_cli = Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+        assert_eq!(
+            default_cli.connect_timeout_retries,
+            CONNECT_TIMEOUT_RETRY_DELAYS
+        );
+        assert_eq!(CONNECT_TIMEOUT_RETRY_DELAYS.len(), 1);
+        let limited_cli = Client::with_connect_limit(
+            "http://127.0.0.1:9",
+            "tok".into(),
+            None,
+            Duration::from_secs(2),
+            || Some(Duration::from_millis(100)),
+        )
+        .unwrap();
+        assert!(limited_cli.connect_timeout_retries.is_empty());
+
+        // Start a tiny HTTP/1.1 server that counts every HTTP request received and serves
+        // `[]` for GET and `task_body` for POST/PATCH.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let http_requests = Arc::new(AtomicUsize::new(0));
+        let reqs_bg = Arc::clone(&http_requests);
+        let task_body_bg = task_body.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let reqs_bg = Arc::clone(&reqs_bg);
+                let task_body_bg = task_body_bg.clone();
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if socket.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if read_http_request(&mut socket, first[0]).await.is_err() {
+                        return;
+                    }
+                    reqs_bg.fetch_add(1, Ordering::SeqCst);
+                    let body = if first[0] == b'G' {
+                        "[]"
+                    } else {
+                        task_body_bg.as_str()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let build_flaky_client = |timeout_first: usize, timeout: Option<Duration>| {
+            let connect_attempts = Arc::new(AtomicUsize::new(0));
+            let http = reqwest::Client::builder().connector_layer(TimeoutFirstConnects {
+                timeout_first,
+                limit: Duration::from_millis(25),
+                attempts: Arc::clone(&connect_attempts),
+            });
+            let client =
+                Client::build(http, &url, Some("tok".into()), Some(agent.clone()), timeout)
+                    .unwrap()
+                    .with_connect_timeout_retries(RETRY_ONCE);
+            (client, connect_attempts)
+        };
+
+        // 2. Safe read (`GET /v1/boards`) recovers transparently after 1 connect timeout.
+        http_requests.store(0, Ordering::SeqCst);
+        let (client, connect_attempts) = build_flaky_client(1, Some(Duration::from_secs(2)));
+        assert!(client.boards().await.unwrap().is_empty());
+        assert_eq!(connect_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(http_requests.load(Ordering::SeqCst), 1);
+
+        // 3. Non-idempotent writes (`PATCH /v1/tasks/{id}` and `POST /v1/tasks/{id}/claim`,
+        //    `Retry::Never`) recover transparently after 1 connect timeout with ZERO
+        //    duplicate writes (server receives exactly 1 HTTP request each).
+        http_requests.store(0, Ordering::SeqCst);
+        let (client, connect_attempts) = build_flaky_client(1, Some(Duration::from_secs(2)));
+        let update: UpdateTask =
+            serde_json::from_value(serde_json::json!({"version": 1, "status": "review"})).unwrap();
+        let updated = client.update_task(&task_id, &update).await.unwrap();
+        assert_eq!(updated.id, task_id);
+        assert_eq!(connect_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            http_requests.load(Ordering::SeqCst),
+            1,
+            "PATCH after connect timeout must reach server exactly once"
+        );
+
+        http_requests.store(0, Ordering::SeqCst);
+        let (client, connect_attempts) = build_flaky_client(1, Some(Duration::from_secs(2)));
+        let claimed = client.task_action(&task_id, "claim").await.unwrap();
+        assert_eq!(claimed.id, task_id);
+        assert_eq!(connect_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            http_requests.load(Ordering::SeqCst),
+            1,
+            "POST after connect timeout must reach server exactly once"
+        );
+
+        srv.abort();
+
+        // 4. Persistent connect timeouts on a real blackholed TLS listener (`https://`) are
+        //    classified as `is_connect_timeout_error` (NOT fast connect) and strictly bounded
+        //    to `1 + delays.len()` attempts.
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_url = format!("https://{}", blackhole.local_addr().unwrap());
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let blackhole_srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = blackhole.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _hold = socket;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let bounded = Client::with_connect_limit(
+            &blackhole_url,
+            "tok".into(),
+            Some(agent.clone()),
+            Duration::from_secs(2),
+            || Some(Duration::from_millis(60)),
+        )
+        .unwrap()
+        .with_connect_timeout_retries(RETRY_ONCE);
+        let err = bounded.boards().await.unwrap_err();
+        assert!(
+            is_connect_timeout_error(&err),
+            "blackholed TLS connect timeout must classify as connect timeout: {err:#}"
+        );
+        assert!(
+            !is_fast_connect_error(&err),
+            "connect timeout must not classify as fast connect error: {err:#}"
+        );
+        assert!(is_unreachable(&err) && is_transient_unavailable(&err));
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1 + RETRY_ONCE.len(),
+            "connect timeout retry must be strictly bounded"
+        );
+
+        // 5. Overall request deadline enforcement: when remaining budget after attempt 1 is
+        //    <= the retry backoff, `send` does NOT sleep or retry past `timeout`.
+        static LONG_BACKOFF: &[Duration] = &[Duration::from_millis(120)];
+        accepts.store(0, Ordering::SeqCst);
+        let tight = Client::with_connect_limit(
+            &blackhole_url,
+            "tok".into(),
+            Some(agent.clone()),
+            Duration::from_millis(110),
+            || Some(Duration::from_millis(60)),
+        )
+        .unwrap()
+        .with_connect_timeout_retries(LONG_BACKOFF);
+        let started = std::time::Instant::now();
+        let err = tight.boards().await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(is_connect_timeout_error(&err), "{err:#}");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "connect timeout must not retry when overall deadline cannot fit backoff"
+        );
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "must not sleep through LONG_BACKOFF past overall deadline; elapsed={elapsed:?}"
+        );
+
+        // 6. When overall deadline leaves room for a retry, attempt 2 is capped to the
+        //    remaining deadline (not a fresh full `timeout` or `connect_limit` past it).
+        static SHORT_BACKOFF: &[Duration] = &[Duration::from_millis(10)];
+        accepts.store(0, Ordering::SeqCst);
+        let capped = Client::with_connect_limit(
+            &blackhole_url,
+            "tok".into(),
+            Some(agent.clone()),
+            Duration::from_millis(140),
+            || Some(Duration::from_millis(80)),
+        )
+        .unwrap()
+        .with_connect_timeout_retries(SHORT_BACKOFF);
+        let started = std::time::Instant::now();
+        let err = capped.boards().await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(is_unreachable(&err), "{err:#}");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "retry should start when overall deadline leaves positive budget after backoff"
+        );
+        assert!(
+            elapsed < Duration::from_millis(220),
+            "attempt 2 must be capped to remaining overall deadline; elapsed={elapsed:?}"
+        );
+
+        // 7. `Client::new` with short `timeout` (<= DEFAULT_CONNECT_TIMEOUT) never exceeds
+        //    its overall deadline by retrying after `connect_timeout` consumes the budget.
+        accepts.store(0, Ordering::SeqCst);
+        let short_new = Client::new(
+            &blackhole_url,
+            "tok".into(),
+            Some(agent),
+            Some(Duration::from_millis(80)),
+        )
+        .unwrap();
+        let err = short_new.boards().await.unwrap_err();
+        assert!(is_unreachable(&err), "{err:#}");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "Client::new with short timeout must not retry once overall deadline is spent"
+        );
+
+        blackhole_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn non_connect_read_and_body_timeouts_on_non_idempotent_writes_are_never_retried() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        static FAST_RETRY: &[Duration] = &[Duration::ZERO, Duration::ZERO];
+
+        let agent: AgentId = "antigravity:test-no-write-timeout-retry".parse().unwrap();
+        let task_id: TaskId = "acme-1".parse().unwrap();
+
+        // Local HTTP/1.1 server that reads the entire HTTP request, records receipt, and then
+        // either hangs before response headers (`send_partial_body == false`) or writes 200 OK
+        // headers + partial body and hangs (`send_partial_body == true`).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let send_partial_body = Arc::new(AtomicBool::new(false));
+        let reqs_bg = Arc::clone(&requests);
+        let partial_bg = Arc::clone(&send_partial_body);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let reqs_bg = Arc::clone(&reqs_bg);
+                let partial_bg = Arc::clone(&partial_bg);
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if socket.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if read_http_request(&mut socket, first[0]).await.is_err() {
+                        return;
+                    }
+                    reqs_bg.fetch_add(1, Ordering::SeqCst);
+                    if partial_bg.load(Ordering::SeqCst) {
+                        let partial = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 128\r\nconnection: close\r\n\r\n{";
+                        let _ = socket.write_all(partial.as_bytes()).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        // Enable every retry knob simultaneously to prove none of them retry non-connect
+        // read/body timeouts on non-idempotent POST or PATCH writes.
+        let client = Client::new(
+            &url,
+            "tok".into(),
+            Some(agent),
+            Some(Duration::from_millis(80)),
+        )
+        .unwrap()
+        .with_read_retries(FAST_RETRY)
+        .with_connect_retries(FAST_RETRY)
+        .with_connect_timeout_retries(FAST_RETRY);
+
+        for partial_body in [false, true] {
+            send_partial_body.store(partial_body, Ordering::SeqCst);
+            let kind = if partial_body {
+                "body-read timeout"
+            } else {
+                "response-header read timeout"
+            };
+
+            // Non-idempotent POST (`POST /v1/tasks/{id}/claim`).
+            requests.store(0, Ordering::SeqCst);
+            let err = client.task_action(&task_id, "claim").await.unwrap_err();
+            assert!(
+                !is_connect_timeout_error(&err),
+                "POST {kind} must not classify as connect timeout: {err:#}"
+            );
+            assert!(
+                !is_fast_connect_error(&err)
+                    && !is_transient_send_error(&err)
+                    && !is_transient_body_error(&err),
+                "POST {kind} must not match any retry predicate: {err:#}"
+            );
+            assert!(is_unreachable(&err) && is_transient_unavailable(&err));
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                1,
+                "non-idempotent POST must never retry on {kind}"
+            );
+
+            // Non-idempotent PATCH (`PATCH /v1/tasks/{id}`).
+            requests.store(0, Ordering::SeqCst);
+            let update: UpdateTask =
+                serde_json::from_value(serde_json::json!({"version": 1, "status": "review"}))
+                    .unwrap();
+            let err = client.update_task(&task_id, &update).await.unwrap_err();
+            assert!(
+                !is_connect_timeout_error(&err),
+                "PATCH {kind} must not classify as connect timeout: {err:#}"
+            );
+            assert!(
+                !is_fast_connect_error(&err)
+                    && !is_transient_send_error(&err)
+                    && !is_transient_body_error(&err),
+                "PATCH {kind} must not match any retry predicate: {err:#}"
+            );
+            assert!(is_unreachable(&err) && is_transient_unavailable(&err));
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                1,
+                "non-idempotent PATCH must never retry on {kind}"
+            );
+        }
+
+        srv.abort();
     }
 }
