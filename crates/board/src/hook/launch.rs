@@ -630,18 +630,8 @@ pub(crate) async fn check_paused_launch(ctx: &LaunchGuardContext<'_>) -> Result<
         },
         None => Vec::new(),
     };
-    let paused = find_paused_board(
-        &boards,
-        &paused_boards,
-        ctx.config,
-        ctx.agent,
-        local_agent.as_ref(),
-        &doing,
-        ctx.cwd,
-        ctx.target_project,
-        ctx.target_project_path,
-    )
-    .await;
+    let paused =
+        find_paused_board(&boards, &paused_boards, ctx, local_agent.as_ref(), &doing).await;
     let Some(paused) = paused else {
         return Ok(None);
     };
@@ -722,24 +712,19 @@ pub(crate) async fn check_paused_launch(ctx: &LaunchGuardContext<'_>) -> Result<
 /// 3. a paused board that held the agent on its latest snapshot (covering delegated children),
 /// 4. a paused board resolved from an explicit target project (board slug, repo key, or path),
 /// 5. a paused board covering the caller's git repository (when no active board covers it).
-#[allow(clippy::too_many_arguments)]
 async fn find_paused_board<'a>(
     all_boards: &'a [Board],
     paused_boards: &[&'a Board],
-    config: &Config,
-    agent: Option<&AgentId>,
+    ctx: &LaunchGuardContext<'_>,
     local_agent: Option<&state::AgentLocal>,
     doing: &[board_proto::Task],
-    cwd: &Path,
-    target_project: Option<&str>,
-    target_project_path: Option<&Path>,
 ) -> Option<&'a Board> {
     for task in doing {
         if let Some(&board) = paused_boards.iter().find(|b| b.slug == task.board) {
             return Some(board);
         }
     }
-    if let Some(agent) = agent
+    if let Some(agent) = ctx.agent
         && let Some(&board) = paused_boards
             .iter()
             .find(|b| b.coordinator.as_ref() == Some(agent))
@@ -753,7 +738,7 @@ async fn find_paused_board<'a>(
             }
         }
     }
-    if let Some(project) = target_project.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(project) = ctx.target_project.map(str::trim).filter(|s| !s.is_empty()) {
         // Direct board slug match (for board_projects or slug queries).
         if let Some(board) = all_boards
             .iter()
@@ -763,7 +748,8 @@ async fn find_paused_board<'a>(
             return Some(board);
         }
         // Repo key match from config.projects or board.repos (exact or short repo name).
-        let mut candidate_repo: Option<String> = config
+        let mut candidate_repo: Option<String> = ctx
+            .config
             .projects
             .iter()
             .find(|(k, p)| {
@@ -787,7 +773,7 @@ async fn find_paused_board<'a>(
                 .cloned();
         }
         if candidate_repo.is_none() {
-            let local_path = target_project_path.map(Path::to_path_buf).or_else(|| {
+            let local_path = ctx.target_project_path.map(Path::to_path_buf).or_else(|| {
                 let p = Path::new(project);
                 (p.is_absolute() && p.is_dir()).then(|| p.to_path_buf())
             });
@@ -813,7 +799,7 @@ async fn find_paused_board<'a>(
             }
         }
     }
-    let cwd_owned = cwd.to_path_buf();
+    let cwd_owned = ctx.cwd.to_path_buf();
     let repo_key = tokio::time::timeout(
         REPO_CHECK_BUDGET,
         tokio::task::spawn_blocking(move || RepoInfo::detect(&cwd_owned).key),
