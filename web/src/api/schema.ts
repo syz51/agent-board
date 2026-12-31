@@ -47,6 +47,7 @@ export const DISPATCH_HOLD_REASONS = [
   "lease_overlap",
   "spawn_backoff",
   "load_spread",
+  "tier_yield",
 ] as const;
 
 const boardStatus = oneOf("active", "paused", "closed");
@@ -596,6 +597,12 @@ export const replayMetrics = object({
   p90_wait_secs: nullable(number),
   fair_share_gini: number,
   device_utilization_gini: withDefault(number, 0),
+  primary_tier_utilization_gini: withDefault(number, 0),
+  primary_tier_runs: withDefault(integer, 0),
+  primary_tier_share: withDefault(number, 0),
+  spillover_runs: withDefault(integer, 0),
+  spillover_p50_wait_secs: nullable(number),
+  spillover_p90_wait_secs: nullable(number),
   device_runs: withDefault(record(integer), {}),
   conflict_blocks: integer,
   backfill_count: integer,

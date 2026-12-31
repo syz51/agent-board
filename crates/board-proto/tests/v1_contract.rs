@@ -189,6 +189,7 @@ fn all_open_enums_decode_unknown_and_pin_wire_spellings() {
             (DispatchHoldReason::Repo, "repo"),
             (DispatchHoldReason::SpawnBackoff, "spawn_backoff"),
             (DispatchHoldReason::LoadSpread, "load_spread"),
+            (DispatchHoldReason::TierYield, "tier_yield"),
         ],
         DispatchHoldReason::Unknown,
     );

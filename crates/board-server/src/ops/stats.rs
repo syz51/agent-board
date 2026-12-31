@@ -72,8 +72,8 @@ impl SchedulerHoldsFilter {
                 return Err(invalid(
                     "unknown scheduler hold reason filter",
                     "send reason as drain, quota, conflict_key, lease_overlap, capacity, taint, \
-                     requires, parallel_tasks, judge_cap, runner, repo, spawn_backoff or \
-                     load_spread",
+                     requires, parallel_tasks, judge_cap, runner, repo, spawn_backoff, \
+                     load_spread or tier_yield",
                 ));
             }
             Some(r) => Some(enum_str(&r)),

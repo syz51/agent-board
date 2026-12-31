@@ -19,8 +19,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::db::{open_read_only, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Error, Result};
 use crate::ops::dispatch::{
-    ScoreInputs, effective_device_taints, is_tolerated, merge_conflict_keys, score_candidate_base,
-    weight_label,
+    ScoreInputs, candidate_tier, effective_device_taints, is_tolerated, merge_conflict_keys,
+    score_candidate_base,
 };
 use crate::ops::policy::validate_weights;
 use crate::ops::stats::median_of;
@@ -859,28 +859,6 @@ struct ActiveSimRun {
     conflict_keys: Vec<ConflictKeySpec>,
 }
 
-fn sim_untolerated_soft_taints(dev: &SimDevice, item: &SimItem) -> usize {
-    let item_weight = weight_label(item.weight_tier);
-    dev.taints
-        .iter()
-        .filter(|t| {
-            if t.effect != TaintEffect::PreferNoSchedule {
-                return false;
-            }
-            if is_tolerated(t, &item.tolerations) {
-                return false;
-            }
-            if t.key == "weight"
-                && let Some(ref val) = t.value
-                && val != item_weight
-            {
-                return false;
-            }
-            true
-        })
-        .count()
-}
-
 fn simulate(
     items: &[SimItem],
     boards: &BTreeMap<BoardSlug, SimBoard>,
@@ -897,6 +875,12 @@ fn simulate(
             p90_wait_secs: None,
             fair_share_gini: 0.0,
             device_utilization_gini: 0.0,
+            primary_tier_utilization_gini: 0.0,
+            primary_tier_runs: 0,
+            primary_tier_share: 0.0,
+            spillover_runs: 0,
+            spillover_p50_wait_secs: None,
+            spillover_p90_wait_secs: None,
             device_runs: BTreeMap::new(),
             conflict_blocks: 0,
             backfill_count: 0,
@@ -915,6 +899,10 @@ fn simulate(
 
     let mut waits_secs: Vec<f64> = Vec::new();
     let mut weighted_waits: Vec<(f64, u32)> = Vec::new();
+    let mut primary_tier_runs: u32 = 0;
+    let mut spillover_runs: u32 = 0;
+    let mut spillover_waits_secs: Vec<f64> = Vec::new();
+    let mut spillover_weighted_waits: Vec<(f64, u32)> = Vec::new();
     // Include every board with arriving workload in the window so starved boards count as 0.0.
     let mut board_wum: BTreeMap<BoardSlug, f64> = BTreeMap::new();
     for item in items {
@@ -923,7 +911,8 @@ fn simulate(
         }
     }
     // Include every non-draining device eligible for at least one arriving item so idle runners
-    // count as 0.0 utilization in `device_utilization_gini` and `device_runs`.
+    // count as 0.0 utilization in `device_utilization_gini`, `primary_tier_utilization_gini`,
+    // and `device_runs`.
     let mut device_wum: BTreeMap<DeviceName, f64> = BTreeMap::new();
     let mut device_runs: BTreeMap<DeviceName, u32> = BTreeMap::new();
     for dev in devices {
@@ -979,15 +968,16 @@ fn simulate(
         let fair_cutoff = sim_time.saturating_sub(FAIR_SHARE_WINDOW_MS);
         consumption.retain(|(at, _, _)| *at >= fair_cutoff);
 
-        // 3. Schedule across available devices by highest free-capacity ratio (matching live
-        //    `POST /v1/dispatch/claim` load spreading), re-evaluating after each grant so one
-        //    runner never vacuums the queue while an eligible peer has more free ratio.
+        // 3. Schedule across available devices using tiered spillover (matching live
+        //    `POST /v1/dispatch/claim`): higher preference tier first, LeastAllocated free-ratio
+        //    spreading within the same tier, and immediate 0s spillover when higher tiers lack
+        //    headroom. Re-evaluate after each grant so same-tier peers share load evenly.
         let mut conflict_blocked_this_tick: BTreeSet<usize> = BTreeSet::new();
         loop {
             let mut scheduled_any = false;
 
-            // Deterministic device order: highest free-capacity ratio, highest free units,
-            // highest preference, then name.
+            // Deterministic device order: highest preference tier, highest free-capacity ratio
+            // within the same tier, highest free units, then name.
             let mut dev_order: Vec<usize> = (0..devices.len())
                 .filter(|&i| {
                     !devices[i].drain
@@ -1006,8 +996,10 @@ fn simulate(
                     .saturating_sub(used_units.get(&devices[b].name).copied().unwrap_or(0));
                 let ra = f64::from(fa) / f64::from(devices[a].capacity_units.max(1));
                 let rb = f64::from(fb) / f64::from(devices[b].capacity_units.max(1));
-                rb.total_cmp(&ra)
-                    .then_with(|| devices[b].preference.cmp(&devices[a].preference))
+                devices[b]
+                    .preference
+                    .cmp(&devices[a].preference)
+                    .then_with(|| rb.total_cmp(&ra))
                     .then_with(|| fb.cmp(&fa))
                     .then_with(|| devices[a].name.cmp(&devices[b].name))
             });
@@ -1055,19 +1047,25 @@ fn simulate(
                     if !device_can_run(dev, item) {
                         continue;
                     }
-                    // Mirror live `dispatch/claim` affinity and soft-taint preference: do not
-                    // pull an item onto a soft-tainted or non-preferred runner when an untainted
-                    // or explicitly preferred peer can fit it right now. When `dev` itself is
-                    // `affinity.prefer_device`, never yield to a peer (matches live
-                    // `should_yield_to_peer` and prevents mutual skipping when the preferred
-                    // device carries an untolerated soft taint).
-                    let prefer_device = item
-                        .affinity
-                        .as_ref()
-                        .and_then(|a| a.prefer_device.as_ref());
-                    let dev_is_preferred = prefer_device == Some(&dev.name);
-                    let dev_soft_taints = sim_untolerated_soft_taints(dev, item);
-                    let better_peer_available = !dev_is_preferred
+                    // Mirror live `dispatch/claim` tiered spillover (`CandidateTier`):
+                    // lower-tier devices yield whenever any higher-tier eligible peer can fit
+                    // the item right now (preserving `affinity.prefer_device`, soft taints,
+                    // `home_devices`, device preference, and warm-repo locality).
+                    let dev_tier = candidate_tier(
+                        &dev.name,
+                        dev.preference,
+                        &dev.taints,
+                        &board.home_devices,
+                        item.weight_tier,
+                        &item.tolerations,
+                        item.affinity.as_ref(),
+                    );
+                    let dev_has_warm_repo = item.needs_local_repo
+                        && item
+                            .repo
+                            .as_ref()
+                            .is_some_and(|r| dev.repos.iter().any(|dr| dr == r));
+                    let better_peer_available = !dev_tier.prefer_device
                         && dev_order.iter().any(|&other_idx| {
                             if other_idx == dev_idx {
                                 return false;
@@ -1079,8 +1077,28 @@ fn simulate(
                             if other_free < item.cost_units || !device_can_run(other, item) {
                                 return false;
                             }
-                            prefer_device == Some(&other.name)
-                                || sim_untolerated_soft_taints(other, item) < dev_soft_taints
+                            let other_tier = candidate_tier(
+                                &other.name,
+                                other.preference,
+                                &other.taints,
+                                &board.home_devices,
+                                item.weight_tier,
+                                &item.tolerations,
+                                item.affinity.as_ref(),
+                            );
+                            if other_tier <= dev_tier {
+                                return false;
+                            }
+                            if !other_tier.prefer_device
+                                && dev_has_warm_repo
+                                && !other
+                                    .repos
+                                    .iter()
+                                    .any(|dr| Some(dr.as_str()) == item.repo.as_deref())
+                            {
+                                return false;
+                            }
+                            true
                         });
                     if better_peer_available {
                         continue;
@@ -1149,6 +1167,7 @@ fn simulate(
                 let (win_pos, breakdown) = fitting.remove(0);
                 let item_idx = pending.remove(win_pos);
                 let item = &items[item_idx];
+                let board = &boards[&item.board];
 
                 *used_units.entry(dev.name.clone()).or_insert(0) += item.cost_units;
                 if item.kind == RunKind::Worker {
@@ -1172,6 +1191,40 @@ fn simulate(
                 };
                 waits_secs.push(wait_s);
                 weighted_waits.push((wait_s, wait_weight));
+
+                let chosen_tier = candidate_tier(
+                    &dev.name,
+                    dev.preference,
+                    &dev.taints,
+                    &board.home_devices,
+                    item.weight_tier,
+                    &item.tolerations,
+                    item.affinity.as_ref(),
+                );
+                let max_eligible_tier = devices
+                    .iter()
+                    .filter(|d| !d.drain && device_can_run(d, item))
+                    .map(|d| {
+                        candidate_tier(
+                            &d.name,
+                            d.preference,
+                            &d.taints,
+                            &board.home_devices,
+                            item.weight_tier,
+                            &item.tolerations,
+                            item.affinity.as_ref(),
+                        )
+                    })
+                    .max()
+                    .unwrap_or(chosen_tier);
+                if chosen_tier >= max_eligible_tier {
+                    primary_tier_runs += 1;
+                } else {
+                    spillover_runs += 1;
+                    spillover_waits_secs.push(wait_s);
+                    spillover_weighted_waits.push((wait_s, wait_weight));
+                }
+
                 let wum = f64::from(item.cost_units) * (item.duration_ms as f64 / 60_000.0);
                 *board_wum.entry(item.board.clone()).or_insert(0.0) += wum;
                 *device_wum.entry(dev.name.clone()).or_insert(0.0) += wum;
@@ -1192,7 +1245,7 @@ fn simulate(
                 });
                 scheduled_any = true;
                 // Re-sort `dev_order` after each grant so the next claim picks whichever
-                // eligible runner now has the highest free-capacity ratio.
+                // eligible primary-tier runner now has the highest free-capacity ratio.
                 break;
             }
 
@@ -1227,13 +1280,39 @@ fn simulate(
                 .map(|&wum| wum / f64::from(dev.capacity_units.max(1)))
         })
         .collect();
+    let top_pref = devices
+        .iter()
+        .filter(|dev| device_wum.contains_key(&dev.name))
+        .map(|dev| dev.preference)
+        .max();
+    let primary_tier_util_values: Vec<f64> = devices
+        .iter()
+        .filter(|dev| Some(dev.preference) == top_pref)
+        .filter_map(|dev| {
+            device_wum
+                .get(&dev.name)
+                .map(|&wum| wum / f64::from(dev.capacity_units.max(1)))
+        })
+        .collect();
+    let tasks_scheduled = waits_secs.len() as u32;
+    let primary_tier_share = if tasks_scheduled > 0 {
+        f64::from(primary_tier_runs) / f64::from(tasks_scheduled)
+    } else {
+        0.0
+    };
     ReplayMetrics {
         policy_version: policy_version.to_owned(),
-        tasks_scheduled: waits_secs.len() as u32,
+        tasks_scheduled,
         p50_wait_secs: median_of(waits_secs),
         p90_wait_secs: weighted_percentile_of(weighted_waits, 0.9),
         fair_share_gini: gini_coefficient(&gini_values),
         device_utilization_gini: gini_coefficient(&device_util_values),
+        primary_tier_utilization_gini: gini_coefficient(&primary_tier_util_values),
+        primary_tier_runs,
+        primary_tier_share,
+        spillover_runs,
+        spillover_p50_wait_secs: median_of(spillover_waits_secs),
+        spillover_p90_wait_secs: weighted_percentile_of(spillover_weighted_waits, 0.9),
         device_runs,
         conflict_blocks,
         backfill_count,
@@ -1398,5 +1477,188 @@ mod tests {
         assert_eq!(m2.tasks_scheduled, 3, "no heavy items should be stranded");
         assert_eq!(m2.device_runs.get(&dev_a), Some(&1));
         assert_eq!(m2.device_runs.get(&dev_b), Some(&2));
+    }
+
+    #[test]
+    fn simulate_tiered_spillover_bins_primary_tier_and_tracks_spillover_metrics() {
+        let generic_board: BoardSlug = "generic".parse().unwrap();
+        let pro_board: BoardSlug = "pro-home".parse().unwrap();
+        let air: DeviceName = "laptop-air".parse().unwrap();
+        let mbp: DeviceName = "laptop-mbp".parse().unwrap();
+        let pro: DeviceName = "laptop-pro".parse().unwrap();
+        let repo = "github.com/example/app".to_owned();
+
+        let mut boards = BTreeMap::new();
+        boards.insert(
+            generic_board.clone(),
+            SimBoard {
+                repos: vec![repo.clone()],
+                parallel_tasks: 16,
+                home_devices: vec![],
+                requires: vec![],
+            },
+        );
+        boards.insert(
+            pro_board.clone(),
+            SimBoard {
+                repos: vec![repo.clone()],
+                parallel_tasks: 4,
+                home_devices: vec![pro.clone()],
+                requires: vec![],
+            },
+        );
+
+        let heavy_taint = vec![Taint {
+            key: "weight".to_owned(),
+            value: Some("heavy".to_owned()),
+            effect: TaintEffect::PreferNoSchedule,
+        }];
+        let devices = vec![
+            SimDevice {
+                name: air.clone(),
+                capacity_units: 8,
+                capabilities: vec![],
+                protocol_features: vec![],
+                runners: vec!["acp".to_owned()],
+                repos: vec![repo.clone()],
+                taints: heavy_taint.clone(),
+                preference: 20,
+                drain: false,
+            },
+            SimDevice {
+                name: mbp.clone(),
+                capacity_units: 4,
+                capabilities: vec![],
+                protocol_features: vec![],
+                runners: vec!["acp".to_owned()],
+                repos: vec![repo.clone()],
+                taints: heavy_taint,
+                preference: 20,
+                drain: false,
+            },
+            SimDevice {
+                name: pro.clone(),
+                capacity_units: 8,
+                capabilities: vec![],
+                protocol_features: vec![],
+                runners: vec!["acp".to_owned()],
+                repos: vec![repo.clone()],
+                taints: vec![],
+                preference: 5,
+                drain: false,
+            },
+        ];
+
+        let make_item =
+            |key: &str, board: &BoardSlug, ready_at_ms: i64, weight: ResourceWeight, units: u32| {
+                SimItem {
+                    key: key.to_owned(),
+                    board: board.clone(),
+                    kind: RunKind::Worker,
+                    priority: Priority::P2,
+                    rank: None,
+                    size: None,
+                    report_count: 0,
+                    blocker_fanout: 0,
+                    ready_at_ms,
+                    duration_ms: 120_000,
+                    cost_units: units,
+                    weight_tier: weight,
+                    repo: Some(repo.clone()),
+                    needs_local_repo: true,
+                    requires: vec![],
+                    tolerations: vec![],
+                    affinity: None,
+                    preferred_runner: Some("acp".to_owned()),
+                    conflict_keys: vec![],
+                }
+            };
+
+        // 1. Moderate generic load (6 x 2u = 12u == exact primary tier cap 8u + 4u):
+        //    100% handled by primary tier (4 on Air, 2 on intel-mbp -> 0.0 primary-tier Gini),
+        //    0 runs on spillover Pro.
+        let moderate: Vec<SimItem> = (0..6)
+            .map(|i| {
+                make_item(
+                    &format!("mod-{i}"),
+                    &generic_board,
+                    1_000 + i * 1_000,
+                    ResourceWeight::Standard,
+                    2,
+                )
+            })
+            .collect();
+        let m_mod = simulate(
+            &moderate,
+            &boards,
+            &devices,
+            "v1-default",
+            &SchedulerWeights::default(),
+            600_000,
+        );
+        assert_eq!(m_mod.tasks_scheduled, 6);
+        assert_eq!(m_mod.primary_tier_runs, 6);
+        assert!((m_mod.primary_tier_share - 1.0).abs() < 1e-9);
+        assert_eq!(m_mod.spillover_runs, 0);
+        assert_eq!(m_mod.spillover_p50_wait_secs, None);
+        assert_eq!(m_mod.spillover_p90_wait_secs, None);
+        assert_eq!(m_mod.device_runs.get(&air), Some(&4));
+        assert_eq!(m_mod.device_runs.get(&mbp), Some(&2));
+        assert_eq!(m_mod.device_runs.get(&pro), Some(&0));
+        assert!(
+            m_mod.primary_tier_utilization_gini < 1e-6,
+            "same-tier Air(8u) and intel-mbp(4u) should spread proportionally: {:.4}",
+            m_mod.primary_tier_utilization_gini
+        );
+
+        // 2. Burst overload (9 x 2u = 18u > 12u primary cap): 6 primary + 3 immediate 0s spillover
+        //    on Pro (`spillover_p90_wait_secs == Some(0.0)`).
+        let burst: Vec<SimItem> = (0..9)
+            .map(|i| {
+                make_item(
+                    &format!("burst-{i}"),
+                    &generic_board,
+                    1_000 + i * 1_000,
+                    ResourceWeight::Standard,
+                    2,
+                )
+            })
+            .collect();
+        let m_burst = simulate(
+            &burst,
+            &boards,
+            &devices,
+            "v1-default",
+            &SchedulerWeights::default(),
+            600_000,
+        );
+        assert_eq!(m_burst.tasks_scheduled, 9);
+        assert_eq!(m_burst.primary_tier_runs, 6);
+        assert_eq!(m_burst.spillover_runs, 3);
+        assert!((m_burst.primary_tier_share - (6.0 / 9.0)).abs() < 1e-6);
+        assert_eq!(m_burst.spillover_p50_wait_secs, Some(0.0));
+        assert_eq!(m_burst.spillover_p90_wait_secs, Some(0.0));
+        assert_eq!(m_burst.device_runs.get(&pro), Some(&3));
+
+        // 3. Heavy task + Pro-pinned home_devices task both route directly to Pro and count as
+        //    primary-tier runs (zero spillover).
+        let specialized = vec![
+            make_item("heavy-1", &generic_board, 1_000, ResourceWeight::Heavy, 4),
+            make_item("pro-home-1", &pro_board, 2_000, ResourceWeight::Standard, 2),
+        ];
+        let m_spec = simulate(
+            &specialized,
+            &boards,
+            &devices,
+            "v1-default",
+            &SchedulerWeights::default(),
+            600_000,
+        );
+        assert_eq!(m_spec.tasks_scheduled, 2);
+        assert_eq!(m_spec.primary_tier_runs, 2);
+        assert_eq!(m_spec.spillover_runs, 0);
+        assert_eq!(m_spec.device_runs.get(&pro), Some(&2));
+        assert_eq!(m_spec.device_runs.get(&air), Some(&0));
+        assert_eq!(m_spec.device_runs.get(&mbp), Some(&0));
     }
 }
