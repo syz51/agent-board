@@ -1,8 +1,6 @@
 //! End-to-end CLI (`board show`) and MCP (`task_show`) tests for full vs. compact
 //! evidence rendering.
 
-#![allow(clippy::disallowed_methods)]
-
 mod common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
