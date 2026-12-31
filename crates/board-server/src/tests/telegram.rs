@@ -3378,3 +3378,249 @@ async fn harness_list_holds_supports_non_t3_and_mixed_harnesses_and_preserves_le
 
     let _ = notifier.sent_after_check(&fake).await;
 }
+
+#[tokio::test]
+async fn ask_text_renders_attached_change_and_task_change_and_omits_on_ordinary_asks() {
+    let (fake, api_base) = fake_api().await;
+    let t = T::with(|c| {
+        c.public_url = Some("https://board.example".to_owned());
+        c.defaults.question_chars = 4_500;
+    });
+    let mut config = TelegramConfig::new(CHAT);
+    config.bot_token = Some(TOKEN.to_owned());
+    config.api_base = api_base;
+    let notifier = spawn_telegram(t.state.clone(), config)
+        .unwrap()
+        .expect("a token is set");
+
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    let task_id = t.task(A, "factory", "Legacy adapter cleanup").await;
+
+    // 1. Ordinary ask omits the server-action block.
+    t.ok(
+        "POST",
+        "/v1/asks",
+        Some(A),
+        Some(json!({
+            "agent": A, "board": "factory", "task": task_id, "kind": "decision",
+            "question": "Use SQLite WAL mode?", "options": ["Yes", "No"],
+        })),
+    )
+    .await;
+    let sent = fake.wait("sendMessage", 1).await;
+    let ordinary = sent[0]["text"].as_str().unwrap();
+    assert!(ordinary.contains("Use SQLite WAL mode?"), "{ordinary}");
+    assert!(!ordinary.contains("Option 1 applies"), "{ordinary}");
+    assert!(!ordinary.contains("Attached server action"), "{ordinary}");
+    assert!(!ordinary.contains("Task action:"), "{ordinary}");
+    assert!(!ordinary.contains("Reason:"), "{ordinary}");
+
+    // 2. Ask with attached board change (including until) renders BoardChange::settings()
+    //    and notices that option 1 applies automatically on the server.
+    let until = t.state.now() + TimeDelta::hours(4);
+    let expected_until = until.format("%Y-%m-%d %H:%MZ").to_string();
+    let change_ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A, "board": "factory", "kind": "decision",
+                "question": "Raise concurrency for the release sprint?",
+                "options": ["Keep current"],
+                "change": {
+                    "parallel_tasks": 4,
+                    "usage_stop_at": 90,
+                    "temporary": true,
+                    "reserve_exempt": true,
+                    "until": until.to_rfc3339(),
+                },
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let sent = fake.wait("sendMessage", 2).await;
+    let change_text = sent[1]["text"].as_str().unwrap();
+    let expected_settings = format!(
+        "parallel_tasks=4, usage_stop_at=90, temporary=true, reserve_exempt=true until {expected_until}"
+    );
+    assert!(
+        change_text.contains("Option 1 applies automatically on the server:"),
+        "{change_text}"
+    );
+    assert!(
+        change_text.contains(&format!("Board factory: {expected_settings}")),
+        "{change_text}"
+    );
+    assert_eq!(
+        sent[1]["reply_markup"]["inline_keyboard"][0][0]["text"],
+        format!("Apply: {expected_settings}")
+    );
+
+    // Withdrawing the board-change ask relabels the block and removes option buttons.
+    t.ok(
+        "POST",
+        &format!("/v1/asks/{change_ask}/withdraw"),
+        Some(A),
+        Some(json!({ "agent": A })),
+    )
+    .await;
+    let edits = fake.wait("editMessageText", 1).await;
+    let withdrawn_change = edits[0]["text"].as_str().unwrap();
+    assert!(
+        withdrawn_change.contains("Attached server action:"),
+        "{withdrawn_change}"
+    );
+    assert!(
+        !withdrawn_change.contains("Option 1 applies automatically on the server:"),
+        "{withdrawn_change}"
+    );
+    assert!(
+        withdrawn_change.contains(&format!("Board factory: {expected_settings}")),
+        "{withdrawn_change}"
+    );
+    assert!(
+        withdrawn_change.contains("Withdrawn by the agent; no answer is needed."),
+        "{withdrawn_change}"
+    );
+    assert!(edits[0].get("reply_markup").is_none());
+
+    // 3. Ask with task_change and no reason omits the Reason line.
+    t.ok(
+        "POST",
+        "/v1/asks",
+        Some(A),
+        Some(json!({
+            "agent": A, "board": "factory", "task": task_id, "kind": "decision",
+            "question": "Drop this task without extra notes?",
+            "options": ["Keep open"],
+            "task_change": { "drop": true },
+        })),
+    )
+    .await;
+    let sent = fake.wait("sendMessage", 3).await;
+    let drop_no_reason = sent[2]["text"].as_str().unwrap();
+    assert!(
+        drop_no_reason.contains("Option 1 applies automatically on the server:"),
+        "{drop_no_reason}"
+    );
+    assert!(
+        drop_no_reason.contains(&format!("Task action: drop {task_id}")),
+        "{drop_no_reason}"
+    );
+    assert!(!drop_no_reason.contains("Reason:"), "{drop_no_reason}");
+
+    // 3b. Short task_change reason is trimmed and rendered intact without truncation.
+    t.ok(
+        "POST",
+        "/v1/asks",
+        Some(A),
+        Some(json!({
+            "agent": A, "board": "factory", "task": task_id, "kind": "decision",
+            "question": "Drop duplicate task?",
+            "options": ["Keep open"],
+            "task_change": { "drop": true, "reason": "  Superseded by factory-2.  " },
+        })),
+    )
+    .await;
+    let sent = fake.wait("sendMessage", 4).await;
+    let drop_short_reason = sent[3]["text"].as_str().unwrap();
+    assert!(
+        drop_short_reason.contains("\nReason: Superseded by factory-2.\n"),
+        "{drop_short_reason}"
+    );
+
+    // 4. Ask with task_change and a trimmed, bounded reason, plus a long question, stays
+    //    within Telegram's 4096-char limit while preserving the server-action block.
+    let long_reason = format!("   Superseded by factory-9: {}   ", "r".repeat(600));
+    let long_question = format!("Should we drop this task? {}", "q".repeat(4_000));
+    let drop_ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A, "board": "factory", "task": task_id, "kind": "decision",
+                "question": long_question,
+                "options": ["Keep open"],
+                "task_change": { "drop": true, "reason": long_reason },
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let sent = fake.wait("sendMessage", 5).await;
+    let drop_with_reason = sent[4]["text"].as_str().unwrap();
+    assert!(
+        drop_with_reason.chars().count() <= 4_096,
+        "got {} chars",
+        drop_with_reason.chars().count()
+    );
+    assert!(
+        drop_with_reason.contains("Option 1 applies automatically on the server:"),
+        "{drop_with_reason}"
+    );
+    assert!(
+        drop_with_reason.contains(&format!("Task action: drop {task_id}")),
+        "{drop_with_reason}"
+    );
+    let reason_line = drop_with_reason
+        .lines()
+        .find(|line| line.starts_with("Reason: "))
+        .expect("task_change reason line should be present");
+    let shown_reason = reason_line.strip_prefix("Reason: ").unwrap();
+    assert!(
+        shown_reason.starts_with("Superseded by factory-9: "),
+        "{reason_line}"
+    );
+    assert_eq!(shown_reason.chars().count(), 300, "{reason_line}");
+    assert!(shown_reason.ends_with('…'), "{reason_line}");
+    assert!(
+        drop_with_reason.contains(&format!("https://board.example/asks/{drop_ask}")),
+        "{drop_with_reason}"
+    );
+
+    // Withdrawing the task_change ask keeps the summary and reason under the withdrawn label.
+    t.ok(
+        "POST",
+        &format!("/v1/asks/{drop_ask}/withdraw"),
+        Some(A),
+        Some(json!({ "agent": A })),
+    )
+    .await;
+    let edits = fake.wait("editMessageText", 2).await;
+    let withdrawn_drop = edits[1]["text"].as_str().unwrap();
+    assert!(
+        withdrawn_drop.chars().count() <= 4_096,
+        "got {} chars",
+        withdrawn_drop.chars().count()
+    );
+    assert!(
+        withdrawn_drop.contains("Attached server action:"),
+        "{withdrawn_drop}"
+    );
+    assert!(
+        !withdrawn_drop.contains("Option 1 applies automatically on the server:"),
+        "{withdrawn_drop}"
+    );
+    assert!(
+        withdrawn_drop.contains(&format!("Task action: drop {task_id}")),
+        "{withdrawn_drop}"
+    );
+    assert!(
+        withdrawn_drop.contains("Reason: Superseded by factory-9: "),
+        "{withdrawn_drop}"
+    );
+    assert!(
+        withdrawn_drop.contains("Withdrawn by the agent; no answer is needed."),
+        "{withdrawn_drop}"
+    );
+
+    t.state.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), notifier)
+        .await
+        .expect("the notifier stops on shutdown")
+        .unwrap();
+}
