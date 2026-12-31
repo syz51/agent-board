@@ -30,6 +30,8 @@ export interface BoardFixture {
   title: string;
   goal: string;
   status: "active" | "paused" | "closed";
+  kind?: "project" | "inbox" | null;
+  paused_at?: string | null;
   temporary: boolean;
   repos: string[];
   autopilot: boolean;
@@ -287,6 +289,7 @@ export function createFixtures(now: number): Fixtures {
       title: "Sandbox",
       goal: "",
       status: "paused",
+      paused_at: ago(2 * day),
       temporary: true,
       repos: [],
       autopilot: false,

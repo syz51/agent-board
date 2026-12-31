@@ -56,6 +56,20 @@ function setupServer(options: { failPatch?: boolean } = {}) {
     if (method === "GET" && url.pathname === "/v1/boards") {
       return Response.json(state.boards());
     }
+    if (method === "PATCH" && url.pathname.startsWith("/v1/boards/")) {
+      if (options.failPatch) {
+        return Response.json(
+          {
+            code: "forbidden",
+            message: "Unable to update board status.",
+            next: "Try again shortly.",
+          },
+          { status: 403 },
+        );
+      }
+      const slug = decodeURIComponent(url.pathname.slice("/v1/boards/".length));
+      return Response.json(state.updateBoard(slug, parsedBody));
+    }
     return Response.json(
       { code: "not_found", message: `No fixture for ${url.pathname}`, next: null },
       { status: 404 },
@@ -353,5 +367,143 @@ describe("Operator 4-tier Board UI", () => {
     expect(rawTagsIn(heading)).toEqual(["</board>", "<script>", "</script>"]);
     const breadcrumb = screen.getByRole("navigation", { name: "Breadcrumb" });
     expect(rawTagsIn(breadcrumb)).toEqual(["</board>", "<script>", "</script>"]);
+  });
+
+  test("renders paused status, paused_at time, banner, and lets operators resume a paused board", async () => {
+    const { state, calls, seed } = setupServer();
+    const pausedAt = state.board("sandbox").paused_at;
+    expect(pausedAt).toBeTruthy();
+
+    await renderRoute("/boards/sandbox", { seed });
+
+    const header = await waitFor(() => {
+      const el = screen.getByRole("heading", { level: 1 }).closest("header");
+      if (!el) throw new Error("missing page header");
+      return el;
+    });
+    expect(header.textContent).toContain("Paused");
+    const timeEl = header.querySelector("time");
+    expect(timeEl?.getAttribute("datetime")).toBe(pausedAt);
+
+    const banner = screen.getByText("Board paused").closest('[role="status"]');
+    expect(banner).toBeTruthy();
+    expect(banner?.textContent).toMatch(/claims.*autopilot.*held/i);
+
+    const resumeBtn = screen.getByRole("button", { name: "Resume board" });
+    fireEvent.click(resumeBtn);
+
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "PATCH" &&
+            c.path === "/v1/boards/sandbox" &&
+            (c.body as { status?: string }).status === "active",
+        ),
+      ).toBe(true),
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Pause board" })).toBeTruthy());
+    expect(screen.queryByText("Board paused")).toBeNull();
+  });
+
+  test("lets operators pause an active board and rolls back on failure", async () => {
+    const { calls, seed } = setupServer();
+    const first = await renderRoute("/boards/factory", { seed });
+
+    const pauseBtn = await waitFor(() => screen.getByRole("button", { name: "Pause board" }));
+    expect(screen.queryByText("Board paused")).toBeNull();
+
+    fireEvent.click(pauseBtn);
+
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "PATCH" &&
+            c.path === "/v1/boards/factory" &&
+            (c.body as { status?: string }).status === "paused",
+        ),
+      ).toBe(true),
+    );
+
+    await waitFor(() => expect(screen.getByText("Board paused")).toBeTruthy());
+    expect(screen.getByRole("button", { name: "Resume board" })).toBeTruthy();
+    const header = screen.getByRole("heading", { level: 1 }).closest("header");
+    expect(header?.querySelector("time")?.getAttribute("datetime")).toBe(
+      new Date(now).toISOString(),
+    );
+    first.unmount();
+
+    // Failed pause rolls back to active and surfaces the error notice.
+    const failing = setupServer({ failPatch: true });
+    await renderRoute("/boards/web-view", { seed: failing.seed });
+    const webPauseBtn = await waitFor(() => screen.getByRole("button", { name: "Pause board" }));
+    fireEvent.click(webPauseBtn);
+
+    await waitFor(() => expect(screen.getByText(/Unable to update board status/)).toBeTruthy());
+    expect(screen.getByRole("button", { name: "Pause board" })).toBeTruthy();
+    expect(screen.queryByText("Board paused")).toBeNull();
+  });
+
+  test("handles paused board without paused_at, closed board, and inbox board without pause control", async () => {
+    const { state, seed } = setupServer();
+
+    // Paused board from an older server where paused_at is null.
+    const first = await renderRoute("/boards/sandbox", {
+      seed(client) {
+        seed(client);
+        client.setQueryData(
+          queries.boards().queryKey,
+          state
+            .boards()
+            .map((b) => (b.slug === "sandbox" ? { ...b, status: "paused", paused_at: null } : b)),
+        );
+      },
+    });
+    const pausedHeader = await waitFor(() => {
+      const el = screen.getByRole("heading", { level: 1 }).closest("header");
+      if (!el) throw new Error("missing page header");
+      return el;
+    });
+    expect(pausedHeader.textContent).toContain("Paused");
+    expect(pausedHeader.querySelector("time")).toBeNull();
+    expect(screen.getByRole("button", { name: "Resume board" })).toBeTruthy();
+    first.unmount();
+
+    // Closed board renders Closed pill and no Pause/Resume button or paused banner.
+    const second = await renderRoute("/boards/sandbox", {
+      seed(client) {
+        seed(client);
+        client.setQueryData(
+          queries.boards().queryKey,
+          state
+            .boards()
+            .map((b) => (b.slug === "sandbox" ? { ...b, status: "closed", paused_at: null } : b)),
+        );
+      },
+    });
+    const closedHeader = await waitFor(() => {
+      const el = screen.getByRole("heading", { level: 1 }).closest("header");
+      if (!el) throw new Error("missing page header");
+      return el;
+    });
+    expect(closedHeader.textContent).toContain("Closed");
+    expect(screen.queryByRole("button", { name: /Pause board|Resume board/ })).toBeNull();
+    expect(screen.queryByText("Board paused")).toBeNull();
+    second.unmount();
+
+    // Inbox board does not show Pause/Resume controls.
+    await renderRoute("/boards/factory", {
+      seed(client) {
+        seed(client);
+        client.setQueryData(
+          queries.boards().queryKey,
+          state.boards().map((b) => (b.slug === "factory" ? { ...b, kind: "inbox" } : b)),
+        );
+      },
+    });
+    await waitFor(() => expect(screen.getByText("Inbox")).toBeTruthy());
+    expect(screen.queryByRole("button", { name: /Pause board|Resume board/ })).toBeNull();
   });
 });

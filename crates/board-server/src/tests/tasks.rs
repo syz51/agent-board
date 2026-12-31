@@ -3392,6 +3392,123 @@ async fn a_coordinator_takes_an_ended_childs_review_task_by_handle_or_full_id() 
 }
 
 #[tokio::test]
+async fn a_take_refusal_for_a_live_owner_names_handover_for_coordinator_and_user() {
+    let t = setup_with(|c| c.defaults.max_doing_per_agent = 10).await;
+    t.register(C, Some(REPO), None).await;
+    t.register(U, None, None).await;
+    t.board("other", &[REPO]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/other",
+        None,
+        Some(json!({ "autopilot": true })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/boards/other/coordinator",
+        Some(C),
+        Some(json!({ "device": "mac", "agent": C })),
+    )
+    .await;
+
+    let id = task_in(&t, TaskStatus::Review).await;
+    let id2 = task_in(&t, TaskStatus::Doing).await;
+
+    // An ordinary peer gets the unchanged ready-list + stand-in hint.
+    let (s, v) = take(&t, B, &id).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("claim_refused")), "{v}");
+    let peer_next = v["next"].as_str().unwrap();
+    assert!(
+        peer_next.contains("pick another task from ready (task_list ready=true)"),
+        "{v}"
+    );
+    assert!(!peer_next.contains("task_update"), "{v}");
+    assert!(!peer_next.contains("owner="), "{v}");
+
+    // Coordinator rights on a different board do not change the hint on `factory`.
+    let (s, v) = take(&t, C, &id).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("claim_refused")), "{v}");
+    let other_coord_next = v["next"].as_str().unwrap();
+    assert!(
+        other_coord_next.contains("pick another task from ready (task_list ready=true)"),
+        "{v}"
+    );
+    assert!(!other_coord_next.contains("owner="), "{v}");
+
+    // For `factory`'s live coordinator, the take refusal names the handover step, and it works.
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "autopilot": true })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/boards/factory/coordinator",
+        Some(C),
+        Some(json!({ "device": "mac", "agent": C })),
+    )
+    .await;
+    let (s, v) = take(&t, C, &id).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("claim_refused")), "{v}");
+    let coord_next = v["next"].as_str().unwrap();
+    assert!(
+        coord_next.contains(&format!("task_update {id} owner={C}")),
+        "{v}"
+    );
+    assert!(
+        coord_next.contains(&format!("board update {id} --owner {C}")),
+        "{v}"
+    );
+    assert!(!coord_next.contains("pick another task from ready"), "{v}");
+    let (s, v) = patch_as(&t, C, false, &id, json!({ "owner": C })).await;
+    assert_eq!((s, v["owner"].as_str()), (200, Some(C)), "{v}");
+
+    // For the user (`--user` token), the take refusal also names the handover step, and it works.
+    let bearer = format!("Bearer {}", t.user_token);
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{id2}/take"),
+            &[("authorization", bearer.as_str()), ("x-board-agent", U)],
+            Some(json!({ "agent": U })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let user_next = v["next"].as_str().unwrap();
+    assert!(
+        user_next.contains(&format!("task_update {id2} owner={U}")),
+        "{v}"
+    );
+    assert!(
+        user_next.contains(&format!("board update {id2} --owner {U}")),
+        "{v}"
+    );
+    assert!(!user_next.contains("pick another task from ready"), "{v}");
+    let (s, v) = patch_as(&t, U, true, &id2, json!({ "owner": U })).await;
+    assert_eq!((s, v["owner"].as_str()), (200, Some(U)), "{v}");
+
+    // Once C's coordinator lease expires (while A is still live), C gets the ordinary hint again.
+    let id3 = task_in(&t, TaskStatus::Review).await;
+    t.advance(TimeDelta::hours(2));
+    t.register(A, Some(REPO), Some("main")).await;
+    let (s, v) = take(&t, C, &id3).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("claim_refused")), "{v}");
+    let expired_next = v["next"].as_str().unwrap();
+    assert!(
+        expired_next.contains("pick another task from ready (task_list ready=true)"),
+        "{v}"
+    );
+    assert!(!expired_next.contains("owner="), "{v}");
+}
+
+#[tokio::test]
 async fn a_handover_needs_an_owned_task_and_a_live_target() {
     let t = setup_with(|c| c.defaults.max_doing_per_agent = 10).await;
     t.register(U, None, None).await;

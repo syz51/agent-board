@@ -461,10 +461,22 @@ export class DevState {
 
   // Writes the web view makes.
 
-  setAutopilot(slug: string, body: unknown): Board {
+  updateBoard(slug: string, body: unknown): Board {
     const board = this.findBoard(slug);
-    const autopilot = isRecord(body) ? body.autopilot : undefined;
-    if (typeof autopilot !== "boolean") {
+    if (!isRecord(body)) {
+      throw new DevApiError(400, "invalid", "expected a JSON object", "send a board update");
+    }
+    const autopilot = body.autopilot;
+    const status = body.status;
+    if (autopilot === undefined && status === undefined) {
+      throw new DevApiError(
+        400,
+        "invalid",
+        "expected autopilot or status",
+        'send {"autopilot": true} or {"status": "paused"}',
+      );
+    }
+    if (autopilot !== undefined && typeof autopilot !== "boolean") {
       throw new DevApiError(
         400,
         "invalid",
@@ -472,18 +484,45 @@ export class DevState {
         'send {"autopilot": true}',
       );
     }
-    if (board.autopilot !== autopilot) {
+    if (status !== undefined && status !== "active" && status !== "paused" && status !== "closed") {
+      throw new DevApiError(
+        400,
+        "invalid",
+        "status must be active, paused, or closed",
+        'send {"status": "paused"}',
+      );
+    }
+    const payload: Record<string, unknown> = {};
+    let changed = false;
+    if (typeof autopilot === "boolean" && board.autopilot !== autopilot) {
       board.autopilot = autopilot;
+      payload.autopilot = autopilot;
+      changed = true;
+    }
+    if (status !== undefined) {
+      const effectiveStatus = board.kind === "inbox" && status === "paused" ? board.status : status;
+      if (board.status !== effectiveStatus) {
+        board.status = effectiveStatus;
+        board.paused_at = effectiveStatus === "paused" ? this.iso() : null;
+        payload.status = effectiveStatus;
+        changed = true;
+      }
+    }
+    if (changed) {
       board.updated_at = this.iso();
       this.emit({
         board: slug,
         actor: "user",
         type: "board_updated",
         task: null,
-        payload: { autopilot },
+        payload,
       });
     }
     return this.toBoard(board);
+  }
+
+  setAutopilot(slug: string, body: unknown): Board {
+    return this.updateBoard(slug, body);
   }
 
   updateDevice(name: string, body: unknown): DeviceEntry {
@@ -1107,11 +1146,12 @@ export class DevState {
     const count = (status: Task["status"]) => tasks.filter((task) => task.status === status).length;
     return {
       ...board,
-      kind: "project",
+      kind: board.kind ?? "project",
       deploy_mode: "auto",
       requires: [],
       goal_review_every_secs: null,
       curate_every_secs: 86_400,
+      paused_at: board.status === "paused" ? (board.paused_at ?? null) : null,
       counts: {
         open: count("open"),
         doing: count("doing"),
