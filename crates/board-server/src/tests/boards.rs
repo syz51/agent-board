@@ -383,6 +383,7 @@ async fn stats_give_each_board_its_wait_throughput_collision_and_limit_numbers()
     assert_eq!(f["tasks_done"], 1);
     // 160 minutes covered: one task is 9 a day.
     assert_eq!(f["done_per_day"], 9.0);
+    assert_eq!(stats["doing_minutes_median"], 30.0);
     assert_eq!(f["doing_minutes_median"], 30.0);
     assert_eq!(f["lease_conflicts"], 2);
     assert_eq!(f["reopened_after_review"], 1);
@@ -571,6 +572,277 @@ async fn board_doing_time_counts_each_cycle_once() {
     let s = board_stats(&t, "factory").await;
     assert_eq!(s["tasks_done"], 2);
     assert_eq!(s["doing_minutes_median"], 7.5, "{s}");
+}
+
+#[tokio::test]
+async fn top_level_doing_stats_exclude_blocked_and_review_time() {
+    let t = T::new();
+    let (a, b) = ("t3:alpha", "t3:beta");
+    t.board("factory", &[super::REPO]).await;
+    for agent in [a, b] {
+        t.register(agent, Some(super::REPO), None).await;
+    }
+
+    // 0 minutes in doing, then 5h blocked + 5h in review: neither doing_minutes_median nor
+    // done_under_a_minute counts the 10h parked time.
+    let zero_doing = t.task(a, "factory", "Parked immediately").await;
+    assert!(t.claim(a, &zero_doing).await.0.is_success());
+    assert!(
+        t.patch(
+            a,
+            &zero_doing,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    t.advance(TimeDelta::hours(5));
+    assert!(
+        t.patch(a, &zero_doing, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::hours(5));
+    assert!(t.done(a, &zero_doing, check(0)).await.0.is_success());
+
+    let stats = t.ok("GET", "/v1/stats?days=7", None, None).await;
+    assert_eq!(stats["doing_minutes_median"], 0.0, "{stats}");
+    assert_eq!(stats["done_under_a_minute"], 1, "{stats}");
+    assert_eq!(
+        stats["doing_minutes_median"], stats["boards"][0]["doing_minutes_median"],
+        "{stats}"
+    );
+
+    // 30 seconds total in doing split across blocked (3h) and review (4h): still under a
+    // minute, and excluded parked hours do not inflate doing_minutes_median.
+    let split_quick = t.task(a, "factory", "Split quick doing").await;
+    assert!(t.claim(a, &split_quick).await.0.is_success());
+    t.advance(TimeDelta::seconds(15));
+    assert!(
+        t.patch(
+            a,
+            &split_quick,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    t.advance(TimeDelta::hours(3));
+    assert!(
+        t.patch(a, &split_quick, json!({ "status": "doing" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::seconds(15));
+    assert!(
+        t.patch(a, &split_quick, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::hours(4));
+    assert!(t.done(a, &split_quick, check(0)).await.0.is_success());
+
+    let stats = t.ok("GET", "/v1/stats?days=7", None, None).await;
+    assert_eq!(stats["doing_minutes_median"], 0.25, "{stats}");
+    assert_eq!(stats["done_under_a_minute"], 2, "{stats}");
+    assert_eq!(
+        stats["doing_minutes_median"], stats["boards"][0]["doing_minutes_median"],
+        "{stats}"
+    );
+
+    // 30 minutes in doing plus 10h parked in blocked and review: not under a minute.
+    let long_doing = t.task(a, "factory", "Long doing with parks").await;
+    assert!(t.claim(a, &long_doing).await.0.is_success());
+    t.advance(TimeDelta::minutes(10));
+    assert!(
+        t.patch(
+            a,
+            &long_doing,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    t.advance(TimeDelta::hours(5));
+    assert!(
+        t.patch(a, &long_doing, json!({ "status": "doing" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::minutes(20));
+    assert!(
+        t.patch(a, &long_doing, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::hours(5));
+    assert!(t.done(a, &long_doing, check(0)).await.0.is_success());
+
+    let stats = t.ok("GET", "/v1/stats?days=7", None, None).await;
+    assert_eq!(stats["doing_minutes_median"], 0.5, "{stats}");
+    assert_eq!(stats["done_under_a_minute"], 2, "{stats}");
+    assert_eq!(
+        stats["doing_minutes_median"], stats["boards"][0]["doing_minutes_median"],
+        "{stats}"
+    );
+
+    // Taken over while parked in blocked with <1m total doing still does not count as
+    // done_under_a_minute, and taking a blocked task keeps it blocked (15s doing = 0.25m,
+    // so durations [0.0, 0.25, 0.5, 30.0] have median 0.375).
+    let taken_short = t.task(a, "factory", "Taken after park").await;
+    assert!(t.claim(a, &taken_short).await.0.is_success());
+    t.advance(TimeDelta::seconds(15));
+    assert!(
+        t.patch(
+            a,
+            &taken_short,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    t.advance(super::stale_after() + TimeDelta::hours(1));
+    t.register(b, Some(super::REPO), None).await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{taken_short}/take"),
+        Some(b),
+        Some(json!({ "agent": b })),
+    )
+    .await;
+    t.advance(TimeDelta::seconds(15));
+    assert!(t.done(b, &taken_short, check(0)).await.0.is_success());
+
+    let stats = t.ok("GET", "/v1/stats?days=7", None, None).await;
+    assert_eq!(stats["doing_minutes_median"], 0.375, "{stats}");
+    assert_eq!(stats["done_under_a_minute"], 2, "{stats}");
+    assert_eq!(
+        stats["doing_minutes_median"], stats["boards"][0]["doing_minutes_median"],
+        "{stats}"
+    );
+}
+
+#[tokio::test]
+async fn top_level_and_board_doing_minutes_median_agree_across_blocked_and_review() {
+    let t = T::new();
+    let a = "t3:alpha";
+    t.board("factory", &[super::REPO]).await;
+    t.register(a, Some(super::REPO), None).await;
+
+    // Task 1: 4m doing -> 6h blocked -> 6m doing -> 4h review -> done (10m doing).
+    let t1 = t.task(a, "factory", "Blocked then review").await;
+    assert!(t.claim(a, &t1).await.0.is_success());
+    t.advance(TimeDelta::minutes(4));
+    assert!(
+        t.patch(
+            a,
+            &t1,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    t.advance(TimeDelta::hours(6));
+    assert!(
+        t.patch(a, &t1, json!({ "status": "doing" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::minutes(6));
+    assert!(
+        t.patch(a, &t1, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::hours(4));
+    assert!(t.done(a, &t1, check(0)).await.0.is_success());
+
+    // Task 2: 20m doing -> 8h blocked -> done directly from blocked (20m doing).
+    let t2 = t.task(a, "factory", "Done from blocked").await;
+    assert!(t.claim(a, &t2).await.0.is_success());
+    t.advance(TimeDelta::minutes(20));
+    assert!(
+        t.patch(
+            a,
+            &t2,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    t.advance(TimeDelta::hours(8));
+    assert!(t.done(a, &t2, check(0)).await.0.is_success());
+
+    // Task 3: 30m doing -> 3h review -> 10m doing -> done, then reopened -> 5h blocked ->
+    // 5h review -> done (cycle 1 = 40m doing, cycle 2 = 0m doing).
+    let t3 = t.task(a, "factory", "Reopened cycle").await;
+    assert!(t.claim(a, &t3).await.0.is_success());
+    t.advance(TimeDelta::minutes(30));
+    assert!(
+        t.patch(a, &t3, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::hours(3));
+    assert!(
+        t.patch(a, &t3, json!({ "status": "doing" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::minutes(10));
+    assert!(t.done(a, &t3, check(0)).await.0.is_success());
+    assert!(
+        t.patch(a, &t3, json!({ "status": "open" }))
+            .await
+            .0
+            .is_success()
+    );
+    assert!(t.claim(a, &t3).await.0.is_success());
+    assert!(
+        t.patch(
+            a,
+            &t3,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    t.advance(TimeDelta::hours(5));
+    assert!(
+        t.patch(a, &t3, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
+    t.advance(TimeDelta::hours(5));
+    assert!(t.done(a, &t3, check(0)).await.0.is_success());
+
+    // Doing durations across the 4 completions: [0, 10, 20, 40] -> median 15.0.
+    let stats = t.ok("GET", "/v1/stats?days=30", None, None).await;
+    let boards = stats["boards"].as_array().unwrap();
+    assert_eq!(boards.len(), 1, "{stats}");
+    assert_eq!(stats["doing_minutes_median"], 15.0, "{stats}");
+    assert_eq!(boards[0]["doing_minutes_median"], 15.0, "{stats}");
+    assert_eq!(
+        stats["doing_minutes_median"], boards[0]["doing_minutes_median"],
+        "{stats}"
+    );
 }
 
 #[tokio::test]

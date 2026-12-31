@@ -900,8 +900,6 @@ pub(crate) fn scheduler_stats(
 #[derive(Deserialize)]
 struct DonePayload {
     evidence: Vec<NewEvidence>,
-    /// Absent when the task never was in `doing`.
-    doing_ms: Option<i64>,
     /// Set when a feedback item was resolved: its evidence is the resolution.
     #[serde(default)]
     resolution: Option<serde::de::IgnoredAny>,
@@ -928,7 +926,7 @@ pub(crate) fn stats(cx: &Ctx<'_>, days: u32) -> Result<Stats> {
     let done_payloads = cx
         .db
         .prepare_cached(
-            "SELECT seq, payload, task, board, at FROM events \
+            "SELECT seq, payload, task, board FROM events \
              WHERE type = 'task_done' AND at >= ?1",
         )?
         .query_map([from], |r| {
@@ -937,7 +935,6 @@ pub(crate) fn stats(cx: &Ctx<'_>, days: u32) -> Result<Stats> {
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
-                r.get::<_, i64>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -945,41 +942,36 @@ pub(crate) fn stats(cx: &Ctx<'_>, days: u32) -> Result<Stats> {
     let mut without_check = 0;
     let mut under_a_minute = 0;
     let mut done_by_board: HashMap<String, Vec<DoneRow>> = HashMap::new();
-    for (seq, payload, task, board, done_at) in done_payloads {
+    for (seq, payload, task, board) in done_payloads {
         let done: DonePayload = parse_json(&payload)?;
         // Feedback items (with a resolution) are routed, not worked: neither count applies.
         if done.resolution.is_none() && !done.evidence.iter().any(|e| e.kind == EvidenceKind::Check)
         {
             without_check += 1;
         }
-        if let Some(ms) = done.doing_ms.filter(|ms| *ms < 60_000)
-            && done.resolution.is_none()
-        {
+        let cycle = match task.as_deref() {
+            Some(task) => doing_cycle(cx, seq, task)?,
+            None => DoingCycle::default(),
+        };
+        let minutes = cycle.doing_ms.map(|ms| ms as f64 / 60_000.0);
+        if let Some(ms) = cycle.doing_ms {
             // A takeover restarts `doing`: finishing a stale owner's work quickly is not
             // work done off the board.
-            let taken: bool = cx.db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM events WHERE type = 'task_taken' AND task = ?1 \
-                 AND at BETWEEN ?2 AND ?3)",
-                params![task, done_at - ms, done_at],
-                |r| r.get(0),
-            )?;
-            if !taken {
+            if ms < 60_000 && done.resolution.is_none() && !cycle.taken {
                 under_a_minute += 1;
             }
-        }
-        if let Some(ms) = done.doing_ms {
             doing_minutes.push(ms as f64 / 60_000.0);
         }
-        if let (Some(board), Some(task)) = (board, task) {
+        if let (Some(board), Some(_)) = (board, task) {
             let prs = done
                 .evidence
                 .iter()
                 .filter(|e| e.kind == EvidenceKind::Pr)
                 .count() as u32;
-            done_by_board
-                .entry(board)
-                .or_default()
-                .push(DoneRow { seq, task, prs });
+            done_by_board.entry(board).or_default().push(DoneRow {
+                prs,
+                doing_minutes: minutes,
+            });
         }
     }
     let answer_minutes: Vec<f64> = cx
@@ -1168,10 +1160,11 @@ fn conflicts_summary(cx: &Ctx<'_>, from: i64) -> Result<ConflictsSummary> {
 
 /// A `task_done` event of a board's task, as its board's stats read it.
 struct DoneRow {
-    seq: i64,
-    task: String,
     /// PR links in its evidence.
     prs: u32,
+    /// Minutes spent in `doing` since the task's previous `task_done`, excluding time in
+    /// `blocked`, `review`, and `open`; `None` when it was not in `doing`.
+    doing_minutes: Option<f64>,
 }
 
 /// Per-board numbers for each board with events since `from`; rates are per day since
@@ -1200,7 +1193,7 @@ fn board_stats(
         let repos: Vec<String> = parse_json(&repos)?;
         let waits = waits(cx, &slug, from)?;
         let done = done.remove(&slug).unwrap_or_default();
-        let doing: Vec<f64> = doing_minutes(cx, &done)?.into_iter().flatten().collect();
+        let doing: Vec<f64> = done.iter().filter_map(|d| d.doing_minutes).collect();
         let pauses = pauses(cx, &slug, from)?;
         let tasks_done = done.len() as u32;
         let limit_pauses = pauses.len() as u32;
@@ -1352,49 +1345,61 @@ fn waits(cx: &Ctx<'_>, board: &str, from: i64) -> Result<Vec<f64>> {
     Ok(waits)
 }
 
-/// Minutes each of `done` spent in `doing` since the task's previous `task_done`, time in
-/// `review` excluded; `None` when it was not in `doing`.
-fn doing_minutes(cx: &Ctx<'_>, done: &[DoneRow]) -> Result<Vec<Option<f64>>> {
-    let mut out = Vec::with_capacity(done.len());
-    for DoneRow { seq, task, .. } in done {
-        let mut doing_since: Option<i64> = None;
-        let mut doing_ms: Option<i64> = None;
-        let mut stmt = cx.db.prepare_cached(
-            "SELECT type, at, payload FROM events WHERE task = ?1 AND seq <= ?2 \
-             AND seq > COALESCE((SELECT MAX(seq) FROM events WHERE task = ?1 \
-                                 AND type = 'task_done' AND seq < ?2), 0) \
-             AND type IN ('task_created', 'task_claimed', 'task_taken', 'task_updated', \
-                          'task_released', 'task_done') ORDER BY seq",
-        )?;
-        let mut events = stmt.query(params![task, seq])?;
-        while let Some(r) = events.next()? {
-            let kind: String = r.get(0)?;
-            let at: i64 = r.get(1)?;
-            let payload: serde_json::Value = parse_json(&r.get::<_, String>(2)?)?;
-            let to = match kind.as_str() {
-                "task_created" if payload["claimed"] == true => "doing",
-                "task_created" => continue,
-                "task_claimed" => "doing",
-                "task_taken" => payload["status"].as_str().unwrap_or("doing"),
-                "task_updated" => match payload["to"].as_str() {
-                    Some(to) => to,
-                    None => continue,
-                },
-                "task_released" => "open",
-                _ => "done",
-            };
-            match (doing_since, to == "doing") {
-                (Some(start), false) => {
-                    *doing_ms.get_or_insert(0) += at - start;
-                    doing_since = None;
-                }
-                (None, true) => doing_since = Some(at),
-                _ => {}
-            }
+/// Doing time and takeover state for one `task_done` cycle since the task's previous
+/// `task_done`.
+#[derive(Default)]
+struct DoingCycle {
+    /// Milliseconds spent in `doing` (time in `blocked`, `review`, and `open` excluded);
+    /// `None` when the task was not in `doing`.
+    doing_ms: Option<i64>,
+    /// Whether a `task_taken` event occurred during the cycle.
+    taken: bool,
+}
+
+/// Computes [`DoingCycle`] for the `task_done` event at `seq` on `task` by summing `doing`
+/// intervals since the task's previous `task_done` (time in `blocked`, `review`, and `open`
+/// excluded).
+fn doing_cycle(cx: &Ctx<'_>, seq: i64, task: &str) -> Result<DoingCycle> {
+    let mut doing_since: Option<i64> = None;
+    let mut doing_ms: Option<i64> = None;
+    let mut taken = false;
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT type, at, payload FROM events WHERE task = ?1 AND seq <= ?2 \
+         AND seq > COALESCE((SELECT MAX(seq) FROM events WHERE task = ?1 \
+                             AND type = 'task_done' AND seq < ?2), 0) \
+         AND type IN ('task_created', 'task_claimed', 'task_taken', 'task_updated', \
+                      'task_released', 'task_done') ORDER BY seq",
+    )?;
+    let mut events = stmt.query(params![task, seq])?;
+    while let Some(r) = events.next()? {
+        let kind: String = r.get(0)?;
+        let at: i64 = r.get(1)?;
+        let payload: serde_json::Value = parse_json(&r.get::<_, String>(2)?)?;
+        if kind == "task_taken" {
+            taken = true;
         }
-        out.push(doing_ms.map(|ms| ms as f64 / 60_000.0));
+        let to = match kind.as_str() {
+            "task_created" if payload["claimed"] == true => "doing",
+            "task_created" => continue,
+            "task_claimed" => "doing",
+            "task_taken" => payload["status"].as_str().unwrap_or("doing"),
+            "task_updated" => match payload["to"].as_str() {
+                Some(to) => to,
+                None => continue,
+            },
+            "task_released" => "open",
+            _ => "done",
+        };
+        match (doing_since, to == "doing") {
+            (Some(start), false) => {
+                *doing_ms.get_or_insert(0) += (at - start).max(0);
+                doing_since = None;
+            }
+            (None, true) => doing_since = Some(at),
+            _ => {}
+        }
     }
-    Ok(out)
+    Ok(DoingCycle { doing_ms, taken })
 }
 
 /// A usage-limit pause of a member agent of a board.
