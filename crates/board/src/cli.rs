@@ -152,7 +152,10 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "approved board update",
         "the board object {slug, title, status, ...}",
     ),
-    ("approved usage", "{reserve, until?, previous?}"),
+    (
+        "approved usage",
+        "UsageBucket {provider, account, reserve?, reserve_until?, reserve_prev?, ...} for non-legacy buckets, or {reserve, until?, previous?} for legacy anthropic/default",
+    ),
     (
         "approved answer",
         "the ask object {id, status, answer, ...}",
@@ -4148,6 +4151,12 @@ mod tests {
                 "{events: [{seq, at, actor, board, task, type, payload}], next_since}",
             ),
             (&["board", "delete"], "{deleted: slug}"),
+            (
+                &["approved", "usage"],
+                "UsageBucket {provider, account, reserve?, reserve_until?, reserve_prev?, ...}",
+            ),
+            (&["approved", "usage"], "{reserve, until?, previous?}"),
+            (&["approved", "usage"], "anthropic/default"),
         ] {
             let err = cmd
                 .try_get_matches_from_mut([&["board"][..], args, &["--help"]].concat())
