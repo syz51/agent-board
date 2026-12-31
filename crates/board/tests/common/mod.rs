@@ -455,6 +455,7 @@ pub fn board_command(home: &Path, cwd: &Path, env: &[(&str, &str)], args: &[&str
         .env_remove("BOARD_LOG")
         .env_remove("AGENT_BOARD_HOOKS")
         .env_remove("BOARD_MANAGED")
+        .env_remove(board::hook::T3_BUDGET_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

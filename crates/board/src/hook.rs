@@ -137,6 +137,13 @@ const SERVER_SHARE_FAIR: Duration = Duration::from_millis(500);
 /// [`SHARED_LOCAL_LIMIT`] more. Tests set the share with it instead of slowing the machine,
 /// and so no step's time depends on the machine's load; a release build ignores it.
 pub const SHARE_ENV: &str = "BOARD_HOOK_SERVER_SHARE_MS";
+/// Debug builds only: gives hook `t3 thread show` lookups ([`T3_BUDGET`],
+/// [`T3_SYNC_BUDGET`]) this many milliseconds, capped at [`T3_BUDGET_OVERRIDE_MAX`], so
+/// non-timeout integration tests running `/bin/sh` fakes under parallel load do not flake on
+/// shell-spawn latency. A release build ignores it.
+pub const T3_BUDGET_ENV: &str = "BOARD_HOOK_T3_BUDGET_MS";
+/// Upper bound on [`T3_BUDGET_ENV`] in debug builds.
+const T3_BUDGET_OVERRIDE_MAX: Duration = Duration::from_secs(10);
 /// With [`SHARE_ENV`], the limit for the hook's work besides the server's share. A test
 /// that sets the share times the server, not the local steps: on a busy Mac a T3 hook's
 /// process table read and its wait for T3 took all of [`BUDGET`].
@@ -321,7 +328,7 @@ pub async fn run(event: HookEvent, runtime: Runtime, explicit_agent: Option<&str
         // The launch check waits for T3 to list the device's threads.
         launch::BUDGET
     } else {
-        guard(started.elapsed(), share_override())
+        guard(started.elapsed(), share_override(), t3_budget_override())
     };
     let clock = system_clock();
     let reply = match tokio::time::timeout(
@@ -355,11 +362,15 @@ pub async fn run(event: HookEvent, runtime: Runtime, explicit_agent: Option<&str
 /// The guard around the whole hook, started `elapsed` after the hook: the rest of
 /// [`BUDGET`], less half the [`MARGIN`] for the output. `handle` keeps its own, earlier
 /// deadline for the network so it can still fall back to the cache. With a test's `share`
-/// ([`share_override`]), that share plus [`SHARED_LOCAL_LIMIT`].
-fn guard(elapsed: Duration, share: Option<Duration>) -> Duration {
+/// ([`share_override`]), that share plus [`SHARED_LOCAL_LIMIT`]. With a debug-build
+/// `t3_override` ([`t3_budget_override`]) and no `share`, adds that margin so a raised T3
+/// lookup budget fits inside the hook's outer guard.
+fn guard(elapsed: Duration, share: Option<Duration>, t3_override: Option<Duration>) -> Duration {
     match share {
         Some(share) => share + SHARED_LOCAL_LIMIT,
-        None => BUDGET.saturating_sub(elapsed + MARGIN / 2),
+        None => BUDGET
+            .saturating_sub(elapsed + MARGIN / 2)
+            .saturating_add(t3_override.unwrap_or(Duration::ZERO)),
     }
 }
 
@@ -2441,7 +2452,7 @@ async fn resolve_target_t3_syncs(
         if need_cli {
             let cli = crate::daemon::device::t3_cli(config);
             if let Ok(Ok(Some(info))) =
-                tokio::time::timeout(T3_SYNC_BUDGET, cli.thread_info(&target.thread_id)).await
+                tokio::time::timeout(t3_sync_budget(), cli.thread_info(&target.thread_id)).await
             {
                 if info.busy {
                     desired = None;
@@ -3435,11 +3446,22 @@ fn halt_reason(snap: &Snapshot) -> String {
 /// When the hook stops waiting for the server: [`BUDGET`] - [`MARGIN`] after it `started`,
 /// however long the local steps, the client build and the local work before the first
 /// request took. With [`SHARE_ENV`] (debug builds), that share from now instead; the hook
-/// asks just before its first request.
+/// asks just before its first request. With [`T3_BUDGET_ENV`] (debug builds), adds that
+/// margin so mid-online T3 identity lookups in [`Hook::ensure_t3_for_register`] fit inside
+/// the hook's online deadline without starving subsequent server requests.
 fn server_deadline(started: tokio::time::Instant) -> tokio::time::Instant {
-    match share_override() {
-        Some(share) => tokio::time::Instant::now() + share,
-        None => started + (BUDGET - MARGIN),
+    server_deadline_with(started, share_override(), t3_budget_override())
+}
+
+fn server_deadline_with(
+    started: tokio::time::Instant,
+    share: Option<Duration>,
+    t3_override: Option<Duration>,
+) -> tokio::time::Instant {
+    let extra = t3_override.unwrap_or(Duration::ZERO);
+    match share {
+        Some(share) => tokio::time::Instant::now() + share + extra,
+        None => started + (BUDGET - MARGIN) + extra,
     }
 }
 
@@ -3455,6 +3477,58 @@ fn share_override() -> Option<Duration> {
         .parse()
         .unwrap_or_else(|_| panic!("{SHARE_ENV}={ms:?}: give whole milliseconds"));
     Some(Duration::from_millis(ms).min(BUDGET))
+}
+
+fn parse_t3_budget_override(raw: Option<&str>) -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let ms = raw?;
+    let ms: u64 = ms
+        .parse()
+        .unwrap_or_else(|_| panic!("{T3_BUDGET_ENV}={ms:?}: give whole milliseconds"));
+    Some(Duration::from_millis(ms).min(T3_BUDGET_OVERRIDE_MAX))
+}
+
+/// The T3 lookup budget a test set with [`T3_BUDGET_ENV`], at most
+/// [`T3_BUDGET_OVERRIDE_MAX`]; always `None` in a release build. A value that is not a
+/// whole number of milliseconds panics, so a test never runs on the real budget by mistake.
+fn t3_budget_override() -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let ms = std::env::var(T3_BUDGET_ENV).ok()?;
+    parse_t3_budget_override(Some(&ms))
+}
+
+/// Budget for synchronous `t3 thread show` identity lookups ([`T3_BUDGET`] normally, or the
+/// bounded debug-build test override from [`T3_BUDGET_ENV`]).
+fn t3_budget() -> Duration {
+    t3_budget_with(t3_budget_override())
+}
+
+fn t3_budget_with(override_budget: Option<Duration>) -> Duration {
+    override_budget.unwrap_or(T3_BUDGET)
+}
+
+/// Budget for `PostToolUse` `t3 thread show` state verification ([`T3_SYNC_BUDGET`] normally,
+/// or the bounded debug-build test override from [`T3_BUDGET_ENV`]).
+fn t3_sync_budget() -> Duration {
+    t3_sync_budget_with(t3_budget_override())
+}
+
+fn t3_sync_budget_with(override_budget: Option<Duration>) -> Duration {
+    override_budget.unwrap_or(T3_SYNC_BUDGET)
+}
+
+/// Budget for [`Hook::ensure_t3_for_register`]: normally [`T3_BUDGET`] capped at half the
+/// remaining server deadline so T3 cannot starve registration; with a debug-build
+/// [`T3_BUDGET_ENV`] override, up to the override bounded by `remaining`.
+fn register_t3_budget(remaining: Duration, override_budget: Option<Duration>) -> Duration {
+    match override_budget {
+        Some(budget) => budget.min(remaining),
+        None => T3_BUDGET.min(remaining / 2),
+    }
 }
 
 /// What a direct client's connects share with the hook: the server's deadline, set when
@@ -4108,10 +4182,10 @@ fn t3_cli(home: &Home) -> T3Cli {
 /// T3 did not answer within [`T3_BUDGET`].
 struct Late;
 
-/// Asks T3 about `thread` within [`T3_BUDGET`]. `Ok(None)` when T3 does not know the
+/// Asks T3 about `thread` within [`t3_budget`]. `Ok(None)` when T3 does not know the
 /// thread or fails.
 async fn ask_t3(home: &Home, thread: &str) -> Result<Option<ThreadFacts>, Late> {
-    ask_t3_within(home, thread, T3_BUDGET).await
+    ask_t3_within(home, thread, t3_budget()).await
 }
 
 /// Asks T3 about `thread` within `budget`. `Ok(None)` when T3 does not know the thread or
@@ -4188,7 +4262,8 @@ fn read_later(
     }
     if local.thread_read_at.is_none() {
         tracing::info!(
-            "thread {thread}: t3 thread show took over {T3_BUDGET:?}; reading it in the background for a later hook"
+            "thread {thread}: t3 thread show took over {:?}; reading it in the background for a later hook",
+            t3_budget()
         );
     } else {
         tracing::debug!("thread {thread}: over budget; reading it in the background again");
@@ -4858,7 +4933,7 @@ impl Hook<'_> {
         let remaining = self
             .deadline
             .saturating_duration_since(tokio::time::Instant::now());
-        let budget = T3_BUDGET.min(remaining / 2);
+        let budget = register_t3_budget(remaining, t3_budget_override());
         let start_read_later = |cached: &mut SessionLocal| {
             if let Some(session) = session
                 && read_later(&self.home, self.runtime, session, cached, &id, self.now)
@@ -6608,10 +6683,12 @@ mod tests {
     #[test]
     fn the_hooks_guard_keeps_the_budget_unless_a_test_sets_the_share() {
         let ms = Duration::from_millis;
-        assert_eq!(guard(Duration::ZERO, None), ms(1400));
-        assert_eq!(guard(ms(300), None), ms(1100));
-        assert_eq!(guard(ms(1500), None), Duration::ZERO);
-        assert_eq!(guard(ms(300), Some(ms(1000))), ms(21_000));
+        assert_eq!(guard(Duration::ZERO, None, None), ms(1400));
+        assert_eq!(guard(ms(300), None, None), ms(1100));
+        assert_eq!(guard(ms(1500), None, None), Duration::ZERO);
+        assert_eq!(guard(ms(300), Some(ms(1000)), None), ms(21_000));
+        assert_eq!(guard(ms(300), None, Some(ms(5000))), ms(6100));
+        assert_eq!(guard(ms(300), Some(ms(1000)), Some(ms(5000))), ms(21_000));
         assert_eq!(local_budget(HEAD_BUDGET, None), HEAD_BUDGET);
         assert_eq!(local_budget(SHELL_SCAN_BUDGET, None), SHELL_SCAN_BUDGET);
         assert_eq!(
@@ -6622,6 +6699,62 @@ mod tests {
             local_budget(SHELL_SCAN_BUDGET, Some(ms(1500))),
             SHARED_LOCAL_LIMIT
         );
+    }
+
+    #[test]
+    fn t3_budget_override_is_bounded_and_scoped_to_debug_builds() {
+        let ms = Duration::from_millis;
+        assert_eq!(parse_t3_budget_override(None), None);
+        if cfg!(debug_assertions) {
+            assert_eq!(parse_t3_budget_override(Some("5000")), Some(ms(5000)));
+            assert_eq!(
+                parse_t3_budget_override(Some("999999")),
+                Some(T3_BUDGET_OVERRIDE_MAX)
+            );
+        } else {
+            assert_eq!(parse_t3_budget_override(Some("5000")), None);
+        }
+
+        assert_eq!(t3_budget_with(None), T3_BUDGET);
+        assert_eq!(t3_budget_with(Some(ms(5000))), ms(5000));
+        assert_eq!(t3_sync_budget_with(None), T3_SYNC_BUDGET);
+        assert_eq!(t3_sync_budget_with(Some(ms(5000))), ms(5000));
+        assert_eq!(register_t3_budget(ms(1450), None), T3_BUDGET);
+        assert_eq!(register_t3_budget(ms(600), None), ms(300));
+        assert_eq!(register_t3_budget(ms(6450), Some(ms(5000))), ms(5000));
+        assert_eq!(register_t3_budget(ms(2000), Some(ms(5000))), ms(2000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_deadline_adds_t3_override_margin_when_set() {
+        let ms = Duration::from_millis;
+        let started = tokio::time::Instant::now();
+        tokio::time::advance(ms(250)).await;
+        let now = tokio::time::Instant::now();
+
+        assert_eq!(
+            server_deadline_with(started, None, None),
+            started + BUDGET - MARGIN
+        );
+        assert_eq!(
+            server_deadline_with(started, None, Some(ms(5000))),
+            started + BUDGET - MARGIN + ms(5000)
+        );
+        assert_eq!(
+            server_deadline_with(started, Some(ms(1500)), None),
+            now + ms(1500)
+        );
+        assert_eq!(
+            server_deadline_with(started, Some(ms(1500)), Some(ms(5000))),
+            now + ms(1500) + ms(5000)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "give whole milliseconds")]
+    fn invalid_t3_budget_override_panics_in_debug_builds() {
+        let _ = parse_t3_budget_override(Some("not-a-number"));
     }
 
     #[test]
