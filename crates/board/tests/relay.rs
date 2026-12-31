@@ -45,8 +45,41 @@ struct Env {
     ran: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+/// Maximum Unix domain socket path length in bytes (excluding NUL): 103 on macOS/BSD
+/// (`sun_path` is 104 bytes) and 107 on Linux (`sun_path` is 108 bytes). Use the smaller
+/// bound so `<dir>/board-home/run/hook.sock` always fits regardless of `$TMPDIR`.
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+const TEMPDIR_PREFIX: &str = ".tmp";
+const TEMPDIR_RAND_BYTES: usize = 6;
+
+/// Chooses the parent directory for a relay test tempdir so
+/// `<parent>/.tmpXXXXXX/board-home/run/hook.sock` fits within [`MAX_UNIX_SOCKET_PATH_BYTES`].
+/// Uses `preferred` when it fits, and falls back to `/tmp` when `$TMPDIR` is too long.
+fn relay_temp_base(preferred: &Path) -> PathBuf {
+    let sample = format!("{TEMPDIR_PREFIX}{}", "X".repeat(TEMPDIR_RAND_BYTES));
+    let sample_socket = preferred
+        .join(sample)
+        .join("board-home")
+        .join("run")
+        .join("hook.sock");
+    if sample_socket.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        preferred.to_path_buf()
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
+fn relay_tempdir() -> tempfile::TempDir {
+    let base = relay_temp_base(&std::env::temp_dir());
+    tempfile::Builder::new()
+        .prefix(TEMPDIR_PREFIX)
+        .rand_bytes(TEMPDIR_RAND_BYTES)
+        .tempdir_in(base)
+        .unwrap()
+}
+
 fn env() -> Env {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = relay_tempdir();
     let stub = Stub::start();
     let home = home_for(dir.path(), &stub.url);
     let repo = git_repo(dir.path(), "git@github.com:syz51/agent-board.git");
@@ -1216,4 +1249,44 @@ async fn the_relay_does_not_retry_blackholed_connect_timeout() {
         "blackholed connect timeout must not double-wait via retry; took {elapsed:?}"
     );
     drop(blackhole);
+}
+
+#[test]
+fn relay_temp_base_falls_back_to_tmp_when_socket_would_exceed_sun_len() {
+    let short = Path::new("/tmp/short");
+    assert_eq!(relay_temp_base(short), short);
+
+    // `/.tmpXXXXXX/board-home/run/hook.sock` is 36 bytes, so a 67-byte base yields a
+    // 103-byte socket path (max valid on macOS) and a 68-byte base yields 104 bytes.
+    let fits_exact = PathBuf::from(format!("/tmp/{}", "a".repeat(62)));
+    assert_eq!(fits_exact.as_os_str().len(), 67);
+    assert_eq!(relay_temp_base(&fits_exact), fits_exact);
+    let fits_trailing_slash = PathBuf::from(format!("/tmp/{}/", "a".repeat(62)));
+    assert_eq!(relay_temp_base(&fits_trailing_slash), fits_trailing_slash);
+
+    let too_long_by_one = PathBuf::from(format!("/tmp/{}", "a".repeat(63)));
+    assert_eq!(too_long_by_one.as_os_str().len(), 68);
+    assert_eq!(relay_temp_base(&too_long_by_one), Path::new("/tmp"));
+
+    let long_tmpdir = Path::new(
+        "/tmp/a-very-long-temp-directory-path-exceeding-seventy-five-characters-for-testing",
+    );
+    assert_eq!(relay_temp_base(long_tmpdir), Path::new("/tmp"));
+
+    // Verify `relay_tempdir()` actually produces a bindable socket path and cleans up on drop.
+    let dir = relay_tempdir();
+    let root = dir.path().to_path_buf();
+    let run_dir = root.join("board-home").join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let sock = run_dir.join("hook.sock");
+    assert!(
+        sock.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+        "socket path {} ({} bytes) exceeds {MAX_UNIX_SOCKET_PATH_BYTES}",
+        sock.display(),
+        sock.as_os_str().len()
+    );
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    drop(listener);
+    drop(dir);
+    assert!(!root.exists(), "relay tempdir must be removed on drop");
 }

@@ -211,6 +211,60 @@ pub struct Config {
     /// Disabled by default for every repository; never runs on review worktrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orca_setup: Option<OrcaSetupConfig>,
+    /// Optional live OS memory admission gate and startup memory reservation overrides
+    /// (`[memory_gate]`). Enabled with platform defaults when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gate: Option<MemoryGateConfig>,
+}
+
+/// Optional `[memory_gate]` configuration in `config.toml` controlling live OS memory
+/// admission control, pressure hysteresis/dwell, and startup memory reservation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryGateConfig {
+    /// Enable or disable the live OS memory gate and startup reservation (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Minimum seconds that clear thresholds must hold continuously before a tripped gate
+    /// clears (default `30`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_dwell_secs: Option<u64>,
+    /// macOS: trip when `kern.memorystatus_vm_pressure_level >= trip_pressure_level` (default `2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trip_pressure_level: Option<u8>,
+    /// macOS: trip when `kern.memorystatus_level < trip_free_pct` (default `20.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trip_free_pct: Option<f64>,
+    /// macOS: clear requires `kern.memorystatus_level >= clear_free_pct` (default `28.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_free_pct: Option<f64>,
+    /// Trip when reclaim-aware `avail_gib < trip_avail_gib` (default `2.5` on macOS, `2.0` on Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trip_avail_gib: Option<f64>,
+    /// Clear requires `avail_gib >= clear_avail_gib` (default `3.5` on macOS, `3.0` on Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_avail_gib: Option<f64>,
+    /// Linux: trip when `/proc/pressure/memory` `some avg10 > trip_psi_some_avg10` (default `25.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trip_psi_some_avg10: Option<f64>,
+    /// Linux: trip when `/proc/pressure/memory` `full avg10 > trip_psi_full_avg10` (default `5.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trip_psi_full_avg10: Option<f64>,
+    /// Linux: clear requires `/proc/pressure/memory` `some avg10 < clear_psi_some_avg10` (default `5.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_psi_some_avg10: Option<f64>,
+    /// Window in seconds after a managed run starts during which its startup memory
+    /// reservation is held against `avail_gib` (default `90`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_reserve_secs: Option<u64>,
+    /// GiB reserved per `cost_unit` during the startup window and divisor for computing
+    /// `mem_free_units` (default `1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gib_per_unit: Option<f64>,
+    /// Minimum available GiB floor kept untouched by `mem_free_units` (defaults to
+    /// `trip_avail_gib`: `2.5` GiB on macOS, `2.0` GiB on Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_gib: Option<f64>,
 }
 
 /// Optional `[orca_setup]` configuration in `config.toml` controlling explicit per-repo
@@ -3803,5 +3857,49 @@ systemd_timers = true
         .unwrap();
         assert!(legacy.telemetry.unwrap().systemd_user_services.is_empty());
         assert!(!legacy.schedules.unwrap().systemd_user_timers);
+    }
+
+    #[test]
+    fn memory_gate_config_parses_overrides_and_rejects_unknown_fields() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert!(default_cfg.memory_gate.is_none());
+
+        let cfg: Config = toml::from_str(
+            r#"
+[memory_gate]
+enabled = true
+clear_dwell_secs = 45
+trip_pressure_level = 2
+trip_free_pct = 18.0
+clear_free_pct = 30.0
+trip_avail_gib = 3.0
+clear_avail_gib = 4.0
+trip_psi_some_avg10 = 20.0
+trip_psi_full_avg10 = 4.0
+clear_psi_some_avg10 = 3.0
+startup_reserve_secs = 120
+gib_per_unit = 1.5
+floor_gib = 2.75
+"#,
+        )
+        .unwrap();
+        let mg = cfg.memory_gate.expect("memory_gate config");
+        assert_eq!(mg.enabled, Some(true));
+        assert_eq!(mg.clear_dwell_secs, Some(45));
+        assert_eq!(mg.trip_pressure_level, Some(2));
+        assert_eq!(mg.trip_free_pct, Some(18.0));
+        assert_eq!(mg.clear_free_pct, Some(30.0));
+        assert_eq!(mg.trip_avail_gib, Some(3.0));
+        assert_eq!(mg.clear_avail_gib, Some(4.0));
+        assert_eq!(mg.trip_psi_some_avg10, Some(20.0));
+        assert_eq!(mg.trip_psi_full_avg10, Some(4.0));
+        assert_eq!(mg.clear_psi_some_avg10, Some(3.0));
+        assert_eq!(mg.startup_reserve_secs, Some(120));
+        assert_eq!(mg.gib_per_unit, Some(1.5));
+        assert_eq!(mg.floor_gib, Some(2.75));
+
+        let bad_field: Result<Config, _> =
+            toml::from_str("[memory_gate]\nunknown_threshold = 42\n");
+        assert!(bad_field.is_err());
     }
 }

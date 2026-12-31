@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentId, AgentRole, AgentState, Ask, AskKind, AutotuneDecision, AutotuneMode, BoardKind,
-    BoardSlug, BoardStatus, ConflictKeySpec, DeployMode, DeviceCapacity, DeviceName, DeviceRole,
-    DeviceStatus, Dispatch, DispatchHoldSummary, Event, Evidence, EvidenceKind, FeedbackActivity,
-    FeedbackSource, HousekeepingAction, JudgeKind, NoteKind, Priority, QuotaBucketRef,
-    RequestActor, ResolutionKind, ResourceWeight, Run, RunEventKind, RunId, RunKind, RunOrigin,
-    RunState, Runtime, Said, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint,
-    TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp,
-    TokenUsage, UsageWindow, default_run_cost_units,
+    BoardSlug, BoardStatus, ConflictKeySpec, DeployMode, DeviceCapacity, DeviceMemorySnapshot,
+    DeviceName, DeviceRole, DeviceStatus, Dispatch, DispatchHoldSummary, Event, Evidence,
+    EvidenceKind, FeedbackActivity, FeedbackSource, HousekeepingAction, JudgeKind, NoteKind,
+    Priority, QuotaBucketRef, RequestActor, ResolutionKind, ResourceWeight, Run, RunEventKind,
+    RunId, RunKind, RunOrigin, RunState, Runtime, Said, SchedulerPolicy, SchedulerWeights,
+    ScoreBreakdown, Taint, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize,
+    TaskStatus, Timestamp, TokenUsage, UsageWindow, default_run_cost_units,
 };
 
 /// `POST /v1/agents`: register or refresh the calling agent (idempotent).
@@ -919,6 +919,14 @@ pub struct UpdateTask {
     /// unaccepted proposal (`auto = false`). Absent leaves it unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<bool>,
+    /// Parent task on the same board. Absent leaves it unchanged; `null` clears it; a task id
+    /// moves the task under that parent (must exist on the same board and not form a cycle).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub parent: Option<Option<TaskId>>,
 }
 
 /// Deserializes a field that is present (`null` included) as `Some`; with `default`, an
@@ -1581,7 +1589,7 @@ pub struct HarnessListHold {
 /// `PUT /v1/devices/{name}/heartbeat`: device-self live capability and capacity report.
 /// Only the device's own bearer token (or a `--user` token) may send it. Admin fields
 /// (`role`, `taints`, `preference`, `drain`) are never accepted here.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceHeartbeat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
@@ -1591,6 +1599,8 @@ pub struct DeviceHeartbeat {
     pub capacity: Option<DeviceCapacity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_units: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<DeviceMemorySnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1916,10 +1926,12 @@ pub struct CancelRunResponse {
 }
 
 /// `POST /v1/dispatch/claim`: atomic Admission -> Filter -> Score -> Lease grant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DispatchClaimRequest {
     pub device: DeviceName,
     pub free_units: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<DeviceMemorySnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runners: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3082,6 +3094,38 @@ mod tests {
         assert_eq!(cleared.affinity, Some(None));
         assert_eq!(cleared.preferred_runner, Some(None));
         assert_eq!(cleared.requires, Some(Vec::new()));
+    }
+
+    #[test]
+    fn update_task_tells_an_absent_parent_from_null() {
+        let base = serde_json::json!({ "agent": "t3:a", "version": 1 });
+        let absent: UpdateTask = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(absent.parent, None);
+        assert!(
+            serde_json::to_value(&absent)
+                .unwrap()
+                .get("parent")
+                .is_none(),
+            "absent parent must be omitted on the wire"
+        );
+
+        let mut cleared = base.clone();
+        cleared["parent"] = serde_json::Value::Null;
+        let cleared: UpdateTask = serde_json::from_value(cleared).unwrap();
+        assert_eq!(cleared.parent, Some(None));
+        assert_eq!(
+            serde_json::to_value(&cleared).unwrap().get("parent"),
+            Some(&serde_json::Value::Null)
+        );
+
+        let mut set = base;
+        set["parent"] = serde_json::json!("factory-7");
+        let set: UpdateTask = serde_json::from_value(set).unwrap();
+        assert_eq!(set.parent, Some(Some("factory-7".parse().unwrap())));
+        assert_eq!(
+            serde_json::to_value(&set).unwrap()["parent"],
+            serde_json::json!("factory-7")
+        );
     }
 
     #[test]

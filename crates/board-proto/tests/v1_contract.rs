@@ -1051,6 +1051,51 @@ fn typed_proposal_fields_are_strictly_additive() {
 }
 
 #[test]
+fn update_task_parent_is_additive_and_distinguishes_absent_null_and_set() {
+    let legacy_update: UpdateTask =
+        serde_json::from_value(json!({ "version": 1 })).expect("legacy UpdateTask without parent");
+    assert_eq!(legacy_update.parent, None);
+    assert!(
+        serde_json::to_value(&legacy_update)
+            .unwrap()
+            .get("parent")
+            .is_none(),
+        "absent UpdateTask.parent must be omitted"
+    );
+
+    let clear_parent: UpdateTask = serde_json::from_value(json!({
+        "version": 1,
+        "parent": null
+    }))
+    .expect("UpdateTask with parent=null");
+    assert_eq!(clear_parent.parent, Some(None));
+    assert_eq!(
+        serde_json::to_value(&clear_parent).unwrap().get("parent"),
+        Some(&Value::Null)
+    );
+
+    let set_parent: UpdateTask = serde_json::from_value(json!({
+        "version": 1,
+        "parent": "factory-42"
+    }))
+    .expect("UpdateTask with parent=<id>");
+    assert_eq!(set_parent.parent, Some(Some("factory-42".parse().unwrap())));
+    assert_eq!(
+        serde_json::to_value(&set_parent).unwrap()["parent"],
+        json!("factory-42")
+    );
+
+    assert!(
+        serde_json::from_value::<UpdateTask>(json!({
+            "version": 1,
+            "parent": "not a task id"
+        }))
+        .is_err(),
+        "invalid task id in UpdateTask.parent must fail deserialization"
+    );
+}
+
+#[test]
 fn non_t3_harness_agent_and_runtime_v1_round_trip_and_unknown_decode() {
     let ts = "2026-11-06T12:00:00Z";
     for (id, runtime_wire, expected_source, expected_runtime) in [
@@ -1395,5 +1440,96 @@ fn ask_task_change_and_approved_task_drop_are_v1_additive() {
     assert!(
         serde_json::from_value::<ApprovedTaskDrop>(json!({ "said": "drop it", "extra": 1 }))
             .is_err()
+    );
+}
+
+#[test]
+fn device_memory_snapshot_is_v1_additive_and_omitted_when_none() {
+    let ts = "2026-12-31T16:00:00Z";
+    // Legacy DeviceEntry, DeviceHeartbeat, and DispatchClaimRequest omitting `memory` decode cleanly.
+    let legacy_entry: DeviceEntry = serde_json::from_value(json!({
+        "name": "laptop-air",
+        "status": "online",
+        "free_units": 4,
+        "heartbeat_at": ts
+    }))
+    .expect("legacy DeviceEntry without memory must deserialize");
+    assert_eq!(legacy_entry.memory, None);
+    let encoded_entry_none = serde_json::to_value(&legacy_entry).unwrap();
+    assert!(
+        encoded_entry_none.get("memory").is_none(),
+        "DeviceEntry.memory must be omitted when None: {encoded_entry_none}"
+    );
+
+    let legacy_hb: DeviceHeartbeat = serde_json::from_value(json!({
+        "os": "macos",
+        "free_units": 4
+    }))
+    .expect("legacy DeviceHeartbeat without memory must deserialize");
+    assert_eq!(legacy_hb.memory, None);
+    assert!(
+        serde_json::to_value(&legacy_hb)
+            .unwrap()
+            .get("memory")
+            .is_none()
+    );
+
+    let legacy_claim: DispatchClaimRequest = serde_json::from_value(json!({
+        "device": "laptop-air",
+        "free_units": 4
+    }))
+    .expect("legacy DispatchClaimRequest without memory must deserialize");
+    assert_eq!(legacy_claim.memory, None);
+    assert!(
+        serde_json::to_value(&legacy_claim)
+            .unwrap()
+            .get("memory")
+            .is_none()
+    );
+
+    // Empty DeviceMemorySnapshot JSON deserializes with safe defaults.
+    let empty_snap: DeviceMemorySnapshot =
+        serde_json::from_value(json!({})).expect("empty DeviceMemorySnapshot must deserialize");
+    assert_eq!(empty_snap, DeviceMemorySnapshot::default());
+    assert!(!empty_snap.is_pressured());
+
+    // Full snapshot round-trips cleanly across all three wire types.
+    let snap = DeviceMemorySnapshot {
+        total_gib: Some(16.0),
+        avail_gib: Some(2.1),
+        free_pct: Some(18.0),
+        pressure_level: Some(2),
+        swap_used_gib: Some(1.25),
+        psi_some_avg10: None,
+        psi_full_avg10: None,
+        gate_tripped: true,
+        startup_reserved_gib: Some(2.0),
+    };
+    assert!(snap.is_pressured());
+
+    let mut entry = legacy_entry;
+    entry.memory = Some(snap.clone());
+    let encoded_entry = serde_json::to_value(&entry).unwrap();
+    assert_eq!(encoded_entry["memory"]["avail_gib"], json!(2.1));
+    assert_eq!(encoded_entry["memory"]["gate_tripped"], json!(true));
+    assert!(encoded_entry["memory"].get("psi_some_avg10").is_none());
+    assert_eq!(
+        serde_json::from_value::<DeviceEntry>(encoded_entry).unwrap(),
+        entry
+    );
+
+    let mut hb = legacy_hb;
+    hb.memory = Some(snap.clone());
+    assert_eq!(
+        serde_json::from_value::<DeviceHeartbeat>(serde_json::to_value(&hb).unwrap()).unwrap(),
+        hb
+    );
+
+    let mut claim = legacy_claim;
+    claim.memory = Some(snap);
+    assert_eq!(
+        serde_json::from_value::<DispatchClaimRequest>(serde_json::to_value(&claim).unwrap())
+            .unwrap(),
+        claim
     );
 }

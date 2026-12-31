@@ -1998,6 +1998,7 @@ impl Daemon {
                                     expedited: None,
                                     wait_for_device: None,
                                     proposal: None,
+                                    parent: None,
                                 },
                             )
                             .await

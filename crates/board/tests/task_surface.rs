@@ -345,6 +345,7 @@ async fn surface_task_end_to_end_with_t3_host_worktree_ask_handoff_transcript_an
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -359,6 +360,7 @@ async fn surface_task_end_to_end_with_t3_host_worktree_ask_handoff_transcript_an
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["t3".into(), "acp".into()],
                 repos: vec!["github.com/syz51/agent-board".into()],
@@ -560,6 +562,7 @@ esac
         .dispatch_claim(&DispatchClaimRequest {
             device: device.clone(),
             free_units: 4,
+            memory: None,
             runners: vec!["acp".into(), "t3".into()],
             capabilities: vec![],
             repos: vec!["github.com/syz51/agent-board".into()],
@@ -772,6 +775,7 @@ async fn surface_task_cli_binary_multi_device_fallback_and_validation_guards() {
                 arch: Some("x86_64".into()),
                 capacity: None,
                 free_units: Some(16),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![],
@@ -790,6 +794,7 @@ async fn surface_task_cli_binary_multi_device_fallback_and_validation_guards() {
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["t3".into(), "acp".into()],
                 repos: vec![],
@@ -933,6 +938,7 @@ esac
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -1177,6 +1183,7 @@ auto_surface_ask_reasons = ["design", "intent"]
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![],
@@ -1571,6 +1578,7 @@ async fn surfaced_session_reconcile_defers_ended_on_fetch_or_transition_failure_
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![],
@@ -1975,6 +1983,7 @@ async fn surface_task_clears_wait_for_device_and_releases_previous_owner_leases(
                 expedited: None,
                 wait_for_device: Some(Some(sleep_device.clone())),
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -2025,6 +2034,7 @@ async fn surface_task_clears_wait_for_device_and_releases_previous_owner_leases(
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![repo.clone()],
@@ -2107,6 +2117,7 @@ async fn surface_task_clears_wait_for_device_and_releases_previous_owner_leases(
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -2124,6 +2135,7 @@ async fn surface_task_clears_wait_for_device_and_releases_previous_owner_leases(
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(2),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![repo.clone()],
@@ -2458,6 +2470,7 @@ async fn concurrent_surface_task_launches_once_rejects_second_and_guards_already
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![],
@@ -2692,6 +2705,7 @@ async fn commit_surface_rejects_when_interactive_owner_takes_task_during_rpc_win
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![],
@@ -2924,6 +2938,7 @@ async fn multi_device_auto_surface_contention_launches_single_session_without_er
                     arch: Some("aarch64".into()),
                     capacity: None,
                     free_units: Some(4),
+                    memory: None,
                     capabilities: vec![],
                     runners: vec!["acp".into()],
                     repos: vec![],
@@ -3220,6 +3235,7 @@ async fn auto_surface_real_failure_records_trail_note_and_bounds_retries() {
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![],
@@ -3529,6 +3545,7 @@ async fn surface_task_propagates_orca_session_runtime_and_falls_back_to_antigrav
                     arch: Some("aarch64".into()),
                     capacity: None,
                     free_units: Some(4),
+                    memory: None,
                     capabilities: vec![],
                     runners: vec!["acp".into()],
                     repos: vec![],
@@ -4310,6 +4327,7 @@ esac
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![],
@@ -4498,6 +4516,7 @@ async fn surface_task_rejects_unaccepted_proposal_in_prepare_and_commit() {
                 arch: Some("aarch64".into()),
                 capacity: None,
                 free_units: Some(4),
+                memory: None,
                 capabilities: vec![],
                 runners: vec!["acp".into()],
                 repos: vec![],
@@ -4598,6 +4617,7 @@ async fn surface_task_rejects_unaccepted_proposal_in_prepare_and_commit() {
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -4645,6 +4665,7 @@ async fn surface_task_rejects_unaccepted_proposal_in_prepare_and_commit() {
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -4722,6 +4743,7 @@ async fn surface_task_rejects_unaccepted_proposal_in_prepare_and_commit() {
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await

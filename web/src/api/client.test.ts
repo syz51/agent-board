@@ -110,9 +110,40 @@ describe("api client parsing", () => {
       (await api.runEvents("run-01a2b3c4", { after_seq: 0, limit: 2 })).map((e) => e.seq),
     ).toEqual([1, 2]);
     expect((await api.devices()).length).toBe(3);
+    expect((await api.devices())[1]?.memory).toMatchObject({
+      total_gib: 48,
+      avail_gib: 24.5,
+      free_pct: 68,
+      pressure_level: 1,
+      gate_tripped: false,
+    });
     expect((await api.usageBuckets()).length).toBe(2);
     expect((await api.schedulerPolicy()).version).toBe("v1-default");
     expect((await api.schedulerStats({ days: 7 })).runs_total).toBe(18);
+
+    // Older server omitting `memory` and partial `memory` payloads decode additively.
+    const { memory: _omittedMemory, ...legacyDevice } = state.devices()[1]!;
+    const partialMemDevice = {
+      ...state.devices()[2]!,
+      memory: { avail_gib: 1.9, gate_tripped: true },
+    };
+    const memApi = fakeFetch((url) => {
+      if (url === "/v1/devices") return json([legacyDevice, partialMemDevice]);
+      return json([], 404);
+    }).api;
+    const decodedMemDevices = await memApi.devices();
+    expect(decodedMemDevices[0]?.memory).toBeNull();
+    expect(decodedMemDevices[1]?.memory).toEqual({
+      total_gib: null,
+      avail_gib: 1.9,
+      free_pct: null,
+      pressure_level: null,
+      swap_used_gib: null,
+      psi_some_avg10: null,
+      psi_full_avg10: null,
+      gate_tripped: true,
+      startup_reserved_gib: null,
+    });
 
     // Open enums accept unknown values from newer servers without failing decode.
     const futureRun = {

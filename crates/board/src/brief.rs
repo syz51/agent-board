@@ -1403,6 +1403,18 @@ mod tests {
     }
 
     #[test]
+    fn triage_revisit_rule_routes_uncovered_causes_as_new_work_and_keeps_targeted_causes() {
+        let triage = flat(TRIAGE_JUDGE_PROMPT);
+        for needle in [
+            "for the fix's target cause, `--routed <revisit>` (no new task, with/without `recurs`)",
+            "keep `not_before` unless p1 harm or > whole-window bar",
+            "For a cause the fix does not cover, route a new task/proposal on the owner's board citing the revisit; note the task on it.",
+        ] {
+            assert!(triage.contains(needle), "missing {needle:?} in {triage}");
+        }
+    }
+
+    #[test]
     fn prompts_do_not_pair_review_status_with_reason_flag() {
         let worker = flat(&worker_brief(&board(), &task(7), ""));
         assert!(

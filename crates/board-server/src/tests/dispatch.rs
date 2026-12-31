@@ -15418,6 +15418,7 @@ async fn revalidate_verdict_rejects_stale_candidate_after_concurrent_batched_ver
     let req_b = crate::ops::dispatch::validate_claim(DispatchClaimRequest {
         device: "runner-b".parse().unwrap(),
         free_units: 8,
+        memory: None,
         runners: vec![
             "acp".to_owned(),
             "t3".to_owned(),
@@ -22604,6 +22605,7 @@ async fn revalidate_merge_rejects_stale_candidate_when_review_starts_concurrentl
         crate::ops::dispatch::validate_claim(DispatchClaimRequest {
             device: "runner-merge".parse().unwrap(),
             free_units: 4,
+            memory: None,
             runners: vec!["acp".to_owned(), "deterministic".to_owned()],
             capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
             repos: vec![REPO.to_owned()],
@@ -23318,6 +23320,7 @@ async fn revalidate_review_rejects_stale_candidate_when_merge_starts_concurrentl
         crate::ops::dispatch::validate_claim(DispatchClaimRequest {
             device: "runner-review".parse().unwrap(),
             free_units: 4,
+            memory: None,
             runners: vec!["acp".to_owned(), "deterministic".to_owned()],
             capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
             repos: vec![REPO.to_owned()],
@@ -23649,6 +23652,7 @@ async fn revalidate_merge_rejects_stale_candidate_on_concurrent_void_ready_and_f
         crate::ops::dispatch::validate_claim(DispatchClaimRequest {
             device: "runner-merge-toctou".parse().unwrap(),
             free_units: 4,
+            memory: None,
             runners: vec!["acp".to_owned(), "deterministic".to_owned()],
             capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
             repos: vec![REPO.to_owned()],
@@ -24365,6 +24369,7 @@ async fn revalidate_after_merge_review_rejects_stale_candidate_on_concurrent_eve
         crate::ops::dispatch::validate_claim(DispatchClaimRequest {
             device: "runner-am-review".parse().unwrap(),
             free_units: 4,
+            memory: None,
             runners: vec!["acp".to_owned(), "deterministic".to_owned()],
             capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
             repos: vec![REPO.to_owned()],
@@ -24691,6 +24696,7 @@ async fn multi_claim_excludes_goal_alongside_curate_housekeeping_and_command_on_
                 crate::ops::dispatch::validate_claim(DispatchClaimRequest {
                     device: "mac-multi-goal".parse().unwrap(),
                     free_units: 8,
+                    memory: None,
                     runners: vec!["acp".to_owned(), "deterministic".to_owned()],
                     capabilities: vec!["git:cloneable".to_owned()],
                     repos: vec![REPO.to_owned()],
@@ -24804,6 +24810,7 @@ async fn multi_claim_excludes_goal_alongside_curate_housekeeping_and_command_on_
                 crate::ops::dispatch::validate_claim(DispatchClaimRequest {
                     device: "mac-multi-goal".parse().unwrap(),
                     free_units: 8,
+                    memory: None,
                     runners: vec!["acp".to_owned(), "deterministic".to_owned()],
                     capabilities: vec!["git:cloneable".to_owned()],
                     repos: vec![REPO.to_owned()],
@@ -24864,6 +24871,7 @@ async fn multi_claim_excludes_goal_alongside_curate_housekeeping_and_command_on_
                 crate::ops::dispatch::validate_claim(DispatchClaimRequest {
                     device: "mac-multi-goal".parse().unwrap(),
                     free_units: 8,
+                    memory: None,
                     runners: vec!["acp".to_owned(), "deterministic".to_owned()],
                     capabilities: vec!["git:cloneable".to_owned()],
                     repos: vec![REPO.to_owned()],
@@ -24903,6 +24911,7 @@ async fn multi_claim_excludes_goal_alongside_curate_housekeeping_and_command_on_
                 crate::ops::dispatch::validate_claim(DispatchClaimRequest {
                     device: "mac-multi-goal".parse().unwrap(),
                     free_units: 8,
+                    memory: None,
                     runners: vec!["acp".to_owned(), "deterministic".to_owned()],
                     capabilities: vec!["git:cloneable".to_owned()],
                     repos: vec![REPO.to_owned()],
@@ -24991,6 +25000,7 @@ async fn multi_claim_enforces_per_task_and_multi_task_exclusions_across_rounds()
         crate::ops::dispatch::validate_claim(DispatchClaimRequest {
             device: "mac-multi-excl".parse().unwrap(),
             free_units: 12,
+            memory: None,
             runners: vec!["acp".to_owned(), "deterministic".to_owned()],
             capabilities: vec!["git:cloneable".to_owned()],
             repos: vec![REPO.to_owned()],
@@ -25375,6 +25385,7 @@ async fn multi_claim_grants_disjoint_verdict_and_triage_batches_while_rejecting_
         crate::ops::dispatch::validate_claim(DispatchClaimRequest {
             device: "mac-multi-disjoint".parse().unwrap(),
             free_units: 12,
+            memory: None,
             runners: vec!["acp".to_owned(), "deterministic".to_owned()],
             capabilities: vec!["git:cloneable".to_owned()],
             repos: vec![REPO.to_owned()],
@@ -28868,5 +28879,359 @@ async fn tiered_spillover_preserves_heavy_home_devices_affinity_warm_repo_and_sp
     assert_eq!(
         c_pro_bo["claimed"][0]["task_id"], bo_id,
         "Pro must spill over immediately when higher-tier Air is in spawn_backoff: {c_pro_bo}"
+    );
+}
+
+#[tokio::test]
+async fn memory_pressure_causes_immediate_spillover_and_logs_metrics_in_trail_records() {
+    let t = T::new();
+    let air_tok = create_device(&t, "laptop-air").await;
+    let pro_tok = create_device(&t, "laptop-pro").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "mem-spill", &[REPO], 4).await;
+
+    // Higher-tier Air (pref=20) -> lower-tier Pro (pref=5).
+    for (dev, pref) in [("laptop-air", 20), ("laptop-pro", 5)] {
+        assert_eq!(
+            t.as_user(
+                "PATCH",
+                &format!("/v1/admin/devices/{dev}"),
+                Some(json!({ "preference": pref })),
+            )
+            .await
+            .0
+            .as_u16(),
+            200
+        );
+    }
+
+    let send_hb = |tok: &str, name: &str, units: u32, free: u32, mem: serde_json::Value| {
+        let tok = tok.to_owned();
+        let name = name.to_owned();
+        let t_ref = &t;
+        async move {
+            let (s, resp) = send_as(
+                t_ref,
+                &tok,
+                "PUT",
+                &format!("/v1/devices/{name}/heartbeat"),
+                None,
+                Some(json!({
+                    "os": "macos",
+                    "arch": "arm64",
+                    "capacity": { "weight_units": units, "mem_gib": 16, "cpu_cores": 8 },
+                    "free_units": free,
+                    "memory": mem,
+                    "capabilities": ["git:cloneable"],
+                    "runners": ["acp", "deterministic"],
+                    "repos": [REPO],
+                    "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1", "git-clone-on-demand-v1"]
+                })),
+            )
+            .await;
+            assert_eq!(s, 200, "{resp}");
+        }
+    };
+
+    // 1. Air is healthy (free_pct=65, avail_gib=6.0, pressure_level=1, gate_tripped=false):
+    //    Pro yields via tier_yield and the Trail Rule hold detail records Air's memory metrics.
+    send_hb(
+        &air_tok,
+        "laptop-air",
+        4,
+        4,
+        json!({
+            "total_gib": 16.0,
+            "avail_gib": 6.0,
+            "free_pct": 65.0,
+            "pressure_level": 1,
+            "gate_tripped": false,
+            "startup_reserved_gib": 0.0
+        }),
+    )
+    .await;
+    send_hb(
+        &pro_tok,
+        "laptop-pro",
+        12,
+        12,
+        json!({
+            "total_gib": 48.0,
+            "avail_gib": 24.0,
+            "free_pct": 75.0,
+            "pressure_level": 1,
+            "gate_tripped": false,
+            "startup_reserved_gib": 0.0
+        }),
+    )
+    .await;
+
+    let t1 = t.task(WORKER, "mem-spill", "Memory spillover task 1").await;
+    let (s, c_yield) = claim_as(&t, &pro_tok, default_claim_body("laptop-pro", 12, &[REPO])).await;
+    assert_eq!(s, 200, "{c_yield}");
+    assert!(
+        c_yield["claimed"].as_array().unwrap().is_empty(),
+        "{c_yield}"
+    );
+    let ty_hold = c_yield["holds_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["reason"] == "tier_yield")
+        .unwrap_or_else(|| panic!("expected tier_yield hold summary: {c_yield}"));
+    let ty_detail = ty_hold["detail"].as_str().unwrap();
+    assert!(
+        ty_detail.contains("free_pct=65%")
+            && ty_detail.contains("avail_gib=6.00")
+            && ty_detail.contains("pressure_level=1"),
+        "tier_yield Trail Rule hold must include free_pct, avail_gib, and pressure_level: {ty_detail}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{t1}' AND reason = 'tier_yield' \
+             AND detail LIKE '%free_pct=65%%' AND detail LIKE '%avail_gib=6.00%' AND detail LIKE '%pressure_level=1%'"
+        )),
+        1,
+        "persisted scheduler_holds row must include memory metrics"
+    );
+
+    // 2. Air reports pressure_level=2 (even while still reporting free_units=4 and gate_tripped=false):
+    //    server treats Air as immediately saturated -> Pro claims t1 at t + 0s (0s spillover)
+    //    and records tier_spillover memory metrics on the run_created Trail Rule event!
+    send_hb(
+        &air_tok,
+        "laptop-air",
+        4,
+        4,
+        json!({
+            "total_gib": 16.0,
+            "avail_gib": 2.2,
+            "free_pct": 18.0,
+            "pressure_level": 2,
+            "gate_tripped": false,
+            "startup_reserved_gib": 2.0
+        }),
+    )
+    .await;
+
+    let (s, c_spill1) = claim_as(&t, &pro_tok, default_claim_body("laptop-pro", 12, &[REPO])).await;
+    assert_eq!(s, 200, "{c_spill1}");
+    assert_eq!(
+        c_spill1["claimed"][0]["task_id"], t1,
+        "Pro must claim immediately (0s spillover) when higher-tier Air has pressure_level >= 2: {c_spill1}"
+    );
+    let run1_id = c_spill1["claimed"][0]["run"]["id"].as_str().unwrap();
+    let events1 = t.ok("GET", "/v1/events?since=0", None, None).await;
+    let ev1_payload = events1["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "run_created" && e["task"] == t1)
+        .expect("run_created Trail Rule event for t1")["payload"]
+        .clone();
+    assert_eq!(ev1_payload["run_id"], run1_id);
+    assert_eq!(ev1_payload["tier_spillover"][0]["device"], "laptop-air");
+    assert_eq!(
+        ev1_payload["tier_spillover"][0]["reason"],
+        "memory_pressure"
+    );
+    assert_eq!(ev1_payload["tier_spillover"][0]["free_pct"], 18.0);
+    assert_eq!(ev1_payload["tier_spillover"][0]["avail_gib"], 2.2);
+    assert_eq!(ev1_payload["tier_spillover"][0]["pressure_level"], 2);
+
+    // 3. Air recovers via heartbeat, then trips its hard gate via POST /v1/dispatch/claim
+    //    (gate_tripped=true, pressure_level=1, avail_gib=1.9, free_units=0). Server persists
+    //    that memory snapshot and Pro immediately spills over on t2 at t + 0s!
+    send_hb(
+        &air_tok,
+        "laptop-air",
+        4,
+        4,
+        json!({
+            "total_gib": 16.0,
+            "avail_gib": 6.0,
+            "free_pct": 60.0,
+            "pressure_level": 1,
+            "gate_tripped": false
+        }),
+    )
+    .await;
+    let (s, air_claim) = claim_as(
+        &t,
+        &air_tok,
+        json!({
+            "device": "laptop-air",
+            "free_units": 0,
+            "memory": {
+                "total_gib": 16.0,
+                "avail_gib": 1.9,
+                "free_pct": 16.0,
+                "pressure_level": 1,
+                "gate_tripped": true
+            },
+            "runners": ["deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["housekeeping"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{air_claim}");
+
+    let t2 = t.task(WORKER, "mem-spill", "Memory spillover task 2").await;
+    let (s, c_spill2) = claim_as(&t, &pro_tok, default_claim_body("laptop-pro", 10, &[REPO])).await;
+    assert_eq!(s, 200, "{c_spill2}");
+    assert_eq!(
+        c_spill2["claimed"][0]["task_id"], t2,
+        "Pro must spill over immediately when higher-tier Air reported gate_tripped=true: {c_spill2}"
+    );
+    let events2 = t.ok("GET", "/v1/events?since=0", None, None).await;
+    let ev2_payload = events2["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "run_created" && e["task"] == t2)
+        .expect("run_created Trail Rule event for t2")["payload"]
+        .clone();
+    assert_eq!(
+        ev2_payload["tier_spillover"][0]["reason"],
+        "memory_pressure"
+    );
+    assert_eq!(ev2_payload["tier_spillover"][0]["gate_tripped"], true);
+    assert_eq!(ev2_payload["tier_spillover"][0]["avail_gib"], 1.9);
+    assert_eq!(ev2_payload["tier_spillover"][0]["free_pct"], 16.0);
+}
+
+#[tokio::test]
+async fn memory_gate_tripped_claim_exempts_deterministic_control_runs_and_blocks_llm() {
+    let t = T::new();
+    let air_tok = create_device(&t, "laptop-air").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "mem-det", &[REPO], 4).await;
+
+    assert_eq!(
+        send_as(
+            &t,
+            &air_tok,
+            "PUT",
+            "/v1/devices/laptop-air/heartbeat",
+            None,
+            Some(json!({
+                "os": "macos",
+                "arch": "arm64",
+                "capacity": { "weight_units": 8, "mem_gib": 16, "cpu_cores": 8 },
+                "free_units": 0,
+                "memory": {
+                    "total_gib": 16.0,
+                    "avail_gib": 1.7,
+                    "free_pct": 14.0,
+                    "pressure_level": 2,
+                    "gate_tripped": true
+                },
+                "capabilities": ["git:cloneable"],
+                "runners": ["acp", "deterministic"],
+                "repos": [REPO],
+                "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Ready LLM worker task + ready deterministic housekeeping (answered ask on a gone asker).
+    const GONE_ASKER: &str = "claude:gone-asker";
+    t.register(GONE_ASKER, Some(REPO), None).await;
+    let llm_task = t.task(WORKER, "mem-det", "LLM worker task").await;
+    let hk_task = t.task(WORKER, "mem-det", "Answered ask task").await;
+    assert_eq!(t.claim(GONE_ASKER, &hk_task).await.0, 200);
+    assert_eq!(
+        t.patch(
+            GONE_ASKER,
+            &hk_task,
+            json!({ "status": "blocked", "blocked_reason": "waiting on user" }),
+        )
+        .await
+        .0,
+        200
+    );
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(GONE_ASKER),
+            Some(json!({
+                "board": "mem-det",
+                "task": hk_task,
+                "agent": GONE_ASKER,
+                "kind": "decision",
+                "question": "Pick option?",
+                "options": ["A", "B"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        t.as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": "A" })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{GONE_ASKER}/state"),
+        Some(GONE_ASKER),
+        Some(json!({ "state": "ended", "paused_until": null })),
+    )
+    .await;
+
+    // Claiming with free_units=0 and gate_tripped=true must block the LLM worker (Capacity)
+    // while still granting the deterministic Housekeeping control run.
+    let (s, resp) = claim_as(
+        &t,
+        &air_tok,
+        json!({
+            "device": "laptop-air",
+            "free_units": 0,
+            "memory": {
+                "total_gib": 16.0,
+                "avail_gib": 1.7,
+                "free_pct": 14.0,
+                "pressure_level": 2,
+                "gate_tripped": true
+            },
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "housekeeping"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    let claimed = resp["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "expected only deterministic control run: {resp}"
+    );
+    assert_eq!(claimed[0]["run"]["kind"], "housekeeping");
+    assert_eq!(claimed[0]["task_id"], hk_task);
+    assert!(
+        resp["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "capacity"),
+        "LLM worker {llm_task} must be held on capacity when gate_tripped clamps free_units=0: {resp}"
     );
 }

@@ -538,6 +538,15 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 (
+                    "parent",
+                    json!({
+                        "type": ["string", "null"],
+                        "maxLength": TASK_ID_MAX,
+                        "description": "Parent task id (same board); null or none clears.",
+                    }),
+                    false,
+                ),
+                (
                     "owner",
                     s("Hand over to agent id (not open/closed).", AGENT_ID_MAX),
                     false,
@@ -1273,7 +1282,7 @@ pub async fn serve(home: Home, explicit_agent: Option<String>, register: bool) -
         antigravity_pid_overrides_env,
     ) = tokio::task::spawn_blocking(move || {
         let env = |name: &str| std::env::var(name).ok();
-        let table = crate::identity::SystemProcesses::read().ok();
+        let table = crate::identity::read_process_table();
         let me = std::process::id();
         let nested = crate::identity::is_nested_in_env(table.as_ref(), me, env);
         let mut default =
@@ -1658,6 +1667,7 @@ impl BoardMcp {
                     wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?,
                     repo: ops::parse_repo_change(a.repo.as_deref())?,
                     proposal: a.proposal,
+                    parent: ops::parse_parent_change(a.parent.as_deref())?,
                 };
                 ops::task_update(&ctx, &a.id, changes).await?
             }
@@ -2146,6 +2156,9 @@ struct UpdateArgs {
     /// `null` clears it, as `none` does.
     #[serde(default, deserialize_with = "null_as_none")]
     repo: Option<String>,
+    /// `null` clears it, as `none` does.
+    #[serde(default, deserialize_with = "null_as_none")]
+    parent: Option<String>,
     /// `null` clears it.
     #[serde(default, deserialize_with = "board_proto::present")]
     rank: Option<Option<u32>>,

@@ -41,10 +41,11 @@ board and explain why; do not ask the user.
 
 - Never drop an item, mark done without resolving, or leave open unresolved. Resolve it, or
   block with an ask.
-- If a fix has an open revisit (`board ls --board <owner> --open --search "Revisit:"`),
-  route `--routed <revisit>` (no new task), with or without `recurs`. For a `signal`, note
-  count and window on the revisit; keep `not_before` unless p1 harm or count exceeds the
-  whole-window bar (bar rate * deploy-to-`not_before` span).
+- Open revisit (`board ls --board <owner> --open --search "Revisit:"`): for the fix's
+  target cause, `--routed <revisit>` (no new task, with/without `recurs`); for `signal`,
+  note count/window, keep `not_before` unless p1 harm or > whole-window bar
+  (rate * deploy-to-`not_before`). For a cause the fix does not cover, route a new
+  task/proposal on the owner's board citing the revisit; note the task on it.
 - A recurring item (`recurs` set) goes back to the same owner, never as a `duplicate` of
   the closed item: route to any open revisit, else earlier task's board citing it.
 - If the owner declined or merged a routed proposal, its verdict note answers reporters;

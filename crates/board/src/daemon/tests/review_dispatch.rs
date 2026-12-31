@@ -505,6 +505,7 @@ async fn pull_dispatch_review_applies_adaptive_thought_level_end_to_end() {
                         expedited: None,
                         wait_for_device: None,
                         proposal: None,
+                        parent: None,
                     },
                 )
                 .await
@@ -634,6 +635,7 @@ async fn pull_dispatch_review_applies_adaptive_thought_level_end_to_end() {
                     expedited: None,
                     wait_for_device: None,
                     proposal: None,
+                    parent: None,
                 },
             )
             .await
@@ -859,6 +861,7 @@ async fn pull_dispatch_review_applies_adaptive_thought_level_end_to_end() {
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -1052,6 +1055,7 @@ async fn pull_dispatch_review_applies_adaptive_thought_level_end_to_end() {
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -1491,6 +1495,7 @@ async fn pull_dispatch_patch_id_review_carryover_advances_clean_rebase_and_falls
                             expedited: None,
                             wait_for_device: None,
                             proposal: None,
+                            parent: None,
                         },
                     )
                     .await
@@ -1609,6 +1614,7 @@ async fn pull_dispatch_patch_id_review_carryover_advances_clean_rebase_and_falls
                             expedited: None,
                             wait_for_device: None,
                             proposal: None,
+                            parent: None,
                         },
                     )
                     .await
@@ -1852,6 +1858,7 @@ async fn pull_dispatch_patch_id_review_carryover_advances_clean_rebase_and_falls
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -2102,6 +2109,7 @@ async fn review_dispatch_paths_ignore_unrelated_pr_urls_and_preserve_own_pr() {
                         expedited: None,
                         wait_for_device: None,
                         proposal: None,
+                        parent: None,
                     },
                 )
                 .await
@@ -2427,6 +2435,7 @@ async fn review_dispatch_paths_ignore_unrelated_pr_urls_and_preserve_own_pr() {
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await

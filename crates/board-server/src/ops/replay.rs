@@ -385,6 +385,7 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
             arch: None,
             capacity,
             free_units: None,
+            memory: None,
             capabilities: capabilities.clone(),
             runners: runners.clone(),
             repos: repos.clone(),

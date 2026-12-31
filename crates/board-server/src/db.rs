@@ -80,6 +80,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0062_run_reason.sql"),
     include_str!("../migrations/0063_board_requires.sql"),
     include_str!("../migrations/0064_ask_task_change.sql"),
+    include_str!("../migrations/0065_device_memory.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
