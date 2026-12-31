@@ -344,6 +344,7 @@ async fn dispatch_claim_enumerates_and_filters_while_a_write_holds_the_writer() 
     let req = crate::ops::dispatch::validate_claim(board_proto::DispatchClaimRequest {
         device: "runner-a".parse().unwrap(),
         free_units: 8,
+        memory: None,
         runners: vec!["acp".to_owned(), "deterministic".to_owned()],
         capabilities: Vec::new(),
         repos: vec![REPO.to_owned()],
@@ -405,6 +406,7 @@ async fn concurrent_dispatch_claim_revalidates_atomically_under_race() {
         crate::ops::dispatch::validate_claim(DispatchClaimRequest {
             device: device.parse().unwrap(),
             free_units,
+            memory: None,
             runners: vec!["acp".to_owned(), "deterministic".to_owned()],
             capabilities: Vec::new(),
             repos: vec![REPO.to_owned()],
@@ -785,6 +787,7 @@ async fn worker_revalidation_rejects_concurrent_scheduling_field_edits() {
         crate::ops::dispatch::validate_claim(DispatchClaimRequest {
             device: device.parse().unwrap(),
             free_units: 8,
+            memory: None,
             runners: vec!["acp".to_owned(), "claude".to_owned()],
             capabilities: Vec::new(),
             repos: vec![REPO.to_owned()],

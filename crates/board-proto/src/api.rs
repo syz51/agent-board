@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentId, AgentRole, AgentState, Ask, AskKind, AutotuneDecision, AutotuneMode, BoardKind,
-    BoardSlug, BoardStatus, ConflictKeySpec, DeployMode, DeviceCapacity, DeviceName, DeviceRole,
-    DeviceStatus, Dispatch, DispatchHoldSummary, Event, Evidence, EvidenceKind, FeedbackActivity,
-    FeedbackSource, HousekeepingAction, JudgeKind, NoteKind, Priority, QuotaBucketRef,
-    RequestActor, ResolutionKind, ResourceWeight, Run, RunEventKind, RunId, RunKind, RunOrigin,
-    RunState, Runtime, Said, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint,
-    TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp,
-    TokenUsage, UsageWindow, default_run_cost_units,
+    BoardSlug, BoardStatus, ConflictKeySpec, DeployMode, DeviceCapacity, DeviceMemorySnapshot,
+    DeviceName, DeviceRole, DeviceStatus, Dispatch, DispatchHoldSummary, Event, Evidence,
+    EvidenceKind, FeedbackActivity, FeedbackSource, HousekeepingAction, JudgeKind, NoteKind,
+    Priority, QuotaBucketRef, RequestActor, ResolutionKind, ResourceWeight, Run, RunEventKind,
+    RunId, RunKind, RunOrigin, RunState, Runtime, Said, SchedulerPolicy, SchedulerWeights,
+    ScoreBreakdown, Taint, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize,
+    TaskStatus, Timestamp, TokenUsage, UsageWindow, default_run_cost_units,
 };
 
 /// `POST /v1/agents`: register or refresh the calling agent (idempotent).
@@ -1581,7 +1581,7 @@ pub struct HarnessListHold {
 /// `PUT /v1/devices/{name}/heartbeat`: device-self live capability and capacity report.
 /// Only the device's own bearer token (or a `--user` token) may send it. Admin fields
 /// (`role`, `taints`, `preference`, `drain`) are never accepted here.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceHeartbeat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
@@ -1591,6 +1591,8 @@ pub struct DeviceHeartbeat {
     pub capacity: Option<DeviceCapacity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_units: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<DeviceMemorySnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1916,10 +1918,12 @@ pub struct CancelRunResponse {
 }
 
 /// `POST /v1/dispatch/claim`: atomic Admission -> Filter -> Score -> Lease grant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DispatchClaimRequest {
     pub device: DeviceName,
     pub free_units: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<DeviceMemorySnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runners: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

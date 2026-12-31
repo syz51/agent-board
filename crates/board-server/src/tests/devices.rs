@@ -2455,3 +2455,96 @@ async fn patch_clearing_wait_for_device_auto_resumes_blocked_tasks_and_preserves
         format!("waiting on ask #{ask_id}")
     );
 }
+
+#[tokio::test]
+async fn heartbeat_persists_device_memory_snapshot_and_validates_bounds() {
+    let t = T::new();
+    let (_, dev) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "laptop-air" })),
+        )
+        .await;
+    let tok = dev["token"].as_str().unwrap().to_owned();
+    let bearer = format!("Bearer {tok}");
+
+    // 1. Valid macOS memory snapshot persists and appears on GET /v1/devices.
+    let (s, hb_resp) = t
+        .send(
+            "PUT",
+            "/v1/devices/laptop-air/heartbeat",
+            &[("authorization", bearer.as_str())],
+            Some(json!({
+                "os": "macos",
+                "arch": "arm64",
+                "capacity": { "weight_units": 8, "mem_gib": 16, "cpu_cores": 8 },
+                "free_units": 4,
+                "memory": {
+                    "total_gib": 16.0,
+                    "avail_gib": 5.25,
+                    "free_pct": 42.0,
+                    "pressure_level": 1,
+                    "swap_used_gib": 0.5,
+                    "gate_tripped": false,
+                    "startup_reserved_gib": 2.0
+                }
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{hb_resp}");
+    assert_eq!(hb_resp["memory"]["total_gib"], 16.0);
+    assert_eq!(hb_resp["memory"]["avail_gib"], 5.25);
+    assert_eq!(hb_resp["memory"]["free_pct"], 42.0);
+    assert_eq!(hb_resp["memory"]["pressure_level"], 1);
+    assert_eq!(hb_resp["memory"]["swap_used_gib"], 0.5);
+    assert_eq!(hb_resp["memory"]["gate_tripped"], false);
+    assert_eq!(hb_resp["memory"]["startup_reserved_gib"], 2.0);
+
+    let (s, list) = t.as_user("GET", "/v1/devices", None).await;
+    assert_eq!(s.as_u16(), 200, "{list}");
+    let listed = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "laptop-air")
+        .expect("laptop-air in GET /v1/devices");
+    assert_eq!(listed["memory"]["avail_gib"], 5.25);
+    assert_eq!(listed["memory"]["startup_reserved_gib"], 2.0);
+
+    // 2. Heartbeat without `memory` clears stored snapshot so downgraded clients do not keep
+    //    stale gate_tripped=true state.
+    let (s, cleared) = t
+        .send(
+            "PUT",
+            "/v1/devices/laptop-air/heartbeat",
+            &[("authorization", bearer.as_str())],
+            Some(json!({ "os": "macos", "free_units": 4 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{cleared}");
+    assert!(cleared.get("memory").is_none(), "{cleared}");
+
+    // 3. Out-of-range memory metrics fail boundary validation with 400 invalid + next hint.
+    for bad in [
+        json!({ "memory": { "avail_gib": -1.0 } }),
+        json!({ "memory": { "free_pct": 105.0 } }),
+        json!({ "memory": { "psi_some_avg10": -0.5 } }),
+        json!({ "memory": { "pressure_level": 99 } }),
+    ] {
+        let (s, err) = t
+            .send(
+                "PUT",
+                "/v1/devices/laptop-air/heartbeat",
+                &[("authorization", bearer.as_str())],
+                Some(bad),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 400, "{err}");
+        assert_eq!(err["code"], "invalid", "{err}");
+        assert!(
+            err["next"].as_str().is_some_and(|n| !n.is_empty()),
+            "validation error must include actionable next hint: {err}"
+        );
+    }
+}

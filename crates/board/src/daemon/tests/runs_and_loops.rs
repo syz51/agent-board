@@ -7502,3 +7502,199 @@ device = "test-mac"
         "expected schedules clear info log: {infos3:?}"
     );
 }
+
+#[tokio::test]
+async fn daemon_memory_gate_startup_reservation_hysteresis_trail_and_deterministic_exemption() {
+    use crate::daemon::memory_gate::{MemoryGatePlatform, MemoryProbe, OsMemoryReading};
+    use std::sync::Mutex;
+
+    struct FakeMemoryProbe(Mutex<Option<OsMemoryReading>>);
+
+    impl FakeMemoryProbe {
+        fn set(&self, reading: OsMemoryReading) {
+            *self.0.lock().unwrap() = Some(reading);
+        }
+    }
+
+    impl MemoryProbe for FakeMemoryProbe {
+        fn probe(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<OsMemoryReading>> + Send + '_>>
+        {
+            let val = self.0.lock().unwrap().clone();
+            Box::pin(async move { val })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = Home::at(tmp.path().join("home"));
+    let config = Config {
+        server: Some("http://127.0.0.1:1".to_owned()),
+        device: Some("laptop-air".parse().unwrap()),
+        weight_units: Some(8),
+        reserve_runs: Some(0),
+        ..Config::default()
+    };
+    let client = Client::new(
+        config.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config,
+        device: "laptop-air".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let now: Timestamp = "2026-12-31T16:00:00Z".parse().unwrap();
+    let probe = Arc::new(FakeMemoryProbe(Mutex::new(Some(OsMemoryReading {
+        platform: MemoryGatePlatform::MacOs,
+        total_gib: Some(16.0),
+        avail_gib: Some(7.5),
+        free_pct: Some(55.0),
+        pressure_level: Some(1),
+        swap_used_gib: Some(0.2),
+        psi_some_avg10: None,
+        psi_full_avg10: None,
+    }))));
+
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+        .with_clock(Arc::new(move || now))
+        .with_memory_probe(probe.clone());
+
+    // 1. Healthy probe + recent managed run (2 units started 20s ago -> 2.0 GiB startup reserve):
+    //    floor=2.5 GiB, avail=7.5 GiB, reserved=2.0 GiB => mem_free = floor((7.5 - 2.5 - 2.0)/1.0) = 3.
+    //    compute_free = 8 - 2 = 6 -> effective_free = min(6, 3) = 3!
+    let run_id: RunId = "run-000000000000000000000091".parse().unwrap();
+    daemon.state.managed_runs.insert(
+        run_id.clone(),
+        ManagedRun {
+            run_id: run_id.clone(),
+            board: "app".parse().unwrap(),
+            kind: RunKind::Worker,
+            task_id: None,
+            tasks: Vec::new(),
+            runner: "acp".to_owned(),
+            native_id: None,
+            agent_id: None,
+            repo: None,
+            project: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "worker".to_owned(),
+            started_at: now - TimeDelta::seconds(20),
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+    daemon.sync_resource_ledger(now);
+    assert!(!daemon.refresh_memory_gate(now).await);
+    let hb = daemon.build_heartbeat_at(now);
+    assert_eq!(hb.free_units, Some(3));
+    let mem = hb
+        .memory
+        .as_ref()
+        .expect("heartbeat includes memory snapshot");
+    assert_eq!(mem.avail_gib, Some(7.5));
+    assert_eq!(mem.startup_reserved_gib, Some(2.0));
+    assert!(!mem.gate_tripped);
+
+    // After 95s (> 90s startup window), startup reservation expires -> mem_free = floor((7.5-2.5)/1.0) = 5.
+    let later = now + TimeDelta::seconds(75);
+    let hb_after_window = daemon.build_heartbeat_at(later);
+    assert_eq!(hb_after_window.free_units, Some(5));
+    assert_eq!(
+        hb_after_window
+            .memory
+            .as_ref()
+            .unwrap()
+            .startup_reserved_gib,
+        Some(0.0)
+    );
+
+    // 2. Pressure spikes -> gate trips, clamps effective_free=0, sets gate_tripped=true,
+    //    and writes a durable Trail Rule record in daemon-drops.jsonl.
+    probe.set(OsMemoryReading {
+        platform: MemoryGatePlatform::MacOs,
+        total_gib: Some(16.0),
+        avail_gib: Some(2.1),
+        free_pct: Some(17.0),
+        pressure_level: Some(2),
+        swap_used_gib: Some(1.4),
+        psi_some_avg10: None,
+        psi_full_avg10: None,
+    });
+    assert!(daemon.refresh_memory_gate(later).await);
+    assert!(daemon.memory_gate_tripped());
+    assert!(daemon.weighted_full(1));
+    assert!(!daemon.weighted_full(0));
+    let hb_tripped = daemon.build_heartbeat_at(later);
+    assert_eq!(hb_tripped.free_units, Some(0));
+    assert!(hb_tripped.memory.as_ref().unwrap().gate_tripped);
+
+    // 3. Clear thresholds met at later+10s, still tripped at later+39s (29s dwell),
+    //    clears at later+40s (30s dwell) with a second Trail Rule record.
+    probe.set(OsMemoryReading {
+        platform: MemoryGatePlatform::MacOs,
+        total_gib: Some(16.0),
+        avail_gib: Some(6.0),
+        free_pct: Some(50.0),
+        pressure_level: Some(1),
+        swap_used_gib: Some(0.4),
+        psi_some_avg10: None,
+        psi_full_avg10: None,
+    });
+    assert!(
+        !daemon
+            .refresh_memory_gate(later + TimeDelta::seconds(10))
+            .await
+    );
+    assert!(daemon.memory_gate_tripped());
+    assert!(
+        !daemon
+            .refresh_memory_gate(later + TimeDelta::seconds(39))
+            .await
+    );
+    assert!(daemon.memory_gate_tripped());
+    assert!(
+        daemon
+            .refresh_memory_gate(later + TimeDelta::seconds(40))
+            .await
+    );
+    assert!(!daemon.memory_gate_tripped());
+    let hb_cleared = daemon.build_heartbeat_at(later + TimeDelta::seconds(40));
+    assert_eq!(hb_cleared.free_units, Some(3)); // floor((6.0 - 2.5)/1.0) = 3 < compute_free=6
+    assert!(!hb_cleared.memory.as_ref().unwrap().gate_tripped);
+
+    // Verify durable Trail Rule records in `$BOARD_HOME/state/daemon-drops.jsonl`.
+    let drops_raw = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = drops_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let tripped = records
+        .iter()
+        .find(|r| r["kind"] == "memory_gate_tripped")
+        .expect("memory_gate_tripped Trail Rule record");
+    assert_eq!(tripped["subject"]["pressure_level"], 2);
+    assert_eq!(tripped["subject"]["avail_gib"], 2.1);
+    assert_eq!(tripped["subject"]["free_pct"], 17.0);
+    assert!(tripped["subject"]["thresholds"]["trip_avail_gib"] == 2.5);
+
+    let cleared = records
+        .iter()
+        .find(|r| r["kind"] == "memory_gate_cleared")
+        .expect("memory_gate_cleared Trail Rule record");
+    assert_eq!(cleared["subject"]["dwell_secs"], 30);
+    assert_eq!(cleared["subject"]["avail_gib"], 6.0);
+    assert_eq!(cleared["subject"]["free_pct"], 50.0);
+}

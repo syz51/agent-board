@@ -3332,6 +3332,7 @@ mod tests {
             arch: None,
             capacity: None,
             free_units: None,
+            memory: None,
             capabilities: Vec::new(),
             runners: Vec::new(),
             repos: Vec::new(),
