@@ -9583,3 +9583,217 @@ async fn reconcile_preserves_quota_paused_waiting_worker_on_blocked_auto_false_t
         "after paused_until passes, reconcile(now) must cancel untracked paused worker"
     );
 }
+
+#[tokio::test]
+async fn reconcile_stale_local_runs_cancels_pre_running_acp_intent_without_orphaning() {
+    use board::local_db::LocalRunRecord;
+    use board_proto::ConflictKeySpec;
+
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 2).await;
+    let task_leased = server
+        .add_ready_task(&board, "Stuck leased ACP intent")
+        .await;
+    let task_starting = server
+        .add_ready_task(&board, "Stuck starting ACP without session")
+        .await;
+    let task_running = server.add_ready_task(&board, "Dead running ACP run").await;
+
+    let mut node = spawn_device_node(&server, "intel-mbp", 8, 2, None);
+    let dev_client = server.device_client(&node.token, None);
+    let now = server.now();
+
+    // 1. ACP run stuck in `Leased` on server + `Intent` locally (no session handle — e.g.
+    //    `reconcile_budget` timed out during slow `git fetch` / worktree prep). Must become
+    //    `Cancelled`, NOT `Orphaned` (`agent-board-1210`).
+    let leased_acp = dev_client
+        .create_run(&CreateRun {
+            task_id: Some(task_leased.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Worker,
+            origin: RunOrigin::Managed,
+            device: "intel-mbp".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: Some(RunState::Leased),
+            lease_ttl_secs: Some(180),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("stuck leased acp".to_owned()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: vec![ConflictKeySpec {
+                key: format!("task:{task_leased}:work"),
+                max: 1,
+            }],
+        })
+        .await
+        .unwrap();
+
+    // 2. ACP run stuck in `Starting` on server + `Starting` locally with no session handle.
+    //    Also never launched an agent turn -> `Cancelled`, NOT `Orphaned`.
+    let starting_acp = dev_client
+        .create_run(&CreateRun {
+            task_id: Some(task_starting.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Review,
+            origin: RunOrigin::Managed,
+            device: "intel-mbp".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: Some(RunState::Starting),
+            lease_ttl_secs: Some(180),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("stuck starting acp".to_owned()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // 3. ACP run that actually reached `Running` with a session handle whose process died ->
+    //    must still be marked `Orphaned`.
+    let running_acp = dev_client
+        .create_run(&CreateRun {
+            task_id: Some(task_running.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Worker,
+            origin: RunOrigin::Managed,
+            device: "intel-mbp".parse().unwrap(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(180),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("dead running acp".to_owned()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    for rec in [
+        LocalRunRecord {
+            run_id: leased_acp.id.to_string(),
+            task_id: Some(task_leased.clone()),
+            board: board.clone(),
+            kind: "worker".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Intent,
+            lease_expires_at: leased_acp.lease_expires_at,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        },
+        LocalRunRecord {
+            run_id: starting_acp.id.to_string(),
+            task_id: Some(task_starting.clone()),
+            board: board.clone(),
+            kind: "review".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Starting,
+            lease_expires_at: starting_acp.lease_expires_at,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        },
+        LocalRunRecord {
+            run_id: running_acp.id.to_string(),
+            task_id: Some(task_running.clone()),
+            board: board.clone(),
+            kind: "worker".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some("sess-dead-running".to_owned()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: Some(999_999),
+            process_identity: None,
+            state: LocalRunState::Running,
+            lease_expires_at: running_acp.lease_expires_at,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        },
+    ] {
+        node.daemon.db().upsert_local_run(&rec).unwrap();
+    }
+
+    let reconciled = node.daemon.reconcile_stale_local_runs(now).await;
+    assert_eq!(reconciled, 3);
+
+    let user = server.user_client();
+    let leased_after = user.get_run(&leased_acp.id).await.unwrap();
+    assert_eq!(
+        leased_after.state,
+        RunState::Cancelled,
+        "pre-running Leased/Intent ACP run must be Cancelled, not Orphaned: {leased_after:?}"
+    );
+    assert!(
+        leased_after.conflict_locks.is_empty(),
+        "conflict locks must be released on cancel"
+    );
+    assert_eq!(
+        node.daemon
+            .db()
+            .get_local_run(leased_acp.id.as_str())
+            .unwrap()
+            .unwrap()
+            .state,
+        LocalRunState::Cancelled
+    );
+
+    let starting_after = user.get_run(&starting_acp.id).await.unwrap();
+    assert_eq!(
+        starting_after.state,
+        RunState::Cancelled,
+        "pre-running Starting ACP run without session handle must be Cancelled, not Orphaned: {starting_after:?}"
+    );
+    assert_eq!(
+        node.daemon
+            .db()
+            .get_local_run(starting_acp.id.as_str())
+            .unwrap()
+            .unwrap()
+            .state,
+        LocalRunState::Cancelled
+    );
+
+    let running_after = user.get_run(&running_acp.id).await.unwrap();
+    assert_eq!(
+        running_after.state,
+        RunState::Orphaned,
+        "dead Running ACP run must remain Orphaned: {running_after:?}"
+    );
+    assert_eq!(
+        node.daemon
+            .db()
+            .get_local_run(running_acp.id.as_str())
+            .unwrap()
+            .unwrap()
+            .state,
+        LocalRunState::Orphaned
+    );
+}

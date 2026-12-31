@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Headroom reserved inside `reconcile_budget` to cancel a stalled pre-spawn run and
+/// finish `reconcile_pull` housekeeping before `reconcile_logged` drops the future.
+const SPAWN_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
+
 /// Completion summary returned by a background deterministic `after-merge-deploy` task.
 #[derive(Debug, Clone)]
 pub(super) struct BgMergeResult {
@@ -88,6 +92,17 @@ pub(super) struct ClaimedExecution {
     pub(super) missing_project_held: bool,
     pub(super) runner_auth_backed_off: bool,
     pub(super) stop_pull_tick: bool,
+}
+
+/// Out-of-band progress captured across [`Daemon::spawn_claimed_llm_run`] so a
+/// `reconcile_budget` timeout that drops the future after worktree creation or
+/// [`Runner::spawn`] can still cancel/close the live runner session, terminate any detached
+/// process group, and clean up the worktree before cancelling the server run.
+#[derive(Default)]
+pub(super) struct SpawnProgress {
+    pub(super) worktree_id: Option<String>,
+    pub(super) runner: Option<Arc<dyn Runner>>,
+    pub(super) handle: Option<RunHandle>,
 }
 
 #[derive(Debug)]
@@ -605,7 +620,12 @@ impl Daemon {
             let mut newly_runner_auth_backed_off = false;
             for claimed in resp.claimed {
                 let exec = self
-                    .execute_claimed_run(claimed, now, &mut merge_deferred_this_tick)
+                    .execute_claimed_run_with_deadline(
+                        claimed,
+                        now,
+                        Some(reconcile_deadline),
+                        &mut merge_deferred_this_tick,
+                    )
                     .await;
                 deferred_merge |= exec.deferred_merge;
                 deferred_review |= exec.deferred_review;
@@ -872,10 +892,26 @@ impl Daemon {
 
     /// Executes one `ClaimedRun` returned by `POST /v1/dispatch/claim` with write-before-act
     /// intent persistence in `daemon.db` (`local_runs` + `resource_ledger`).
+    #[cfg(test)]
     pub(super) async fn execute_claimed_run(
         &mut self,
         claimed: ClaimedRun,
         now: Timestamp,
+        merge_deferred_this_tick: &mut BTreeMap<TaskId, Option<(Timestamp, i64)>>,
+    ) -> ClaimedExecution {
+        self.execute_claimed_run_with_deadline(claimed, now, None, merge_deferred_this_tick)
+            .await
+    }
+
+    /// Executes one `ClaimedRun`, optionally bounding LLM spawn preparation inside
+    /// `reconcile_deadline - SPAWN_CLEANUP_MARGIN` so a slow `git fetch` / `gh` / `acp`
+    /// startup cancels cleanly (releasing server conflict locks and avoiding an untracked
+    /// `Intent` row) before `reconcile_logged`'s outer timeout drops the future.
+    pub(super) async fn execute_claimed_run_with_deadline(
+        &mut self,
+        claimed: ClaimedRun,
+        now: Timestamp,
+        reconcile_deadline: Option<tokio::time::Instant>,
         merge_deferred_this_tick: &mut BTreeMap<TaskId, Option<(Timestamp, i64)>>,
     ) -> ClaimedExecution {
         let run_id = claimed.run.id.clone();
@@ -941,12 +977,36 @@ impl Daemon {
             | RunKind::Curate
             | RunKind::Command => {
                 let mut observed_task_stamp: Option<(Timestamp, i64)> = None;
-                match self
-                    .spawn_claimed_llm_run(&claimed, &mut local_run, &mut observed_task_stamp, now)
+                let mut spawn_progress = SpawnProgress::default();
+                let spawn_outcome = if let Some(deadline) = reconcile_deadline {
+                    let spawn_budget = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .saturating_sub(SPAWN_CLEANUP_MARGIN);
+                    tokio::time::timeout(
+                        spawn_budget,
+                        self.spawn_claimed_llm_run(
+                            &claimed,
+                            &mut local_run,
+                            &mut observed_task_stamp,
+                            &mut spawn_progress,
+                            now,
+                        ),
+                    )
                     .await
-                {
-                    Ok(exec) => exec,
-                    Err(err) => {
+                } else {
+                    Ok(self
+                        .spawn_claimed_llm_run(
+                            &claimed,
+                            &mut local_run,
+                            &mut observed_task_stamp,
+                            &mut spawn_progress,
+                            now,
+                        )
+                        .await)
+                };
+                match spawn_outcome {
+                    Ok(Ok(exec)) => exec,
+                    Ok(Err(err)) => {
                         tracing::warn!(
                             "spawning claimed {} run {run_id} on {}: {err:#}",
                             run_kind_str(claimed.run.kind),
@@ -965,6 +1025,31 @@ impl Daemon {
                             stop_pull_tick: true,
                             ..ClaimedExecution::default()
                         }
+                    }
+                    Err(_) => {
+                        // If spawn already succeeded and registered the live run in `managed_runs`
+                        // before hitting the deadline during post-spawn start-note delivery, keep
+                        // the live run intact and stop claiming further work this tick.
+                        if self.state.managed_runs.contains_key(&run_id) {
+                            tracing::warn!(
+                                "post-spawn housekeeping for {} run {run_id} on {} exceeded reconcile_budget margin; keeping live run and ending pull tick",
+                                run_kind_str(claimed.run.kind),
+                                claimed.board
+                            );
+                            return ClaimedExecution {
+                                stop_pull_tick: true,
+                                ..ClaimedExecution::default()
+                            };
+                        }
+                        self.cleanup_timed_out_llm_spawn(
+                            &claimed,
+                            &local_run,
+                            observed_task_stamp,
+                            &mut spawn_progress,
+                            reconcile_deadline,
+                            now,
+                        )
+                        .await
                     }
                 }
             }
@@ -1772,26 +1857,277 @@ impl Daemon {
         self.state.managed_runs.remove(run_id);
     }
 
+    async fn cleanup_timed_out_llm_spawn(
+        &mut self,
+        claimed: &ClaimedRun,
+        local_run: &LocalRunRecord,
+        observed_task_stamp: Option<(Timestamp, i64)>,
+        spawn_progress: &mut SpawnProgress,
+        reconcile_deadline: Option<tokio::time::Instant>,
+        now: Timestamp,
+    ) -> ClaimedExecution {
+        let run_id = &claimed.run.id;
+        let had_spawned_handle = spawn_progress.handle.is_some();
+        let phase_label = if had_spawned_handle {
+            "post-spawn registration"
+        } else {
+            "pre-spawn preparation"
+        };
+        let reason = format!(
+            "cancelled claimed {} run {run_id} ({}) after {phase_label} exceeded reconcile_budget ({}s with {}s cleanup margin)",
+            run_kind_str(claimed.run.kind),
+            claimed.run.runner,
+            self.timing.reconcile_budget.as_secs(),
+            SPAWN_CLEANUP_MARGIN.as_secs(),
+        );
+        tracing::warn!("{}: {reason}", claimed.board);
+        // Trail Rule: record before tearing down local runner/worktree or cancelling server state.
+        self.record_drop(
+            "reconcile_budget_spawn_cancelled",
+            Some(&claimed.board),
+            claimed.task_id.as_ref(),
+            spawn_progress
+                .handle
+                .as_ref()
+                .and_then(|h| h.agent_id.as_ref()),
+            &reason,
+            serde_json::json!({
+                "run_id": run_id,
+                "kind": claimed.run.kind,
+                "runner": claimed.run.runner,
+                "local_state": local_run.state,
+                "phase": phase_label,
+                "spawned_session": spawn_progress.handle.as_ref().map(|h| h.native_id.as_str()),
+                "worktree_id": spawn_progress.worktree_id.as_deref(),
+                "reconcile_budget_secs": self.timing.reconcile_budget.as_secs(),
+            }),
+            now,
+        );
+
+        let initial_db_row = self.db.get_local_run(run_id.as_str()).ok().flatten();
+        let handle = spawn_progress.handle.take().or_else(|| {
+            let rec = initial_db_row.as_ref()?;
+            let sid = rec.session_id.as_deref()?;
+            let mut h = RunHandle::new(&rec.runner, sid);
+            if let Some(wd) = &rec.worktree_path {
+                h = h.with_workdir(wd);
+            }
+            Some(h)
+        });
+        let runner = spawn_progress.runner.take().or_else(|| {
+            let kind = handle
+                .as_ref()
+                .map(|h| h.runner.as_str())
+                .unwrap_or(claimed.run.runner.as_str());
+            self.runners.resolve(Some(kind)).ok()
+        });
+
+        let mut runner_cancelled = false;
+        if let (Some(runner), Some(handle)) = (runner.as_ref(), handle.as_ref()) {
+            let cancel_budget = reconcile_deadline
+                .map(|d| {
+                    d.saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_secs(2))
+                        .max(Duration::from_millis(200))
+                })
+                .unwrap_or(Duration::from_secs(2));
+            match tokio::time::timeout(cancel_budget, runner.cancel(handle, &reason)).await {
+                Ok(Ok(())) => {
+                    self.invalidate_interactive_running_cache();
+                    runner_cancelled = true;
+                }
+                Ok(Err(cancel_err)) => {
+                    tracing::warn!(
+                        "post-spawn timeout cancel of {} ({}) failed ({cancel_err:#})",
+                        run_id,
+                        handle.native_id
+                    );
+                    self.record_drop(
+                        "pull_post_spawn_cancel_failed",
+                        Some(&claimed.board),
+                        claimed.task_id.as_ref(),
+                        handle.agent_id.as_ref(),
+                        &format!(
+                            "could not cancel timed-out {} session {}: {cancel_err:#}",
+                            handle.runner, handle.native_id
+                        ),
+                        serde_json::json!({
+                            "run_id": run_id,
+                            "native_id": handle.native_id,
+                            "worktree_id": spawn_progress.worktree_id.as_deref(),
+                            "reason": reason,
+                        }),
+                        now,
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "post-spawn timeout cancel of {} ({}) timed out after {}ms",
+                        run_id,
+                        handle.native_id,
+                        cancel_budget.as_millis()
+                    );
+                    self.record_drop(
+                        "pull_post_spawn_cancel_failed",
+                        Some(&claimed.board),
+                        claimed.task_id.as_ref(),
+                        handle.agent_id.as_ref(),
+                        &format!(
+                            "cancelling timed-out {} session {} timed out after {}ms",
+                            handle.runner,
+                            handle.native_id,
+                            cancel_budget.as_millis()
+                        ),
+                        serde_json::json!({
+                            "run_id": run_id,
+                            "native_id": handle.native_id,
+                            "worktree_id": spawn_progress.worktree_id.as_deref(),
+                            "reason": reason,
+                        }),
+                        now,
+                    );
+                }
+            }
+            let close_budget = reconcile_deadline
+                .map(|d| {
+                    d.saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_secs(1))
+                        .max(Duration::from_millis(200))
+                })
+                .unwrap_or(Duration::from_secs(1));
+            let _ = tokio::time::timeout(close_budget, runner.close(handle)).await;
+        }
+
+        // Re-check `daemon.db` for any persisted PID/process_identity (covers both post-spawn
+        // timeout where `cancel()`/`close()` failed and mid-handshake `AcpRunner::spawn()` drops
+        // after `persist_spawn_in_db`), terminate any lingering detached process group, and clear
+        // `pid` while keeping the row non-terminal so `cancel_claimed_run_with_budget` can defer
+        // a retryable `pending_terminal_sync` if the server PATCH fails transiently.
+        let mut acp_process_gone = false;
+        if let Ok(Some(rec)) = self.db.get_local_run(run_id.as_str()) {
+            if rec.pid.is_some() {
+                let guard_ctx = crate::process_identity::ProcessGuardContext {
+                    home: &self.ctx.home,
+                    now,
+                    run_id: run_id.as_str(),
+                    action: "reconcile_budget_spawn_cancelled",
+                };
+                let outcome = crate::acp_runner::terminate_detached_process_group(
+                    rec.pid,
+                    rec.process_identity.as_ref(),
+                    Duration::from_millis(500),
+                    &guard_ctx,
+                )
+                .await;
+                if matches!(
+                    outcome,
+                    crate::acp_runner::TerminateDetachedOutcome::Signaled
+                ) && let (Some(runner), Some(handle)) = (runner.as_ref(), handle.as_ref())
+                {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), runner.close(handle))
+                        .await;
+                }
+                if rec.runner == "acp" {
+                    acp_process_gone = matches!(
+                        outcome,
+                        crate::acp_runner::TerminateDetachedOutcome::Signaled
+                            | crate::acp_runner::TerminateDetachedOutcome::NotRunning
+                            | crate::acp_runner::TerminateDetachedOutcome::RefusedMismatch
+                    );
+                }
+            }
+            let local_is_terminal = !matches!(
+                rec.state,
+                LocalRunState::Intent | LocalRunState::Starting | LocalRunState::Running
+            );
+            if rec.pid.is_some() || rec.process_identity.is_some() || local_is_terminal {
+                let _ = self.db.update_local_run_runtime(
+                    run_id.as_str(),
+                    LocalRunState::Starting,
+                    None,
+                    None,
+                    None,
+                    true,
+                    now,
+                );
+            }
+        }
+
+        let worktree_id = spawn_progress.worktree_id.take().or_else(|| {
+            self.worktrees
+                .store()
+                .get(run_id.as_str())
+                .ok()
+                .flatten()
+                .map(|r| r.id)
+        });
+        let teardown_confirmed = !had_spawned_handle || runner_cancelled || acp_process_gone;
+        let patch_budget = reconcile_deadline.map(|d| {
+            d.saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_secs(3))
+        });
+
+        if teardown_confirmed {
+            if let Some(wt_id) = worktree_id.as_deref() {
+                self.cleanup_worktree(wt_id, now).await;
+            }
+            self.cancel_claimed_run_with_budget(claimed, &reason, patch_budget, now)
+                .await;
+        } else {
+            if claimed.run.kind != RunKind::Command {
+                self.llm_spawn_backoffs
+                    .record_failure(claimed, observed_task_stamp, now);
+            }
+            self.fail_claimed_run_with_budget(claimed, &reason, patch_budget, now)
+                .await;
+        }
+        ClaimedExecution {
+            stop_pull_tick: true,
+            ..ClaimedExecution::default()
+        }
+    }
+
     pub(super) async fn cancel_claimed_run(
         &mut self,
         claimed: &ClaimedRun,
         reason: &str,
         now: Timestamp,
     ) {
+        self.cancel_claimed_run_with_budget(claimed, reason, None, now)
+            .await;
+    }
+
+    pub(super) async fn cancel_claimed_run_with_budget(
+        &mut self,
+        claimed: &ClaimedRun,
+        reason: &str,
+        patch_budget: Option<Duration>,
+        now: Timestamp,
+    ) {
         let run_id = &claimed.run.id;
         let clipped = clip_run_reason(reason);
-        match self
-            .client()
-            .update_run(
-                run_id,
-                &UpdateRun {
-                    state: Some(RunState::Cancelled),
-                    reason: Some(clipped.clone()),
-                    ..UpdateRun::default()
-                },
-            )
-            .await
-        {
+        let update = UpdateRun {
+            state: Some(RunState::Cancelled),
+            reason: Some(clipped.clone()),
+            ..UpdateRun::default()
+        };
+        let patch_res = match patch_budget {
+            Some(budget) if budget.is_zero() => Err(anyhow::anyhow!(
+                "cleanup budget exhausted before cancel PATCH"
+            )),
+            Some(budget) => {
+                match tokio::time::timeout(budget, self.client().update_run(run_id, &update)).await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "cancel PATCH timed out after {}ms",
+                        budget.as_millis()
+                    )),
+                }
+            }
+            None => self.client().update_run(run_id, &update).await,
+        };
+        match patch_res {
             Ok(_) => {
                 let _ = self.db.update_local_run_state(
                     run_id.as_str(),
@@ -1835,6 +2171,17 @@ impl Daemon {
         reason: &str,
         now: Timestamp,
     ) {
+        self.fail_claimed_run_with_budget(claimed, reason, None, now)
+            .await;
+    }
+
+    pub(super) async fn fail_claimed_run_with_budget(
+        &mut self,
+        claimed: &ClaimedRun,
+        reason: &str,
+        patch_budget: Option<Duration>,
+        now: Timestamp,
+    ) {
         let run_id = &claimed.run.id;
         let clipped = clip_run_reason(reason);
         self.record_drop(
@@ -1850,18 +2197,28 @@ impl Daemon {
             }),
             now,
         );
-        match self
-            .client()
-            .update_run(
-                run_id,
-                &UpdateRun {
-                    state: Some(RunState::Failed),
-                    reason: Some(clipped.clone()),
-                    ..UpdateRun::default()
-                },
-            )
-            .await
-        {
+        let update = UpdateRun {
+            state: Some(RunState::Failed),
+            reason: Some(clipped.clone()),
+            ..UpdateRun::default()
+        };
+        let patch_res = match patch_budget {
+            Some(budget) if budget.is_zero() => Err(anyhow::anyhow!(
+                "cleanup budget exhausted before fail PATCH"
+            )),
+            Some(budget) => {
+                match tokio::time::timeout(budget, self.client().update_run(run_id, &update)).await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "fail PATCH timed out after {}ms",
+                        budget.as_millis()
+                    )),
+                }
+            }
+            None => self.client().update_run(run_id, &update).await,
+        };
+        match patch_res {
             Ok(_) => {
                 let _ = self.db.update_local_run_state(
                     run_id.as_str(),

@@ -8,10 +8,12 @@ impl Daemon {
         claimed: &ClaimedRun,
         local_run: &mut LocalRunRecord,
         observed_task_stamp: &mut Option<(Timestamp, i64)>,
+        spawn_progress: &mut SpawnProgress,
         now: Timestamp,
     ) -> Result<ClaimedExecution> {
         let run_id = &claimed.run.id;
         let runner = self.runners.resolve(Some(&claimed.run.runner))?;
+        spawn_progress.runner = Some(Arc::clone(&runner));
         let runner_kind = runner.kind().to_owned();
         if let Some(active) = self
             .runner_auth_backoffs
@@ -395,6 +397,7 @@ impl Daemon {
             .spawn_claimed_llm_run_for_project(
                 claimed,
                 local_run,
+                spawn_progress,
                 &board,
                 task_detail.as_ref(),
                 runner,
@@ -477,6 +480,7 @@ impl Daemon {
         &mut self,
         claimed: &ClaimedRun,
         local_run: &mut LocalRunRecord,
+        spawn_progress: &mut SpawnProgress,
         board: &Board,
         task_detail: Option<&board_proto::TaskDetail>,
         runner: Arc<dyn Runner>,
@@ -1404,6 +1408,7 @@ impl Daemon {
                 )
                 .await
                 .context("creating daemon-managed worktree")?;
+            spawn_progress.worktree_id = Some(managed.id.clone());
             if claimed.run.kind == RunKind::Review {
                 let seed_tasks: Vec<TaskId> = if claimed.tasks.is_empty() {
                     claimed.task_id.iter().cloned().collect()
@@ -1450,6 +1455,7 @@ impl Daemon {
             match self.client().task(tid).await {
                 Ok(fresh) if !worker_eligible(&fresh.task) => {
                     if let Some(wt_id) = worktree_id.as_deref() {
+                        spawn_progress.worktree_id = None;
                         self.cleanup_worktree(wt_id, now).await;
                     }
                     let cause = worker_ineligible_cause(&fresh.task);
@@ -1467,6 +1473,7 @@ impl Daemon {
                 Ok(_) => {}
                 Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
                     if let Some(wt_id) = worktree_id.as_deref() {
+                        spawn_progress.worktree_id = None;
                         self.cleanup_worktree(wt_id, now).await;
                     }
                     let cause = format!("task {tid} not found before worker start");
@@ -1487,6 +1494,7 @@ impl Daemon {
                 }
                 Err(err) => {
                     if let Some(wt_id) = worktree_id.as_deref() {
+                        spawn_progress.worktree_id = None;
                         self.cleanup_worktree(wt_id, now).await;
                     }
                     return Err(err.context(format!(
@@ -1550,6 +1558,7 @@ impl Daemon {
             .await
         {
             if let Some(wt_id) = worktree_id.as_deref() {
+                spawn_progress.worktree_id = None;
                 self.cleanup_worktree(wt_id, now).await;
             }
             if claimed.run.kind == RunKind::Worker
@@ -1609,12 +1618,14 @@ impl Daemon {
         }
         let handle = match runner.spawn(&spec, &workdir).await {
             Ok(handle) => {
+                spawn_progress.handle = Some(handle.clone());
                 self.invalidate_interactive_running_cache();
                 self.clear_runner_auth_backoff(&runner_kind);
                 handle
             }
             Err(err) => {
                 if let Some(wt_id) = worktree_id.as_deref() {
+                    spawn_progress.worktree_id = None;
                     self.cleanup_worktree(wt_id, now).await;
                 }
                 let detail = format!("{err:#}");

@@ -733,9 +733,25 @@ impl Daemon {
             }
 
             // Fast path: a previous terminal PATCH (`fail_claimed_run`, `cancel_stale_claimed_worker`,
-            // `renew_runs`, etc.) failed with a transient error (e.g. 502) and recorded its
-            // exact intended transition in `pending_terminal_sync`. Retry that transition now.
+            // `renew_runs`, `finalize_in_flight_acp_runs_on_stop`, etc.) failed with a transient
+            // error (e.g. 502) or was interrupted by `SIGKILL` after write-ahead persistence, and
+            // recorded its exact intended transition in `pending_terminal_sync`. Retry now.
             if let Some(pending) = parse_pending_terminal_sync(rec.meta_json.as_deref()) {
+                if rec.runner == "acp" && rec.pid.is_some() {
+                    let guard_ctx = crate::process_identity::ProcessGuardContext {
+                        home: &self.ctx.home,
+                        now,
+                        run_id: &rec.run_id,
+                        action: "reconcile_pending_terminal_sync",
+                    };
+                    let _ = crate::acp_runner::terminate_detached_process_group(
+                        rec.pid,
+                        rec.process_identity.as_ref(),
+                        Duration::from_secs(2),
+                        &guard_ctx,
+                    )
+                    .await;
+                }
                 let settled = if let Some(ref run_id) = parsed_run_id {
                     self.retry_pending_terminal_sync(run_id, &pending).await
                 } else {
@@ -881,16 +897,27 @@ impl Daemon {
                                 ))
                             }
                         } else if rec.state == LocalRunState::Intent || rec.session_id.is_none() {
-                            let desired = if rec.runner == "acp" {
-                                RunState::Orphaned
+                            // An `acp` run that never obtained a session handle and is still
+                            // pre-running on the server (`Leased` or `Starting`) was interrupted
+                            // before any agent turn began (e.g. `reconcile_budget` timeout during
+                            // worktree/fetch/spawn prep, or daemon restart mid-claim). Cancel it
+                            // (matching Pass 2's `Leased => Cancelled`) rather than reporting
+                            // `Orphaned`, which would falsely inflate device orphan-storm signals
+                            // when no live session was lost (`agent-board-1210`).
+                            let (desired, local_state) = if rec.runner == "acp"
+                                && matches!(srv_state, RunState::Leased | RunState::Starting)
+                            {
+                                (RunState::Cancelled, LocalRunState::Cancelled)
+                            } else if rec.runner == "acp" {
+                                (RunState::Orphaned, LocalRunState::Orphaned)
                             } else {
-                                RunState::Failed
+                                (RunState::Failed, LocalRunState::Orphaned)
                             };
                             Some((
                                 choose_valid_terminal(srv_state, desired),
-                                LocalRunState::Orphaned,
+                                local_state,
                                 format!(
-                                    "untracked {} run {run_id} stuck in {:?} without session handle across restart (server {srv_state:?})",
+                                    "untracked {} run {run_id} stuck in {:?} without session handle (server {srv_state:?}; likely reconcile_budget timeout or restart)",
                                     rec.runner, rec.state
                                 ),
                                 false,
