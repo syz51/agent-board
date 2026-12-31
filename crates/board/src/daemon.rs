@@ -1865,6 +1865,12 @@ impl Daemon {
     /// `default_run_limit`) so an active heavy run's 4 units cannot be over-committed by
     /// subsequent default-weight workers or judges.
     pub(super) fn weighted_full(&self, needed_units: u32) -> bool {
+        self.weighted_full_at(needed_units, (self.clock)())
+    }
+
+    /// Like [`Daemon::weighted_full`], evaluated at an explicit `now` timestamp so startup
+    /// memory reservations match the current reconcile tick.
+    pub(super) fn weighted_full_at(&self, needed_units: u32, now: Timestamp) -> bool {
         if needed_units > 0 && self.memory_gate_tripped() {
             return true;
         }
@@ -1874,7 +1880,6 @@ impl Daemon {
         let reserve = device::reserve_units(&self.ctx.config);
         match self.db.free_units(max_units, reserve) {
             Ok(free) => {
-                let now = (self.clock)();
                 let cfg = self.resolved_memory_gate_config();
                 let startup_reserved =
                     memory_gate::startup_reserved_gib(&self.state.managed_runs, &cfg, now);
@@ -1895,10 +1900,105 @@ impl Daemon {
         }
     }
 
+    /// Whether live OS memory-gate tripping or `mem_free_cap` headroom capping currently
+    /// limits effective free weight units below what `needed_units` requires.
+    pub(super) fn memory_limits_units(&self, needed_units: u32, now: Timestamp) -> bool {
+        if needed_units == 0 {
+            return false;
+        }
+        let cfg = self.resolved_memory_gate_config();
+        if !cfg.enabled {
+            return false;
+        }
+        if self.memory_gate.is_tripped() {
+            return true;
+        }
+        let Some(max_units) = self.bounded_weight_units() else {
+            return false;
+        };
+        let reserve = device::reserve_units(&self.ctx.config);
+        let Ok(free) = self.db.free_units(max_units, reserve) else {
+            return false;
+        };
+        let startup_reserved =
+            memory_gate::startup_reserved_gib(&self.state.managed_runs, &cfg, now);
+        let avail_gib = self.memory_gate.last_reading().and_then(|r| r.avail_gib);
+        let (effective, _) = memory_gate::compute_effective_free_units(
+            free,
+            false,
+            avail_gib,
+            startup_reserved,
+            &cfg,
+        );
+        effective < free && needed_units > effective
+    }
+
+    /// Describes active OS memory-gate tripping or `mem_free_cap` headroom capping when it
+    /// reduces effective free weight units below `compute_free`, for wait logs, Trail Rule
+    /// hold records (`state/device-holds.jsonl`), and board hold notes.
+    pub(super) fn memory_cap_detail(&self, compute_free: u32, now: Timestamp) -> Option<String> {
+        let cfg = self.resolved_memory_gate_config();
+        if !cfg.enabled {
+            return None;
+        }
+        let startup_reserved =
+            memory_gate::startup_reserved_gib(&self.state.managed_runs, &cfg, now);
+        let reading = self.memory_gate.last_reading();
+        let avail_gib = reading.and_then(|r| r.avail_gib);
+        let gate_tripped = self.memory_gate.is_tripped();
+        let (effective, mem_free_cap) = memory_gate::compute_effective_free_units(
+            compute_free,
+            gate_tripped,
+            avail_gib,
+            startup_reserved,
+            &cfg,
+        );
+        if gate_tripped {
+            let mut details = vec![format!("effective_free={effective}, mem_free_cap=0")];
+            if let Some(r) = reading {
+                if let Some(avail) = r.avail_gib {
+                    details.push(format!("avail={avail:.2}GiB"));
+                }
+                if let Some(free_pct) = r.free_pct {
+                    details.push(format!("free_pct={free_pct:.1}%"));
+                }
+                if let Some(pressure) = r.pressure_level {
+                    details.push(format!("pressure_level={pressure}"));
+                }
+                if let Some(psi) = r.psi_full_avg10 {
+                    details.push(format!("psi_full={psi:.1}%"));
+                } else if let Some(psi) = r.psi_some_avg10 {
+                    details.push(format!("psi_some={psi:.1}%"));
+                }
+            }
+            Some(format!("memory_gate tripped ({})", details.join(", ")))
+        } else if let Some(cap) = mem_free_cap
+            && effective < compute_free
+        {
+            let mut details = vec![format!("effective_free={effective}, mem_free_cap={cap}")];
+            if let Some(avail) = avail_gib {
+                details.push(format!("avail={avail:.2}GiB"));
+            }
+            details.push(format!("floor={:.2}GiB", cfg.floor_gib));
+            if startup_reserved > 0.0 {
+                details.push(format!("startup_reserved={startup_reserved:.2}GiB"));
+            }
+            Some(format!("capped by memory_gate ({})", details.join(", ")))
+        } else {
+            None
+        }
+    }
+
     /// Weighted device load description with exact unit numbers (`active`, `max`, `managed`,
-    /// `interactive`, `reserve`, `free`, `needed`) for Trail Rule hold records and board notes
-    /// whenever a weighted limit is configured or triggers a hold.
+    /// `interactive`, `reserve`, `free`, `needed`) and any active memory-gate capping for
+    /// Trail Rule hold records and board notes whenever a weighted limit is configured or
+    /// triggers a hold.
     pub(super) fn weighted_load(&self, needed_units: u32) -> (usize, String) {
+        self.weighted_load_at(needed_units, (self.clock)())
+    }
+
+    /// Like [`Daemon::weighted_load`], evaluated at an explicit `now` timestamp.
+    pub(super) fn weighted_load_at(&self, needed_units: u32, now: Timestamp) -> (usize, String) {
         let max_units = self.bounded_weight_units().unwrap_or(0);
         let reserve = device::reserve_units(&self.ctx.config);
         let (managed, interactive) = self.db.active_units_by_origin().unwrap_or((0, 0));
@@ -1922,6 +2022,9 @@ impl Daemon {
                 more => text.push_str(&format!(" and {more} more")),
             }
             text.push(')');
+        }
+        if let Some(memory_cap) = self.memory_cap_detail(free, now) {
+            text.push_str(&format!("; {memory_cap}"));
         }
         if let Some(unknown) = self.load_unknown() {
             text.push_str(&format!(

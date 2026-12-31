@@ -1989,6 +1989,7 @@ fn watch_backs_off_reconnecting_and_stops_on_sigterm() {
         },
     );
     let home = home_for(dir.path(), &stub.url);
+    disable_memory_gate(&home);
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_board"))
         .arg("watch")
         .env("BOARD_HOME", &home)
@@ -2492,6 +2493,7 @@ fn a_second_watch_on_the_same_home_exits_naming_the_first() {
     stub.on("GET /v1/boards", Vec::<Board>::new());
     stub.on_stream("GET /v1/events", vec![]);
     let home = home_for(dir.path(), &stub.url);
+    disable_memory_gate(&home);
     let watch = |stderr: Stdio| -> Child {
         Command::new(env!("CARGO_BIN_EXE_board"))
             .arg("watch")
@@ -2595,6 +2597,7 @@ fn an_unreadable_watch_state_is_kept_aside_with_a_warning() {
         },
     );
     let home = home_for(dir.path(), &stub.url);
+    disable_memory_gate(&home);
     let state = home.join("state");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(state.join("watch.json"), "{\"last_seq\": 4, \"wakes\": tru").unwrap();
@@ -2666,7 +2669,7 @@ fn a_worker_start_is_logged() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "{config}t3_bin = {:?}\n[projects]\n{REPO:?} = {:?}\n",
+            "{config}t3_bin = {:?}\n[projects]\n{REPO:?} = {:?}\n[memory_gate]\nenabled = false\n",
             t3.display().to_string(),
             src("agent-board").display().to_string()
         ),
@@ -13706,5 +13709,152 @@ async fn verdict_judge_brief_names_configured_fork_branch_and_default_origin_hea
         !has_main_word(&starts[0].1),
         "push fork verdict brief must not mention \"main\": {}",
         starts[0].1
+    );
+}
+
+/// Appends `[memory_gate]\nenabled = false` to `$BOARD_HOME/config.toml` so CLI `board watch`
+/// tests do not probe live host RAM and flake under parallel `cargo test` memory pressure.
+fn disable_memory_gate(home: &Path) {
+    let path = home.join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{config}\n[memory_gate]\nenabled = false\n")).unwrap();
+}
+
+#[tokio::test]
+async fn worker_wait_log_and_hold_record_name_memory_gate_capping() {
+    use board::daemon::memory_gate::{MemoryGatePlatform, MemoryProbe, OsMemoryReading};
+
+    struct FakeMemoryProbe(Mutex<Option<OsMemoryReading>>);
+
+    impl FakeMemoryProbe {
+        fn set(&self, reading: OsMemoryReading) {
+            *self.0.lock().unwrap() = Some(reading);
+        }
+    }
+
+    impl MemoryProbe for FakeMemoryProbe {
+        fn probe(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<OsMemoryReading>> + Send + '_>>
+        {
+            let val = self.0.lock().unwrap().clone();
+            Box::pin(async move { val })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let t3 = FakeT3::default();
+    let config = Config {
+        server: Some(stub.url.clone()),
+        device: Some(DEVICE.parse().unwrap()),
+        weight_units: Some(8),
+        reserve_runs: Some(1),
+        projects: [(REPO.to_owned(), src("agent-board"))].into(),
+        ..Config::default()
+    };
+    let probe = Arc::new(FakeMemoryProbe(Mutex::new(Some(OsMemoryReading {
+        platform: MemoryGatePlatform::MacOs,
+        total_gib: Some(16.0),
+        avail_gib: Some(3.5),
+        free_pct: Some(35.0),
+        pressure_level: Some(1),
+        swap_used_gib: Some(0.2),
+        psi_some_avg10: None,
+        psi_full_avg10: None,
+    }))));
+    let mut daemon =
+        daemon_configured(dir.path(), &stub, &t3, None, config).with_memory_probe(probe.clone());
+
+    let task = ready_task("factory-1", board_proto::Priority::P2, 0);
+    stub.on("GET /v1/boards", [autopilot(None, &[DEVICE])]);
+    stub.on(
+        "POST /v1/boards/factory/coordinator",
+        autopilot(Some(DISPATCH), &[DEVICE]),
+    );
+    stub.on(
+        "POST /v1/agents",
+        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
+    );
+    stub.on("GET /v1/tasks", std::slice::from_ref(&task));
+    stub.on("GET /v1/tasks/factory-1", task_detail_for(task.clone()));
+    stub.on("POST /v1/tasks/factory-1/notes", note(&task.id));
+
+    // 1. Not tripped, but avail=3.5GiB with 2.5GiB floor => mem_free_cap=1 < ledger 6 free, need 2.
+    assert!(!daemon.refresh_memory_gate(at()).await);
+    let logs = Logs::default();
+    {
+        let _guard = logs.capture_at(tracing::Level::INFO);
+        daemon.reconcile(at()).await.unwrap();
+    }
+    assert!(worker_starts(&t3).is_empty(), "worker held by mem_free_cap");
+    let log_cap = logs.text();
+    assert!(
+        log_cap.contains("factory: factory-1 waits for memory-gate headroom")
+            && log_cap.contains("capped by memory_gate")
+            && log_cap.contains("effective_free=1, mem_free_cap=1")
+            && log_cap.contains("avail=3.50GiB"),
+        "expected memory-gate cap details in worker wait log:\n{log_cap}"
+    );
+    let holds = std::fs::read_to_string(dir.path().join("home/state/device-holds.jsonl")).unwrap();
+    assert!(
+        holds.contains("capped by memory_gate")
+            && holds.contains("effective_free=1, mem_free_cap=1"),
+        "expected memory-gate cap details in device-holds.jsonl:\n{holds}"
+    );
+
+    // 2. Pressure spikes -> hard memory_gate trip clamps effective_free=0, mem_free_cap=0.
+    let dir2 = tempfile::tempdir().unwrap();
+    let t3_2 = FakeT3::default();
+    let config2 = Config {
+        server: Some(stub.url.clone()),
+        device: Some(DEVICE.parse().unwrap()),
+        weight_units: Some(8),
+        reserve_runs: Some(1),
+        projects: [(REPO.to_owned(), src("agent-board"))].into(),
+        ..Config::default()
+    };
+    let task2 = ready_task("factory-2", board_proto::Priority::P2, 0);
+    stub.on("GET /v1/tasks", std::slice::from_ref(&task2));
+    stub.on("GET /v1/tasks/factory-2", task_detail_for(task2.clone()));
+    stub.on("POST /v1/tasks/factory-2/notes", note(&task2.id));
+    probe.set(OsMemoryReading {
+        platform: MemoryGatePlatform::MacOs,
+        total_gib: Some(16.0),
+        avail_gib: Some(2.1),
+        free_pct: Some(17.0),
+        pressure_level: Some(2),
+        swap_used_gib: Some(1.4),
+        psi_some_avg10: None,
+        psi_full_avg10: None,
+    });
+    let mut daemon2 =
+        daemon_configured(dir2.path(), &stub, &t3_2, None, config2).with_memory_probe(probe);
+    assert!(daemon2.refresh_memory_gate(minute(1)).await);
+    let logs2 = Logs::default();
+    {
+        let _guard = logs2.capture_at(tracing::Level::INFO);
+        daemon2.reconcile(minute(1)).await.unwrap();
+    }
+    assert!(
+        worker_starts(&t3_2).is_empty(),
+        "worker held by tripped memory_gate"
+    );
+    let log_tripped = logs2.text();
+    assert!(
+        log_tripped.contains("factory: factory-2 waits for memory-gate headroom")
+            && log_tripped.contains("memory_gate tripped")
+            && log_tripped.contains("effective_free=0, mem_free_cap=0")
+            && log_tripped.contains("pressure_level=2"),
+        "expected tripped memory_gate details in worker wait log:\n{log_tripped}"
+    );
+    let holds2 =
+        std::fs::read_to_string(dir2.path().join("home/state/device-holds.jsonl")).unwrap();
+    assert!(
+        holds2.contains("factory-2")
+            && holds2.contains("memory_gate tripped")
+            && holds2.contains("effective_free=0, mem_free_cap=0")
+            && holds2.contains("pressure_level=2"),
+        "expected tripped memory_gate details in device-holds.jsonl:\n{holds2}"
     );
 }
