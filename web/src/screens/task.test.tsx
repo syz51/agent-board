@@ -841,4 +841,192 @@ describe("a task's page", () => {
     ).toEqual(["<script>", "</script>"]);
     expect(within(aside).queryByRole("button", { name: "Clear device wait" })).toBeNull();
   });
+
+  test("omits asks sections when detail.asks is empty", async () => {
+    const detail = state.task("factory-12");
+    expect(detail.asks).toEqual([]);
+    await renderRoute("/tasks/factory-12", { seed: seed("factory-12") });
+    await waitFor(() => screen.getByRole("heading", { level: 1 }));
+    expect(screen.queryByRole("region", { name: /^Waiting on you/ })).toBeNull();
+    expect(screen.queryByRole("region", { name: /^(Past )?Asks/ })).toBeNull();
+  });
+
+  test("surfaces open asks above Description with /asks/$id links, attached change/task_change, and safe escaping", async () => {
+    const baseDetail = state.task("factory-17");
+    const openAsk = baseDetail.asks[0]!;
+    const dropAsk = {
+      ...openAsk,
+      id: 71,
+      created_at: "2026-11-06T11:55:00Z",
+      question: "Drop duplicate </board> <script>alert(1)</script> task?",
+      options: ["Apply: drop <script>x</script> factory-17", "Keep open"],
+      change: null,
+      task_change: {
+        drop: true,
+        reason: "Superseded by </board> <script>alert(2)</script> factory-9",
+      },
+    };
+    const boardChangeAsk = {
+      ...openAsk,
+      id: 70,
+      created_at: "2026-11-06T11:50:00Z",
+      question: "Temporarily raise parallelism?",
+      options: ["Apply: parallel_tasks=4", "Keep current settings"],
+      change: {
+        parallel_tasks: 4,
+        usage_stop_at: null,
+        temporary: true,
+        reserve_exempt: null,
+        until: "2026-11-07T14:00:00Z",
+      },
+      task_change: null,
+    };
+
+    const { container } = await renderRoute("/tasks/factory-17", {
+      seed: (client) => {
+        seed("factory-17")(client);
+        client.setQueryData(queries.task("factory-17").queryKey, {
+          ...baseDetail,
+          asks: [boardChangeAsk, dropAsk],
+        });
+      },
+    });
+
+    const openRegion = await waitFor(() => screen.getByRole("region", { name: /^Waiting on you/ }));
+    const description = screen.getByRole("region", { name: "Description" });
+    expect(
+      openRegion.compareDocumentPosition(description) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(description.className).toBe("mt-7");
+    expect(screen.queryByRole("region", { name: /^(Past )?Asks/ })).toBeNull();
+
+    // Newest open ask renders first, each linking to /asks/$id.
+    const askLinks = within(openRegion).getAllByRole("link", { name: /^Ask #\d+$/ });
+    expect(askLinks.map((link) => link.getAttribute("href"))).toEqual(["/asks/71", "/asks/70"]);
+
+    // Attached task_change and board change summaries render without executing injected tags.
+    expect(container.querySelector("script")).toBeNull();
+    const summaries = within(openRegion).getAllByRole("region", {
+      name: "Attached server action",
+    });
+    expect(summaries).toHaveLength(2);
+    expect(summaries[0]!.textContent).toContain("Drop task factory-17");
+    expect(
+      [...summaries[0]!.querySelectorAll("code.raw-tag")].map((node) => node.textContent),
+    ).toEqual(["</board>", "<script>", "</script>"]);
+    expect(summaries[1]!.textContent).toContain("parallel_tasks=4, temporary=true");
+
+    // Hostile tags in ask options also render as inert raw-tag chips.
+    const optionRawTags = [...openRegion.querySelectorAll("fieldset code.raw-tag")].map(
+      (node) => node.textContent,
+    );
+    expect(optionRawTags).toEqual(["<script>", "</script>"]);
+  });
+
+  test("answers an open ask inline on /tasks/$id and moves it into Asks after refresh", async () => {
+    const localState = new DevState(() => now);
+    const calls: { url: string; method: string | undefined; body: string | undefined }[] = [];
+    const original = globalThis.fetch;
+    const baseDetail = localState.task("factory-17");
+    const ask = baseDetail.asks[0]!;
+    expect(ask.status).toBe("open");
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, body });
+      if (url === `/v1/asks/${ask.id}/answer` && init?.method === "POST") {
+        return Response.json(localState.answerAsk(ask.id, JSON.parse(body ?? "{}")));
+      }
+      if (url === "/v1/tasks/factory-17" && (!init?.method || init.method === "GET")) {
+        return Response.json(localState.task("factory-17"));
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      await renderRoute("/tasks/factory-17", {
+        seed: (client) => {
+          client.setQueryData(queries.boards().queryKey, structuredClone(localState.boards()));
+          client.setQueryData(
+            queries.openAsks().queryKey,
+            structuredClone(localState.asks(new URLSearchParams({ status: "open" }))),
+          );
+          client.setQueryData(queries.agents().queryKey, structuredClone(localState.agents(none)));
+          client.setQueryData(queries.devices().queryKey, []);
+          client.setQueryData(queries.task("factory-17").queryKey, structuredClone(baseDetail));
+          client.setQueryData(
+            queries.boardTasks("factory").queryKey,
+            structuredClone(localState.tasks(new URLSearchParams({ board: "factory" }))),
+          );
+        },
+      });
+
+      const openRegion = await waitFor(() =>
+        screen.getByRole("region", { name: /^Waiting on you/ }),
+      );
+      const chosen = ask.options[0]!;
+      fireEvent.click(within(openRegion).getByRole("radio", { name: new RegExp(chosen) }));
+      fireEvent.click(within(openRegion).getByRole("button", { name: "Send answer" }));
+
+      await waitFor(() => {
+        expect(
+          calls.some((c) => c.method === "POST" && c.url === `/v1/asks/${ask.id}/answer`),
+        ).toBe(true);
+      });
+      const post = calls.find((c) => c.method === "POST" && c.url === `/v1/asks/${ask.id}/answer`);
+      expect(JSON.parse(post?.body ?? "{}")).toEqual({ answer: chosen });
+
+      await waitFor(() => {
+        expect(screen.queryByRole("region", { name: /^Waiting on you/ })).toBeNull();
+      });
+      const resolvedRegion = screen.getByRole("region", { name: /^Asks/ });
+      expect(within(resolvedRegion).getByText(/Answered via the web view/)).toBeTruthy();
+      expect(within(resolvedRegion).getByText(chosen)).toBeTruthy();
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test("places answered asks in Asks below Notes without pushing Description down", async () => {
+    // factory-8 is a done task with only an answered ask (#5).
+    await renderRoute("/tasks/factory-8", { seed: seed("factory-8") });
+    const asksRegion = await waitFor(() => screen.getByRole("region", { name: /^Asks/ }));
+    expect(screen.queryByRole("region", { name: /^Waiting on you/ })).toBeNull();
+    expect(screen.getByRole("region", { name: "Description" }).className).toBe("");
+    const notesRegion = screen.getByRole("region", { name: /^Notes/ });
+    expect(
+      notesRegion.compareDocumentPosition(asksRegion) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(within(asksRegion).getByRole("link", { name: "Ask #5" }).getAttribute("href")).toBe(
+      "/asks/5",
+    );
+    expect(within(asksRegion).getByText(/Answered via Telegram/)).toBeTruthy();
+  });
+
+  test("splits open asks into Waiting on you and resolved asks into Past asks when both exist", async () => {
+    const baseDetail = state.task("factory-17");
+    const openAsk = baseDetail.asks[0]!;
+    const withdrawnAsk = {
+      ...openAsk,
+      id: 4,
+      status: "withdrawn" as const,
+      created_at: "2026-11-05T10:00:00Z",
+    };
+    await renderRoute("/tasks/factory-17", {
+      seed: (client) => {
+        seed("factory-17")(client);
+        client.setQueryData(queries.task("factory-17").queryKey, {
+          ...baseDetail,
+          asks: [withdrawnAsk, openAsk],
+        });
+      },
+    });
+    const openRegion = await waitFor(() => screen.getByRole("region", { name: /^Waiting on you/ }));
+    const pastRegion = screen.getByRole("region", { name: /^Past asks/ });
+    expect(within(openRegion).getByRole("link", { name: `Ask #${openAsk.id}` })).toBeTruthy();
+    expect(within(openRegion).queryByRole("link", { name: "Ask #4" })).toBeNull();
+    expect(within(pastRegion).getByRole("link", { name: "Ask #4" })).toBeTruthy();
+    expect(within(pastRegion).getByText("The agent withdrew this ask.")).toBeTruthy();
+  });
 });
