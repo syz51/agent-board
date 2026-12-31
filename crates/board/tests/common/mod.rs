@@ -633,6 +633,8 @@ pub fn task_fixture(id: &str, title: &str) -> Task {
         snippet: None,
         any_word: false,
         dropped_words: Vec::new(),
+        partial_matches: 0,
+        partial_match_boards: Vec::new(),
         repo: None,
         weight: None,
         resource_units: None,

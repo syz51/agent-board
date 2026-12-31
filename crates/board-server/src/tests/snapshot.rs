@@ -1270,6 +1270,190 @@ async fn the_call_a_closed_blocker_alert_offers_is_accepted() {
     assert!(s.is_success(), "{v}");
 }
 
+/// A dropped blocker alert leaves other dropped (and done) blockers out of `keep`, names or
+/// counts every dropped blocker the call clears, keeps non-closed blockers, and does not
+/// make `TaskDone` strip dropped blockers silently.
+#[tokio::test]
+async fn dropped_blocker_alert_clears_all_dropped_blockers_and_keeps_live_ones() {
+    // 1. Blocked task with two dropped blockers (one dropped before, one now):
+    //    a full snapshot emits one event alert naming both, clearing both, and offering
+    //    status=doing (without a duplicate closed_blockers alert).
+    let t = T::new();
+    let (b1, mine) = parked_on_peer(&t, json!({})).await;
+    let b2 = t.task(B, "factory", "Second blocker").await;
+    let (s, v) = t.patch(ME, &mine, json!({ "blockers": [b1, b2] })).await;
+    assert!(s.is_success(), "{v}");
+    drop_task(&t, B, &b1).await;
+    snapshot(&t, ME, "kind=alerts").await;
+
+    drop_task(&t, B, &b2).await;
+    let full = text(&snapshot(&t, ME, "").await).to_owned();
+    assert!(
+        full.contains(&format!(
+            "! {b1} and {b2} were dropped: they still hold your {mine} -> if {mine} can go on \
+             without them, task_update {mine} blockers=[] status=doing; else"
+        )),
+        "{full}"
+    );
+    assert!(!full.contains("is held by dropped"), "{full}");
+    let (s, v) = t
+        .patch(ME, &mine, json!({ "blockers": [], "status": "doing" }))
+        .await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&mine).await["status"], "doing");
+
+    // 2. Blocked task with two dropped blockers dropped in the same window and a future
+    //    not_before: one deduplicated alert naming both and offering status=open.
+    let t = T::new();
+    let ahead = (t.state.now() + TimeDelta::days(2)).to_rfc3339();
+    let (b1, mine) = parked_on_peer(&t, json!({ "not_before": ahead })).await;
+    let b2 = t.task(B, "factory", "Second blocker").await;
+    let (s, v) = t.patch(ME, &mine, json!({ "blockers": [b1, b2] })).await;
+    assert!(s.is_success(), "{v}");
+    snapshot(&t, ME, "kind=alerts").await;
+
+    drop_task(&t, B, &b1).await;
+    drop_task(&t, B, &b2).await;
+    let alerts = text(&snapshot(&t, ME, "kind=alerts").await).to_owned();
+    assert_eq!(alerts.matches("were dropped:").count(), 1, "{alerts}");
+    assert!(
+        alerts.contains(&format!(
+            "! {b1} and {b2} were dropped: they still hold your {mine} -> if {mine} can go on \
+             without them, task_update {mine} blockers=[] status=open; else"
+        )),
+        "{alerts}"
+    );
+    let (s, v) = t
+        .patch(ME, &mine, json!({ "blockers": [], "status": "open" }))
+        .await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&mine).await["status"], "open");
+
+    // 3. Blocked task with two dropped blockers, one done blocker, and one non-closed
+    //    blocker: clears closed blockers, keeps only the non-closed blocker, and does not
+    //    offer a status move.
+    let t = T::new();
+    let (b1, mine) = parked_on_peer(&t, json!({})).await;
+    let b2 = t.task(B, "factory", "Second dropped").await;
+    let done_b = t.task(B, "factory", "Done blocker").await;
+    let live_b = t.task(B, "factory", "Still open").await;
+    let (s, v) = t
+        .patch(ME, &mine, json!({ "blockers": [b1, b2, done_b, live_b] }))
+        .await;
+    assert!(s.is_success(), "{v}");
+    drop_task(&t, B, &b1).await;
+    assert!(t.claim(B, &done_b).await.0.is_success());
+    finish(&t, B, &done_b).await;
+    snapshot(&t, ME, "kind=alerts").await;
+
+    drop_task(&t, B, &b2).await;
+    let alerts = text(&snapshot(&t, ME, "kind=alerts").await).to_owned();
+    assert!(
+        alerts.contains(&format!(
+            "! {b1} and {b2} were dropped: they still hold your {mine} -> if {mine} can go on \
+             without them, task_update {mine} blockers=[{live_b}]; else"
+        )),
+        "{alerts}"
+    );
+    assert!(!alerts.contains("status=doing"), "{alerts}");
+    let (s, v) = t.patch(ME, &mine, json!({ "blockers": [live_b] })).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&mine).await["status"], "blocked");
+    assert_eq!(t.get_task(&mine).await["blockers"], json!([live_b]));
+
+    // 4. Open task with two dropped blockers: full snapshot names/counts both and offers
+    //    blockers=[] (no status move), and applying it frees the task; an open task that
+    //    also has a non-closed blocker is not falsely offered a full clear.
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    t.register(B, Some(REPO), None).await;
+    t.board("factory", &[REPO]).await;
+    let b1 = t.task(B, "factory", "First dropped").await;
+    let b2 = t.task(B, "factory", "Second dropped").await;
+    let live_b = t.task(B, "factory", "Still open").await;
+    let open_held = t
+        .task_with(
+            ME,
+            json!({ "board": "factory", "title": "Open held", "blockers": [b1, b2] }),
+        )
+        .await;
+    let open_still_blocked = t
+        .task_with(
+            ME,
+            json!({
+                "board": "factory",
+                "title": "Open still blocked",
+                "blockers": [b1, b2, live_b],
+            }),
+        )
+        .await;
+    drop_task(&t, B, &b1).await;
+    drop_task(&t, B, &b2).await;
+
+    let full = text(&snapshot(&t, ME, "").await).to_owned();
+    assert!(
+        full.contains(&format!(
+            "! {open_held} is held by dropped {b1} and 1 more; no blocker of it is in progress \
+             -> if {open_held} can go on without them, task_update {open_held} blockers=[]; else"
+        )),
+        "{full}"
+    );
+    assert!(
+        !full.contains(&format!("! {open_still_blocked} is held")),
+        "{full}"
+    );
+    let (s, v) = t.patch(ME, &open_held, json!({ "blockers": [] })).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&open_held).await["ready"], true);
+
+    // 5. EventType::TaskDone still does not silently strip a dropped blocker from remaining
+    //    blockers or offer status=doing while a dropped blocker remains.
+    let t = T::new();
+    let (done_b, mine) = parked_on_peer(&t, json!({})).await;
+    let dropped_b = t.task(B, "factory", "Dropped blocker").await;
+    let (s, v) = t
+        .patch(ME, &mine, json!({ "blockers": [done_b, dropped_b] }))
+        .await;
+    assert!(s.is_success(), "{v}");
+    drop_task(&t, B, &dropped_b).await;
+    snapshot(&t, ME, "kind=alerts").await;
+
+    finish(&t, B, &done_b).await;
+    let alerts = text(&snapshot(&t, ME, "kind=alerts").await).to_owned();
+    assert!(
+        alerts.contains(&format!(
+            "! {done_b} done: your blocker is cleared -> task_update {mine} blockers=[{dropped_b}]\n"
+        )),
+        "{alerts}"
+    );
+    assert!(!alerts.contains("status=doing"), "{alerts}");
+
+    // 6. Four dropped blockers stay bounded by naming the first two and counting the rest.
+    let t = T::new();
+    let (b1, mine) = parked_on_peer(&t, json!({})).await;
+    let b2 = t.task(B, "factory", "Second").await;
+    let b3 = t.task(B, "factory", "Third").await;
+    let b4 = t.task(B, "factory", "Fourth").await;
+    let (s, v) = t
+        .patch(ME, &mine, json!({ "blockers": [b1, b2, b3, b4] }))
+        .await;
+    assert!(s.is_success(), "{v}");
+    for b in [&b1, &b2, &b3] {
+        drop_task(&t, B, b).await;
+    }
+    snapshot(&t, ME, "kind=alerts").await;
+
+    drop_task(&t, B, &b4).await;
+    let alerts = text(&snapshot(&t, ME, "kind=alerts").await).to_owned();
+    assert!(
+        alerts.contains(&format!(
+            "! {b1}, {b2} and 2 more were dropped: they still hold your {mine} -> if {mine} can \
+             go on without them, task_update {mine} blockers=[] status=doing; else"
+        )),
+        "{alerts}"
+    );
+}
+
 /// A blocker dropped and reopened before the owner's next snapshot is in progress again.
 #[tokio::test]
 async fn a_blocker_reopened_after_a_drop_alerts_nobody() {

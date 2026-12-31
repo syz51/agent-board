@@ -104,7 +104,7 @@ impl Ctx {
     /// token of the user home ([`Home::user_from_env`]), never the session's `BOARD_TOKEN`.
     /// `agent` is who runs the command, which the server records. Refuses when the home
     /// holds no login.
-    pub fn load_user_login(agent: Option<AgentId>) -> Result<Self> {
+    pub fn load_user_login(agent: Option<AgentId>, timeout: Option<Duration>) -> Result<Self> {
         let home = Home::user_from_env()?;
         let config = Config::load(&home)?;
         let missing = || {
@@ -124,7 +124,7 @@ impl Ctx {
         let Some(token) = load_stored_token(&home)? else {
             return Err(missing());
         };
-        let client = Client::new(server, token, agent, None)?;
+        let client = Client::new(server, token, agent, timeout)?;
         let cwd = std::env::current_dir().unwrap_or_default();
         Ok(Self {
             home,
@@ -1066,7 +1066,7 @@ pub async fn task_list(
     };
     let mut tasks = ctx.client.tasks(&probe).await?;
     let limit = limit as usize;
-    let notice = if tasks.len() > limit {
+    let limit_notice = if tasks.len() > limit {
         tasks.truncate(limit);
         // The last task listed is the cursor of the next page.
         let last = &tasks[limit - 1].id;
@@ -1090,41 +1090,7 @@ pub async fn task_list(
     } else {
         String::new()
     };
-    // The server marks each task of a search that found no task with every word.
-    let notice = if tasks.iter().any(|t| t.any_word) {
-        format!("\nno task holds every word of the search; these hold at least one{notice}")
-    } else {
-        notice
-    };
-    // The server drops words past TASKS_Q_WORDS_MAX and reports them on each task.
-    let dropped = dropped_words_notice(&tasks, query.q.as_deref());
-    let notice = if dropped.is_empty() {
-        notice
-    } else {
-        format!("{dropped}{notice}")
-    };
-    // A list across boards says which ones it holds; a parent's children are on its board.
-    let notice = if query.board.is_none() && query.parent.is_none() && !tasks.is_empty() {
-        let boards: BTreeSet<&str> = tasks.iter().map(|t| t.board.as_str()).collect();
-        let boards: Vec<&str> = boards.into_iter().collect();
-        format!(
-            "{notice}\nboards listed: {}; name a board to narrow it",
-            boards.join(", ")
-        )
-    } else if tasks.is_empty() && query.closed == Some(false) {
-        // An empty list says what it left out, so nobody reads it as an empty board.
-        let board = query
-            .board
-            .as_ref()
-            .map(|b| format!(" on board {b}"))
-            .unwrap_or_default();
-        format!(
-            "{notice}
-looked{board} at open tasks only: done and dropped ones are left out"
-        )
-    } else {
-        notice
-    };
+    let notice = task_list_notices(&tasks, query, &limit_notice);
     let text = if detailed {
         render::task_list_detailed(&tasks, &notice)
     } else {
@@ -1145,6 +1111,117 @@ looked{board} at open tasks only: done and dropped ones are left out"
         })
         .collect::<Result<_>>()?;
     Ok(Output::new(text, &picked))
+}
+
+/// Builds footer notices for `task_list`, `tasks_list`, and `board ls`: dropped search
+/// words, any-word / partial-match notices, pagination (`limit_notice`), search scope vs.
+/// matched boards (or cross-board list summary), and empty open-only notice.
+pub(crate) fn task_list_notices(tasks: &[Task], query: &TaskQuery, limit_notice: &str) -> String {
+    let mut out = String::new();
+    let is_search = query.q.as_deref().is_some_and(|q| !q.trim().is_empty());
+
+    // The server drops words past TASKS_Q_WORDS_MAX and reports them on each task.
+    out.push_str(&dropped_words_notice(tasks, query.q.as_deref()));
+
+    // Any-word results (automatic fallback or explicit any_word=true), or partial-match
+    // count when an all-words search left tasks holding only some of the words out.
+    if tasks.iter().any(|t| t.any_word) {
+        if query.any_word == Some(true) {
+            out.push_str("\nshowing tasks holding any word of the search");
+        } else {
+            out.push_str("\nno task holds every word of the search; these hold at least one");
+        }
+    } else if is_search && query.any_word != Some(true) {
+        let partial_matches = tasks
+            .iter()
+            .map(|t| t.partial_matches)
+            .find(|&n| n > 0)
+            .unwrap_or(0);
+        if partial_matches > 0 {
+            let boards_part = if query.board.is_none() && query.parent.is_none() {
+                let partial_boards: Vec<&str> = tasks
+                    .iter()
+                    .find(|t| !t.partial_match_boards.is_empty())
+                    .map(|t| {
+                        t.partial_match_boards
+                            .iter()
+                            .map(BoardSlug::as_str)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if partial_boards.is_empty() {
+                    String::new()
+                } else if partial_boards.len() <= 10 {
+                    format!(" (on {})", partial_boards.join(", "))
+                } else {
+                    format!(
+                        " (on {}, and {} more boards)",
+                        partial_boards[..10].join(", "),
+                        partial_boards.len() - 10
+                    )
+                }
+            } else {
+                String::new()
+            };
+            if partial_matches == 1 {
+                out.push_str(&format!(
+                    "\n1 more holds some of the words{boards_part}: list it with any_word=true (CLI: --any-word)"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\n{partial_matches} more hold some of the words{boards_part}: list them with any_word=true (CLI: --any-word)"
+                ));
+            }
+        }
+    }
+
+    out.push_str(limit_notice);
+
+    // Searches always state the scope searched apart from the boards that matched.
+    // Non-search cross-board lists keep the existing "boards listed:" line.
+    if is_search {
+        if query.board.is_none() && query.parent.is_none() {
+            if !tasks.is_empty() {
+                let boards: BTreeSet<&str> = tasks.iter().map(|t| t.board.as_str()).collect();
+                let boards: Vec<&str> = boards.into_iter().collect();
+                out.push_str(&format!(
+                    "\nsearched: all boards; matched boards: {}; name a board to narrow it",
+                    boards.join(", ")
+                ));
+            } else {
+                out.push_str("\nsearched: all boards");
+            }
+        } else if let Some(board) = &query.board {
+            if let Some(parent) = &query.parent {
+                out.push_str(&format!("\nsearched: board {board} (children of {parent})"));
+            } else {
+                out.push_str(&format!("\nsearched: board {board}"));
+            }
+        } else if let Some(parent) = &query.parent {
+            out.push_str(&format!("\nsearched: children of {parent}"));
+        }
+    } else if query.board.is_none() && query.parent.is_none() && !tasks.is_empty() {
+        let boards: BTreeSet<&str> = tasks.iter().map(|t| t.board.as_str()).collect();
+        let boards: Vec<&str> = boards.into_iter().collect();
+        out.push_str(&format!(
+            "\nboards listed: {}; name a board to narrow it",
+            boards.join(", ")
+        ));
+    }
+
+    if tasks.is_empty() && query.closed == Some(false) {
+        // An empty list says what it left out, so nobody reads it as an empty board.
+        let board = query
+            .board
+            .as_ref()
+            .map(|b| format!(" on board {b}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\nlooked{board} at open tasks only: done and dropped ones are left out"
+        ));
+    }
+
+    out
 }
 
 /// Builds the trailing notice line when a task search dropped words past
@@ -1181,7 +1258,7 @@ pub(crate) fn dropped_words_notice(tasks: &[Task], q: Option<&str>) -> String {
 }
 
 /// The fields of a task in JSON (`board_proto::Task`), which `board ls --fields` picks from.
-const TASK_FIELDS: [&str; 45] = [
+const TASK_FIELDS: [&str; 47] = [
     "id",
     "board",
     "parent",
@@ -1213,6 +1290,8 @@ const TASK_FIELDS: [&str; 45] = [
     "snippet",
     "any_word",
     "dropped_words",
+    "partial_matches",
+    "partial_match_boards",
     "repo",
     "weight",
     "resource_units",

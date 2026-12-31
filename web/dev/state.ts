@@ -1149,6 +1149,8 @@ export class DevState {
       snippet: null,
       any_word: false,
       dropped_words: [],
+      partial_matches: 0,
+      partial_match_boards: [],
       // Mirrors `complete_tasks` in crates/board-server/src/store.rs.
       blockers_closed:
         task.blockers.length > 0 &&

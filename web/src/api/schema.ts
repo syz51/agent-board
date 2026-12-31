@@ -179,6 +179,10 @@ export const task = object({
   any_word: withDefault(boolean, false),
   /** In a search result: extra words past the 8-word limit that were dropped. */
   dropped_words: withDefault(array(string), []),
+  /** In an all-words search result: how many other tasks hold some (not all) of the search words. */
+  partial_matches: withDefault(integer, 0),
+  /** In an all-words search result: sorted distinct boards holding the partial-match tasks. */
+  partial_match_boards: withDefault(array(string), []),
   /** User-only fast-lane flag bypassing soft daily pace holds; false from older servers. */
   expedited: withDefault(boolean, false),
   /** Device name whose next online heartbeat auto-unparks this task; null when unset or from older servers. */

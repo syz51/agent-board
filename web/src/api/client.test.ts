@@ -1,6 +1,13 @@
 import { describe, expect, test } from "vite-plus/test";
 import { DevState } from "../../dev/state.ts";
-import { ApiFailure, createApi, type Fetch } from "./client.ts";
+import { manualTimers } from "../live/testing.ts";
+import {
+  ApiFailure,
+  createApi,
+  type Fetch,
+  REQUEST_TIMEOUT_MS,
+  SURFACE_TASK_TIMEOUT_MS,
+} from "./client.ts";
 import { DISPATCH_HOLD_REASONS, dispatchHoldReason, RUN_KINDS } from "./schema.ts";
 
 interface Call {
@@ -305,6 +312,93 @@ describe("api client parsing", () => {
     const error = await failure(api.boards());
     expect(error).toMatchObject({ status: 0, code: "network" });
     expect(error.next).toContain("tailnet");
+  });
+
+  test("aborts a request that never answers and ends with an actionable timeout ApiFailure", async () => {
+    const clock = manualTimers();
+    let seenSignal: AbortSignal | null | undefined;
+    const fetchImpl: Fetch = (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        seenSignal = init?.signal;
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        });
+      });
+    const api = createApi(fetchImpl, { timeoutMs: 500, timers: clock.timers });
+
+    const pending = api.boards();
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    expect(seenSignal?.aborted).toBe(false);
+    expect([...clock.pending.values()].map((t) => t.ms)).toEqual([500]);
+
+    clock.runAll();
+    const error = await failure(pending);
+    expect(seenSignal?.aborted).toBe(true);
+    expect(clock.pending.size).toBe(0);
+    expect(error).toMatchObject({
+      status: 0,
+      code: "timeout",
+      message: "The board server did not answer in time.",
+    });
+    expect(error.next).toContain("Try again");
+  });
+
+  test("times out even if fetch ignores the abort signal or stalls reading the body, and clears timers on success", async () => {
+    const clock = manualTimers();
+
+    // 1. Fetch ignores signal and never settles.
+    let ignoredSignal: AbortSignal | null | undefined;
+    const hungApi = createApi(
+      (_url, init) => {
+        ignoredSignal = init?.signal;
+        return new Promise<Response>(() => {});
+      },
+      { timeoutMs: 250, timers: clock.timers },
+    );
+    const hung = hungApi.boards();
+    clock.runAll();
+    const hungError = await failure(hung);
+    expect(ignoredSignal?.aborted).toBe(true);
+    expect(hungError).toMatchObject({ status: 0, code: "timeout" });
+    expect(hungError.next).toContain("Try again");
+    expect(clock.pending.size).toBe(0);
+
+    // 2. Response headers arrive, then body text hangs forever.
+    const stalledBodyApi = createApi(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          text: () => new Promise<string>(() => {}),
+        }) as unknown as Response,
+      { timeoutMs: 250, timers: clock.timers },
+    );
+    const stalled = stalledBodyApi.boards();
+    await Promise.resolve();
+    clock.runAll();
+    const bodyError = await failure(stalled);
+    expect(bodyError).toMatchObject({ status: 0, code: "timeout" });
+    expect(bodyError.next).toContain("Try again");
+    expect(clock.pending.size).toBe(0);
+
+    // 3. Normal success clears the timer and default timeout / surfaceTask budget match expectations.
+    const okApi = createApi(async () => json([]), { timers: clock.timers });
+    await okApi.boards();
+    expect(clock.pending.size).toBe(0);
+
+    let surfaceMs: number | undefined;
+    const surfaceApi = createApi(
+      async () => {
+        surfaceMs = [...clock.pending.values()][0]?.ms;
+        return new Promise<Response>(() => {});
+      },
+      { timeoutMs: REQUEST_TIMEOUT_MS, timers: clock.timers },
+    );
+    const surfaceCall = surfaceApi.surfaceTask("factory-12");
+    expect(surfaceMs).toBe(SURFACE_TASK_TIMEOUT_MS);
+    clock.runAll();
+    expect((await failure(surfaceCall)).code).toBe("timeout");
   });
 
   test("rejects a body that is not JSON", async () => {

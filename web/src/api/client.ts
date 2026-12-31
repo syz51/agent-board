@@ -9,7 +9,7 @@ export class ApiFailure extends Error {
   constructor(
     /** HTTP status, or 0 when the server could not be reached. */
     readonly status: number,
-    /** `ErrorCode` from the server, or `network` / `bad_response` / `http_<status>`. */
+    /** `ErrorCode` from the server, or `network` / `timeout` / `bad_response` / `http_<status>`. */
     readonly code: string,
     message: string,
     /** What to do next, when known. */
@@ -22,6 +22,27 @@ export class ApiFailure extends Error {
 }
 
 export type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface ApiTimers {
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+export interface ApiOptions {
+  timeoutMs?: number;
+  timers?: ApiTimers;
+}
+
+/** Default per-request timeout in milliseconds (matches the CLI's 20s budget). */
+export const REQUEST_TIMEOUT_MS = 20_000;
+
+/** Minimum timeout for `surfaceTask`, exceeding the server's 60s device-RPC budget. */
+export const SURFACE_TASK_TIMEOUT_MS = 90_000;
+
+const defaultTimers: ApiTimers = {
+  setTimeout: (callback, ms) => globalThis.setTimeout(callback, ms),
+  clearTimeout: (handle) => globalThis.clearTimeout(handle as number),
+};
 
 const seg = encodeURIComponent;
 
@@ -54,38 +75,84 @@ export interface UpdateTaskPatch {
   repo?: string | null | undefined;
 }
 
-export function createApi(fetchImpl: Fetch = (input, init) => fetch(input, init)) {
+export function createApi(
+  fetchImpl: Fetch = (input, init) => fetch(input, init),
+  options: ApiOptions = {},
+) {
+  const defaultTimeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const timers = options.timers ?? defaultTimers;
+
   async function request<T>(
     method: string,
     path: string,
     decode: Decoder<T>,
     body?: unknown,
+    timeoutMs = defaultTimeoutMs,
   ): Promise<T> {
+    const controller = new AbortController();
+    let timedOut = false;
+    let rejectTimeout!: (error: ApiFailure) => void;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      rejectTimeout = reject;
+    });
+    timeoutPromise.catch(() => {});
+    const timer = timers.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      rejectTimeout(timeoutFailure());
+    }, timeoutMs);
+
     let response: Response;
+    let text: string;
     try {
-      response = await fetchImpl(path, {
-        method,
-        credentials: "same-origin",
-        headers:
-          body === undefined
-            ? { accept: "application/json" }
-            : {
-                accept: "application/json",
-                "content-type": "application/json",
-              },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
-    } catch (cause) {
-      throw new ApiFailure(
-        0,
-        "network",
-        "Could not reach the board server.",
-        "Check that this device is on the tailnet; the page retries when the connection returns.",
-        { cause },
-      );
+      const fetchPromise = (async () =>
+        await fetchImpl(path, {
+          method,
+          credentials: "same-origin",
+          signal: controller.signal,
+          headers:
+            body === undefined
+              ? { accept: "application/json" }
+              : {
+                  accept: "application/json",
+                  "content-type": "application/json",
+                },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        }))();
+      fetchPromise.catch(() => {});
+      try {
+        response = await Promise.race([fetchPromise, timeoutPromise]);
+      } catch (cause) {
+        if (cause instanceof ApiFailure) throw cause;
+        if (timedOut) throw timeoutFailure(cause);
+        throw new ApiFailure(
+          0,
+          "network",
+          "Could not reach the board server.",
+          "Check that this device is on the tailnet; the page retries when the connection returns.",
+          { cause },
+        );
+      }
+
+      const textPromise = response.text();
+      textPromise.catch(() => {});
+      try {
+        text = await Promise.race([textPromise, timeoutPromise]);
+      } catch (cause) {
+        if (cause instanceof ApiFailure) throw cause;
+        if (timedOut) throw timeoutFailure(cause);
+        throw new ApiFailure(
+          0,
+          "network",
+          "Could not read the board server's response.",
+          "Try again; if this keeps happening, check the server connection.",
+          { cause },
+        );
+      }
+    } finally {
+      timers.clearTimeout(timer);
     }
 
-    const text = await response.text();
     if (!response.ok) throw failureFrom(response, text);
 
     let parsed: unknown;
@@ -131,7 +198,13 @@ export function createApi(fetchImpl: Fetch = (input, init) => fetch(input, init)
     updateTask: (id: string, patch: UpdateTaskPatch) =>
       request("PATCH", `/v1/tasks/${seg(id)}`, s.task, { agent: "user", ...patch }),
     surfaceTask: (id: string, body: { device?: string; ask_id?: number } = {}) =>
-      request("POST", `/v1/tasks/${seg(id)}/surface`, s.surfaceTaskResponse, body),
+      request(
+        "POST",
+        `/v1/tasks/${seg(id)}/surface`,
+        s.surfaceTaskResponse,
+        body,
+        Math.max(defaultTimeoutMs, SURFACE_TASK_TIMEOUT_MS),
+      ),
     rankBoardTasks: (board: string, tasks: string[], clearOthers = false) =>
       request("POST", `/v1/boards/${seg(board)}/rank`, s.rankedTasks, {
         agent: "user",
@@ -235,6 +308,16 @@ function failureFrom(response: Response, text: string): ApiFailure {
       response.status >= 500 ? "The server may be restarting; try again shortly." : null,
     );
   }
+}
+
+function timeoutFailure(cause?: unknown): ApiFailure {
+  return new ApiFailure(
+    0,
+    "timeout",
+    "The board server did not answer in time.",
+    "Try again; if this keeps happening, check the board server and your tailnet connection.",
+    cause === undefined ? undefined : { cause },
+  );
 }
 
 function badResponse(status: number, path: string, detail: string, cause: unknown): ApiFailure {

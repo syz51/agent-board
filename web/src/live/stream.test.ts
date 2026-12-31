@@ -1,5 +1,7 @@
 import { describe, expect, test } from "vite-plus/test";
+import { QueryObserver } from "@tanstack/react-query";
 import type { BoardEvent } from "../api/schema.ts";
+import { createQueryClient, fetching, invalidateAll } from "./query.ts";
 import { manualTimers } from "./testing.ts";
 import { BACKOFF_MS, type ConnectionState, EventStream, type SourceHandlers } from "./stream.ts";
 
@@ -9,7 +11,13 @@ interface FakeSource {
   closed: boolean;
 }
 
-function setup(options: { initialSeq?: () => Promise<number> } = {}) {
+function setup(
+  options: {
+    initialSeq?: () => Promise<number>;
+    onEvent?: (event: BoardEvent) => void;
+    onResync?: () => void;
+  } = {},
+) {
   const clock = manualTimers();
   const sources: FakeSource[] = [];
   const events: BoardEvent[] = [];
@@ -29,9 +37,15 @@ function setup(options: { initialSeq?: () => Promise<number> } = {}) {
       isOnline: () => online,
     },
     {
-      onEvent: (event) => events.push(event),
+      onEvent: (event) => {
+        options.onEvent?.(event);
+        events.push(event);
+      },
       onState: (state) => states.push(state),
-      onResync: () => resyncs++,
+      onResync: () => {
+        resyncs++;
+        options.onResync?.();
+      },
     },
   );
   return {
@@ -69,7 +83,7 @@ function message(seq: number, type = "task_updated") {
 }
 
 describe("EventStream", () => {
-  test("starts from the server's latest sequence and goes live", async () => {
+  test("starts from the server's latest sequence, goes live, and triggers one resync", async () => {
     const t = setup();
     t.stream.start();
     await flush();
@@ -77,8 +91,11 @@ describe("EventStream", () => {
     expect(t.states.at(-1)).toEqual({ kind: "connecting" });
     t.last().handlers.open();
     expect(t.states.at(-1)).toEqual({ kind: "live" });
-    // The first connection is not a reconnect.
-    expect(t.resyncs).toBe(0);
+    // The first open resyncs once to close any gap between initial queries and `initialSeq`.
+    expect(t.resyncs).toBe(1);
+    // Repeated open on the same source does not resync again.
+    t.last().handlers.open();
+    expect(t.resyncs).toBe(1);
   });
 
   test("delivers events in order and drops replays it has already seen", async () => {
@@ -96,6 +113,7 @@ describe("EventStream", () => {
     t.stream.start();
     await flush();
     t.last().handlers.open();
+    expect(t.resyncs).toBe(1);
     t.last().handlers.message(message(107));
 
     const first = t.last();
@@ -110,7 +128,7 @@ describe("EventStream", () => {
     t.last().handlers.open();
     expect(t.states.at(-1)).toEqual({ kind: "live" });
     // Anything shown may have changed while disconnected.
-    expect(t.resyncs).toBe(1);
+    expect(t.resyncs).toBe(2);
   });
 
   test("backs off further on repeated failures, then holds at the longest delay", async () => {
@@ -146,6 +164,7 @@ describe("EventStream", () => {
     t.stream.start();
     await flush();
     t.last().handlers.open();
+    expect(t.resyncs).toBe(1);
     const live = t.last();
 
     t.setOnline(false);
@@ -158,7 +177,7 @@ describe("EventStream", () => {
     await flush();
     expect(t.sources.length).toBe(2);
     t.last().handlers.open();
-    expect(t.resyncs).toBe(1);
+    expect(t.resyncs).toBe(2);
   });
 
   test("an unreadable message asks for a resync instead of being dropped silently", async () => {
@@ -166,6 +185,7 @@ describe("EventStream", () => {
     t.stream.start();
     await flush();
     t.last().handlers.open();
+    const before = t.resyncs;
     const error = console.error;
     console.error = () => {};
     try {
@@ -174,8 +194,66 @@ describe("EventStream", () => {
     } finally {
       console.error = error;
     }
-    expect(t.resyncs).toBe(2);
+    expect(t.resyncs - before).toBe(2);
     expect(t.events).toEqual([]);
+  });
+
+  test("a throwing handler leaves lastSeq unchanged, triggers a resync, and shows the event's data", async () => {
+    const client = createQueryClient();
+    let serverValue = "before";
+    const observer = new QueryObserver(client, {
+      queryKey: ["tasks", "board", "factory"],
+      queryFn: fetching(async () => serverValue),
+      meta: { tags: ["board:factory"] },
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    await flush();
+    expect(observer.getCurrentResult().data).toBe("before");
+
+    let failOnce = true;
+    const t = setup({
+      onEvent: () => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("handler bug");
+        }
+      },
+      onResync: () => void invalidateAll(client),
+    });
+
+    t.stream.start();
+    await flush();
+    t.last().handlers.open();
+    await flush();
+    expect(t.resyncs).toBe(1);
+    expect(t.stream.seq).toBe(100);
+
+    serverValue = "after event 101";
+    const error = console.error;
+    console.error = () => {};
+    try {
+      t.last().handlers.message(message(101));
+    } finally {
+      console.error = error;
+    }
+
+    // `lastSeq` did not advance past the failed event, and a resync ran to fetch its data.
+    expect(t.stream.seq).toBe(100);
+    expect(t.resyncs).toBe(2);
+    await flush();
+    expect(observer.getCurrentResult().data).toBe("after event 101");
+
+    // Reconnecting asks from 100 (not 101), and replaying 101 now succeeds and advances `lastSeq`.
+    t.last().handlers.error();
+    t.clock.runAll();
+    await flush();
+    expect(t.last().url).toBe("/v1/events?since=100");
+    t.last().handlers.open();
+    t.last().handlers.message(message(101));
+    expect(t.stream.seq).toBe(101);
+    expect(t.events.map((event) => event.seq)).toEqual([101]);
+
+    unsubscribe();
   });
 
   test("retries when the server is unreachable before the first connection", async () => {

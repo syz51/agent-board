@@ -43,7 +43,8 @@ export interface BoardFixture {
 
 /**
  * A task as stored: `ready`, `blockers_closed`, `proposal`, `owner_stale` and `owner_handle`
- * are computed when read, and `snippet`, `any_word` and `dropped_words` belong to a search.
+ * are computed when read, and `snippet`, `any_word`, `dropped_words`, `partial_matches` and
+ * `partial_match_boards` belong to a search.
  */
 export type TaskFixture = Omit<
   Task,
@@ -57,6 +58,8 @@ export type TaskFixture = Omit<
   | "snippet"
   | "any_word"
   | "dropped_words"
+  | "partial_matches"
+  | "partial_match_boards"
   | "expedited"
   | "requires"
 > & { expedited?: boolean; is_proposal?: boolean; requires?: string[] };

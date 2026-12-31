@@ -38,6 +38,8 @@ fn classify_review_effort_covers_size_diff_security_and_after_merge_branches() {
             snippet: None,
             any_word: false,
             dropped_words: Vec::new(),
+            partial_matches: 0,
+            partial_match_boards: Vec::new(),
             repo: Some("github.com/o/r".to_owned()),
             weight: None,
             resource_units: None,

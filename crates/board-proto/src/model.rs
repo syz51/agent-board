@@ -1633,6 +1633,17 @@ pub struct Task {
     /// predate it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_words: Vec<String>,
+    /// In the result of an all-words search (`q` of `GET /v1/tasks` with `any_word` false):
+    /// how many other tasks matching the same filters hold some (but not all) of the search
+    /// words and were left out because at least one task held every word. Absent when zero,
+    /// during an any-word search, outside a search, and from servers that predate it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub partial_matches: u32,
+    /// In the result of an all-words search (`q` of `GET /v1/tasks` with `any_word` false):
+    /// distinct boards holding the [`Task::partial_matches`] partial-match tasks, sorted by
+    /// slug. Absent when empty, outside a search, and from servers that predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_match_boards: Vec<BoardSlug>,
     /// Normalized repository key (`host/owner/repo`) this task targets; overrides
     /// `board.repos` when set. Absent when unset, and from servers that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2453,6 +2464,22 @@ mod tests {
             serde_json::to_value(&read)
                 .unwrap()
                 .get("dropped_words")
+                .is_none()
+        );
+        // An older server sends no `partial_matches` or `partial_match_boards`; both default
+        // to zero/empty and are omitted when unset.
+        assert_eq!(read.partial_matches, 0);
+        assert!(read.partial_match_boards.is_empty());
+        assert!(
+            serde_json::to_value(&read)
+                .unwrap()
+                .get("partial_matches")
+                .is_none()
+        );
+        assert!(
+            serde_json::to_value(&read)
+                .unwrap()
+                .get("partial_match_boards")
                 .is_none()
         );
     }

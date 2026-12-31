@@ -71,10 +71,11 @@ fn ls_sends_a_search_and_says_when_the_limit_cut_the_list() {
     let out = e.run(&["ls", "--grep", "key", "--limit", "1"]);
     let lines: Vec<String> = stdout(&out).lines().map(str::to_owned).collect();
     assert_eq!(lines.len(), 3, "{lines:?}");
-    // No board was named, so the list says which boards it holds.
+    // No board was named, so a search states that all boards were searched apart from
+    // the boards that matched.
     assert_eq!(
         lines[2],
-        "boards listed: factory; name a board to narrow it"
+        "searched: all boards; matched boards: factory; name a board to narrow it"
     );
     assert!(
         lines[1].starts_with("listed the first 1; more match"),
@@ -132,14 +133,15 @@ fn ls_shows_the_text_a_search_found_and_says_when_no_task_holds_every_word() {
     );
 
     // The snippet stands below its task, quoted; a task without one has no such line.
-    // A named board keeps the line that names the boards of a list out.
+    // A single-board search still states the searched board scope.
     let out = e.run(&["ls", "--board", "factory", "--search", "signing"]);
     let lines: Vec<String> = stdout(&out).lines().map(str::to_owned).collect();
-    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
     assert_eq!(lines[1], r#"  "the [signing] key \"k1\" expires""#);
+    assert_eq!(lines[3], "searched: board factory");
     assert!(!stdout(&out).contains("no task holds every word"));
 
-    // `--fields` can pick the two search fields.
+    // `--fields` can pick the search fields.
     let out = e.run(&[
         "ls",
         "--search",
@@ -162,10 +164,120 @@ fn ls_shows_the_text_a_search_found_and_says_when_no_task_holds_every_word() {
     found.any_word = true;
     e.stub.on("GET /v1/tasks", [found]);
     let out = e.run(&["ls", "--board", "factory", "--search", "signing lantern"]);
+    let lines: Vec<String> = stdout(&out).lines().map(str::to_owned).collect();
     assert_eq!(
-        stdout(&out).lines().last(),
-        Some("no task holds every word of the search; these hold at least one")
+        lines[lines.len() - 2],
+        "no task holds every word of the search; these hold at least one"
     );
+    assert_eq!(lines[lines.len() - 1], "searched: board factory");
+}
+
+#[test]
+fn ls_search_reports_scope_partial_matches_and_any_word_flag() {
+    let e = env();
+    let mut fb = task_fixture("board-feedback-996", "syncctl put trailing slash");
+    fb.board = "board-feedback".parse().unwrap();
+    fb.partial_matches = 2;
+    fb.partial_match_boards = vec!["vps".parse().unwrap()];
+    e.stub.on("GET /v1/tasks", [fb.clone()]);
+
+    let query = "syncctl put trailing slash up subfolder";
+    let out = e.run(&["ls", "--all-boards", "--search", query]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(
+            "2 more hold some of the words (on vps): list them with any_word=true (CLI: --any-word)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "searched: all boards; matched boards: board-feedback; name a board to narrow it"
+        ),
+        "{text}"
+    );
+
+    // Singular partial match wording.
+    let mut one = fb.clone();
+    one.partial_matches = 1;
+    e.stub.on("GET /v1/tasks", [one]);
+    let out = e.run(&["ls", "--all-boards", "--search", query]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains(
+            "1 more holds some of the words (on vps): list it with any_word=true (CLI: --any-word)"
+        ),
+        "{}",
+        stdout(&out)
+    );
+
+    // `--fields` picks `partial_matches` and `partial_match_boards`.
+    e.stub.on("GET /v1/tasks", [fb.clone()]);
+    let out = e.run(&[
+        "ls",
+        "--all-boards",
+        "--search",
+        query,
+        "--json",
+        "--fields",
+        "id,partial_matches,partial_match_boards",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let picked: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        picked[0],
+        json!({
+            "id": "board-feedback-996",
+            "partial_matches": 2,
+            "partial_match_boards": ["vps"],
+        })
+    );
+
+    // Explicit `--any-word` sends `any_word=true` and avoids saying "no task holds every word".
+    let mut fb_any = fb;
+    fb_any.any_word = true;
+    fb_any.partial_matches = 0;
+    fb_any.partial_match_boards.clear();
+    let mut vps_any = task_fixture("vps-172", "syncctl put trailing slash");
+    vps_any.board = "vps".parse().unwrap();
+    vps_any.any_word = true;
+    e.stub.on("GET /v1/tasks", [fb_any, vps_any]);
+    let out = e.run(&["ls", "--all-boards", "--search", query, "--any-word"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let last_req = e.stub.requests_to("GET /v1/tasks").pop().unwrap();
+    assert_eq!(
+        last_req.query_pairs().get("any_word").map(String::as_str),
+        Some("true")
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("showing tasks holding any word of the search"),
+        "{text}"
+    );
+    assert!(!text.contains("no task holds every word"), "{text}");
+    assert!(
+        text.contains(
+            "searched: all boards; matched boards: board-feedback, vps; name a board to narrow it"
+        ),
+        "{text}"
+    );
+
+    // Empty all-boards search still states `searched: all boards`.
+    e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+    let out = e.run(&["ls", "--all-boards", "--search", "nothing matches"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("searched: all boards"),
+        "{}",
+        stdout(&out)
+    );
+
+    // `--any-word` without `--search` is refused locally before any request.
+    let before = e.stub.requests_to("GET /v1/tasks").len();
+    let refused = e.run(&["ls", "--any-word"]);
+    assert!(!refused.status.success());
+    assert_eq!(e.stub.requests_to("GET /v1/tasks").len(), before);
 }
 
 #[test]
@@ -10446,4 +10558,195 @@ fn cli_update_parent_sets_clears_preserves_and_refuses_invalid_parents() {
     assert_eq!(last_event["payload"]["previous_parent"], json!("factory-1"));
 
     server_handle.abort();
+}
+
+#[test]
+fn cli_request_to_unresponsive_server_fails_after_timeout_with_next_steps() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    // 1. Server accepts TCP connections and never answers at all -> read CLI command fails
+    //    promptly after the bounded total timeout with next-step guidance.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let stop_silent = Arc::new(AtomicBool::new(false));
+    let stop_silent_bg = Arc::clone(&stop_silent);
+    silent.set_nonblocking(true).unwrap();
+    let silent_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_silent_bg.load(Ordering::SeqCst) {
+            match silent.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_for(dir.path(), &format!("http://{silent_addr}"));
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let started = Instant::now();
+    let out = board(
+        &home,
+        &cwd,
+        &[("BOARD_CLI_TIMEOUT_MS", "200")],
+        &["boards"],
+        "",
+    );
+    let elapsed = started.elapsed();
+    stop_silent.store(true, Ordering::SeqCst);
+    let _ = silent_thread.join();
+
+    assert!(
+        !out.status.success(),
+        "expected unresponsive server to fail; stdout={}",
+        stdout(&out)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "CLI must fail promptly at timeout; elapsed={elapsed:?}"
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("board server did not answer within 200ms")
+            && err.contains("no change was sent")
+            && err.contains("repeat"),
+        "expected actionable read timeout guidance, got: {err}"
+    );
+
+    // 2. Server answers agent registration lookup (`GET /v1/agents/...`), then stalls on the
+    //    write (`POST /v1/tasks/factory-1/claim`) -> write CLI command fails after the total
+    //    timeout and tells the caller to check with a read before repeating.
+    let stall_write = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_addr = stall_write.local_addr().unwrap();
+    let stop_write = Arc::new(AtomicBool::new(false));
+    let stop_write_bg = Arc::clone(&stop_write);
+    stall_write.set_nonblocking(true).unwrap();
+    let agent_body =
+        serde_json::to_string(&agent_fixture(ME, DEVICE, board_proto::AgentState::Running))
+            .unwrap();
+    let write_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_write_bg.load(Ordering::SeqCst) {
+            match stall_write.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /v1/agents/") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            agent_body.len(),
+                            agent_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    } else {
+                        held.push(stream);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    std::fs::write(
+        home.join("config.toml"),
+        format!("server = \"http://{stall_addr}\"\ndevice = \"{DEVICE}\"\n"),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let out = board(
+        &home,
+        &cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_CLI_TIMEOUT_MS", "200"),
+        ],
+        &["claim", "factory-1"],
+        "",
+    );
+    let elapsed = started.elapsed();
+    stop_write.store(true, Ordering::SeqCst);
+    let _ = write_thread.join();
+
+    assert!(
+        !out.status.success(),
+        "expected stalled write to fail; stdout={}",
+        stdout(&out)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "CLI write must fail promptly at timeout; elapsed={elapsed:?}"
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("board server did not answer within 200ms")
+            && err
+                .contains("check with a read whether this change took effect before you repeat it"),
+        "expected actionable write timeout guidance, got: {err}"
+    );
+}
+
+#[test]
+fn login_leaves_existing_config_untouched_when_token_storage_fails() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("existing");
+    std::fs::create_dir_all(&home).unwrap();
+    let original_config = "server = \"https://old.example.ts.net\"\ndevice = \"old-dev\"\n";
+    std::fs::write(home.join("config.toml"), original_config).unwrap();
+    std::fs::write(home.join("token"), "old-token").unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_board"))
+        .args([
+            "login",
+            "--server",
+            "https://new.example.ts.net",
+            "--device",
+            "new-dev",
+        ])
+        .env("BOARD_HOME", &home)
+        .env("BOARD_KEYCHAIN", "0")
+        .env_remove("BOARD_TOKEN")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Spaces make `store_token` reject the token before writing it.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"invalid token with spaces\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "expected invalid token to fail");
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        original_config,
+        "config.toml must stay untouched when store_token fails"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("token")).unwrap(),
+        "old-token"
+    );
 }

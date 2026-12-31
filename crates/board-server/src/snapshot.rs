@@ -1667,13 +1667,18 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
         {
             for task in mine.iter().filter(|t| t.blockers.contains(dropped)) {
                 let id = &task.id;
+                let keep = unclosed_blockers(cx, task)?;
+                let all_dropped = dropped_blockers(cx, id)?;
+                // Key per held task so dropping multiple blockers in one window yields one
+                // alert naming every dropped blocker cleared by the suggested call.
                 out.insert(
-                    (BLOCKER_DONE, format!("{dropped}>{id}")),
+                    (BLOCKER_DONE, format!("dropped|{id}")),
                     Alert {
-                        alert: format!("{dropped} was dropped: it still holds your {id}"),
+                        alert: dropped_event_alert(&all_dropped, dropped, id),
                         action: dropped_action(
                             id,
-                            &clear_call(cx, task, &agent.id, &open_blockers(cx, task, dropped)?)?,
+                            &clear_call(cx, task, &agent.id, &keep)?,
+                            all_dropped.len() > 1,
                         ),
                         rank: rank(BLOCKER_DONE),
                     },
@@ -2282,8 +2287,8 @@ fn unrun_review(cx: &Ctx<'_>, task: &TaskId, agent: &Agent) -> Result<Option<Str
     Ok(on_repo.then_some(if task.owner_stale { take } else { close }))
 }
 
-/// The blockers of `task` other than `except` that are not done, as the list a
-/// `task_update` keeps.
+/// The blockers of `task` other than `except` that are not done, as the list a `TaskDone`
+/// `task_update` keeps (dropped blockers stay so `TaskDone` never strips them silently).
 fn open_blockers(cx: &Ctx<'_>, task: &Task, except: &TaskId) -> Result<Vec<String>> {
     let mut remaining = Vec::new();
     for b in task.blockers.iter().filter(|b| *b != except) {
@@ -2297,11 +2302,54 @@ fn open_blockers(cx: &Ctx<'_>, task: &Task, except: &TaskId) -> Result<Vec<Strin
     Ok(remaining)
 }
 
+/// The blockers of `task` that are neither done nor dropped, as the list a dropped-blocker
+/// `task_update` keeps.
+fn unclosed_blockers(cx: &Ctx<'_>, task: &Task) -> Result<Vec<String>> {
+    let mut remaining = Vec::new();
+    for b in &task.blockers {
+        if !cx.exists(
+            "SELECT 1 FROM tasks WHERE id = ?1 AND status IN ('done', 'dropped')",
+            [b.as_str()],
+        )? {
+            remaining.push(b.to_string());
+        }
+    }
+    Ok(remaining)
+}
+
+/// Blockers of `task` whose status is `dropped`, ordered by number then board.
+fn dropped_blockers(cx: &Ctx<'_>, task: &TaskId) -> Result<Vec<String>> {
+    cx.db
+        .prepare_cached(
+            "SELECT b.blocker FROM task_blockers b JOIN tasks bt ON bt.id = b.blocker \
+             WHERE b.task = ?1 AND bt.status = 'dropped' ORDER BY bt.number, bt.board",
+        )?
+        .query_map([task.as_str()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
+}
+
+/// Alert headline for a task held by one or more dropped blockers. Names up to three
+/// dropped blockers and counts the rest so none is removed silently while staying within
+/// the alert character budget.
+fn dropped_event_alert(all_dropped: &[String], fallback: &TaskId, task: &TaskId) -> String {
+    match all_dropped {
+        [] => format!("{fallback} was dropped: it still holds your {task}"),
+        [only] => format!("{only} was dropped: it still holds your {task}"),
+        [a, b] => format!("{a} and {b} were dropped: they still hold your {task}"),
+        [a, b, c] => format!("{a}, {b} and {c} were dropped: they still hold your {task}"),
+        [a, b, rest @ ..] => format!(
+            "{a}, {b} and {} more were dropped: they still hold your {task}",
+            rest.len()
+        ),
+    }
+}
+
 /// The `task_update` call that takes `task` out from under closed blockers; `keep` is the
-/// blockers that stay, none of them done. A `blocked` task with no reason needs a blocker
-/// that is not done, so the call that removes the last one also moves the task: to `doing`
-/// for its owner, else to `open`, where a `not_before` still ahead holds it and any agent
-/// may claim it. Only the owner may move an owned task, so another agent takes a stale
+/// blockers that stay, neither done nor dropped. A `blocked` task with no reason needs a
+/// blocker that is not done, so the call that removes the last one also moves the task: to
+/// `doing` for its owner, else to `open`, where a `not_before` still ahead holds it and any
+/// agent may claim it. Only the owner may move an owned task, so another agent takes a stale
 /// owner's task first. An open ask on such a task is named, since the task waits on it too.
 fn clear_call(cx: &Ctx<'_>, task: &Task, agent: &AgentId, keep: &[String]) -> Result<String> {
     let id = &task.id;
@@ -2328,12 +2376,19 @@ fn clear_call(cx: &Ctx<'_>, task: &Task, agent: &AgentId, keep: &[String]) -> Re
     Ok(call)
 }
 
-/// What the holder of `task` does about a dropped blocker; `call` is its [`clear_call`].
-fn dropped_action(task: &TaskId, call: &str) -> String {
-    format!(
-        "if {task} can go on without it, {call}; else name the task that replaces it, or \
-         drop {task} with a reason"
-    )
+/// What the holder of `task` does about dropped blocker(s); `call` is its [`clear_call`].
+fn dropped_action(task: &TaskId, call: &str, plural: bool) -> String {
+    if plural {
+        format!(
+            "if {task} can go on without them, {call}; else name what replaces them, or \
+             drop {task} with a reason"
+        )
+    } else {
+        format!(
+            "if {task} can go on without it, {call}; else name the task that replaces it, or \
+             drop {task} with a reason"
+        )
+    }
 }
 
 /// The most tasks [`closed_blockers`] names in one snapshot: the agent's own first, then in
@@ -2386,14 +2441,7 @@ fn closed_blockers(
         {
             continue;
         }
-        let dropped: Vec<String> = cx
-            .db
-            .prepare_cached(
-                "SELECT b.blocker FROM task_blockers b JOIN tasks bt ON bt.id = b.blocker \
-                 WHERE b.task = ?1 AND bt.status = 'dropped' ORDER BY bt.number, bt.board",
-            )?
-            .query_map([id.as_str()], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let dropped = dropped_blockers(cx, id)?;
         let call = clear_call(cx, task, &agent.id, &[])?;
         let (alert, action) = match dropped.first() {
             Some(first) => {
@@ -2405,7 +2453,7 @@ fn closed_blockers(
                     format!(
                         "{id} is held by dropped {first}{more}; no blocker of it is in progress"
                     ),
-                    dropped_action(id, &call),
+                    dropped_action(id, &call, dropped.len() > 1),
                 )
             }
             None => (
