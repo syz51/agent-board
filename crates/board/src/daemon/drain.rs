@@ -812,7 +812,6 @@ impl Daemon {
             }
             let _ = self.db.remove_resource(&format!("run:{run_id}"));
             self.state.managed_runs.remove(&run_id);
-            let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
 
             prepared.push(PreparedStopRun {
                 run_id,
@@ -985,6 +984,12 @@ impl Daemon {
                     }
                 }
             }
+            // Enqueue transcript archiving only AFTER Phase 2 child teardown completes so the
+            // SHA-256 hash and uploaded file include all trailing lines flushed during exit
+            // (`agent-board-1210`). If SIGKILL interrupts Phase 2 before this line, startup
+            // `reconcile_orphaned_transcripts` discovers the terminal run and archives it.
+            let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
+
             if let Some(ref task_id) = run.task_id {
                 let note_budget = deadline
                     .saturating_duration_since(tokio::time::Instant::now())

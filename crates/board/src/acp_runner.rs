@@ -1015,6 +1015,17 @@ impl Drop for SpawnedProcess {
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
+        // If this handle is dropped without going through `teardown_process_group` (e.g. a
+        // `reconcile_budget` timeout drops `AcpRunner::spawn()` mid-handshake), `Child`'s
+        // `kill_on_drop(true)` only signals the direct child PID. While `child` is still unreaped
+        // (`child.id().is_some()`), its detached process group cannot have been reused by the OS,
+        // so signaling `-pgid` tears down any grandchildren spawned during the handshake too.
+        #[cfg(unix)]
+        if self.child.id().is_some()
+            && let Some(pg) = self.pgid.take()
+        {
+            let _ = signal_process_group(pg, rustix::process::Signal::KILL);
+        }
     }
 }
 
@@ -1039,6 +1050,7 @@ async fn teardown_spawned_process(
     grace: Duration,
 ) {
     let _ = teardown_process_group(&mut proc.child, proc.pgid, grace).await;
+    proc.pgid = None;
     finish_stderr_task(&mut proc.stderr_task, Duration::from_millis(500)).await;
     drop(proc);
     transcripts.close(run_id);
