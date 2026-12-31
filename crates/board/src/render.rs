@@ -1,8 +1,10 @@
 //! Concise text for the CLI and MCP results.
 //!
 //! Board-generated fields (ids, statuses, counts, handles, times) print as they are.
-//! Peer-written titles are JSON-quoted and cut to 80 characters. Peer free text (bodies,
-//! acceptance, notes, handoffs, ask questions and answers) only appears inside
+//! Peer-written titles are JSON-quoted and cut to 80 characters; evidence values are
+//! JSON-quoted, printed whole in single-task and detailed views, and cut to 80 characters
+//! with a `task_show <id>` marker in the compact several-task view. Peer free text
+//! (bodies, acceptance, notes, handoffs, ask questions and answers) only appears inside
 //! [`peer_block`], as JSON lines under a header that says it is data.
 
 use std::collections::BTreeMap;
@@ -260,9 +262,36 @@ fn children(out: &mut String, detail: &TaskDetail) {
     }
 }
 
+/// Maximum characters of an evidence value shown in the compact several-task view before
+/// cutting with a marker naming `task_show <id>`.
+const COMPACT_EVIDENCE_CHARS: usize = 80;
+
 /// One piece of evidence: its kind, value, exit code, author and age.
-fn evidence_line(ev: &Evidence, handles: &BTreeMap<String, String>) -> String {
-    let mut line = format!("evidence {} {}", enum_str(&ev.kind), title(&ev.value));
+///
+/// When `compact_task` is `None` (single-task `task_show`, `--detailed`, and `--since`),
+/// the evidence value prints whole (JSON-quoted and angle-escaped). When `Some(id)` (the
+/// compact several-id form), values longer than [`COMPACT_EVIDENCE_CHARS`] are cut with
+/// `…` and end with `(full: task_show <id>)`.
+fn evidence_line(
+    ev: &Evidence,
+    handles: &BTreeMap<String, String>,
+    compact_task: Option<&TaskId>,
+) -> String {
+    let mut line = format!("evidence {} ", enum_str(&ev.kind));
+    match compact_task {
+        Some(id) if ev.value.chars().count() > COMPACT_EVIDENCE_CHARS => {
+            let mut cut: String = ev.value.chars().take(COMPACT_EVIDENCE_CHARS - 1).collect();
+            cut.push('…');
+            let _ = write!(
+                line,
+                "{} (full: task_show {id})",
+                json_line(&Value::String(cut))
+            );
+        }
+        _ => {
+            line.push_str(&json_line(&Value::String(ev.value.clone())));
+        }
+    }
     if let Some(code) = ev.exit_code {
         let _ = write!(line, " exit {code}");
     }
@@ -492,8 +521,9 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, Omitte
         let _ = write!(out, "\nblocks {}", ids.join(","));
     }
     children(&mut out, detail);
+    let compact_evidence = (show == Notes::Compact).then_some(&task.id);
     for ev in &detail.evidence {
-        let _ = write!(out, "\n{}", evidence_line(ev, handles));
+        let _ = write!(out, "\n{}", evidence_line(ev, handles, compact_evidence));
     }
     for ask in &detail.asks {
         let _ = write!(out, "\n{}", task_ask_line(ask, handles));
@@ -758,7 +788,7 @@ pub fn task_changes(detail: &TaskDetail, since: Since) -> String {
         }
     }
     for ev in detail.evidence.iter().filter(|ev| ev.at >= from) {
-        let _ = write!(out, "\n{}", evidence_line(ev, handles));
+        let _ = write!(out, "\n{}", evidence_line(ev, handles, None));
     }
     for ask in detail.asks.iter().filter(|a| asked.contains(&a.id)) {
         let _ = write!(out, "\n{}", task_ask_line(ask, handles));
@@ -4425,5 +4455,166 @@ mod tests {
             !delta.contains("ask #20") && !delta.contains("ask #21"),
             "{delta}"
         );
+    }
+
+    #[test]
+    fn evidence_prints_whole_in_single_and_detailed_views_and_marks_cuts_in_compact_batch() {
+        let at = "2026-12-22T10:00:00Z";
+        let at_later = "2026-12-22T10:05:00Z";
+        let short_commit = "a".repeat(COMPACT_EVIDENCE_CHARS);
+        let cmd_500 = format!(
+            "cargo test --workspace -- {}_END_500",
+            "x".repeat(500 - "cargo test --workspace -- ".len() - "_END_500".len())
+        );
+        assert_eq!(cmd_500.chars().count(), 500);
+        let max_len = board_proto::EVIDENCE_VALUE_CHARS_MAX;
+        let max_artifact = format!(
+            "artifacts/{}/report_MAX_END",
+            "b".repeat(max_len - "artifacts/".len() - "/report_MAX_END".len())
+        );
+        assert_eq!(max_artifact.chars().count(), max_len);
+        let utf8_and_angles = format!(
+            "check <tag> {}_UTF8_END",
+            "汉".repeat(COMPACT_EVIDENCE_CHARS)
+        );
+
+        let make_detail = |id: &str, evidence: Value, history: Value| -> TaskDetail {
+            serde_json::from_value(json!({
+                "task": {
+                    "id": id, "board": "factory", "parent": null, "title": format!("Task {id}"),
+                    "body": "", "acceptance": "", "status": "done", "priority": "p2",
+                    "blocked_reason": null, "owner": "t3:a", "owner_stale": false,
+                    "blockers": [], "ready": false, "not_before": null, "auto": true,
+                    "created_by": "t3:a", "version": 2, "summary": null,
+                    "created_at": at, "updated_at": at_later,
+                },
+                "notes": [],
+                "evidence": evidence,
+                "blocks": [],
+                "children": [],
+                "history": history,
+                "handles": {},
+            }))
+            .unwrap()
+        };
+
+        let d1 = make_detail(
+            "factory-22",
+            json!([
+                { "kind": "commit", "value": short_commit, "exit_code": null, "agent": "t3:a", "at": at },
+                { "kind": "check", "value": cmd_500, "exit_code": 0, "agent": "t3:a", "at": at_later },
+                { "kind": "artifact", "value": max_artifact, "exit_code": null, "agent": "t3:a", "at": at_later },
+            ]),
+            json!([
+                { "seq": 1, "at": at, "board": "factory", "actor": "t3:a", "type": "task_created", "task": "factory-22", "payload": {} },
+                { "seq": 2, "at": at_later, "board": "factory", "actor": "t3:a", "type": "task_done", "task": "factory-22", "payload": {} },
+            ]),
+        );
+        let d2 = make_detail(
+            "factory-23",
+            json!([
+                { "kind": "check", "value": utf8_and_angles, "exit_code": 0, "agent": "t3:a", "at": at_later },
+            ]),
+            json!([]),
+        );
+
+        // Single-task non-detailed and detailed both print every evidence value whole.
+        for detailed in [false, true] {
+            let shown = task_detail(&d1, detailed);
+            assert!(shown.contains(&cmd_500), "detailed={detailed}:\n{shown}");
+            assert!(
+                shown.contains(&max_artifact),
+                "detailed={detailed}:\n{shown}"
+            );
+            assert!(
+                shown.contains(&short_commit),
+                "detailed={detailed}:\n{shown}"
+            );
+            assert!(
+                !shown.contains("(full: task_show"),
+                "single-task view must not cut evidence:\n{shown}"
+            );
+        }
+
+        // Angle brackets stay escaped while the full UTF-8 value is preserved.
+        let shown_d2 = task_detail(&d2, false);
+        assert!(shown_d2.contains("_UTF8_END"), "{shown_d2}");
+        assert!(shown_d2.contains("\\u003ctag\\u003e"), "{shown_d2}");
+        assert!(!shown_d2.contains("<tag>"), "{shown_d2}");
+
+        // Incremental `--since` prints later evidence values whole too.
+        let delta = task_changes(&d1, Since::Seq(1));
+        assert!(delta.contains(&cmd_500), "{delta}");
+        assert!(delta.contains(&max_artifact), "{delta}");
+        assert!(!delta.contains("(full: task_show"), "{delta}");
+
+        // Multi-task detailed prints every evidence value whole.
+        let batch_detailed = task_details_detailed(&[
+            ("factory-22".parse().unwrap(), Ok(d1.clone())),
+            ("factory-23".parse().unwrap(), Ok(d2.clone())),
+        ]);
+        assert!(batch_detailed.contains(&cmd_500), "{batch_detailed}");
+        assert!(batch_detailed.contains(&max_artifact), "{batch_detailed}");
+        assert!(batch_detailed.contains("_UTF8_END"), "{batch_detailed}");
+        assert!(
+            !batch_detailed.contains("(full: task_show"),
+            "{batch_detailed}"
+        );
+
+        // Multi-task compact cuts values > 80 chars and ends each with `(full: task_show <id>)`,
+        // while keeping values <= 80 chars whole without a cut marker.
+        let batch = task_details(&[
+            ("factory-22".parse().unwrap(), Ok(d1)),
+            ("factory-23".parse().unwrap(), Ok(d2)),
+        ]);
+        let commit_line = batch
+            .lines()
+            .find(|l| l.starts_with("evidence commit "))
+            .expect("commit evidence line");
+        assert!(commit_line.contains(&short_commit), "{commit_line}");
+        assert!(
+            !commit_line.contains('…') && !commit_line.contains("task_show"),
+            "80-char evidence must not be cut: {commit_line}"
+        );
+
+        let check_lines: Vec<&str> = batch
+            .lines()
+            .filter(|l| l.starts_with("evidence check "))
+            .collect();
+        assert_eq!(check_lines.len(), 2, "{batch}");
+        let expected_d1_prefix: String = cmd_500.chars().take(COMPACT_EVIDENCE_CHARS - 1).collect();
+        assert!(
+            check_lines[0].starts_with(&format!(
+                "evidence check \"{expected_d1_prefix}…\" (full: task_show factory-22) exit 0 "
+            )),
+            "{}",
+            check_lines[0]
+        );
+        assert!(!check_lines[0].contains("_END_500"), "{}", check_lines[0]);
+
+        let expected_d2_prefix: String = utf8_and_angles
+            .chars()
+            .take(COMPACT_EVIDENCE_CHARS - 1)
+            .collect();
+        let expected_d2_quoted = json_line(&Value::String(format!("{expected_d2_prefix}…")));
+        assert!(
+            check_lines[1].starts_with(&format!(
+                "evidence check {expected_d2_quoted} (full: task_show factory-23) exit 0 "
+            )),
+            "{}",
+            check_lines[1]
+        );
+        assert!(!check_lines[1].contains("_UTF8_END"), "{}", check_lines[1]);
+        assert!(!check_lines[1].contains("<tag>"), "{}", check_lines[1]);
+
+        let artifact_line = batch
+            .lines()
+            .find(|l| l.starts_with("evidence artifact "))
+            .expect("artifact evidence line");
+        assert!(
+            artifact_line.contains("…\" (full: task_show factory-22) by "),
+            "{artifact_line}"
+        );
+        assert!(!artifact_line.contains("report_MAX_END"), "{artifact_line}");
     }
 }
