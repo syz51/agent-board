@@ -1080,12 +1080,69 @@ impl Daemon {
         }
     }
 
-    /// Reconciles all tracked daemon-managed worktrees not owned by any live worker, judge,
-    /// or pull-claimed managed run (including worktrees orphaned by a hard crash or transient
-    /// cleanup error).
+    /// Resolves the `local_runs` record corresponding to a daemon-managed [`WorktreeRecord`],
+    /// stripping the `<repo-slug>/` prefix (and any timestamp collision suffix) from `record.id`.
+    fn local_run_for_worktree(
+        &self,
+        record: &crate::worktree::WorktreeRecord,
+    ) -> Option<LocalRunRecord> {
+        if let Some(run_id) = crate::worktree::worktree_run_id(&record.id)
+            && let Ok(Some(rec)) = self.db.get_local_run(run_id)
+        {
+            return Some(rec);
+        }
+        if let Some(base_id) = crate::worktree::worktree_run_id_base(&record.id)
+            && crate::worktree::worktree_run_id(&record.id) != Some(base_id)
+            && let Ok(Some(rec)) = self.db.get_local_run(base_id)
+        {
+            return Some(rec);
+        }
+        self.db.get_local_run(&record.id).ok().flatten()
+    }
+
+    /// Best-effort check whether any available attached interactive host currently has a live
+    /// running session pointing at `wt_path`, so dirty/kept worktrees are never removed out
+    /// from under an active interactive session.
+    async fn interactive_host_uses_worktree(&self, repo_root: &Path, wt_path: &Path) -> bool {
+        for host in self.reconcile_interactive_hosts_map().into_values() {
+            let available = tokio::time::timeout(self.timing.thread_check, host.is_available())
+                .await
+                .unwrap_or(false);
+            if !available {
+                continue;
+            }
+            let Ok(Ok(running_ids)) =
+                tokio::time::timeout(self.timing.thread_check, host.running_sessions(repo_root))
+                    .await
+            else {
+                continue;
+            };
+            for sid in running_ids {
+                if let Ok(Ok(Some(info))) =
+                    tokio::time::timeout(self.timing.thread_check, host.session_info(&sid)).await
+                    && info
+                        .worktree
+                        .as_deref()
+                        .is_some_and(|p| crate::worktree::same_path_paths(p, wt_path))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reconciles all tracked and untracked daemon-managed worktrees not owned by any live
+    /// worker, judge, pull-claimed managed run, or un-reconciled active `local_runs` entry:
+    /// - Reaps clean tracked ended worktrees (stashing build caches first).
+    /// - Sweeps `$BOARD_HOME/worktrees/<repo-slug>/*` for untracked linked git worktrees
+    ///   (removing clean ones immediately, adopting dirty ones into retention tracking).
+    /// - Archives uncommitted diffs (Trail Rule) and reaps dirty/kept ended worktrees when
+    ///   their run was preempted on daemon stop, their task is closed past grace, their
+    ///   terminal review grace elapsed, or their retention window expired.
     pub(super) async fn cleanup_ended_worktrees(&mut self, now: Timestamp) {
         self.drain_pending_empty_worktrees(now).await;
-        let active: BTreeSet<String> = self
+        let mut active: BTreeSet<String> = self
             .state
             .workers
             .values()
@@ -1109,12 +1166,68 @@ impl Daemon {
                     .filter_map(|p| p.worktree_id.clone()),
             )
             .collect();
+        let mut active_paths: BTreeSet<PathBuf> = self
+            .state
+            .workers
+            .values()
+            .filter_map(|w| w.worktree_path.clone())
+            .chain(
+                self.state
+                    .judges
+                    .iter()
+                    .filter_map(|r| r.worktree_path.clone()),
+            )
+            .chain(
+                self.state
+                    .managed_runs
+                    .values()
+                    .filter_map(|r| r.worktree_path.clone()),
+            )
+            .chain(
+                self.state
+                    .pending_empty_worktrees
+                    .iter()
+                    .filter_map(|p| p.worktree_path.clone()),
+            )
+            .collect();
+
+        // Protect any non-terminal `local_runs` row that has NOT been marked with a queued
+        // `pending_terminal_sync` (e.g. a live T3 run or un-reconciled potentially-live ACP
+        // process across restart). Runs preempted by `Daemon::stop` are either already terminal
+        // (`Orphaned`) or carry `pending_terminal_sync`, so they are eligible for reaping.
+        let mut active_local_run_ids: BTreeSet<String> = BTreeSet::new();
+        if let Ok(local_active) = self.db.list_active_local_runs() {
+            for rec in local_active {
+                if parse_pending_terminal_sync(rec.meta_json.as_deref()).is_some() {
+                    continue;
+                }
+                active_local_run_ids.insert(rec.run_id);
+                if let Some(wt_path) = rec.worktree_path {
+                    active_paths.insert(wt_path);
+                }
+            }
+        }
+        let canon_active_paths: BTreeSet<PathBuf> = active_paths
+            .iter()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
         if let Ok(records) = self.worktrees.records() {
+            for record in &records {
+                let canon_rec =
+                    std::fs::canonicalize(&record.path).unwrap_or_else(|_| record.path.clone());
+                let matches_active_local = crate::worktree::worktree_run_id(&record.id)
+                    .is_some_and(|rid| active_local_run_ids.contains(rid))
+                    || crate::worktree::worktree_run_id_base(&record.id)
+                        .is_some_and(|rid| active_local_run_ids.contains(rid));
+                if matches_active_local || canon_active_paths.contains(&canon_rec) {
+                    active.insert(record.id.clone());
+                }
+            }
             for record in records {
                 if active.contains(&record.id) || !record.is_cleanup_due(now) {
                     continue;
                 }
-                if let Ok(Some(local_run)) = self.db.get_local_run(&record.id)
+                if let Some(local_run) = self.local_run_for_worktree(&record)
                     && matches!(local_run.kind.as_str(), "worker" | "review" | "after-merge")
                     && let Some(task_id) = local_run.task_id.as_ref()
                 {
@@ -1133,10 +1246,205 @@ impl Daemon {
         if let Err(err) = self.worktrees.cleanup_ended(&active, now).await {
             tracing::warn!("cleaning up ended worktrees: {err:#}");
         }
+        if let Err(err) = self
+            .worktrees
+            .sweep_untracked(&active, &active_paths, now)
+            .await
+        {
+            tracing::warn!("sweeping untracked worktrees: {err:#}");
+        }
+        self.reap_dirty_and_kept_worktrees(&active, &canon_active_paths, now)
+            .await;
         if let Err(err) = self.worktrees.prune_build_cache(now).await {
             tracing::warn!("pruning build cache: {err:#}");
         }
         self.evict_closed_task_build_caches(now).await;
+        let pruned_archives = self.worktrees.prune_worktree_archives(now);
+        if pruned_archives > 0 {
+            tracing::debug!("pruned {pruned_archives} expired dirty-worktree archive patch(es)");
+        }
+    }
+
+    /// Reaps tracked [`WorktreeStatus::DirtySkipped`] and [`WorktreeStatus::Kept`] worktrees
+    /// not owned by any active run after archiving their uncommitted changes to
+    /// `$BOARD_HOME/state/worktree-archives/` (Trail Rule), when any explicit retention policy
+    /// condition holds:
+    /// 1. The run was preempted during graceful daemon shutdown (`preempted_on_stop`).
+    /// 2. The worktree exceeded [`WorktreeManager::dirty_worktree_retention`] (default 24h)
+    ///    and no active interactive host session uses it.
+    /// 3. The worktree is an ended `review/*` worktree past
+    ///    [`WorktreeManager::closed_task_dirty_grace`] (default 1h).
+    /// 4. The owning task is closed (`done` or `dropped`) on the board and the worktree is
+    ///    past [`WorktreeManager::closed_task_dirty_grace`] (throttled to once per 60s).
+    async fn reap_dirty_and_kept_worktrees(
+        &mut self,
+        active_ids: &BTreeSet<String>,
+        canon_active_paths: &BTreeSet<PathBuf>,
+        now: Timestamp,
+    ) {
+        let Ok(records) = self.worktrees.records() else {
+            return;
+        };
+        let dirty_retention = self.worktrees.dirty_worktree_retention();
+        let closed_grace = self.worktrees.closed_task_dirty_grace();
+        let allow_closed_probe = self.worktrees.should_check_closed_dirty_worktrees(now);
+        let mut probed_server = false;
+        let mut server_unreachable = false;
+
+        for record in records {
+            if !matches!(
+                record.status,
+                crate::worktree::WorktreeStatus::DirtySkipped
+                    | crate::worktree::WorktreeStatus::Kept
+            ) {
+                continue;
+            }
+            let canon_rec =
+                std::fs::canonicalize(&record.path).unwrap_or_else(|_| record.path.clone());
+            if active_ids.contains(&record.id) || canon_active_paths.contains(&canon_rec) {
+                continue;
+            }
+
+            let local_run = self.local_run_for_worktree(&record);
+            let age = now - record.last_used_at;
+
+            // 1. Preempted ACP run interrupted during daemon shutdown: stash per-task build
+            //    cache (without overwriting repo baseline), archive uncommitted edits, and reap
+            //    immediately on restart.
+            if let Some(ref lr) = local_run
+                && local_run_was_preempted_on_stop(lr)
+            {
+                if matches!(lr.kind.as_str(), "worker" | "review" | "after-merge")
+                    && let Some(task_id) = lr.task_id.as_ref()
+                {
+                    self.stash_build_cache_before_cleanup_with_baseline(
+                        &record.id,
+                        std::slice::from_ref(task_id),
+                        &lr.kind,
+                        &lr.run_id,
+                        false,
+                        now,
+                    )
+                    .await;
+                }
+                if let Err(err) = self
+                    .worktrees
+                    .archive_and_remove_dirty(
+                        &record.id,
+                        "preempted ACP run worktree reaped after archiving dirty state",
+                        now,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "archiving and reaping preempted worktree {}: {err:#}",
+                        record.id
+                    );
+                }
+                continue;
+            }
+
+            // 2. Retention window expired (default 24h).
+            if age >= dirty_retention {
+                if self
+                    .interactive_host_uses_worktree(&record.repo_root, &record.path)
+                    .await
+                {
+                    continue;
+                }
+                let reason = format!(
+                    "dirty/kept worktree exceeded retention window ({}h)",
+                    dirty_retention.num_hours()
+                );
+                if let Err(err) = self
+                    .worktrees
+                    .archive_and_remove_dirty(&record.id, &reason, now)
+                    .await
+                {
+                    tracing::warn!(
+                        "archiving and reaping expired worktree {}: {err:#}",
+                        record.id
+                    );
+                }
+                continue;
+            }
+
+            // 3. Ended ephemeral `review/*` worktree past closed-task grace (e.g. `__pycache__`
+            //    or subdir `target/` left behind by test verification).
+            if record.branch.starts_with("review/")
+                && age >= closed_grace
+                && local_run.as_ref().is_some_and(|r| r.state.is_terminal())
+            {
+                if let Err(err) = self
+                    .worktrees
+                    .archive_and_remove_dirty(
+                        &record.id,
+                        "terminal review worktree reaped after archiving dirty state",
+                        now,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "archiving and reaping terminal review worktree {}: {err:#}",
+                        record.id
+                    );
+                }
+                continue;
+            }
+
+            // 4. Closed task (`done` or `dropped`) past closed-task grace (default 1h).
+            if !allow_closed_probe || server_unreachable || age < closed_grace {
+                continue;
+            }
+            let task_id = local_run
+                .as_ref()
+                .and_then(|r| r.task_id.clone())
+                .or_else(|| crate::worktree::task_branch_id(&record.branch))
+                .or_else(|| crate::worktree::review_branch_task_id(&record.branch));
+            let Some(task_id) = task_id else {
+                continue;
+            };
+            probed_server = true;
+            let detail = match self.client().task(&task_id).await {
+                Ok(detail) => detail,
+                Err(err) => {
+                    if error_code(&err) == Some(ErrorCode::NotFound)
+                        || err.to_string().contains("404")
+                        || err.to_string().contains("not found")
+                    {
+                        continue;
+                    }
+                    tracing::debug!(
+                        "stopping closed-task dirty worktree reaping after server error on {task_id}: {err:#}"
+                    );
+                    server_unreachable = true;
+                    continue;
+                }
+            };
+            if !detail.task.status.is_closed() {
+                continue;
+            }
+            if self
+                .interactive_host_uses_worktree(&record.repo_root, &record.path)
+                .await
+            {
+                continue;
+            }
+            let reason = format!("task {task_id} is closed ({:?})", detail.task.status);
+            if let Err(err) = self
+                .worktrees
+                .archive_and_remove_dirty(&record.id, &reason, now)
+                .await
+            {
+                tracing::warn!(
+                    "archiving and reaping closed-task worktree {} ({task_id}): {err:#}",
+                    record.id
+                );
+            }
+        }
+        if probed_server {
+            self.worktrees.mark_closed_dirty_worktrees_checked(now);
+        }
     }
 
     /// Evicts stashed per-task build-cache slots whose task is already closed (`done` or

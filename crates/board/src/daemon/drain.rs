@@ -12,6 +12,43 @@ pub(super) const SELF_RESTART_DRAIN_SECS: i64 = 15;
 /// (`agent-board-844`).
 pub(super) const SELF_RESTART_ACP_DRAIN_SECS: i64 = 300;
 
+/// Records `"preempted_on_stop": true` inside `rec.meta_json` so startup worktree GC on the
+/// next daemon launch recognizes runs interrupted by [`Daemon::stop`] even after their server
+/// PATCH has settled.
+pub(super) fn mark_local_run_preempted_on_stop(rec: &mut LocalRunRecord) {
+    let mut obj = rec
+        .meta_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert(
+        "preempted_on_stop".to_owned(),
+        serde_json::Value::Bool(true),
+    );
+    rec.meta_json = serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+}
+
+/// Returns `true` when `rec` was finalized by [`Daemon::stop`] preemption (either directly via
+/// `"preempted_on_stop": true` or via a queued `pending_terminal_sync` targeting `Preempted`).
+pub(super) fn local_run_was_preempted_on_stop(rec: &LocalRunRecord) -> bool {
+    let Some(raw) = rec.meta_json.as_deref() else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    if val
+        .get("preempted_on_stop")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    parse_pending_terminal_sync(Some(raw))
+        .is_some_and(|pending| pending.server_state == RunState::Preempted)
+}
+
 /// Returns `true` when the installed `board` binary commit on disk is a known commit that
 /// differs from this running daemon's build commit (so a graceful self-restart is needed).
 pub(crate) fn should_self_restart(running_commit: &str, installed_commit: Option<&str>) -> bool {
@@ -812,34 +849,28 @@ impl Daemon {
 
             match patch_outcome {
                 Ok(_) => {
-                    let has_row = self
+                    let mut rec = self
                         .db
                         .get_local_run(run_id.as_str())
                         .ok()
                         .flatten()
-                        .is_some();
-                    if has_row {
-                        let _ = self.db.update_local_run_runtime(
-                            run_id.as_str(),
-                            LocalRunState::Orphaned,
-                            None,
-                            None,
-                            None,
-                            true,
-                            now,
-                        );
-                    } else {
-                        let mut rec = local_run_from_managed(&run, now);
-                        rec.state = LocalRunState::Orphaned;
-                        rec.pid = None;
-                        rec.process_identity = None;
-                        let _ = self.db.upsert_local_run(&rec);
+                        .unwrap_or_else(|| local_run_from_managed(&run, now));
+                    rec.state = LocalRunState::Orphaned;
+                    rec.pid = None;
+                    rec.process_identity = None;
+                    if rec.worktree_path.is_none() {
+                        rec.worktree_path = run.worktree_path.clone();
                     }
+                    rec.updated_at = now;
+                    mark_local_run_preempted_on_stop(&mut rec);
+                    let _ = self.db.upsert_local_run(&rec);
                 }
                 Err(err) => {
                     tracing::warn!(
                         "preempting in-flight ACP run {run_id} on server during stop: {err:#}; persisting pending_terminal_sync for next startup"
                     );
+                    let mut fallback = local_run_from_managed(&run, now);
+                    mark_local_run_preempted_on_stop(&mut fallback);
                     self.defer_local_run_terminal_sync(
                         &run_id,
                         &PendingTerminalSync {
@@ -849,9 +880,15 @@ impl Daemon {
                             outcome: outcome_val,
                         },
                         true,
-                        Some(local_run_from_managed(&run, now)),
+                        Some(fallback),
                         now,
                     );
+                    if target_server_state != RunState::Preempted
+                        && let Ok(Some(mut rec)) = self.db.get_local_run(run_id.as_str())
+                    {
+                        mark_local_run_preempted_on_stop(&mut rec);
+                        let _ = self.db.upsert_local_run(&rec);
+                    }
                 }
             }
             if let Some(ref task_id) = run.task_id {

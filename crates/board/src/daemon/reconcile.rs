@@ -1217,6 +1217,9 @@ impl Daemon {
         // server PATCH was lost) are transitioned to terminal immediately with a Trail Rule drop
         // record instead of lingering until the 3-minute orphan sweeper (`agent-board-822`).
         if !self.is_pull_mode() {
+            if reconciled > 0 {
+                self.cleanup_ended_worktrees(now).await;
+            }
             return reconciled;
         }
         let server_active_runs = match self
@@ -1236,6 +1239,9 @@ impl Daemon {
                     "listing server-active managed runs for {} during reconciliation: {err:#}",
                     self.ctx.device
                 );
+                if reconciled > 0 {
+                    self.cleanup_ended_worktrees(now).await;
+                }
                 return reconciled;
             }
         };
@@ -1386,6 +1392,9 @@ impl Daemon {
             }
         }
 
+        if reconciled > 0 {
+            self.cleanup_ended_worktrees(now).await;
+        }
         reconciled
     }
 

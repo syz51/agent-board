@@ -158,6 +158,33 @@ const ORCA_SETUP_OUTPUT_LIMIT: usize = 4096;
 /// Maximum number of dirty `git status --porcelain` lines recorded per Trail Rule entry.
 const DIRTY_ENTRIES_MAX: usize = 50;
 
+/// Default retention window for [`WorktreeStatus::DirtySkipped`] and [`WorktreeStatus::Kept`]
+/// ended worktrees before their uncommitted diff is archived to `$BOARD_HOME/state/` and the
+/// worktree directory is removed (preserving local branch refs and commits).
+pub const DIRTY_WORKTREE_RETENTION: TimeDelta = TimeDelta::hours(24);
+
+/// Grace window before a [`WorktreeStatus::DirtySkipped`] or [`WorktreeStatus::Kept`] worktree
+/// belonging to a closed (`done` or `dropped`) task — or a terminal `review/*` worktree — is
+/// archived and removed.
+pub const CLOSED_TASK_DIRTY_WORKTREE_GRACE: TimeDelta = TimeDelta::hours(1);
+
+/// Retention window for archived dirty-worktree patch snapshots under
+/// `$BOARD_HOME/state/worktree-archives/`.
+pub const WORKTREE_ARCHIVE_RETENTION: TimeDelta = TimeDelta::days(14);
+
+/// Directory name under `$BOARD_HOME/state/` storing archived dirty worktree diffs/patches
+/// written before reaping dirty ended worktrees (Trail Rule).
+pub const WORKTREE_ARCHIVE_DIR_NAME: &str = "worktree-archives";
+
+/// Maximum total size of one archived dirty worktree patch file (2 MiB).
+const WORKTREE_ARCHIVE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum size of a single untracked text file inlined into a dirty worktree patch archive.
+const WORKTREE_ARCHIVE_UNTRACKED_FILE_MAX_BYTES: u64 = 256 * 1024;
+
+/// Minimum interval between server task-status probes for reaping closed-task dirty worktrees.
+const CLOSED_DIRTY_WORKTREE_CHECK_INTERVAL: TimeDelta = TimeDelta::seconds(60);
+
 /// Maximum consecutive transient cleanup failures before a worktree record is parked as
 /// [`WorktreeStatus::CleanupParked`] and excluded from further automatic
 /// [`WorktreeManager::cleanup_ended`] retries.
@@ -561,6 +588,16 @@ pub enum CleanupOutcome {
         attempts: u32,
         trail_path: PathBuf,
     },
+    /// Dirty or kept ended worktree had its uncommitted changes archived to `archive_path`
+    /// (Trail Rule), was removed via `git worktree remove --force` (preserving non-review
+    /// branch refs and all local commits), and was dropped from the store.
+    ArchivedAndRemoved {
+        id: String,
+        path: PathBuf,
+        branch: String,
+        archive_path: PathBuf,
+        dirty_count: usize,
+    },
 }
 
 /// Input describing an ended worker's worktree and local branch that may be cleaned up when
@@ -834,6 +871,9 @@ pub struct WorktreeManager {
     active_build_cache_staging: Arc<Mutex<BTreeSet<String>>>,
     build_cache_policy: Arc<std::sync::RwLock<BuildCachePolicy>>,
     orca_setup_policy: Arc<std::sync::RwLock<OrcaSetupPolicy>>,
+    dirty_worktree_retention: Arc<std::sync::RwLock<TimeDelta>>,
+    closed_task_dirty_grace: Arc<std::sync::RwLock<TimeDelta>>,
+    last_closed_dirty_check: Arc<Mutex<Option<Timestamp>>>,
     #[cfg(test)]
     cloner: BuildCacheCloner,
     #[cfg(test)]
@@ -875,6 +915,11 @@ impl WorktreeManager {
             active_build_cache_staging: Arc::new(Mutex::new(BTreeSet::new())),
             build_cache_policy: Arc::new(std::sync::RwLock::new(BuildCachePolicy::default())),
             orca_setup_policy: Arc::new(std::sync::RwLock::new(OrcaSetupPolicy::default())),
+            dirty_worktree_retention: Arc::new(std::sync::RwLock::new(DIRTY_WORKTREE_RETENTION)),
+            closed_task_dirty_grace: Arc::new(std::sync::RwLock::new(
+                CLOSED_TASK_DIRTY_WORKTREE_GRACE,
+            )),
+            last_closed_dirty_check: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             cloner: BuildCacheCloner::CowOnly,
             #[cfg(test)]
@@ -976,6 +1021,66 @@ impl WorktreeManager {
     pub fn with_orca_setup_policy(self, policy: OrcaSetupPolicy) -> Self {
         self.set_orca_setup_policy(policy);
         self
+    }
+
+    /// Retention window for [`WorktreeStatus::DirtySkipped`] / [`WorktreeStatus::Kept`]
+    /// worktrees before archiving their uncommitted changes and reaping the directory.
+    pub fn dirty_worktree_retention(&self) -> TimeDelta {
+        *self
+            .dirty_worktree_retention
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Builder-style helper overriding the dirty/kept worktree retention window.
+    #[must_use]
+    pub fn with_dirty_worktree_retention(self, retention: TimeDelta) -> Self {
+        *self
+            .dirty_worktree_retention
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = retention;
+        self
+    }
+
+    /// Grace window before archiving and reaping dirty/kept worktrees belonging to closed
+    /// (`done`/`dropped`) tasks or terminal `review/*` runs.
+    pub fn closed_task_dirty_grace(&self) -> TimeDelta {
+        *self
+            .closed_task_dirty_grace
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Builder-style helper overriding the closed-task / terminal-review dirty worktree grace.
+    #[must_use]
+    pub fn with_closed_task_dirty_grace(self, grace: TimeDelta) -> Self {
+        *self
+            .closed_task_dirty_grace
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = grace;
+        self
+    }
+
+    /// Returns `true` when at least [`CLOSED_DIRTY_WORKTREE_CHECK_INTERVAL`] has elapsed since
+    /// the last server check for closed-task dirty worktrees.
+    pub fn should_check_closed_dirty_worktrees(&self, now: Timestamp) -> bool {
+        self.last_closed_dirty_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none_or(|last| now - last >= CLOSED_DIRTY_WORKTREE_CHECK_INTERVAL)
+    }
+
+    /// Records the timestamp of a server check for closed-task dirty worktrees.
+    pub fn mark_closed_dirty_worktrees_checked(&self, now: Timestamp) {
+        *self
+            .last_closed_dirty_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(now);
+    }
+
+    /// Directory storing archived dirty-worktree patch snapshots (`$BOARD_HOME/state/worktree-archives`).
+    pub fn worktree_archive_dir(&self) -> PathBuf {
+        self.home.state_dir().join(WORKTREE_ARCHIVE_DIR_NAME)
     }
 
     /// Creates an isolated git worktree for `spec` at
@@ -1532,6 +1637,545 @@ impl WorktreeManager {
             }
         }
         Ok(outcomes)
+    }
+
+    /// Archives uncommitted tracked and untracked changes from a dirty/kept ended worktree
+    /// into `$BOARD_HOME/state/worktree-archives/` (Trail Rule: archive and event written
+    /// before removal, failing closed on archive/status errors), then removes the worktree
+    /// directory via `git worktree remove --force` while preserving non-review branch refs and
+    /// all local commits.
+    ///
+    /// If the worktree is already absent or clean on disk, delegates to [`Self::cleanup`].
+    pub async fn archive_and_remove_dirty(
+        &self,
+        id: &str,
+        reason: &str,
+        now: Timestamp,
+    ) -> Result<Option<CleanupOutcome>> {
+        let Some(record) = self.store.get(id)? else {
+            return Ok(None);
+        };
+        if !record.path.exists() {
+            return self.cleanup(id, now).await;
+        }
+
+        let all_dirty = match git(
+            &record.path,
+            &["status", "--porcelain", "--untracked-files=normal"],
+            LOCAL,
+        )
+        .await
+        {
+            Ok(out) if out.ok => out
+                .stdout
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<String>>(),
+            Ok(out) => {
+                let error = format!("git status failed: {}", out.stderr.trim());
+                let permanent = is_permanent_cleanup_error(&error, &record.path);
+                return self
+                    .record_cleanup_error(record, error, permanent, now)
+                    .map(Some);
+            }
+            Err(err) => {
+                let error = format!("git status failed: {err:#}");
+                return self
+                    .record_cleanup_error(record, error, false, now)
+                    .map(Some);
+            }
+        };
+
+        if all_dirty.is_empty() {
+            return self.cleanup(id, now).await;
+        }
+
+        let dirty_count = all_dirty.len();
+        let dirty_entries: Vec<String> = all_dirty.into_iter().take(DIRTY_ENTRIES_MAX).collect();
+        let head_sha = git(&record.path, &["rev-parse", "--verify", "HEAD"], LOCAL)
+            .await
+            .ok()
+            .filter(|out| out.ok)
+            .map(|out| out.stdout.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+
+        // Trail Rule ("Record before you act"): persist patch archive and event before removing
+        // the dirty worktree directory. Fail closed if writing either fails.
+        let archive_path = self
+            .write_dirty_worktree_archive(
+                &record,
+                &head_sha,
+                reason,
+                dirty_count,
+                &dirty_entries,
+                now,
+            )
+            .await?;
+        let _ = state::append_worktree_event(
+            &self.home,
+            &serde_json::json!({
+                "at": now,
+                "action": "dirty_worktree_archived",
+                "id": record.id,
+                "repo_slug": record.repo_slug,
+                "repo_root": record.repo_root,
+                "path": record.path,
+                "branch": record.branch,
+                "base": record.base,
+                "head_sha": head_sha,
+                "dirty_count": dirty_count,
+                "dirty_entries": dirty_entries,
+                "archive_path": archive_path,
+                "reason": reason,
+            }),
+        )?;
+
+        let path_str = record.path.to_string_lossy().into_owned();
+        match git(
+            &record.repo_root,
+            &["worktree", "remove", "--force", &path_str],
+            WORKTREE_OP,
+        )
+        .await
+        {
+            Ok(out) if out.ok => {
+                let branch_cleanup = self.finalize_branch_cleanup(&record, now).await?;
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "archived_and_removed",
+                        "id": record.id,
+                        "repo_slug": record.repo_slug,
+                        "repo_root": record.repo_root,
+                        "path": record.path,
+                        "branch": record.branch,
+                        "base": record.base,
+                        "head_sha": head_sha,
+                        "dirty_count": dirty_count,
+                        "archive_path": archive_path,
+                        "reason": reason,
+                        "branch_deleted": matches!(branch_cleanup, BranchCleanup::Deleted),
+                    }),
+                );
+                self.store.remove(id)?;
+                Ok(Some(CleanupOutcome::ArchivedAndRemoved {
+                    id: record.id,
+                    path: record.path,
+                    branch: record.branch,
+                    archive_path,
+                    dirty_count,
+                }))
+            }
+            Ok(out) => {
+                let error = format!("git worktree remove --force failed: {}", out.stderr.trim());
+                let permanent = is_permanent_cleanup_error(&error, &record.path);
+                self.record_cleanup_error(record, error, permanent, now)
+                    .map(Some)
+            }
+            Err(err) => {
+                let error = format!("git worktree remove --force failed: {err:#}");
+                self.record_cleanup_error(record, error, false, now)
+                    .map(Some)
+            }
+        }
+    }
+
+    async fn write_dirty_worktree_archive(
+        &self,
+        record: &WorktreeRecord,
+        head_sha: &str,
+        reason: &str,
+        dirty_count: usize,
+        dirty_entries: &[String],
+        now: Timestamp,
+    ) -> Result<PathBuf> {
+        let dir = self.worktree_archive_dir();
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .with_context(|| format!("creating {}", dir.display()))?;
+
+        let safe_id = safe_segment(&record.id);
+        let stamp = now.format("%Y%m%d-%H%M%S");
+        let seq = COW_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let archive_path = dir.join(format!("{safe_id}-{stamp}-{seq}.patch"));
+        let tmp_path = dir.join(format!(".{safe_id}-{stamp}-{seq}.tmp"));
+
+        let mut buf = String::new();
+        buf.push_str("# agent-board archived dirty worktree snapshot\n");
+        buf.push_str(&format!("# id: {}\n", record.id));
+        buf.push_str(&format!("# path: {}\n", record.path.display()));
+        buf.push_str(&format!("# repo_root: {}\n", record.repo_root.display()));
+        buf.push_str(&format!("# branch: {}\n", record.branch));
+        buf.push_str(&format!("# base: {}\n", record.base));
+        buf.push_str(&format!("# head_sha: {head_sha}\n"));
+        buf.push_str(&format!("# archived_at: {}\n", now.to_rfc3339()));
+        buf.push_str(&format!("# reason: {reason}\n"));
+        buf.push_str(&format!("# dirty_count: {dirty_count}\n"));
+        for entry in dirty_entries {
+            buf.push_str(&format!("# status: {entry}\n"));
+        }
+        buf.push('\n');
+
+        // Tracked staged + unstaged diff against HEAD.
+        let diff_out = git(&record.path, &["diff", "HEAD", "--no-color"], LOCAL).await;
+        match diff_out {
+            Ok(out) if out.ok => {
+                if !out.stdout.is_empty() {
+                    buf.push_str("# --- tracked diff (git diff HEAD) ---\n");
+                    append_bounded(&mut buf, &out.stdout, WORKTREE_ARCHIVE_MAX_BYTES);
+                    if !buf.ends_with('\n') {
+                        buf.push('\n');
+                    }
+                }
+            }
+            Ok(out) => {
+                buf.push_str(&format!(
+                    "# --- git diff HEAD failed: {} ---\n",
+                    out.stderr.trim()
+                ));
+            }
+            Err(err) => {
+                buf.push_str(&format!("# --- git diff HEAD failed: {err:#} ---\n"));
+            }
+        }
+
+        // Untracked non-ignored files (skipping giant build/cache artifacts and binaries).
+        if let Ok(out) = git(
+            &record.path,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            LOCAL,
+        )
+        .await
+            && out.ok
+        {
+            let mut skipped: Vec<String> = Vec::new();
+            for rel in out.stdout.split('\0').filter(|s| !s.is_empty()) {
+                if is_build_artifact_rel_path(rel) {
+                    skipped.push(format!("{rel} (build/cache artifact)"));
+                    continue;
+                }
+                let full = record.path.join(rel);
+                let Ok(meta) = tokio::fs::symlink_metadata(&full).await else {
+                    skipped.push(format!("{rel} (unreadable metadata)"));
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    skipped.push(format!("{rel} (non-regular file)"));
+                    continue;
+                }
+                if meta.len() > WORKTREE_ARCHIVE_UNTRACKED_FILE_MAX_BYTES {
+                    skipped.push(format!("{rel} ({} bytes > limit)", meta.len()));
+                    continue;
+                }
+                if buf.len() >= WORKTREE_ARCHIVE_MAX_BYTES {
+                    skipped.push(format!("{rel} (archive size budget reached)"));
+                    continue;
+                }
+                match tokio::fs::read(&full).await {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            let header = format!("\n# --- untracked file: {rel} ---\n");
+                            append_bounded(&mut buf, &header, WORKTREE_ARCHIVE_MAX_BYTES);
+                            append_bounded(&mut buf, &text, WORKTREE_ARCHIVE_MAX_BYTES);
+                            if !buf.ends_with('\n') {
+                                buf.push('\n');
+                            }
+                        }
+                        Err(_) => skipped.push(format!("{rel} (binary/non-UTF-8)")),
+                    },
+                    Err(err) => skipped.push(format!("{rel} (read error: {err})")),
+                }
+            }
+            if !skipped.is_empty() {
+                buf.push_str("\n# --- skipped untracked files ---\n");
+                for line in skipped.into_iter().take(DIRTY_ENTRIES_MAX) {
+                    buf.push_str(&format!("# skipped: {line}\n"));
+                }
+            }
+        }
+
+        tokio::fs::write(&tmp_path, buf.as_bytes())
+            .await
+            .with_context(|| format!("writing {}", tmp_path.display()))?;
+        tokio::fs::rename(&tmp_path, &archive_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "renaming {} -> {}",
+                    tmp_path.display(),
+                    archive_path.display()
+                )
+            })?;
+        Ok(archive_path)
+    }
+
+    /// Scans `$BOARD_HOME/worktrees/<repo-slug>/<entry>` for linked git worktree directories
+    /// that are NOT tracked in [`WorktreeStore`] and NOT owned by any active run:
+    /// - Clean untracked worktrees are removed immediately via `git worktree remove` (without
+    ///   `--force`) and recorded in `$BOARD_HOME/state/worktree-events.jsonl`.
+    /// - Dirty untracked worktrees are adopted into [`WorktreeStore`] as
+    ///   [`WorktreeStatus::DirtySkipped`] (preserving directory mtime as `last_used_at`) so
+    ///   they enter the bounded dirty-retention / closed-task archival lifecycle without ever
+    ///   being silently deleted.
+    ///
+    /// Skips dotfiles (such as `.build-cache`), symlinks, non-directories, non-linked-worktree
+    /// folders (`.git` must be a regular gitfile), and any entry matching `active_ids` or
+    /// `active_paths`.
+    pub async fn sweep_untracked(
+        &self,
+        active_ids: &BTreeSet<String>,
+        active_paths: &BTreeSet<PathBuf>,
+        now: Timestamp,
+    ) -> Result<Vec<CleanupOutcome>> {
+        if !self.root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let tracked = self.store.list()?;
+        let mut known_ids: BTreeSet<String> = BTreeSet::new();
+        let mut known_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for rec in tracked {
+            known_ids.insert(rec.id);
+            known_paths.insert(std::fs::canonicalize(&rec.path).unwrap_or(rec.path));
+        }
+        let canon_active_paths: BTreeSet<PathBuf> = active_paths
+            .iter()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+
+        let mut outcomes = Vec::new();
+        let mut repo_rd = match tokio::fs::read_dir(&self.root).await {
+            Ok(rd) => rd,
+            Err(_) => return Ok(outcomes),
+        };
+        while let Ok(Some(repo_entry)) = repo_rd.next_entry().await {
+            let repo_name = repo_entry.file_name();
+            let Some(repo_slug_str) = repo_name.to_str() else {
+                continue;
+            };
+            if repo_slug_str.starts_with('.') {
+                continue;
+            }
+            let repo_dir = repo_entry.path();
+            let Ok(repo_meta) = tokio::fs::symlink_metadata(&repo_dir).await else {
+                continue;
+            };
+            if !repo_meta.file_type().is_dir() {
+                continue;
+            }
+
+            let mut wt_rd = match tokio::fs::read_dir(&repo_dir).await {
+                Ok(rd) => rd,
+                Err(_) => continue,
+            };
+            while let Ok(Some(wt_entry)) = wt_rd.next_entry().await {
+                let wt_name = wt_entry.file_name();
+                let Some(wt_seg) = wt_name.to_str() else {
+                    continue;
+                };
+                if wt_seg.starts_with('.') {
+                    continue;
+                }
+                let wt_path = wt_entry.path();
+                let Ok(wt_meta) = tokio::fs::symlink_metadata(&wt_path).await else {
+                    continue;
+                };
+                if !wt_meta.file_type().is_dir() {
+                    continue;
+                }
+                let id = format!("{repo_slug_str}/{wt_seg}");
+                let canon_wt = std::fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
+                if known_ids.contains(&id)
+                    || known_paths.contains(&canon_wt)
+                    || active_ids.contains(&id)
+                    || canon_active_paths.contains(&canon_wt)
+                {
+                    continue;
+                }
+                // Only touch linked git worktrees (`.git` must be a regular gitfile, never a
+                // standalone `.git/` directory or arbitrary non-git folder).
+                let Ok(dot_git_meta) = tokio::fs::symlink_metadata(wt_path.join(".git")).await
+                else {
+                    continue;
+                };
+                if !dot_git_meta.file_type().is_file() {
+                    continue;
+                }
+                let Ok(common_out) = git(&wt_path, &["rev-parse", "--git-common-dir"], LOCAL).await
+                else {
+                    continue;
+                };
+                if !common_out.ok {
+                    continue;
+                }
+                let raw_common = common_out.stdout.trim();
+                if raw_common.is_empty() {
+                    continue;
+                }
+                let common_path = {
+                    let p = PathBuf::from(raw_common);
+                    if p.is_absolute() { p } else { wt_path.join(p) }
+                };
+                let Some(repo_root) = common_path.parent().map(Path::to_path_buf) else {
+                    continue;
+                };
+                if !repo_root.is_dir() || same_path_paths(&wt_path, &repo_root) {
+                    continue;
+                }
+
+                let branch = git(&wt_path, &["rev-parse", "--abbrev-ref", "HEAD"], LOCAL)
+                    .await
+                    .ok()
+                    .filter(|out| out.ok)
+                    .map(|out| out.stdout.trim().to_owned())
+                    .filter(|b| !b.is_empty() && b != "HEAD")
+                    .unwrap_or_default();
+
+                let status_out = match git(
+                    &wt_path,
+                    &["status", "--porcelain", "--untracked-files=normal"],
+                    LOCAL,
+                )
+                .await
+                {
+                    Ok(out) if out.ok => out,
+                    _ => continue,
+                };
+                let all_dirty: Vec<String> = status_out
+                    .stdout
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect();
+
+                if all_dirty.is_empty() {
+                    let path_str = wt_path.to_string_lossy().into_owned();
+                    if let Ok(rm_out) =
+                        git(&repo_root, &["worktree", "remove", &path_str], WORKTREE_OP).await
+                        && rm_out.ok
+                    {
+                        let synthetic = WorktreeRecord {
+                            id: id.clone(),
+                            repo_slug: repo_slug_str.to_owned(),
+                            repo_root: repo_root.clone(),
+                            path: wt_path.clone(),
+                            branch: branch.clone(),
+                            base: String::new(),
+                            status: WorktreeStatus::Released,
+                            created_at: now,
+                            last_used_at: now,
+                            cleanup_note: None,
+                            cleanup_attempts: 0,
+                            next_cleanup_retry_at: None,
+                            last_cleanup_error: None,
+                        };
+                        let branch_cleanup = self
+                            .finalize_branch_cleanup(&synthetic, now)
+                            .await
+                            .unwrap_or(BranchCleanup::PreservedNonReview);
+                        let _ = state::append_worktree_event(
+                            &self.home,
+                            &serde_json::json!({
+                                "at": now,
+                                "action": "untracked_worktree_removed",
+                                "id": id,
+                                "repo_slug": repo_slug_str,
+                                "repo_root": repo_root,
+                                "path": wt_path,
+                                "branch": branch,
+                                "branch_deleted": matches!(branch_cleanup, BranchCleanup::Deleted),
+                            }),
+                        );
+                        outcomes.push(CleanupOutcome::Removed {
+                            id,
+                            path: wt_path,
+                            branch,
+                        });
+                    }
+                } else {
+                    let dirty_count = all_dirty.len();
+                    let dirty_entries: Vec<String> =
+                        all_dirty.into_iter().take(DIRTY_ENTRIES_MAX).collect();
+                    let mtime = wt_meta
+                        .modified()
+                        .ok()
+                        .map(chrono::DateTime::<chrono::Utc>::from)
+                        .map_or(now, |ts| ts.min(now));
+                    let trail_path = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "untracked_worktree_dirty_adopted",
+                            "id": id,
+                            "repo_slug": repo_slug_str,
+                            "repo_root": repo_root,
+                            "path": wt_path,
+                            "branch": branch,
+                            "dirty_count": dirty_count,
+                            "dirty_entries": dirty_entries,
+                            "adopted_last_used_at": mtime,
+                            "reason": "adopted untracked dirty worktree into retention tracking",
+                        }),
+                    )?;
+                    let record = WorktreeRecord {
+                        id: id.clone(),
+                        repo_slug: repo_slug_str.to_owned(),
+                        repo_root,
+                        path: wt_path.clone(),
+                        branch: branch.clone(),
+                        base: String::new(),
+                        status: WorktreeStatus::DirtySkipped,
+                        created_at: mtime,
+                        last_used_at: mtime,
+                        cleanup_note: Some(format!(
+                            "adopted untracked dirty worktree ({dirty_count} entries); see {}",
+                            trail_path.display()
+                        )),
+                        cleanup_attempts: 0,
+                        next_cleanup_retry_at: None,
+                        last_cleanup_error: None,
+                    };
+                    self.store.upsert(record)?;
+                    outcomes.push(CleanupOutcome::SkippedDirty {
+                        id,
+                        path: wt_path,
+                        branch,
+                        dirty_entries,
+                        trail_path,
+                    });
+                }
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// Removes archived dirty-worktree `.patch` files under `$BOARD_HOME/state/worktree-archives/`
+    /// whose modification time is at least [`WORKTREE_ARCHIVE_RETENTION`] older than `now`.
+    pub fn prune_worktree_archives(&self, now: Timestamp) -> usize {
+        let dir = self.worktree_archive_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("patch") || !path.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let mtime: Timestamp = chrono::DateTime::<chrono::Utc>::from(modified);
+            if now - mtime >= WORKTREE_ARCHIVE_RETENTION && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Marks a daemon-managed worktree record as [`WorktreeStatus::Kept`] so automatic
@@ -5792,6 +6436,70 @@ fn unique_worktree_entry(
         "could not pick a free worktree directory for {id:?} under {}",
         base_dir.display()
     )
+}
+
+/// Extracts the trailing run/entry segment from a daemon-managed worktree id
+/// (`"<repo-slug>/<run-id>"` -> `"<run-id>"`).
+pub fn worktree_run_id(worktree_id: &str) -> Option<&str> {
+    let seg = worktree_id.rsplit('/').next()?;
+    (!seg.is_empty()).then_some(seg)
+}
+
+/// Extracts the base run id from a daemon-managed worktree id, stripping any
+/// `-YYYYMMDD-HHMMSS(-N)` collision suffix added by [`unique_worktree_entry`].
+pub fn worktree_run_id_base(worktree_id: &str) -> Option<&str> {
+    let seg = worktree_run_id(worktree_id)?;
+    let base = strip_timestamp_suffix(seg);
+    (!base.is_empty()).then_some(base)
+}
+
+/// If `branch` follows the `review/<task-id>` naming convention (with optional
+/// `-YYYYMMDD-HHMMSS(-N)` collision suffixes), returns that [`TaskId`].
+pub fn review_branch_task_id(branch: &str) -> Option<TaskId> {
+    let rest = branch.strip_prefix("review/")?;
+    let segment = rest.split('/').next().unwrap_or(rest);
+    let candidate = strip_timestamp_suffix(segment);
+    candidate.parse::<TaskId>().ok()
+}
+
+fn append_bounded(buf: &mut String, text: &str, max_bytes: usize) {
+    if buf.len() >= max_bytes {
+        return;
+    }
+    let remaining = max_bytes - buf.len();
+    if text.len() <= remaining {
+        buf.push_str(text);
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.push_str(&text[..end]);
+    buf.push_str("\n# ... truncated at archive size budget ...\n");
+}
+
+fn is_build_artifact_rel_path(rel: &str) -> bool {
+    Path::new(rel).components().any(|comp| {
+        matches!(
+            comp,
+            Component::Normal(name)
+                if matches!(
+                    name.to_str(),
+                    Some(
+                        "target"
+                            | "node_modules"
+                            | "__pycache__"
+                            | ".venv"
+                            | ".next"
+                            | ".turbo"
+                            | "dist"
+                            | "build"
+                            | ".git"
+                    )
+                )
+        )
+    })
 }
 
 /// The branch the worker of `task` runs on when it is free.
@@ -10914,5 +11622,301 @@ scripts:
             }
             assert!(!alive, "timed-out grandchild pid {pid_num} was not killed");
         }
+    }
+
+    #[test]
+    fn worktree_run_id_and_review_branch_helpers() {
+        assert_eq!(
+            worktree_run_id("github.com-syz51-agent-board/run-3a207f3bca77a6424c99024b"),
+            Some("run-3a207f3bca77a6424c99024b")
+        );
+        assert_eq!(
+            worktree_run_id_base(
+                "github.com-syz51-agent-board/run-3a207f3bca77a6424c99024b-20261229-102409"
+            ),
+            Some("run-3a207f3bca77a6424c99024b")
+        );
+        assert_eq!(
+            worktree_run_id_base(
+                "github.com-syz51-agent-board/run-3a207f3bca77a6424c99024b-20261229-102409-2"
+            ),
+            Some("run-3a207f3bca77a6424c99024b")
+        );
+        assert_eq!(
+            review_branch_task_id("review/agent-board-1189"),
+            Some("agent-board-1189".parse().unwrap())
+        );
+        assert_eq!(
+            review_branch_task_id("review/agent-board-1189-20261231-003500"),
+            Some("agent-board-1189".parse().unwrap())
+        );
+        assert_eq!(review_branch_task_id("task/agent-board-1189"), None);
+    }
+
+    #[tokio::test]
+    async fn archive_and_remove_dirty_writes_patch_and_trail_and_preserves_task_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone());
+        let t0: Timestamp = "2026-12-31T01:00:00Z".parse().unwrap();
+
+        let worker_task: TaskId = "factory-77".parse().unwrap();
+        let worker_wt = manager
+            .prepare_worker(
+                &repo,
+                Some("github.com/org/demo"),
+                &worker_task,
+                "run-dirty-w1",
+                t0,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Make a local unpushed commit + tracked edit + untracked source + build artifact.
+        std::fs::write(worker_wt.path.join("committed.rs"), "pub fn v1() {}\n").unwrap();
+        run(&worker_wt.path, &["add", "committed.rs"]);
+        run(&worker_wt.path, &["commit", "-m", "local wip commit"]);
+        let local_commit_sha = run(&worker_wt.path, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+
+        std::fs::write(worker_wt.path.join("committed.rs"), "pub fn v2() {}\n").unwrap();
+        std::fs::write(worker_wt.path.join("new_note.rs"), "// untracked wip\n").unwrap();
+        std::fs::create_dir_all(worker_wt.path.join("target/debug")).unwrap();
+        std::fs::write(worker_wt.path.join("target/debug/junk.bin"), vec![0u8; 64]).unwrap();
+
+        let outcome = manager
+            .archive_and_remove_dirty(&worker_wt.id, "test retention reap", t0)
+            .await
+            .unwrap()
+            .expect("archived and removed");
+        let archive_path = match outcome {
+            CleanupOutcome::ArchivedAndRemoved {
+                id,
+                path,
+                branch,
+                archive_path,
+                dirty_count,
+            } => {
+                assert_eq!(id, worker_wt.id);
+                assert_eq!(path, worker_wt.path);
+                assert_eq!(branch, worker_wt.branch);
+                assert!(
+                    dirty_count >= 2,
+                    "expected >=2 dirty entries, got {dirty_count}"
+                );
+                archive_path
+            }
+            other => panic!("expected ArchivedAndRemoved, got {other:?}"),
+        };
+
+        assert!(
+            !worker_wt.path.exists(),
+            "dirty worktree directory must be removed"
+        );
+        assert_eq!(manager.store().get(&worker_wt.id).unwrap(), None);
+        // Local branch and its unpushed commit MUST remain intact in git!
+        assert_eq!(
+            run(&repo, &["rev-parse", &worker_wt.branch]).trim(),
+            local_commit_sha,
+            "local task branch and unpushed commit must be preserved"
+        );
+        // Patch archive preserves both tracked diff and untracked source while skipping target/.
+        let patch = std::fs::read_to_string(&archive_path).unwrap();
+        assert!(
+            patch.contains("pub fn v2()"),
+            "tracked diff missing: {patch}"
+        );
+        assert!(
+            patch.contains("// untracked wip"),
+            "untracked file missing: {patch}"
+        );
+        assert!(
+            patch.contains("target/debug/junk.bin (build/cache artifact)"),
+            "expected build artifact skip marker: {patch}"
+        );
+        // Trail Rule events recorded.
+        let trail =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            trail.contains("\"action\":\"dirty_worktree_archived\""),
+            "{trail}"
+        );
+        assert!(
+            trail.contains("\"action\":\"archived_and_removed\""),
+            "{trail}"
+        );
+
+        // Review worktree with untracked `__pycache__/` is removed AND its ephemeral branch deleted.
+        let review_task: TaskId = "factory-78".parse().unwrap();
+        let review_wt = manager
+            .prepare_review(
+                &repo,
+                Some("github.com/org/demo"),
+                &review_task,
+                "run-dirty-r1",
+                ReviewTarget::None,
+                t0,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::create_dir_all(review_wt.handle.path.join("__pycache__")).unwrap();
+        std::fs::write(review_wt.handle.path.join("__pycache__/mod.pyc"), b"pyc").unwrap();
+
+        let rev_out = manager
+            .archive_and_remove_dirty(&review_wt.handle.id, "terminal review reap", t0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(rev_out, CleanupOutcome::ArchivedAndRemoved { .. }));
+        assert!(!review_wt.handle.path.exists());
+        assert!(
+            !has_ref(&repo, &format!("refs/heads/{}", review_wt.handle.branch))
+                .await
+                .unwrap(),
+            "ephemeral review/* branch without unique commits must be deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_untracked_removes_clean_and_adopts_dirty_while_respecting_active_and_build_cache()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone());
+        let t0: Timestamp = "2026-12-31T01:10:00Z".parse().unwrap();
+        let slug = "github.com-org-demo";
+        let slug_dir = manager.root().join(slug);
+        std::fs::create_dir_all(&slug_dir).unwrap();
+
+        // Untracked clean worktree (created directly via git without a store record).
+        let clean_path = slug_dir.join("run-untracked-clean");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "review/factory-80",
+                clean_path.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        // Untracked active worktree (protected via active_paths).
+        let active_path = slug_dir.join("run-untracked-active");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "task/factory-81",
+                active_path.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        // Untracked dirty worktree (must be adopted as DirtySkipped, never deleted silently).
+        let dirty_path = slug_dir.join("run-untracked-dirty");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "task/factory-82",
+                dirty_path.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        std::fs::write(dirty_path.join("wip.txt"), "unsaved\n").unwrap();
+
+        // `.build-cache` and a non-worktree directory must never be touched.
+        let cache_dir = manager.root().join(BUILD_CACHE_DIR_NAME).join(slug);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("keep"), "cache").unwrap();
+        let non_git_dir = slug_dir.join("plain-folder");
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+        std::fs::write(non_git_dir.join("note.txt"), "keep").unwrap();
+
+        let active_paths = BTreeSet::from([active_path.clone()]);
+        let outcomes = manager
+            .sweep_untracked(&BTreeSet::new(), &active_paths, t0)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes.len(),
+            2,
+            "expected 1 removed + 1 adopted: {outcomes:?}"
+        );
+        assert!(
+            !clean_path.exists(),
+            "clean untracked worktree must be removed"
+        );
+        assert!(
+            !has_ref(&repo, "refs/heads/review/factory-80")
+                .await
+                .unwrap(),
+            "ephemeral review branch for removed untracked worktree must be deleted"
+        );
+        assert!(
+            active_path.exists(),
+            "active untracked worktree must remain"
+        );
+        assert!(
+            dirty_path.join("wip.txt").exists(),
+            "dirty untracked worktree must not be deleted silently"
+        );
+        let adopted = manager
+            .store()
+            .get(&format!("{slug}/run-untracked-dirty"))
+            .unwrap()
+            .expect("dirty untracked worktree must be adopted into store");
+        assert_eq!(adopted.status, WorktreeStatus::DirtySkipped);
+        assert!(cache_dir.join("keep").exists());
+        assert!(non_git_dir.join("note.txt").exists());
+
+        let trail =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            trail.contains("\"action\":\"untracked_worktree_removed\""),
+            "{trail}"
+        );
+        assert!(
+            trail.contains("\"action\":\"untracked_worktree_dirty_adopted\""),
+            "{trail}"
+        );
+    }
+
+    #[test]
+    fn prune_worktree_archives_removes_only_expired_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let manager = WorktreeManager::for_home(home);
+        let archive_dir = manager.worktree_archive_dir();
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        let patch = archive_dir.join("demo-run-1.patch");
+        std::fs::write(&patch, "# patch\n").unwrap();
+        let meta = std::fs::metadata(&patch).unwrap();
+        let mtime: Timestamp = chrono::DateTime::<chrono::Utc>::from(meta.modified().unwrap());
+
+        assert_eq!(
+            manager.prune_worktree_archives(mtime + TimeDelta::days(13)),
+            0
+        );
+        assert!(patch.exists());
+        assert_eq!(
+            manager.prune_worktree_archives(
+                mtime + WORKTREE_ARCHIVE_RETENTION + TimeDelta::seconds(1)
+            ),
+            1
+        );
+        assert!(!patch.exists());
     }
 }
