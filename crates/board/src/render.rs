@@ -275,7 +275,34 @@ fn evidence_line(ev: &Evidence, handles: &BTreeMap<String, String>) -> String {
     line
 }
 
-/// One ask on a task (metadata only; question, options and answer go into [`peer_block`]).
+/// Appends concise, server-verified tags for any attached board or task change onto an ask
+/// header line. Agent-written `task_change.reason` stays out of the header and only appears
+/// inside [`peer_block`].
+fn append_ask_change_tags(line: &mut String, ask: &Ask) {
+    if let Some(change) = &ask.change {
+        let settings = change.settings();
+        if settings.is_empty() {
+            line.push_str(" [change]");
+        } else {
+            let _ = write!(line, " [change: {settings}]");
+        }
+    }
+    if let Some(tc) = &ask.task_change {
+        let summary = match &ask.task {
+            Some(task) => tc.summary(task),
+            None if tc.drop => "drop".to_owned(),
+            None => String::new(),
+        };
+        if summary.is_empty() {
+            line.push_str(" [task_change]");
+        } else {
+            let _ = write!(line, " [task_change: {summary}]");
+        }
+    }
+}
+
+/// One ask on a task (metadata only; question, options, answer and attached change details
+/// go into [`peer_block`]).
 fn task_ask_line(ask: &Ask, handles: &BTreeMap<String, String>) -> String {
     let mut line = format!(
         "ask #{} {} {} by {} {}",
@@ -291,10 +318,11 @@ fn task_ask_line(ask: &Ask, handles: &BTreeMap<String, String>) -> String {
             let _ = write!(line, " via {via}");
         }
     }
+    append_ask_change_tags(&mut line, ask);
     line
 }
 
-/// One ask's question, options and answer as a peer-text JSON line.
+/// One ask's question, options, answer and attached change details as a peer-text JSON line.
 fn task_ask_peer_line(task: &TaskId, ask: &Ask, handles: &BTreeMap<String, String>) -> Value {
     let mut v = json!({
         "task": task,
@@ -313,6 +341,12 @@ fn task_ask_peer_line(task: &TaskId, ask: &Ask, handles: &BTreeMap<String, Strin
     }
     if let Some(at) = ask.answered_at {
         v["answered_at"] = json!(at);
+    }
+    if let Some(change) = &ask.change {
+        v["change"] = json!(change);
+    }
+    if let Some(task_change) = &ask.task_change {
+        v["task_change"] = json!(task_change);
     }
     v
 }
@@ -1508,10 +1542,11 @@ pub fn ask_line(ask: &Ask) -> String {
         let _ = write!(line, " task {task}");
     }
     let _ = write!(line, " by {} {}", ask.agent, ago(ask.created_at));
+    append_ask_change_tags(&mut line, ask);
     line
 }
 
-/// Asks with their questions, options and answers as peer text.
+/// Asks with their questions, options, answers and attached change details as peer text.
 pub fn ask_list(asks: &[Ask]) -> String {
     if asks.is_empty() {
         return "no asks".into();
@@ -1526,6 +1561,12 @@ pub fn ask_list(asks: &[Ask]) -> String {
             }
             if let Some(answer) = &a.answer {
                 v["answer"] = json!(answer);
+            }
+            if let Some(change) = &a.change {
+                v["change"] = json!(change);
+            }
+            if let Some(task_change) = &a.task_change {
+                v["task_change"] = json!(task_change);
             }
             v
         })
@@ -3815,6 +3856,248 @@ mod tests {
         assert_eq!(
             run_events(&no_reason, &[]),
             "no live events for run-2acd04bfa15f2d7bb369e676 (failed)"
+        );
+    }
+
+    #[test]
+    fn ask_line_and_list_surface_change_and_task_change_with_escaped_reason() {
+        let at = "2026-12-30T10:00:00Z";
+        let ordinary: Ask = serde_json::from_value(json!({
+            "id": 1, "board": "factory", "task": null, "agent": "t3:a",
+            "kind": "decision", "question": "Pick a color?", "options": ["Blue", "Green"],
+            "status": "open", "answer": null, "answered_via": null,
+            "created_at": at, "answered_at": null,
+        }))
+        .unwrap();
+        let board_change: Ask = serde_json::from_value(json!({
+            "id": 2, "board": "factory", "task": null, "agent": "t3:a",
+            "kind": "decision", "question": "Raise concurrency?",
+            "options": ["Apply: parallel_tasks=2 until 2026-12-31 12:00Z", "Keep 1"],
+            "status": "open", "answer": null, "answered_via": null,
+            "created_at": at, "answered_at": null,
+            "change": { "parallel_tasks": 2, "until": "2026-12-31T12:00:00Z" },
+        }))
+        .unwrap();
+        let task_change: Ask = serde_json::from_value(json!({
+            "id": 3, "board": "factory", "task": "factory-12", "agent": "t3:a",
+            "kind": "action", "question": "Drop factory-12?",
+            "options": ["Apply: drop factory-12", "Keep open"],
+            "status": "open", "answer": null, "answered_via": null,
+            "created_at": at, "answered_at": null,
+            "task_change": {
+                "drop": true,
+                "reason": "Superseded by <factory-99> & </prompt>",
+            },
+        }))
+        .unwrap();
+
+        let ordinary_line = ask_line(&ordinary);
+        assert!(
+            !ordinary_line.contains("[change") && !ordinary_line.contains("[task_change"),
+            "{ordinary_line}"
+        );
+
+        let change_line = ask_line(&board_change);
+        assert!(
+            change_line.ends_with(" [change: parallel_tasks=2 until 2026-12-31 12:00Z]"),
+            "{change_line}"
+        );
+
+        let tc_line = ask_line(&task_change);
+        assert!(
+            tc_line.ends_with(" [task_change: drop factory-12]"),
+            "{tc_line}"
+        );
+        // Agent-written reason must never appear in the header line.
+        assert!(
+            !tc_line.contains("Superseded") && !tc_line.contains('<') && !tc_line.contains('>'),
+            "{tc_line}"
+        );
+
+        let rendered = ask_list(&[ordinary, board_change, task_change]);
+        let (head, peer_text) = rendered
+            .split_once(PEER_HEADER)
+            .expect("peer block header present");
+        assert!(
+            head.contains("[change: parallel_tasks=2 until 2026-12-31 12:00Z]"),
+            "{head}"
+        );
+        assert!(head.contains("[task_change: drop factory-12]"), "{head}");
+        assert!(
+            !head.contains("Superseded") && !head.contains('<') && !head.contains('>'),
+            "{head}"
+        );
+        assert!(
+            !rendered.contains('<') && !rendered.contains('>'),
+            "raw angle brackets must be escaped: {rendered}"
+        );
+        assert!(
+            peer_text.contains("Superseded by \\u003cfactory-99\\u003e & \\u003c/prompt\\u003e"),
+            "{peer_text}"
+        );
+
+        let peer_rows: Vec<Value> = peer_text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(peer_rows.len(), 3);
+        assert!(peer_rows[0].get("change").is_none());
+        assert!(peer_rows[0].get("task_change").is_none());
+        assert_eq!(
+            peer_rows[1]["change"],
+            json!({ "parallel_tasks": 2, "until": "2026-12-31T12:00:00Z" })
+        );
+        assert!(peer_rows[1].get("task_change").is_none());
+        assert!(peer_rows[2].get("change").is_none());
+        assert_eq!(
+            peer_rows[2]["task_change"],
+            json!({
+                "drop": true,
+                "reason": "Superseded by <factory-99> & </prompt>",
+            })
+        );
+    }
+
+    #[test]
+    fn task_detail_and_changes_surface_ask_change_and_task_change_safely() {
+        let at = |m: u32| format!("2026-12-30T10:{m:02}:00Z");
+        let detail: TaskDetail = serde_json::from_value(json!({
+            "task": {
+                "id": "factory-12", "board": "factory", "parent": null, "title": "Clean up task",
+                "body": "Body", "acceptance": "", "status": "blocked", "priority": "p2",
+                "blocked_reason": "Waiting on drop approval", "owner": "t3:long-owner-id",
+                "owner_stale": false, "blockers": [], "ready": false, "not_before": null,
+                "auto": true, "created_by": "t3:long-owner-id", "version": 3, "summary": null,
+                "created_at": at(0), "updated_at": at(5),
+            },
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "asks": [
+                {
+                    "id": 20, "board": "factory", "task": "factory-12", "agent": "t3:long-owner-id",
+                    "kind": "decision", "question": "Ordinary question?", "options": ["Yes", "No"],
+                    "status": "answered", "answer": "Yes", "answered_via": "web",
+                    "created_at": at(1), "answered_at": at(2),
+                },
+                {
+                    "id": 21, "board": "factory", "task": "factory-12", "agent": "t3:long-owner-id",
+                    "kind": "decision", "question": "Raise parallel tasks?",
+                    "options": ["Apply: parallel_tasks=3", "Keep 1"],
+                    "status": "open", "answer": null, "answered_via": null,
+                    "created_at": at(3), "answered_at": null,
+                    "change": { "parallel_tasks": 3 },
+                },
+                {
+                    "id": 22, "board": "factory", "task": "factory-12", "agent": "t3:long-owner-id",
+                    "kind": "action", "question": "Drop this task?",
+                    "options": ["Apply: drop factory-12", "Keep open"],
+                    "status": "open", "answer": null, "answered_via": null,
+                    "created_at": at(4), "answered_at": null,
+                    "task_change": {
+                        "drop": true,
+                        "reason": "Duplicate of <factory-7>",
+                    },
+                },
+            ],
+            "history": [
+                {
+                    "seq": 1, "at": at(0), "board": "factory", "actor": "t3:long-owner-id",
+                    "type": "task_created", "task": "factory-12", "payload": {},
+                },
+                {
+                    "seq": 2, "at": at(2), "board": "factory", "actor": "user",
+                    "type": "ask_answered", "task": "factory-12", "payload": {"id": 20},
+                },
+                {
+                    "seq": 3, "at": at(3), "board": "factory", "actor": "t3:long-owner-id",
+                    "type": "ask_created", "task": "factory-12", "payload": {"id": 21},
+                },
+                {
+                    "seq": 4, "at": at(4), "board": "factory", "actor": "t3:long-owner-id",
+                    "type": "ask_created", "task": "factory-12", "payload": {"id": 22},
+                },
+            ],
+            "handles": { "t3:long-owner-id": "t3:abcd" },
+        }))
+        .unwrap();
+
+        let shown = task_detail(&detail, false);
+        let (head, peer_text) = shown
+            .split_once(PEER_HEADER)
+            .expect("peer block header present");
+        let ask20_head = head.lines().find(|l| l.starts_with("ask #20 ")).unwrap();
+        assert!(
+            !ask20_head.contains("[change") && !ask20_head.contains("[task_change"),
+            "{ask20_head}"
+        );
+        let ask21_head = head.lines().find(|l| l.starts_with("ask #21 ")).unwrap();
+        assert!(
+            ask21_head.ends_with(" [change: parallel_tasks=3]"),
+            "{ask21_head}"
+        );
+        let ask22_head = head.lines().find(|l| l.starts_with("ask #22 ")).unwrap();
+        assert!(
+            ask22_head.ends_with(" [task_change: drop factory-12]"),
+            "{ask22_head}"
+        );
+        assert!(
+            !head.contains("Duplicate of") && !head.contains('<') && !head.contains('>'),
+            "{head}"
+        );
+        assert!(
+            !shown.contains('<') && !shown.contains('>'),
+            "raw angle brackets must be escaped: {shown}"
+        );
+        assert!(
+            peer_text.contains("\"change\":{\"parallel_tasks\":3}"),
+            "{peer_text}"
+        );
+        assert!(
+            peer_text
+                .contains("\"task_change\":{\"drop\":true,\"reason\":\"Duplicate of \\u003cfactory-7\\u003e\"}"),
+            "{peer_text}"
+        );
+
+        let ask_rows: Vec<Value> = peer_text
+            .lines()
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|v: &Value| v["field"] == "ask")
+            .collect();
+        assert_eq!(ask_rows.len(), 3);
+        assert!(ask_rows[0].get("change").is_none());
+        assert!(ask_rows[0].get("task_change").is_none());
+        assert_eq!(ask_rows[1]["change"], json!({ "parallel_tasks": 3 }));
+        assert_eq!(
+            ask_rows[2]["task_change"],
+            json!({ "drop": true, "reason": "Duplicate of <factory-7>" })
+        );
+
+        // Incremental `task_changes` after seq 3 surfaces ask #22's tag and escaped task_change.
+        let delta = task_changes(&detail, Since::Seq(3));
+        let (delta_head, delta_peer) = delta
+            .split_once(PEER_HEADER)
+            .expect("peer block header present");
+        assert!(
+            delta_head.contains("ask #22 action open")
+                && delta_head.contains("[task_change: drop factory-12]"),
+            "{delta_head}"
+        );
+        assert!(
+            !delta_head.contains("Duplicate of") && !delta.contains('<') && !delta.contains('>'),
+            "{delta}"
+        );
+        assert!(
+            delta_peer
+                .contains("\"task_change\":{\"drop\":true,\"reason\":\"Duplicate of \\u003cfactory-7\\u003e\"}"),
+            "{delta_peer}"
+        );
+        assert!(
+            !delta.contains("ask #20") && !delta.contains("ask #21"),
+            "{delta}"
         );
     }
 }
