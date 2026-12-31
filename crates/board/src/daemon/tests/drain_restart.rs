@@ -400,6 +400,7 @@ async fn after_merge_deploy_finishes_task_and_run_before_triggering_self_restart
                         expedited: None,
                         wait_for_device: None,
                         proposal: None,
+                        parent: None,
                     },
                 )
                 .await

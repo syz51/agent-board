@@ -1877,6 +1877,9 @@ pub struct UpdateArgs {
     /// Target repository URL or key (overrides board.repos on multi-repo boards); none clears it.
     #[arg(long)]
     repo: Option<String>,
+    /// Move this task under a parent task on the same board; none clears it.
+    #[arg(long, value_name = "TASK_ID|none")]
+    parent: Option<String>,
     /// Skip the pre-review git checks (`git diff --check` and `git merge-tree --write-tree`
     /// against `origin/<base>`) when setting `--status review`, for non-code or offline edge
     /// cases.
@@ -3221,6 +3224,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?,
                 repo: ops::parse_repo_change(a.repo.as_deref())?,
                 proposal: a.proposal,
+                parent: ops::parse_parent_change(a.parent.as_deref())?,
             };
             ops::task_update(&ctx()?, &a.id, changes).await?
         }

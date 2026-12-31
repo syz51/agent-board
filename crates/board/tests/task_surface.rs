@@ -933,6 +933,7 @@ esac
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -1975,6 +1976,7 @@ async fn surface_task_clears_wait_for_device_and_releases_previous_owner_leases(
                 expedited: None,
                 wait_for_device: Some(Some(sleep_device.clone())),
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -2107,6 +2109,7 @@ async fn surface_task_clears_wait_for_device_and_releases_previous_owner_leases(
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -4598,6 +4601,7 @@ async fn surface_task_rejects_unaccepted_proposal_in_prepare_and_commit() {
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -4645,6 +4649,7 @@ async fn surface_task_rejects_unaccepted_proposal_in_prepare_and_commit() {
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await
@@ -4722,6 +4727,7 @@ async fn surface_task_rejects_unaccepted_proposal_in_prepare_and_commit() {
                 expedited: None,
                 wait_for_device: None,
                 proposal: None,
+                parent: None,
             },
         )
         .await

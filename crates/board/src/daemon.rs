@@ -2869,6 +2869,7 @@ pub(crate) async fn reopen_held_task(client: &Client, agent: &AgentId, task: &Ta
                     expedited: None,
                     wait_for_device: None,
                     proposal: None,
+                    parent: None,
                 },
             )
             .await?;

@@ -10101,3 +10101,131 @@ fn ls_refuses_unknown_board_with_same_not_found_as_add() {
 
     server_handle.abort();
 }
+
+#[test]
+fn cli_update_parent_sets_clears_preserves_and_refuses_invalid_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.sqlite");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let device: board_proto::DeviceName = DEVICE.parse().unwrap();
+    let token = board_server::create_device(&db_path, &device, true).unwrap();
+    let srv_cfg = board_server::ServerConfig::new(&db_path);
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(at()));
+    let state = board_server::AppState::new(db, &srv_cfg, clock);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (addr, handle)
+    });
+
+    let url = format!("http://{addr}");
+    let home = home_for(dir.path(), &url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let run = |args: &[&str]| {
+        board(
+            &home,
+            &cwd,
+            &[("BOARD_AGENT", ME), ("BOARD_TOKEN", token.as_str())],
+            args,
+            "",
+        )
+    };
+
+    assert!(
+        run(&["board", "create", "factory", "--title", "Factory"])
+            .status
+            .success()
+    );
+    assert!(
+        run(&["board", "create", "other", "--title", "Other"])
+            .status
+            .success()
+    );
+    assert!(run(&["add", "Root", "--board", "factory"]).status.success());
+    assert!(
+        run(&["add", "Child", "--board", "factory"])
+            .status
+            .success()
+    );
+    assert!(
+        run(&["add", "Grandchild", "--board", "factory"])
+            .status
+            .success()
+    );
+    assert!(
+        run(&["add", "Elsewhere", "--board", "other"])
+            .status
+            .success()
+    );
+
+    // Set parent with `board update <id> --parent <id>`.
+    let out = run(&["update", "factory-2", "--parent", "factory-1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed = run(&["ls", "--parent", "factory-1"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert!(stdout(&listed).contains("factory-2"), "{}", stdout(&listed));
+
+    let shown = run(&["show", "factory-2", "--json"]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    let detail: Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert_eq!(detail["task"]["parent"], "factory-1");
+    let last_event = detail["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_event["type"], "task_updated");
+    assert_eq!(last_event["payload"]["fields"], json!(["parent"]));
+    assert_eq!(last_event["payload"]["parent"], json!("factory-1"));
+
+    // Updating another field without `--parent` keeps parent unchanged.
+    let out = run(&["update", "factory-2", "--title", "Child renamed"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = run(&["show", "factory-2", "--json"]);
+    let detail: Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert_eq!(detail["task"]["parent"], "factory-1");
+
+    // Link factory-3 under factory-2 so we can test descendant cycle refusal.
+    let out = run(&["update", "factory-3", "--parent", "factory-2"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Refusals: cross-board, self, descendant cycle.
+    for (target, bad_parent, expected) in [
+        ("factory-2", "other-1", "another board"),
+        ("factory-2", "factory-2", "own parent"),
+        ("factory-1", "factory-3", "cycle"),
+    ] {
+        let out = run(&["update", target, "--parent", bad_parent]);
+        assert!(
+            !out.status.success(),
+            "expected failure for {target} --parent {bad_parent}"
+        );
+        let err = stderr(&out);
+        assert!(err.contains(expected), "{target} -> {bad_parent}: {err}");
+    }
+
+    // Clear parent with `--parent none`.
+    let out = run(&["update", "factory-2", "--parent", "none"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed = run(&["ls", "--parent", "factory-1"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert_eq!(stdout(&listed).trim(), "no tasks");
+    let shown = run(&["show", "factory-2", "--json"]);
+    let detail: Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert!(
+        detail["task"].get("parent").is_none() || detail["task"]["parent"].is_null(),
+        "{detail}"
+    );
+    let last_event = detail["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_event["payload"]["fields"], json!(["parent"]));
+    assert_eq!(last_event["payload"]["parent"], json!(null));
+    assert_eq!(last_event["payload"]["previous_parent"], json!("factory-1"));
+
+    server_handle.abort();
+}

@@ -680,6 +680,7 @@ fn review_status_update(agent: &AgentId, version: i64) -> UpdateTask {
         expedited: None,
         wait_for_device: None,
         proposal: None,
+        parent: None,
     }
 }
 

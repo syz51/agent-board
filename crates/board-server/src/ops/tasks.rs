@@ -2596,6 +2596,7 @@ fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId, override_limit: bool) 
             expedited: None,
             wait_for_device: None,
             proposal: None,
+            parent: None,
         },
         false,
         override_limit,
@@ -4310,6 +4311,7 @@ pub(crate) fn release(
 fn check_ready_to_start(
     cx: &Ctx<'_>,
     task: &Task,
+    parent: Option<&TaskId>,
     blockers: &[TaskId],
     not_before: Option<Timestamp>,
     wait_for_device: Option<&DeviceName>,
@@ -4317,7 +4319,7 @@ fn check_ready_to_start(
     target_status: TaskStatus,
 ) -> Result<()> {
     let id = &task.id;
-    let waiting = holding_blockers(cx, task.parent.as_ref(), blockers, owner)?;
+    let waiting = holding_blockers(cx, parent, blockers, owner)?;
     // All waits at once, so one refusal names everything that holds the task.
     let mut waits: Vec<String> = Vec::new();
     let mut drop: Vec<&str> = Vec::new();
@@ -4365,6 +4367,64 @@ fn undone_blockers(cx: &Ctx<'_>, blockers: &[TaskId]) -> Result<Vec<String>> {
     Ok(waiting)
 }
 
+/// Validates a new `parent` on `PATCH /v1/tasks/{id}`: same board, exists, not the task
+/// itself, and not one of the task's descendants (which would form a cycle).
+fn validate_update_parent(
+    cx: &Ctx<'_>,
+    id: &TaskId,
+    board: &BoardSlug,
+    new_parent: &TaskId,
+) -> Result<()> {
+    if new_parent == id {
+        return Err(invalid(
+            format!("{id} cannot be its own parent"),
+            format!(
+                "choose another task on {board} as parent, or clear it with parent=null \
+                 (CLI: --parent none)"
+            ),
+        ));
+    }
+    if new_parent.board() != *board {
+        let parent_board = new_parent.board();
+        return Err(invalid(
+            format!("parent {new_parent} is on another board"),
+            format!(
+                "parent {new_parent} belongs to board {parent_board}, not {board}; a parent must \
+                 be on the same board; for a task on another board, name it in the body, or make \
+                 that task wait for this one by adding this one to its blockers"
+            ),
+        ));
+    }
+    if !cx.exists("SELECT 1 FROM tasks WHERE id = ?1", [new_parent.as_str()])? {
+        return Err(invalid(
+            format!("parent {new_parent} does not exist"),
+            "check the parent id",
+        ));
+    }
+    let creates_cycle: bool = cx
+        .db
+        .prepare_cached(
+            "WITH RECURSIVE up(id) AS ( \
+                 SELECT ?1 \
+                 UNION \
+                 SELECT t.parent FROM tasks t JOIN up ON t.id = up.id \
+                 WHERE t.parent IS NOT NULL \
+             ) \
+             SELECT EXISTS(SELECT 1 FROM up WHERE id = ?2)",
+        )?
+        .query_row(params![new_parent.as_str(), id.as_str()], |r| r.get(0))?;
+    if creates_cycle {
+        return Err(invalid(
+            format!("parent {new_parent} is a descendant of {id}, which would create a cycle"),
+            format!(
+                "choose a parent outside {id}'s subtree, move {new_parent} out from under {id} \
+                 first, or clear {id}'s parent with parent=null (CLI: --parent none)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn update(
     cx: &mut Ctx<'_>,
     id: &TaskId,
@@ -4398,6 +4458,14 @@ fn update_inner(
         let board = get_board_uncounted(cx, &task.board)?;
         req.repo = Some(Some(canonicalize_task_repo(raw, &board.repos)?));
     }
+    let parent = match &req.parent {
+        None => task.parent.clone(),
+        Some(None) => None,
+        Some(Some(new_parent)) => {
+            validate_update_parent(cx, id, &task.board, new_parent)?;
+            Some(new_parent.clone())
+        }
+    };
     if req.expedited.is_some() && !by_user {
         return Err(forbidden(
             "only the user may set or clear expedited",
@@ -4479,6 +4547,9 @@ fn update_inner(
     }
     let mut owner = task.owner.clone();
     let mut fields: Vec<&str> = Vec::new();
+    if parent != task.parent {
+        fields.push("parent");
+    }
     // The owner that left the task this drop is for, when the caller does not own it.
     let mut left_owner: Option<AgentId> = None;
 
@@ -4929,6 +5000,7 @@ fn update_inner(
             check_ready_to_start(
                 cx,
                 &task,
+                parent.as_ref(),
                 &blockers,
                 not_before,
                 wait_for_device.as_ref(),
@@ -4960,10 +5032,10 @@ fn update_inner(
         {
             return Err(refused(cause, next));
         }
-        check_owner_doing_limit(cx, worker, actor_agent, id, task.parent.as_ref())?;
+        check_owner_doing_limit(cx, worker, actor_agent, id, parent.as_ref())?;
         if let Some(ref board) = board
             && let Some((cause, next)) =
-                board_limit_hold(cx, board, worker, Some(id), task.parent.as_ref(), expedited)?
+                board_limit_hold(cx, board, worker, Some(id), parent.as_ref(), expedited)?
         {
             return Err(refused(cause, next));
         }
@@ -5055,7 +5127,7 @@ fn update_inner(
          tolerations_json = CASE WHEN ?23 THEN ?18 ELSE tolerations_json END, \
          conflict_keys_json = ?19, affinity_json = ?20, \
          preferred_runner = ?21, size = ?24, cooled_at = ?25, ready_at = ?26, expedited = ?27, \
-         wait_for_device = ?28, wait_resume_status = ?29, is_proposal = ?30 \
+         wait_for_device = ?28, wait_resume_status = ?29, is_proposal = ?30, parent = ?32 \
          WHERE id = ?1",
         params![
             id.as_str(),
@@ -5089,6 +5161,7 @@ fn update_inner(
             wait_resume_status,
             is_proposal,
             claimed_into_review,
+            parent.as_ref().map(TaskId::as_str),
         ],
     )?;
     if fields.contains(&"blockers") {
@@ -5171,6 +5244,10 @@ fn update_inner(
     if fields.contains(&"owner") {
         payload["owner"] = serde_json::json!(owner);
         payload["previous_owner"] = serde_json::json!(task.owner);
+    }
+    if fields.contains(&"parent") {
+        payload["parent"] = serde_json::json!(parent);
+        payload["previous_parent"] = serde_json::json!(task.parent);
     }
     if claimed_into_review {
         cx.emit(

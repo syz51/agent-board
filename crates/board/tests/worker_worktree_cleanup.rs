@@ -121,6 +121,7 @@ fn update_task_base(agent: AgentId, version: i64) -> UpdateTask {
         expedited: None,
         wait_for_device: None,
         proposal: None,
+        parent: None,
     }
 }
 

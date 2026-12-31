@@ -999,7 +999,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_update",
         title: "Update Task",
-        description: "Update a task's title, body, acceptance checks, priority, status, auto flag, blockers, not_before, wait_for_device, or repo.",
+        description: "Update a task's title, body, acceptance checks, priority, status, auto flag, parent, blockers, not_before, wait_for_device, or repo.",
         safety: ToolSafety::Write,
         params: || {
             vec![
@@ -1094,6 +1094,15 @@ const TOOLS: &[ToolSpec] = &[
                         "Target repository URL or key (overrides board.repos); 'none' or null clears.",
                         board_proto::REPO_KEY_MAX,
                     ),
+                    false,
+                ),
+                (
+                    "parent",
+                    json!({
+                        "type": ["string", "null"],
+                        "maxLength": TASK_ID_MAX,
+                        "description": "Parent task id on the same board; 'none' or null clears.",
+                    }),
                     false,
                 ),
             ]
@@ -1756,6 +1765,7 @@ impl FleetMcp {
                 let not_before = ops::parse_not_before(a.not_before.as_deref())?;
                 let wait_for_device = ops::parse_wait_for_device(a.wait_for_device.as_deref())?;
                 let repo = ops::parse_repo_change(a.repo.as_deref())?;
+                let parent = ops::parse_parent_change(a.parent.as_deref())?;
                 let nudge = {
                     let mut checked: Vec<(&str, &str, usize, usize)> = Vec::new();
                     if let Some(ref v) = a.title {
@@ -1827,6 +1837,7 @@ impl FleetMcp {
                     expedited: None,
                     wait_for_device,
                     proposal: a.proposal,
+                    parent,
                 };
                 let updated = self.agent_client.update_task(&a.id, &body).await?;
                 let mut out = format!("updated {}", render::task_line(&updated));
@@ -2825,6 +2836,9 @@ struct TaskUpdateArgs {
     /// `null` clears it, as `none` does.
     #[serde(default, deserialize_with = "null_as_none")]
     repo: Option<String>,
+    /// `null` clears it, as `none` does.
+    #[serde(default, deserialize_with = "null_as_none")]
+    parent: Option<String>,
 }
 
 /// Reads a present `null` as the string `none`, so it clears like the CLI's `none`.
@@ -3681,10 +3695,11 @@ mod tests {
         assert!(
             tool_desc.contains("not_before")
                 && tool_desc.contains("wait_for_device")
-                && tool_desc.contains("repo"),
+                && tool_desc.contains("repo")
+                && tool_desc.contains("parent"),
             "{tool_desc}"
         );
-        for field in ["not_before", "wait_for_device", "repo"] {
+        for field in ["not_before", "wait_for_device", "repo", "parent"] {
             let desc = update.input_schema["properties"][field]["description"]
                 .as_str()
                 .unwrap();
@@ -3693,6 +3708,110 @@ mod tests {
                 "{field}: {desc}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn task_update_sets_clears_preserves_and_refuses_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_db = dir.path().join("board.sqlite");
+        let db = board_server::Db::open(&server_db).unwrap();
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let token = board_server::create_device(&server_db, &device, true).unwrap();
+        let srv_cfg = board_server::ServerConfig::new(&server_db);
+        let clock = Arc::new(board_server::ManualClock::new(
+            "2026-12-30T12:00:00Z".parse().unwrap(),
+        ));
+        let state = board_server::AppState::new(db, &srv_cfg, clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        let server_url = format!("http://{addr}");
+
+        let user_client = Client::new(&server_url, token, None, None).unwrap();
+        for slug in ["demo", "other"] {
+            user_client
+                .create_board(&board_proto::CreateBoard {
+                    slug: slug.parse().unwrap(),
+                    title: slug.to_owned(),
+                    goal: String::new(),
+                    repos: Vec::new(),
+                    autopilot: true,
+                    home_devices: Vec::new(),
+                    temporary: false,
+                })
+                .await
+                .unwrap();
+        }
+
+        let mcp = FleetMcp::new(
+            user_client.clone(),
+            "antigravity:mcp-http".parse().unwrap(),
+            device,
+        );
+
+        for (board, title) in [
+            ("demo", "Root"),
+            ("demo", "Child"),
+            ("demo", "Grandchild"),
+            ("other", "Elsewhere"),
+        ] {
+            mcp.call("task_add", json!({"board": board, "title": title}))
+                .await
+                .unwrap();
+        }
+
+        let root_id: TaskId = "demo-1".parse().unwrap();
+        let child_id: TaskId = "demo-2".parse().unwrap();
+        let grandchild_id: TaskId = "demo-3".parse().unwrap();
+
+        // Set parent on child and grandchild.
+        mcp.call("task_update", json!({"id": "demo-2", "parent": "demo-1"}))
+            .await
+            .unwrap();
+        mcp.call("task_update", json!({"id": "demo-3", "parent": "demo-2"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            user_client.task(&child_id).await.unwrap().task.parent,
+            Some(root_id.clone())
+        );
+
+        // Omitting parent leaves it unchanged.
+        mcp.call("task_update", json!({"id": "demo-2", "title": "Child v2"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            user_client.task(&child_id).await.unwrap().task.parent,
+            Some(root_id.clone())
+        );
+
+        // Cross-board, self, and descendant parents are refused.
+        for (target, bad_parent) in [
+            ("demo-2", "other-1"),
+            ("demo-2", "demo-2"),
+            ("demo-1", "demo-3"),
+        ] {
+            let err = mcp
+                .call("task_update", json!({"id": target, "parent": bad_parent}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!err.is_empty(), "{target} -> {bad_parent}");
+        }
+
+        // JSON null clears parent without touching grandchild's parent.
+        mcp.call("task_update", json!({"id": "demo-2", "parent": null}))
+            .await
+            .unwrap();
+        assert_eq!(user_client.task(&child_id).await.unwrap().task.parent, None);
+        assert_eq!(
+            user_client.task(&grandchild_id).await.unwrap().task.parent,
+            Some(child_id)
+        );
+
+        server_task.abort();
     }
 
     #[tokio::test]

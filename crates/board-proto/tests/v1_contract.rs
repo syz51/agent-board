@@ -1051,6 +1051,51 @@ fn typed_proposal_fields_are_strictly_additive() {
 }
 
 #[test]
+fn update_task_parent_is_additive_and_distinguishes_absent_null_and_set() {
+    let legacy_update: UpdateTask =
+        serde_json::from_value(json!({ "version": 1 })).expect("legacy UpdateTask without parent");
+    assert_eq!(legacy_update.parent, None);
+    assert!(
+        serde_json::to_value(&legacy_update)
+            .unwrap()
+            .get("parent")
+            .is_none(),
+        "absent UpdateTask.parent must be omitted"
+    );
+
+    let clear_parent: UpdateTask = serde_json::from_value(json!({
+        "version": 1,
+        "parent": null
+    }))
+    .expect("UpdateTask with parent=null");
+    assert_eq!(clear_parent.parent, Some(None));
+    assert_eq!(
+        serde_json::to_value(&clear_parent).unwrap().get("parent"),
+        Some(&Value::Null)
+    );
+
+    let set_parent: UpdateTask = serde_json::from_value(json!({
+        "version": 1,
+        "parent": "factory-42"
+    }))
+    .expect("UpdateTask with parent=<id>");
+    assert_eq!(set_parent.parent, Some(Some("factory-42".parse().unwrap())));
+    assert_eq!(
+        serde_json::to_value(&set_parent).unwrap()["parent"],
+        json!("factory-42")
+    );
+
+    assert!(
+        serde_json::from_value::<UpdateTask>(json!({
+            "version": 1,
+            "parent": "not a task id"
+        }))
+        .is_err(),
+        "invalid task id in UpdateTask.parent must fail deserialization"
+    );
+}
+
+#[test]
 fn non_t3_harness_agent_and_runtime_v1_round_trip_and_unknown_decode() {
     let ts = "2026-11-06T12:00:00Z";
     for (id, runtime_wire, expected_source, expected_runtime) in [

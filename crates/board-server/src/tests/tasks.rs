@@ -14922,3 +14922,179 @@ async fn list_tasks_refuses_unknown_board_with_same_not_found_as_create_task() {
     let empty = t.ok("GET", "/v1/tasks?board=factory", None, None).await;
     assert_eq!(empty, json!([]));
 }
+
+#[tokio::test]
+async fn task_update_sets_clears_preserves_and_refuses_invalid_parent() {
+    let t = setup().await;
+    t.board("other", &[]).await;
+    let root = t.task(A, "factory", "Root epic").await;
+    let child = t.task(A, "factory", "Child task").await;
+    let grandchild = t.task(A, "factory", "Grandchild task").await;
+    let other_parent = t.task(A, "factory", "Second epic").await;
+    let elsewhere = t.task(A, "other", "Other board task").await;
+
+    // Set parent on child -> root, verify task.parent, parent filter list, and history event.
+    let (s, updated) = t.patch(A, &child, json!({ "parent": root })).await;
+    assert!(s.is_success(), "{updated}");
+    assert_eq!(updated["parent"], root);
+    let children = t
+        .ok("GET", &format!("/v1/tasks?parent={root}"), None, None)
+        .await;
+    assert_eq!(
+        children
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![child.as_str()]
+    );
+    let detail = t.ok("GET", &format!("/v1/tasks/{child}"), None, None).await;
+    let last_event = detail["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_event["type"], "task_updated");
+    assert_eq!(last_event["payload"]["fields"], json!(["parent"]));
+    assert_eq!(last_event["payload"]["parent"], json!(root));
+    assert_eq!(last_event["payload"]["previous_parent"], json!(null));
+
+    // Omitting `parent` leaves it unchanged and does not record "parent" in history.
+    let version_before_title = updated["version"].as_i64().unwrap();
+    let (s, renamed) = t
+        .patch(A, &child, json!({ "title": "Child task renamed" }))
+        .await;
+    assert!(s.is_success(), "{renamed}");
+    assert_eq!(renamed["parent"], root);
+    assert_eq!(
+        renamed["version"].as_i64().unwrap(),
+        version_before_title + 1
+    );
+    let detail = t.ok("GET", &format!("/v1/tasks/{child}"), None, None).await;
+    let last_event = detail["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_event["payload"]["fields"], json!(["title"]));
+    assert!(last_event["payload"].get("parent").is_none());
+
+    // Setting the same parent again is a no-op (version unchanged).
+    let version_before_noop = renamed["version"].as_i64().unwrap();
+    let (s, noop) = t.patch(A, &child, json!({ "parent": root })).await;
+    assert!(s.is_success(), "{noop}");
+    assert_eq!(noop["version"].as_i64().unwrap(), version_before_noop);
+
+    // Build a 3-level chain: root -> child -> grandchild.
+    let (s, gc) = t.patch(A, &grandchild, json!({ "parent": child })).await;
+    assert!(s.is_success(), "{gc}");
+    assert_eq!(gc["parent"], child);
+
+    // Refusal 1: cross-board parent.
+    let (s, v) = t.patch(A, &child, json!({ "parent": elsewhere })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    let next = v["next"].as_str().unwrap();
+    assert!(
+        next.contains(&format!(
+            "parent {elsewhere} belongs to board other, not factory"
+        )) && next.contains("blockers"),
+        "{v}"
+    );
+
+    // Refusal 2: task as its own parent.
+    let (s, v) = t.patch(A, &child, json!({ "parent": child })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("own parent")
+            && v["next"].as_str().unwrap().contains("--parent none"),
+        "{v}"
+    );
+
+    // Refusal 3: direct child as parent (2-node cycle).
+    let (s, v) = t.patch(A, &root, json!({ "parent": child })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("cycle")
+            && v["next"].as_str().unwrap().contains("subtree"),
+        "{v}"
+    );
+
+    // Refusal 4: deeper descendant as parent (3-node cycle).
+    let (s, v) = t.patch(A, &root, json!({ "parent": grandchild })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("descendant")
+            && v["next"].as_str().unwrap().contains("subtree"),
+        "{v}"
+    );
+
+    // Refusal 5: non-existent parent.
+    let (s, v) = t.patch(A, &child, json!({ "parent": "factory-999" })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("does not exist")
+            && !v["next"].as_str().unwrap().is_empty(),
+        "{v}"
+    );
+
+    // Another agent (B, non-creator) may also reparent and clear parent (same edit permissions).
+    let (s, moved) = t.patch(B, &child, json!({ "parent": other_parent })).await;
+    assert!(s.is_success(), "{moved}");
+    assert_eq!(moved["parent"], other_parent);
+    let detail = t.ok("GET", &format!("/v1/tasks/{child}"), None, None).await;
+    let last_event = detail["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_event["payload"]["fields"], json!(["parent"]));
+    assert_eq!(last_event["payload"]["parent"], json!(other_parent));
+    assert_eq!(last_event["payload"]["previous_parent"], json!(root));
+
+    let root_children = t
+        .ok("GET", &format!("/v1/tasks?parent={root}"), None, None)
+        .await;
+    assert_eq!(root_children, json!([]));
+    let other_children = t
+        .ok(
+            "GET",
+            &format!("/v1/tasks?parent={other_parent}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(other_children.as_array().unwrap().len(), 1);
+    assert_eq!(other_children[0]["id"], child);
+
+    // Clear parent with `parent: null` and verify list + history.
+    let (s, cleared) = t.patch(B, &child, json!({ "parent": null })).await;
+    assert!(s.is_success(), "{cleared}");
+    assert!(cleared.get("parent").is_none() || cleared["parent"].is_null());
+    let other_children = t
+        .ok(
+            "GET",
+            &format!("/v1/tasks?parent={other_parent}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(other_children, json!([]));
+    let detail = t.ok("GET", &format!("/v1/tasks/{child}"), None, None).await;
+    let last_event = detail["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_event["type"], "task_updated");
+    assert_eq!(last_event["payload"]["fields"], json!(["parent"]));
+    assert_eq!(last_event["payload"]["parent"], json!(null));
+    assert_eq!(
+        last_event["payload"]["previous_parent"],
+        json!(other_parent)
+    );
+}

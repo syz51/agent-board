@@ -350,6 +350,25 @@ pub fn parse_wait_for_device(value: Option<&str>) -> Result<Option<Option<Device
     }
 }
 
+/// A `parent` argument on `update`: absent leaves it alone (`None`); `none`, `null`, or
+/// empty clears it (`Some(None)`); otherwise a valid [`TaskId`].
+pub fn parse_parent_change(value: Option<&str>) -> Result<Option<Option<TaskId>>> {
+    let Some(value) = value.map(str::trim) else {
+        return Ok(None);
+    };
+    if value.is_empty() || value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("null")
+    {
+        return Ok(Some(None));
+    }
+    match value.parse::<TaskId>() {
+        Ok(parent) => Ok(Some(Some(parent))),
+        Err(_) => bail!(
+            "parent {value:?} is not a task id (like <board>-<number>); send a task id, or none \
+             to clear it"
+        ),
+    }
+}
+
 /// A `rank` argument on `update`: absent leaves it alone (`None`); `none` clears it
 /// (`Some(None)`); otherwise a whole number, lower first.
 pub fn parse_rank(value: Option<&str>) -> Result<Option<Option<u32>>> {
@@ -1736,6 +1755,8 @@ pub struct TaskChanges {
     /// `Some(None)` clears it.
     pub repo: Option<Option<String>>,
     pub proposal: Option<bool>,
+    /// `Some(None)` clears it.
+    pub parent: Option<Option<TaskId>>,
 }
 
 /// Returns a warning when a `task_update` leaves a blocked task with both non-empty
@@ -1835,6 +1856,7 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
                 expedited: changes.expedited,
                 wait_for_device: changes.wait_for_device,
                 proposal: changes.proposal,
+                parent: changes.parent,
             },
         )
         .await?;
@@ -5417,6 +5439,26 @@ mod tests {
             Some(Some("laptop-pro".parse().unwrap()))
         );
         assert!(parse_wait_for_device(Some("bad device!")).is_err());
+    }
+
+    #[test]
+    fn parse_parent_change_handles_none_null_empty_valid_and_invalid() {
+        assert_eq!(parse_parent_change(None).unwrap(), None);
+        for clear in ["none", "NONE", "null", "NULL", "  "] {
+            assert_eq!(
+                parse_parent_change(Some(clear)).unwrap(),
+                Some(None),
+                "{clear:?}"
+            );
+        }
+        assert_eq!(
+            parse_parent_change(Some("factory-12")).unwrap(),
+            Some(Some("factory-12".parse().unwrap()))
+        );
+        let err = parse_parent_change(Some("not-a-task-id"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not a task id"), "{err}");
     }
 
     fn seed_t3_state_db(path: &std::path::Path) {

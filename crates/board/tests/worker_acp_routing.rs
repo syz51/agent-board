@@ -455,6 +455,7 @@ async fn autopilot_worker_routes_to_acp_preserves_gemini_4_neon_high_and_honors_
                     expedited: None,
                     wait_for_device: None,
                     proposal: None,
+                    parent: None,
                 },
             )
             .await
