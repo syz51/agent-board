@@ -2469,6 +2469,9 @@ async fn mcp_http_task_update_null_sends_explicit_null_patch_and_omitted_leaves_
         (2, json!({"id": "demo-1", "wait_for_device": null})),
         (3, json!({"id": "demo-1", "repo": null})),
         (4, json!({"id": "demo-1", "priority": "p2"})),
+        (5, json!({"id": "demo-1", "not_before": "null"})),
+        (6, json!({"id": "demo-1", "not_before": "NULL"})),
+        (7, json!({"id": "demo-1", "not_before": ""})),
     ];
     for (id, arguments) in calls {
         let resp = http
@@ -2492,8 +2495,35 @@ async fn mcp_http_task_update_null_sends_explicit_null_patch_and_omitted_leaves_
         );
     }
 
+    // Malformed not_before is rejected with the existing actionable hint without sending a PATCH.
+    let bad_resp = http
+        .post(format!("{gateway_url}/mcp"))
+        .bearer_auth(&token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {"name": "task_update", "arguments": {"id": "demo-1", "not_before": "bad-date"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::OK);
+    let bad_body: Value = bad_resp.json().await.unwrap();
+    assert_eq!(bad_body["result"]["isError"], true, "{bad_body}");
+    assert!(
+        bad_body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains(
+                "neither a date (YYYY-MM-DD) nor an RFC 3339 time; send one, or none to clear it"
+            ),
+        "{bad_body}"
+    );
+
     let patches = stub.requests_to("PATCH /v1/tasks/demo-1");
-    assert_eq!(patches.len(), 4);
+    assert_eq!(patches.len(), 7);
 
     // 1. not_before: null -> explicit null; other two omitted.
     assert_eq!(patches[0].body.get("not_before"), Some(&Value::Null));
@@ -2514,6 +2544,17 @@ async fn mcp_http_task_update_null_sends_explicit_null_patch_and_omitted_leaves_
     assert_eq!(patches[3].body.get("not_before"), None);
     assert_eq!(patches[3].body.get("wait_for_device"), None);
     assert_eq!(patches[3].body.get("repo"), None);
+
+    // 5-7. String "null", "NULL", and "" clear not_before without touching the other two.
+    for idx in [4, 5, 6] {
+        assert_eq!(
+            patches[idx].body.get("not_before"),
+            Some(&Value::Null),
+            "patch {idx}"
+        );
+        assert_eq!(patches[idx].body.get("wait_for_device"), None);
+        assert_eq!(patches[idx].body.get("repo"), None);
+    }
 
     server.abort();
 }

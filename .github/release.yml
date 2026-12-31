@@ -1,0 +1,46 @@
+# Configuration for GitHub automatically generated release notes
+# (used by `gh release create --generate-notes` in `.github/workflows/release.yml`).
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+      - invalid
+      - wontfix
+  categories:
+    - title: Breaking Changes
+      labels:
+        - breaking
+        - breaking-change
+    - title: Security
+      labels:
+        - security
+    - title: Features & Enhancements
+      labels:
+        - enhancement
+        - feature
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Web UI & Accessibility
+      labels:
+        - accessibility
+        - javascript
+      exclude:
+        labels:
+          - dependencies
+    - title: Container & Deployment
+      labels:
+        - docker
+      exclude:
+        labels:
+          - dependencies
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Dependencies
+      labels:
+        - dependencies
+    - title: Other Changes
+      labels:
+        - "*"

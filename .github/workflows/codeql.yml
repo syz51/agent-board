@@ -1,6 +1,10 @@
 # CodeQL code scanning: runs weekly and on manual dispatch only (not on every push to
 # main or pull request, to keep PR merge latency and runner usage low).
-name: CodeQL
+#
+# Named distinctly from `CodeQL` because GitHub retains the retired default-setup dynamic
+# workflow (`dynamic/github-code-scanning/codeql`, ID 409259648) in `state: active` and
+# rejects `PUT .../disable` with HTTP 422 even when default setup is `not-configured`.
+name: CodeQL (Scheduled)
 
 on:
   schedule:

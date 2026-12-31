@@ -1758,19 +1758,26 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
         "PATCH /v1/tasks/factory-7",
         task_fixture("factory-7", "Later"),
     );
-    let out = e.run(&["update", "factory-7", "--not-before", "none"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let body = &e.stub.requests_to("PATCH /v1/tasks/factory-7")[0].body;
-    assert_eq!(body["not_before"], Value::Null);
-    assert!(body.as_object().unwrap().contains_key("not_before"));
+    for clear in ["none", "null", "NULL", ""] {
+        let before = e.stub.requests_to("PATCH /v1/tasks/factory-7").len();
+        let out = e.run(&["update", "factory-7", "--not-before", clear]);
+        assert!(out.status.success(), "{clear:?}: {}", stderr(&out));
+        let body = &e.stub.requests_to("PATCH /v1/tasks/factory-7")[before].body;
+        assert_eq!(body["not_before"], Value::Null, "{clear:?}");
+        assert!(
+            body.as_object().unwrap().contains_key("not_before"),
+            "{clear:?}"
+        );
+    }
     // A passed date is not shown as a wait.
     let mut passed = waiting.clone();
     passed.not_before = Some("2020-01-01T00:00:00Z".parse().unwrap());
     e.stub.on("PATCH /v1/tasks/factory-7", &passed);
+    let before = e.stub.requests_to("PATCH /v1/tasks/factory-7").len();
     let out = e.run(&["update", "factory-7", "--priority", "p1"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stdout(&out).contains("waits until"), "{}", stdout(&out));
-    let body = &e.stub.requests_to("PATCH /v1/tasks/factory-7")[1].body;
+    let body = &e.stub.requests_to("PATCH /v1/tasks/factory-7")[before].body;
     assert!(
         !body.as_object().unwrap().contains_key("not_before"),
         "{body}"
@@ -1786,7 +1793,9 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
     ]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("neither a date (YYYY-MM-DD) nor an RFC 3339 time"),
+        stderr(&out).contains(
+            "neither a date (YYYY-MM-DD) nor an RFC 3339 time; send one, or none to clear it"
+        ),
         "{}",
         stderr(&out)
     );
