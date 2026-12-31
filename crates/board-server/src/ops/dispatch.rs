@@ -286,10 +286,15 @@ const HOLD_DEDUP_MS: i64 = 3_600_000;
 const LOAD_SPREAD_RATIO_EPS: f64 = 1e-6;
 /// Grace window (75s — past one 60s `reconcile_every` cycle, shorter than 90s
 /// `device_stale_secs`) during which a candidate yielded via `load_spread` waits for an online
-/// eligible peer to claim it before the requesting device takes it so work is never stranded.
+/// eligible same-tier peer to claim it before the requesting device takes it so work is never
+/// stranded.
 const PEER_YIELD_GRACE_MS: i64 = 75 * 1000;
-/// Window after which an old unclaimed `load_spread` hold expires so a later retry starts a
-/// fresh grace window instead of bypassing load spreading forever.
+/// Short anti-stranding grace window (20s, backed by SSE wakeups) during which a lower-tier
+/// runner yields a candidate via `tier_yield` while an online higher-tier peer advertises
+/// headroom (`effective_free >= cost_units`) before claiming so work is never stranded.
+const TIER_YIELD_GRACE_MS: i64 = 20 * 1000;
+/// Window after which an old unclaimed `load_spread` or `tier_yield` hold expires so a later
+/// retry starts a fresh grace window instead of bypassing peer yielding forever.
 const PEER_YIELD_WINDOW_MS: i64 = 10 * 60 * 1000;
 
 /// Validated `POST /v1/dispatch/claim` input passed to [`prepare_claim`] and [`commit_claim`].
@@ -453,11 +458,17 @@ struct PrecomputedBackoff {
     hold: Option<(usize, i64, i64)>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PeerYieldFirstHolds {
+    load_spread: Option<i64>,
+    tier_yield: Option<i64>,
+}
+
 struct PreparedCandidate {
     cand: Candidate,
     spawn_backoff: Option<PrecomputedBackoff>,
     peer_spawn_backoffs: HashSet<DeviceName>,
-    load_spread_grace_elapsed: Option<bool>,
+    peer_yield_first_holds: Option<PeerYieldFirstHolds>,
     first_lease_overlap_hold_at: Option<i64>,
 }
 
@@ -771,7 +782,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         }
         let mut spawn_backoff = None;
         let mut peer_spawn_backoffs = HashSet::new();
-        let mut load_spread_grace = None;
+        let mut peer_yield_first_holds = None;
         if let Ok(chosen_runner) = filter_candidate(
             &cand,
             &req.device,
@@ -803,7 +814,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
                         peer_spawn_backoffs.insert(peer.entry.name.clone());
                     }
                 }
-                load_spread_grace = Some(load_spread_grace_elapsed(cx, &cand)?);
+                peer_yield_first_holds = Some(load_peer_yield_first_holds(cx, &cand)?);
             }
         }
         let first_lease_overlap_hold_at =
@@ -816,7 +827,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
             cand,
             spawn_backoff,
             peer_spawn_backoffs,
-            load_spread_grace_elapsed: load_spread_grace,
+            peer_yield_first_holds,
             first_lease_overlap_hold_at,
         });
     }
@@ -1341,12 +1352,12 @@ pub(crate) fn commit_claim(
                 .then_with(|| a.cand.key.cmp(&b.cand.key))
         });
 
-        // Stage 4b + Stage 5: Cross-device load spreading and DB revalidation in descending
-        // score order. Once a higher-ranked candidate yields via `load_spread`, lower-ranked
-        // candidates sharing its board concurrency pool or any `conflict_key` are skipped for
-        // the rest of this claim call so they cannot steal the reserved slot (e.g. via a stale
-        // grace hold or on a later round after `remaining_units` shrinks) or accumulate
-        // premature `load_spread` holds while shadowed.
+        // Stage 4b + Stage 5: Tiered spillover / cross-device load spreading and DB revalidation
+        // in descending score order. Once a higher-ranked candidate yields via `tier_yield` or
+        // `load_spread`, lower-ranked candidates sharing its board concurrency pool or any
+        // `conflict_key` are skipped for the rest of this claim call so they cannot steal the
+        // reserved slot (e.g. via a stale grace hold or on a later round after `remaining_units`
+        // shrinks) or accumulate premature yield holds while shadowed.
         let mut granted_winner: Option<(&Candidate, ClaimedRun, i64)> = None;
         for (pc, chosen_runner, breakdown, aged_out) in capacity_fitting {
             let cand = &pc.cand;
@@ -1357,9 +1368,10 @@ pub(crate) fn commit_claim(
             if yielded_scopes.blocks(cand, board, &state, soft_throttled) {
                 continue;
             }
-            if let Some(detail) = should_yield_to_peer(
+            if let Some((reason, detail)) = should_yield_to_peer(
                 cx,
                 pc,
+                board,
                 &device,
                 eff_repos,
                 &eff_taints,
@@ -1378,7 +1390,7 @@ pub(crate) fn commit_claim(
                     key: cand.key.clone(),
                     board: cand.board.clone(),
                     task_id: cand.task_id.clone(),
-                    reason: DispatchHoldReason::LoadSpread,
+                    reason,
                     detail,
                     conflict_key: None,
                 });
@@ -1406,13 +1418,15 @@ pub(crate) fn commit_claim(
         if claim_round == 0 {
             first_pass_holds = round_holds;
         } else {
-            // Preserve quota and load-spread holds triggered on follow-up rounds of a
+            // Preserve quota and peer-yield holds triggered on follow-up rounds of a
             // multi-claim burst so Trail Rule `scheduler_holds` and `holds_summary` always
             // record the throttle or peer yield (deduplicated per `(key, reason)`).
             for hold in round_holds {
                 if matches!(
                     hold.reason,
-                    DispatchHoldReason::Quota | DispatchHoldReason::LoadSpread
+                    DispatchHoldReason::Quota
+                        | DispatchHoldReason::LoadSpread
+                        | DispatchHoldReason::TierYield
                 ) && !first_pass_holds
                     .iter()
                     .any(|existing| existing.key == hold.key && existing.reason == hold.reason)
@@ -1713,15 +1727,53 @@ fn requesting_device_free_ratio(
     (eff_free, cap, f64::from(eff_free) / f64::from(cap))
 }
 
-fn count_untolerated_soft_taints(taints: &[Taint], cand: &Candidate) -> usize {
-    let cand_weight = weight_label(cand.weight_tier);
+/// Effective routing tier for one `(device, candidate, board)` tuple in tiered spillover
+/// dispatch and offline replay.
+///
+/// Ordered highest-priority first:
+/// 1. Explicit per-task `affinity.prefer_device` match
+/// 2. Fewer untolerated `PreferNoSchedule` soft taints (so e.g. untainted Pro outranks
+///    `weight=heavy:PreferNoSchedule` Air on heavy tasks)
+/// 3. `board.home_devices` match (so Pro-pinned boards stay on Pro)
+/// 4. Device `preference` (so primary tier `pref=20` fills before spillover tier `pref=5`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CandidateTier {
+    pub prefer_device: bool,
+    pub soft_taint_rank: std::cmp::Reverse<usize>,
+    pub home_device: bool,
+    pub preference: i32,
+}
+
+impl std::fmt::Display for CandidateTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "tier(home={}, pref={}",
+            self.home_device, self.preference
+        )?;
+        if self.prefer_device {
+            write!(f, ", prefer_device=true")?;
+        }
+        if self.soft_taint_rank.0 > 0 {
+            write!(f, ", soft_taints={}", self.soft_taint_rank.0)?;
+        }
+        write!(f, ")")
+    }
+}
+
+pub(crate) fn count_untolerated_soft_taints_for(
+    taints: &[Taint],
+    weight_tier: ResourceWeight,
+    tolerations: &[TaintToleration],
+) -> usize {
+    let cand_weight = weight_label(weight_tier);
     taints
         .iter()
         .filter(|t| {
             if t.effect != TaintEffect::PreferNoSchedule {
                 return false;
             }
-            if is_tolerated(t, &cand.tolerations) {
+            if is_tolerated(t, tolerations) {
                 return false;
             }
             if t.key == "weight"
@@ -1733,6 +1785,28 @@ fn count_untolerated_soft_taints(taints: &[Taint], cand: &Candidate) -> usize {
             true
         })
         .count()
+}
+
+pub(crate) fn candidate_tier(
+    device_name: &DeviceName,
+    device_preference: i32,
+    device_taints: &[Taint],
+    board_home_devices: &[DeviceName],
+    weight_tier: ResourceWeight,
+    tolerations: &[TaintToleration],
+    affinity: Option<&TaskAffinity>,
+) -> CandidateTier {
+    let prefer_device = affinity
+        .and_then(|a| a.prefer_device.as_ref())
+        .is_some_and(|d| d == device_name);
+    let soft_taints = count_untolerated_soft_taints_for(device_taints, weight_tier, tolerations);
+    let home_device = board_home_devices.iter().any(|d| d == device_name);
+    CandidateTier {
+        prefer_device,
+        soft_taint_rank: std::cmp::Reverse(soft_taints),
+        home_device,
+        preference: device_preference,
+    }
 }
 
 fn latest_candidate_run_activity_ms(
@@ -1865,34 +1939,42 @@ fn candidate_runnable_on_any_device(
     })
 }
 
-fn load_spread_grace_elapsed(cx: &Ctx<'_>, cand: &Candidate) -> Result<bool> {
+fn load_peer_yield_first_holds(cx: &Ctx<'_>, cand: &Candidate) -> Result<PeerYieldFirstHolds> {
     let now = cx.now_ms();
     let window_start = now.saturating_sub(PEER_YIELD_WINDOW_MS);
     let after_run = latest_candidate_run_activity_ms(cx, &cand.board, cand.task_id.as_ref())?
         .unwrap_or(i64::MIN);
     let floor = window_start.max(after_run);
-    let first_hold_at: Option<i64> = cx
-        .db
-        .prepare_cached(
-            "SELECT MIN(at) FROM scheduler_holds \
-             WHERE board IS ?1 AND task_id IS ?2 AND reason = 'load_spread' \
-               AND at > ?3",
-        )?
-        .query_row(
-            params![
-                cand.board.as_str(),
-                cand.task_id.as_ref().map(TaskId::as_str),
-                floor,
-            ],
-            |r| r.get(0),
-        )?;
-    Ok(first_hold_at.is_some_and(|at| now.saturating_sub(at) >= PEER_YIELD_GRACE_MS))
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT reason, MIN(at) FROM scheduler_holds \
+         WHERE board IS ?1 AND task_id IS ?2 \
+           AND reason IN ('load_spread', 'tier_yield') \
+           AND at > ?3 \
+         GROUP BY reason",
+    )?;
+    let mut out = PeerYieldFirstHolds::default();
+    let mut rows = stmt.query(params![
+        cand.board.as_str(),
+        cand.task_id.as_ref().map(TaskId::as_str),
+        floor,
+    ])?;
+    while let Some(row) = rows.next()? {
+        let reason: String = row.get(0)?;
+        let first_at: Option<i64> = row.get(1)?;
+        match reason.as_str() {
+            "load_spread" => out.load_spread = first_at,
+            "tier_yield" => out.tier_yield = first_at,
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn should_yield_to_peer(
     cx: &Ctx<'_>,
     pc: &PreparedCandidate,
+    board: &Board,
     device: &DeviceEntry,
     eff_repos: &[String],
     eff_taints: &[Taint],
@@ -1902,12 +1984,9 @@ fn should_yield_to_peer(
     req_free_ratio: f64,
     online_peers: &[OnlinePeer],
     checked_peers: &HashSet<DeviceName>,
-) -> Result<Option<String>> {
+) -> Result<Option<(DispatchHoldReason, String)>> {
     let cand = &pc.cand;
-    // An idle device with zero active managed runs always claims immediately (preventing
-    // fixed `reserve_runs` deductions on smaller-capacity hosts from starving them while
-    // guaranteeing livelock-freedom).
-    if req_active_managed_units == 0 || online_peers.is_empty() {
+    if online_peers.is_empty() {
         return Ok(None);
     }
     if cand
@@ -1919,27 +1998,57 @@ fn should_yield_to_peer(
         return Ok(None);
     }
 
-    let req_soft_taints = count_untolerated_soft_taints(eff_taints, cand);
+    let self_tier = candidate_tier(
+        &device.name,
+        device.preference,
+        eff_taints,
+        &board.home_devices,
+        cand.weight_tier,
+        &cand.tolerations,
+        cand.affinity.as_ref(),
+    );
     let req_has_warm_repo = cand.needs_local_repo
         && cand
             .repo
             .as_ref()
             .is_some_and(|r| eff_repos.iter().any(|dr| dr == r));
 
-    let mut chosen_peer: Option<&OnlinePeer> = None;
+    let mut best_higher_tier: Option<(CandidateTier, &OnlinePeer)> = None;
+    let mut best_same_tier: Option<&OnlinePeer> = None;
+
     for peer in online_peers {
-        let peer_is_less_loaded = peer.active_managed_units == 0
-            || peer.free_ratio > req_free_ratio + LOAD_SPREAD_RATIO_EPS;
-        if !peer_is_less_loaded {
-            continue;
-        }
         if peer.effective_free < cand.cost_units {
             continue;
         }
-        if count_untolerated_soft_taints(&peer.eff_taints, cand) > req_soft_taints {
+        let peer_tier = candidate_tier(
+            &peer.entry.name,
+            peer.entry.preference,
+            &peer.eff_taints,
+            &board.home_devices,
+            cand.weight_tier,
+            &cand.tolerations,
+            cand.affinity.as_ref(),
+        );
+        // Higher-tier runners never yield to lower-tier peers.
+        if peer_tier < self_tier {
             continue;
         }
-        if req_has_warm_repo
+        // Same-tier LeastAllocated spreading: an idle runner always claims immediately
+        // (preventing fixed `reserve_runs` deductions from starving smaller hosts and
+        // guaranteeing livelock-freedom); a busy runner yields only to a strictly less-loaded
+        // same-tier peer.
+        if peer_tier == self_tier {
+            if req_active_managed_units == 0 {
+                continue;
+            }
+            let peer_is_less_loaded = peer.active_managed_units == 0
+                || peer.free_ratio > req_free_ratio + LOAD_SPREAD_RATIO_EPS;
+            if !peer_is_less_loaded {
+                continue;
+            }
+        }
+        if !peer_tier.prefer_device
+            && req_has_warm_repo
             && !peer
                 .entry
                 .repos
@@ -1967,33 +2076,92 @@ fn should_yield_to_peer(
         if peer_backed_off {
             continue;
         }
-        chosen_peer = Some(peer);
-        break;
+
+        if peer_tier > self_tier {
+            let is_better = match best_higher_tier {
+                None => true,
+                Some((best_tier, best_peer)) => peer_tier
+                    .cmp(&best_tier)
+                    .then_with(|| {
+                        (peer.active_managed_units == 0).cmp(&(best_peer.active_managed_units == 0))
+                    })
+                    .then_with(|| peer.free_ratio.total_cmp(&best_peer.free_ratio))
+                    .then_with(|| peer.effective_free.cmp(&best_peer.effective_free))
+                    .then_with(|| best_peer.entry.name.cmp(&peer.entry.name))
+                    .is_gt(),
+            };
+            if is_better {
+                best_higher_tier = Some((peer_tier, peer));
+            }
+        } else if best_same_tier.is_none() {
+            best_same_tier = Some(peer);
+        }
     }
 
-    let Some(peer) = chosen_peer else {
+    // Cross-tier yielding takes strict precedence over same-tier load spreading and applies
+    // even when the lower-tier requesting device is idle (`req_active_managed_units == 0`),
+    // with a 20s anti-stranding grace window backed by SSE wakeups.
+    if let Some((peer_tier, peer)) = best_higher_tier {
+        let first_holds = match pc.peer_yield_first_holds {
+            Some(holds) => holds,
+            None => load_peer_yield_first_holds(cx, cand)?,
+        };
+        let now = cx.now_ms();
+        let grace_elapsed = first_holds.tier_yield.is_some_and(|at| {
+            let age = now.saturating_sub(at);
+            (TIER_YIELD_GRACE_MS..PEER_YIELD_WINDOW_MS).contains(&age)
+        });
+        if grace_elapsed {
+            return Ok(None);
+        }
+        return Ok(Some((
+            DispatchHoldReason::TierYield,
+            format!(
+                "{} yielded by {} [{self_tier}] ({req_eff_free}/{req_cap}u free, {:.0}%, {req_active_managed_units}u active) to higher-tier peer {} [{peer_tier}] ({}/{}u free, {:.0}%, {}u active, cost {}u, grace {}s)",
+                cand.title,
+                device.name,
+                req_free_ratio * 100.0,
+                peer.entry.name,
+                peer.effective_free,
+                peer.cap_units,
+                peer.free_ratio * 100.0,
+                peer.active_managed_units,
+                cand.cost_units,
+                TIER_YIELD_GRACE_MS / 1000,
+            ),
+        )));
+    }
+
+    let Some(peer) = best_same_tier else {
         return Ok(None);
     };
-    let grace_elapsed = match pc.load_spread_grace_elapsed {
-        Some(elapsed) => elapsed,
-        None => load_spread_grace_elapsed(cx, cand)?,
+    let first_holds = match pc.peer_yield_first_holds {
+        Some(holds) => holds,
+        None => load_peer_yield_first_holds(cx, cand)?,
     };
+    let now = cx.now_ms();
+    let grace_elapsed = first_holds.load_spread.is_some_and(|at| {
+        let age = now.saturating_sub(at);
+        (PEER_YIELD_GRACE_MS..PEER_YIELD_WINDOW_MS).contains(&age)
+    });
     if grace_elapsed {
         return Ok(None);
     }
 
-    Ok(Some(format!(
-        "{} yielded by {} ({req_eff_free}/{req_cap}u free, {:.0}%, {}u active) to online peer {} ({}/{}u free, {:.0}%, {}u active, cost {}u)",
-        cand.title,
-        device.name,
-        req_free_ratio * 100.0,
-        req_active_managed_units,
-        peer.entry.name,
-        peer.effective_free,
-        peer.cap_units,
-        peer.free_ratio * 100.0,
-        peer.active_managed_units,
-        cand.cost_units,
+    Ok(Some((
+        DispatchHoldReason::LoadSpread,
+        format!(
+            "{} yielded by {} ({req_eff_free}/{req_cap}u free, {:.0}%, {req_active_managed_units}u active) to online peer {} ({}/{}u free, {:.0}%, {}u active, cost {}u)",
+            cand.title,
+            device.name,
+            req_free_ratio * 100.0,
+            peer.entry.name,
+            peer.effective_free,
+            peer.cap_units,
+            peer.free_ratio * 100.0,
+            peer.active_managed_units,
+            cand.cost_units,
+        ),
     )))
 }
 
@@ -2090,13 +2258,14 @@ fn is_recorded_hold_reason(reason: DispatchHoldReason) -> bool {
             | DispatchHoldReason::Requires
             | DispatchHoldReason::SpawnBackoff
             | DispatchHoldReason::LoadSpread
+            | DispatchHoldReason::TierYield
     )
 }
 
 /// Persists compact hold telemetry rows (rate-limited to one row per `(board, task_id,
-/// reason, conflict_key, policy_version)` per hour, or per `load_spread` yield episode) so
-/// `GET /v1/stats/scheduler` and `conflict_hot` pathology detection have exact empirical hold
-/// counts without bloating the database.
+/// reason, conflict_key, policy_version)` per hour, or per `load_spread` / `tier_yield` yield
+/// episode) so `GET /v1/stats/scheduler` and `conflict_hot` pathology detection have exact
+/// empirical hold counts without bloating the database.
 fn record_scheduler_holds(
     cx: &Ctx<'_>,
     device: &DeviceName,
@@ -2122,6 +2291,11 @@ fn record_scheduler_holds(
                 latest_candidate_run_activity_ms(cx, &hold.board, hold.task_id.as_ref())?
                     .unwrap_or(i64::MIN);
             now.saturating_sub(PEER_YIELD_GRACE_MS).max(run_floor)
+        } else if hold.reason == DispatchHoldReason::TierYield {
+            let run_floor =
+                latest_candidate_run_activity_ms(cx, &hold.board, hold.task_id.as_ref())?
+                    .unwrap_or(i64::MIN);
+            now.saturating_sub(TIER_YIELD_GRACE_MS).max(run_floor)
         } else if hold.reason == DispatchHoldReason::LeaseOverlap {
             let run_floor =
                 latest_candidate_run_activity_ms(cx, &hold.board, hold.task_id.as_ref())?
@@ -10732,11 +10906,11 @@ fn grant_candidate(
 #[cfg(test)]
 mod path_token_tests {
     use super::{
-        ConflictKeySpec, MAX_DERIVED_PATH_CONFLICT_KEYS, Priority, TaskId, WIP_AGE_PROMOTE_P1_MS,
-        WIP_AGE_PROMOTE_P2_MS, WipAgePromotion, apply_wip_age_promotion,
-        derive_worker_path_conflict_keys, extract_referenced_task_ids_and_lease_ids,
-        extract_task_text_paths, is_lease_yield_note, is_plausible_path_token,
-        is_scoped_glob_for_scheduling, static_dir_depth,
+        ConflictKeySpec, DeviceName, MAX_DERIVED_PATH_CONFLICT_KEYS, Priority, ResourceWeight,
+        Taint, TaintEffect, TaskAffinity, TaskId, WIP_AGE_PROMOTE_P1_MS, WIP_AGE_PROMOTE_P2_MS,
+        WipAgePromotion, apply_wip_age_promotion, candidate_tier, derive_worker_path_conflict_keys,
+        extract_referenced_task_ids_and_lease_ids, extract_task_text_paths, is_lease_yield_note,
+        is_plausible_path_token, is_scoped_glob_for_scheduling, static_dir_depth,
     };
 
     #[test]
@@ -11055,5 +11229,90 @@ mod path_token_tests {
             extracted.contains(&"package.blood".to_owned()),
             "{extracted:?}"
         );
+    }
+
+    #[test]
+    fn candidate_tier_orders_prefer_device_soft_taints_home_devices_and_preference() {
+        let air: DeviceName = "laptop-air".parse().unwrap();
+        let mbp: DeviceName = "laptop-mbp".parse().unwrap();
+        let pro: DeviceName = "laptop-pro".parse().unwrap();
+        let heavy_taint = vec![Taint {
+            key: "weight".to_owned(),
+            value: Some("heavy".to_owned()),
+            effect: TaintEffect::PreferNoSchedule,
+        }];
+
+        // 1. Generic board, standard task: primary tier (Air == intel-mbp, pref=20) > Pro (pref=5).
+        let air_std = candidate_tier(
+            &air,
+            20,
+            &heavy_taint,
+            &[],
+            ResourceWeight::Standard,
+            &[],
+            None,
+        );
+        let mbp_std = candidate_tier(&mbp, 20, &[], &[], ResourceWeight::Standard, &[], None);
+        let pro_std = candidate_tier(&pro, 5, &[], &[], ResourceWeight::Standard, &[], None);
+        assert_eq!(air_std, mbp_std);
+        assert!(air_std > pro_std);
+        assert_eq!(format!("{pro_std}"), "tier(home=false, pref=5)");
+
+        // 2. Pro-pinned board (`home_devices = [pro]`): Pro outranks Air/intel-mbp.
+        let home_pro = vec![pro.clone()];
+        let air_home = candidate_tier(
+            &air,
+            20,
+            &heavy_taint,
+            &home_pro,
+            ResourceWeight::Standard,
+            &[],
+            None,
+        );
+        let pro_home = candidate_tier(&pro, 5, &[], &home_pro, ResourceWeight::Standard, &[], None);
+        assert!(pro_home > air_home);
+        assert_eq!(format!("{pro_home}"), "tier(home=true, pref=5)");
+
+        // 3. Heavy task: untainted Pro outranks heavy-soft-tainted Air even when Air is a home device.
+        let home_air = vec![air.clone()];
+        let air_heavy = candidate_tier(
+            &air,
+            20,
+            &heavy_taint,
+            &home_air,
+            ResourceWeight::Heavy,
+            &[],
+            None,
+        );
+        let pro_heavy = candidate_tier(&pro, 5, &[], &home_air, ResourceWeight::Heavy, &[], None);
+        assert!(pro_heavy > air_heavy);
+        assert!(format!("{air_heavy}").contains("soft_taints=1"));
+
+        // 4. Explicit `affinity.prefer_device` beats soft taints and higher preference.
+        let aff_air = TaskAffinity {
+            prefer_device: Some(air.clone()),
+            preferred_devices: vec![],
+            prefer_warm_repo: false,
+        };
+        let air_pinned = candidate_tier(
+            &air,
+            20,
+            &heavy_taint,
+            &home_pro,
+            ResourceWeight::Heavy,
+            &[],
+            Some(&aff_air),
+        );
+        let pro_unpinned = candidate_tier(
+            &pro,
+            5,
+            &[],
+            &home_pro,
+            ResourceWeight::Heavy,
+            &[],
+            Some(&aff_air),
+        );
+        assert!(air_pinned > pro_unpinned);
+        assert!(format!("{air_pinned}").contains("prefer_device=true"));
     }
 }

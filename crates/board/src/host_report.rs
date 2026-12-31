@@ -189,8 +189,11 @@ async fn collect_with_options(
         }
     };
     let systemd_fut = async {
-        match active_schedules.filter(|sc| sc.systemd_timers) {
-            Some(sc) => Some(collect_systemd_timers(sc, cmd_timeout).await),
+        match active_schedules {
+            Some(sc) => {
+                collect_systemd_schedule_jobs_with_bins("systemctl", "journalctl", sc, cmd_timeout)
+                    .await
+            }
             None => None,
         }
     };
@@ -1472,7 +1475,38 @@ pub fn parse_tailscale_status_json(raw: &str) -> Option<HostNetworkStatus> {
 // Services & Docker containers
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemdBus {
+    System,
+    User,
+}
+
+impl SystemdBus {
+    fn service_kind(self) -> &'static str {
+        match self {
+            Self::System => "systemd",
+            Self::User => "systemd-user",
+        }
+    }
+
+    fn timer_job_id(self, unit: &str) -> String {
+        match self {
+            Self::System => unit.to_owned(),
+            Self::User => format!("user:{unit}"),
+        }
+    }
+}
+
 async fn collect_services(
+    tel: &TelemetryConfig,
+    now: Timestamp,
+    timeout: Duration,
+) -> Vec<ServiceStatus> {
+    collect_services_with_systemctl("systemctl", tel, now, timeout).await
+}
+
+async fn collect_services_with_systemctl(
+    systemctl_bin: &str,
     tel: &TelemetryConfig,
     now: Timestamp,
     timeout: Duration,
@@ -1481,7 +1515,28 @@ async fn collect_services(
         if tel.systemd_services.is_empty() {
             Vec::new()
         } else {
-            collect_systemd_services(&tel.systemd_services, now, timeout).await
+            collect_systemd_services_with_bin(
+                systemctl_bin,
+                &tel.systemd_services,
+                SystemdBus::System,
+                now,
+                timeout,
+            )
+            .await
+        }
+    };
+    let systemd_user_fut = async {
+        if tel.systemd_user_services.is_empty() {
+            Vec::new()
+        } else {
+            collect_systemd_services_with_bin(
+                systemctl_bin,
+                &tel.systemd_user_services,
+                SystemdBus::User,
+                now,
+                timeout,
+            )
+            .await
         }
     };
     let launchd_fut = async {
@@ -1491,7 +1546,8 @@ async fn collect_services(
             collect_launchd_services(&tel.launchd_services, timeout).await
         }
     };
-    let (mut out, launchd) = tokio::join!(systemd_fut, launchd_fut);
+    let (mut out, systemd_user, launchd) = tokio::join!(systemd_fut, systemd_user_fut, launchd_fut);
+    out.extend(systemd_user);
     out.extend(launchd);
     out
 }
@@ -1556,26 +1612,50 @@ pub fn parse_docker_ps_lines(raw: &str) -> Vec<ContainerStatus> {
     out
 }
 
-async fn collect_systemd_services(
+fn build_systemctl_show_service_args(bus: SystemdBus, units: &[String]) -> Vec<String> {
+    let mut args = Vec::with_capacity(units.len() + 3);
+    if bus == SystemdBus::User {
+        args.push("--user".to_owned());
+    }
+    args.push("show".to_owned());
+    args.push(
+        "--property=Id,ActiveState,SubState,MainPID,MemoryCurrent,ActiveEnterTimestampUSec,NRestarts"
+            .to_owned(),
+    );
+    args.extend(units.iter().cloned());
+    args
+}
+
+async fn collect_systemd_services_with_bin(
+    systemctl_bin: &str,
     units: &[String],
+    bus: SystemdBus,
     now: Timestamp,
     timeout: Duration,
 ) -> Vec<ServiceStatus> {
-    let mut args = vec![
-        "show".to_owned(),
-        "--property=Id,ActiveState,SubState,MainPID,MemoryCurrent,ActiveEnterTimestampUSec,NRestarts"
-            .to_owned(),
-    ];
-    args.extend(units.iter().cloned());
+    let args = build_systemctl_show_service_args(bus, units);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Some(raw) = run_cmd_with_timeout("systemctl", &arg_refs, timeout).await else {
+    let Some(raw) = run_cmd_with_timeout(systemctl_bin, &arg_refs, timeout).await else {
         return Vec::new();
     };
-    parse_systemd_show_services(&raw, now)
+    parse_systemd_show_services_with_kind(&raw, now, bus.service_kind())
 }
 
 /// Parses batched `systemctl show` output (blank-line-separated property blocks) into services.
 pub fn parse_systemd_show_services(raw: &str, now: Timestamp) -> Vec<ServiceStatus> {
+    parse_systemd_show_services_with_kind(raw, now, SystemdBus::System.service_kind())
+}
+
+/// Parses batched `systemctl --user show` output into user-bus services (`kind = "systemd-user"`).
+pub fn parse_systemd_show_user_services(raw: &str, now: Timestamp) -> Vec<ServiceStatus> {
+    parse_systemd_show_services_with_kind(raw, now, SystemdBus::User.service_kind())
+}
+
+fn parse_systemd_show_services_with_kind(
+    raw: &str,
+    now: Timestamp,
+    kind: &str,
+) -> Vec<ServiceStatus> {
     let mut out = Vec::new();
     for block in split_kv_blocks(raw) {
         let Some(name) = block.get("Id") else {
@@ -1606,7 +1686,7 @@ pub fn parse_systemd_show_services(raw: &str, now: Timestamp) -> Vec<ServiceStat
         let restarts = block.get("NRestarts").and_then(|v| v.parse::<u32>().ok());
         out.push(ServiceStatus {
             name: name.clone(),
-            kind: "systemd".to_owned(),
+            kind: kind.to_owned(),
             state,
             pid,
             memory_mib,
@@ -2358,17 +2438,106 @@ struct SystemdTimerJson {
     last: Option<u64>,
 }
 
-async fn collect_systemd_timers(
+fn build_systemctl_list_timers_args(bus: SystemdBus) -> Vec<&'static str> {
+    match bus {
+        SystemdBus::System => vec!["list-timers", "--all", "--output=json", "--no-pager"],
+        SystemdBus::User => vec![
+            "--user",
+            "list-timers",
+            "--all",
+            "--output=json",
+            "--no-pager",
+        ],
+    }
+}
+
+fn build_systemctl_show_timers_args(bus: SystemdBus, timers: &[SystemdTimerJson]) -> Vec<String> {
+    let mut args = Vec::with_capacity(timers.len() * 2 + 3);
+    if bus == SystemdBus::User {
+        args.push("--user".to_owned());
+    }
+    args.push("show".to_owned());
+    args.push(
+        "--property=Id,Description,ActiveState,SubState,Result,ExecMainStatus,ExecMainStartTimestampUSec,ExecMainExitTimestampUSec,UnitFileState,TimersCalendar,TimersMonotonic"
+            .to_owned(),
+    );
+    for t in timers {
+        args.push(t.unit.clone());
+        if let Some(svc) = &t.activates {
+            args.push(svc.clone());
+        }
+    }
+    args
+}
+
+fn build_journalctl_tail_args(bus: SystemdBus, svc_unit: &str) -> Vec<&str> {
+    match bus {
+        SystemdBus::System => vec!["-u", svc_unit, "-n", "20", "--no-pager", "-o", "cat"],
+        SystemdBus::User => vec![
+            "--user",
+            "-u",
+            svc_unit,
+            "-n",
+            "20",
+            "--no-pager",
+            "-o",
+            "cat",
+        ],
+    }
+}
+
+async fn collect_systemd_schedule_jobs_with_bins(
+    systemctl_bin: &str,
+    journalctl_bin: &str,
     cfg: &SchedulesConfig,
     timeout: Duration,
+) -> Option<Vec<ScheduledJobReport>> {
+    if !cfg.systemd_timers && !cfg.systemd_user_timers {
+        return None;
+    }
+    let sys_fut = async {
+        if cfg.systemd_timers {
+            collect_systemd_timers_with_bins(
+                systemctl_bin,
+                journalctl_bin,
+                cfg,
+                SystemdBus::System,
+                timeout,
+            )
+            .await
+        } else {
+            Vec::new()
+        }
+    };
+    let user_fut = async {
+        if cfg.systemd_user_timers {
+            collect_systemd_timers_with_bins(
+                systemctl_bin,
+                journalctl_bin,
+                cfg,
+                SystemdBus::User,
+                timeout,
+            )
+            .await
+        } else {
+            Vec::new()
+        }
+    };
+    let (mut jobs, user_jobs) = tokio::join!(sys_fut, user_fut);
+    jobs.extend(user_jobs);
+    jobs.sort_by(|a, b| a.id.cmp(&b.id));
+    Some(jobs)
+}
+
+async fn collect_systemd_timers_with_bins(
+    systemctl_bin: &str,
+    journalctl_bin: &str,
+    cfg: &SchedulesConfig,
+    bus: SystemdBus,
+    timeout: Duration,
 ) -> Vec<ScheduledJobReport> {
-    let Some(raw) = run_cmd_with_timeout(
-        "systemctl",
-        &["list-timers", "--all", "--output=json", "--no-pager"],
-        timeout,
-    )
-    .await
-    else {
+    let list_args = build_systemctl_list_timers_args(bus);
+    let Some(raw) = run_cmd_with_timeout(systemctl_bin, &list_args, timeout).await else {
         return Vec::new();
     };
     let Ok(timers) = serde_json::from_str::<Vec<SystemdTimerJson>>(&raw) else {
@@ -2378,39 +2547,35 @@ async fn collect_systemd_timers(
         return Vec::new();
     }
 
-    // Batch `systemctl show` across all timer + service units in one call.
-    let mut show_args = vec![
-        "show".to_owned(),
-        "--property=Id,Description,ActiveState,SubState,Result,ExecMainStatus,ExecMainStartTimestampUSec,ExecMainExitTimestampUSec,UnitFileState,TimersCalendar,TimersMonotonic".to_owned(),
-    ];
-    for t in &timers {
-        show_args.push(t.unit.clone());
-        if let Some(svc) = &t.activates {
-            show_args.push(svc.clone());
-        }
-    }
+    // Batch `systemctl [--user] show` across all timer + service units in one call.
+    let show_args = build_systemctl_show_timers_args(bus, &timers);
     let arg_refs: Vec<&str> = show_args.iter().map(String::as_str).collect();
-    let show_raw = run_cmd_with_timeout("systemctl", &arg_refs, timeout)
+    let show_raw = run_cmd_with_timeout(systemctl_bin, &arg_refs, timeout)
         .await
         .unwrap_or_default();
-    let mut jobs = parse_systemd_timers_with_show(&raw, &show_raw, cfg);
+    let mut jobs = parse_systemd_timers_with_show_for_bus(&raw, &show_raw, cfg, bus);
 
     // Populate redacted journal tails only for failing units (with bounded concurrency).
     let failing_indices: Vec<(usize, String)> = jobs
         .iter()
         .enumerate()
         .filter(|(_, job)| job.state == ScheduleState::Failing)
-        .map(|(idx, job)| (idx, job.id.replace(".timer", ".service")))
+        .map(|(idx, job)| {
+            let svc_unit = job.command_preview.clone().unwrap_or_else(|| {
+                job.id
+                    .strip_prefix("user:")
+                    .unwrap_or(&job.id)
+                    .replace(".timer", ".service")
+            });
+            (idx, svc_unit)
+        })
         .collect();
     let tails: Vec<(usize, Option<String>)> = stream::iter(failing_indices)
         .map(|(idx, svc_unit)| async move {
-            let tail = run_cmd_with_timeout(
-                "journalctl",
-                &["-u", &svc_unit, "-n", "20", "--no-pager", "-o", "cat"],
-                timeout,
-            )
-            .await
-            .and_then(|log| redact_tail(&log, 15, SCHEDULE_ERROR_BYTES_MAX));
+            let journal_args = build_journalctl_tail_args(bus, &svc_unit);
+            let tail = run_cmd_with_timeout(journalctl_bin, &journal_args, timeout)
+                .await
+                .and_then(|log| redact_tail(&log, 15, SCHEDULE_ERROR_BYTES_MAX));
             (idx, tail)
         })
         .buffer_unordered(PROBE_CONCURRENCY)
@@ -2429,6 +2594,26 @@ pub fn parse_systemd_timers_with_show(
     timers_json: &str,
     show_output: &str,
     cfg: &SchedulesConfig,
+) -> Vec<ScheduledJobReport> {
+    parse_systemd_timers_with_show_for_bus(timers_json, show_output, cfg, SystemdBus::System)
+}
+
+/// Pure parser combining `systemctl --user list-timers --all --output=json` and
+/// `systemctl --user show`, prefixing job IDs with `user:` so user timers never collide with
+/// identically named system timers in the shared `systemd` schedule batch.
+pub fn parse_systemd_user_timers_with_show(
+    timers_json: &str,
+    show_output: &str,
+    cfg: &SchedulesConfig,
+) -> Vec<ScheduledJobReport> {
+    parse_systemd_timers_with_show_for_bus(timers_json, show_output, cfg, SystemdBus::User)
+}
+
+fn parse_systemd_timers_with_show_for_bus(
+    timers_json: &str,
+    show_output: &str,
+    cfg: &SchedulesConfig,
+    bus: SystemdBus,
 ) -> Vec<ScheduledJobReport> {
     let Ok(timers) = serde_json::from_str::<Vec<SystemdTimerJson>>(timers_json) else {
         return Vec::new();
@@ -2518,11 +2703,11 @@ pub fn parse_systemd_timers_with_show(
             .cloned()
             .unwrap_or_else(|| timer.unit.clone());
 
-        let category =
-            classify_category(&timer.unit, &name, &cfg.categories, &cfg.os_timer_prefixes);
+        let job_id = bus.timer_job_id(&timer.unit);
+        let category = classify_category(&job_id, &name, &cfg.categories, &cfg.os_timer_prefixes);
 
         out.push(ScheduledJobReport {
-            id: timer.unit.clone(),
+            id: job_id,
             name,
             category,
             enabled,
@@ -2813,6 +2998,7 @@ fn classify_category(
     extra_os_prefixes: &[String],
 ) -> ScheduleCategory {
     let id_lower = id.to_ascii_lowercase();
+    let prefix_id = id_lower.strip_prefix("user:").unwrap_or(&id_lower);
     let name_lower = name.to_ascii_lowercase();
     for (needle, cat) in overrides {
         let n = needle.to_ascii_lowercase();
@@ -2822,10 +3008,10 @@ fn classify_category(
     }
     if DEFAULT_OS_TIMER_PREFIXES
         .iter()
-        .any(|p| id_lower.starts_with(p))
+        .any(|p| prefix_id.starts_with(p))
         || extra_os_prefixes
             .iter()
-            .any(|p| id_lower.starts_with(&p.to_ascii_lowercase()))
+            .any(|p| prefix_id.starts_with(&p.to_ascii_lowercase()))
     {
         return ScheduleCategory::Os;
     }
@@ -4884,5 +5070,454 @@ exec sleep 30
         stopper.stop();
         let _ = handle.await;
         server_task.abort();
+    }
+
+    #[test]
+    fn systemd_user_service_and_timer_parsers_and_command_args() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 14, 0, 0).unwrap();
+        let started_usec = (now - TimeDelta::seconds(300)).timestamp_micros();
+        let show_services = format!(
+            "\
+Id=agent-board-watch.service
+ActiveState=active
+SubState=running
+MainPID=1327
+MemoryCurrent=2140782592
+ActiveEnterTimestampUSec={started_usec}
+NRestarts=2
+
+Id=wayvnc.service
+ActiveState=failed
+SubState=failed
+MainPID=0
+NRestarts=1
+"
+        );
+
+        let sys_svcs = parse_systemd_show_services(&show_services, now);
+        assert_eq!(sys_svcs.len(), 2);
+        assert_eq!(sys_svcs[0].name, "agent-board-watch.service");
+        assert_eq!(sys_svcs[0].kind, "systemd");
+        assert_eq!(sys_svcs[0].state, ServiceState::Running);
+        assert_eq!(sys_svcs[0].pid, Some(1327));
+        assert_eq!(sys_svcs[0].uptime_secs, Some(300));
+        assert_eq!(sys_svcs[0].restarts, Some(2));
+        assert_eq!(sys_svcs[0].detail.as_deref(), Some("active (running)"));
+        assert_eq!(sys_svcs[1].state, ServiceState::Failed);
+        assert_eq!(sys_svcs[1].pid, None);
+
+        let user_svcs = parse_systemd_show_user_services(&show_services, now);
+        assert_eq!(user_svcs.len(), 2);
+        assert!(user_svcs.iter().all(|s| s.kind == "systemd-user"));
+        assert_eq!(user_svcs[0].name, "agent-board-watch.service");
+        assert_eq!(user_svcs[0].state, ServiceState::Running);
+        assert_eq!(user_svcs[1].name, "wayvnc.service");
+        assert_eq!(user_svcs[1].state, ServiceState::Failed);
+
+        let units = vec!["agent-board-watch.service".to_owned()];
+        let sys_args = build_systemctl_show_service_args(SystemdBus::System, &units);
+        assert_eq!(sys_args[0], "show");
+        assert_eq!(
+            sys_args.last().map(String::as_str),
+            Some("agent-board-watch.service")
+        );
+        let user_args = build_systemctl_show_service_args(SystemdBus::User, &units);
+        assert_eq!(user_args[0], "--user");
+        assert_eq!(user_args[1], "show");
+        assert_eq!(
+            user_args.last().map(String::as_str),
+            Some("agent-board-watch.service")
+        );
+
+        assert_eq!(
+            build_systemctl_list_timers_args(SystemdBus::System),
+            vec!["list-timers", "--all", "--output=json", "--no-pager"]
+        );
+        assert_eq!(
+            build_systemctl_list_timers_args(SystemdBus::User),
+            vec![
+                "--user",
+                "list-timers",
+                "--all",
+                "--output=json",
+                "--no-pager"
+            ]
+        );
+        assert_eq!(
+            build_journalctl_tail_args(SystemdBus::System, "foo.service"),
+            vec!["-u", "foo.service", "-n", "20", "--no-pager", "-o", "cat"]
+        );
+        assert_eq!(
+            build_journalctl_tail_args(SystemdBus::User, "foo.service"),
+            vec![
+                "--user",
+                "-u",
+                "foo.service",
+                "-n",
+                "20",
+                "--no-pager",
+                "-o",
+                "cat"
+            ]
+        );
+
+        let timers_json = r#"[
+            {"next":1798728098862460,"last":1798726298861258,"unit":"config-sync.timer","activates":"config-sync.service"},
+            {"next":1798727174140439,"last":1798726861697189,"unit":"fleet-hub-collect-host.timer","activates":"fleet-hub-collect-host.service"},
+            {"next":1798727419814150,"last":1798726819812948,"unit":"systemd-tmpfiles-clean.timer","activates":"systemd-tmpfiles-clean.service"},
+            {"next":0,"last":0,"unit":"omarchy-clock-resync.timer","activates":"omarchy-clock-resync.service"}
+        ]"#;
+        let show_timers = "\
+Id=config-sync.timer
+Description=Run dotfiles config-sync every 30 minutes
+ActiveState=active
+TimersMonotonic={ OnUnitActiveUSec=30min ; next_elapse=30min }
+
+Id=config-sync.service
+ActiveState=inactive
+Result=success
+ExecMainStatus=0
+
+Id=fleet-hub-collect-host.timer
+Description=Collect host telemetry
+ActiveState=active
+TimersMonotonic={ OnUnitActiveUSec=5min ; next_elapse=5min }
+
+Id=fleet-hub-collect-host.service
+ActiveState=inactive
+Result=success
+ExecMainStatus=0
+
+Id=systemd-tmpfiles-clean.timer
+Description=Daily Cleanup of User's Temporary Directories
+ActiveState=active
+TimersMonotonic={ OnUnitActiveUSec=1d ; next_elapse=1d }
+
+Id=systemd-tmpfiles-clean.service
+ActiveState=inactive
+Result=success
+ExecMainStatus=0
+
+Id=omarchy-clock-resync.timer
+Description=Resync clock
+ActiveState=active
+TimersCalendar=OnCalendar=hourly
+
+Id=omarchy-clock-resync.service
+ActiveState=inactive
+Result=success
+ExecMainStatus=0
+";
+        let mut categories = BTreeMap::new();
+        categories.insert(
+            "fleet-hub-collect-host".to_owned(),
+            ScheduleCategory::Monitoring,
+        );
+        let cfg = SchedulesConfig {
+            os_timer_prefixes: vec!["omarchy-".to_owned()],
+            categories,
+            ..SchedulesConfig::default()
+        };
+        let jobs = parse_systemd_user_timers_with_show(timers_json, show_timers, &cfg);
+        assert_eq!(jobs.len(), 4);
+
+        let sync = jobs
+            .iter()
+            .find(|j| j.id == "user:config-sync.timer")
+            .unwrap();
+        assert_eq!(sync.category, ScheduleCategory::Sync);
+        assert_eq!(sync.state, ScheduleState::Ok);
+        assert_eq!(sync.schedule_human, "Every 30m");
+        assert_eq!(sync.command_preview.as_deref(), Some("config-sync.service"));
+
+        let hub = jobs
+            .iter()
+            .find(|j| j.id == "user:fleet-hub-collect-host.timer")
+            .unwrap();
+        assert_eq!(hub.category, ScheduleCategory::Monitoring);
+
+        let tmpfiles = jobs
+            .iter()
+            .find(|j| j.id == "user:systemd-tmpfiles-clean.timer")
+            .unwrap();
+        assert_eq!(tmpfiles.category, ScheduleCategory::Os);
+
+        let omarchy = jobs
+            .iter()
+            .find(|j| j.id == "user:omarchy-clock-resync.timer")
+            .unwrap();
+        assert_eq!(omarchy.category, ScheduleCategory::Os);
+        assert_eq!(omarchy.state, ScheduleState::NeverRun);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_systemd_user_services_and_timers_invoke_user_bus_and_merge_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let systemctl_log = dir.path().join("systemctl.log");
+        let journalctl_log = dir.path().join("journalctl.log");
+        let user_fail_flag = dir.path().join("user.fail");
+        let systemctl_bin = dir.path().join("fake-systemctl");
+        let journalctl_bin = dir.path().join("fake-journalctl");
+
+        let systemctl_script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+bus="system"
+if [ "$1" = "--user" ]; then
+    bus="user"
+    shift
+    if [ -f "{fail_flag}" ]; then
+        echo "Failed to connect to bus" >&2
+        exit 1
+    fi
+fi
+sub="$1"
+shift
+if [ "$sub" = "show" ]; then
+    if [ "$bus" = "system" ]; then
+        for arg in "$@"; do
+            case "$arg" in
+                tailscaled.service)
+                    printf 'Id=tailscaled.service\nActiveState=active\nSubState=running\nMainPID=401\nNRestarts=0\n\n'
+                    ;;
+                systemd-tmpfiles-clean.timer)
+                    printf 'Id=systemd-tmpfiles-clean.timer\nDescription=System tmpfiles\nActiveState=active\nTimersMonotonic=OnUnitActiveUSec=1d\n\n'
+                    ;;
+                systemd-tmpfiles-clean.service)
+                    printf 'Id=systemd-tmpfiles-clean.service\nActiveState=inactive\nResult=success\nExecMainStatus=0\n\n'
+                    ;;
+                sys-check.timer)
+                    printf 'Id=sys-check.timer\nDescription=System check\nActiveState=active\nTimersMonotonic=OnUnitActiveUSec=5min\n\n'
+                    ;;
+                sys-check-worker.service)
+                    printf 'Id=sys-check-worker.service\nActiveState=failed\nResult=exit-code\nExecMainStatus=2\n\n'
+                    ;;
+            esac
+        done
+        exit 0
+    else
+        for arg in "$@"; do
+            case "$arg" in
+                agent-board-watch.service)
+                    printf 'Id=agent-board-watch.service\nActiveState=active\nSubState=running\nMainPID=1327\nNRestarts=0\n\n'
+                    ;;
+                desktopd.service)
+                    printf 'Id=desktopd.service\nActiveState=active\nSubState=running\nMainPID=1402\nNRestarts=1\n\n'
+                    ;;
+                systemd-tmpfiles-clean.timer)
+                    printf 'Id=systemd-tmpfiles-clean.timer\nDescription=User tmpfiles\nActiveState=active\nTimersMonotonic=OnUnitActiveUSec=1d\n\n'
+                    ;;
+                systemd-tmpfiles-clean.service)
+                    printf 'Id=systemd-tmpfiles-clean.service\nActiveState=inactive\nResult=success\nExecMainStatus=0\n\n'
+                    ;;
+                disk-space-alert.timer)
+                    printf 'Id=disk-space-alert.timer\nDescription=User disk alert\nActiveState=active\nTimersMonotonic=OnUnitActiveUSec=10min\n\n'
+                    ;;
+                disk-space-alert-run.service)
+                    printf 'Id=disk-space-alert-run.service\nActiveState=failed\nResult=exit-code\nExecMainStatus=1\n\n'
+                    ;;
+            esac
+        done
+        exit 0
+    fi
+elif [ "$sub" = "list-timers" ]; then
+    if [ "$bus" = "system" ]; then
+        printf '[{{"next":1798728000000000,"last":1798727700000000,"unit":"systemd-tmpfiles-clean.timer","activates":"systemd-tmpfiles-clean.service"}},{{"next":1798728000000000,"last":1798727700000000,"unit":"sys-check.timer","activates":"sys-check-worker.service"}}]\n'
+    else
+        printf '[{{"next":1798728000000000,"last":1798727700000000,"unit":"systemd-tmpfiles-clean.timer","activates":"systemd-tmpfiles-clean.service"}},{{"next":1798728000000000,"last":1798727700000000,"unit":"disk-space-alert.timer","activates":"disk-space-alert-run.service"}}]\n'
+    fi
+    exit 0
+fi
+exit 1
+"#,
+            log = systemctl_log.display(),
+            fail_flag = user_fail_flag.display()
+        );
+        crate::test_script::write_script(&systemctl_bin, &systemctl_script);
+
+        let journalctl_script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+if [ "$1" = "--user" ]; then
+    printf 'user error with token=ghp_1234567890abcdef1234567890abcdef1234\n'
+else
+    printf 'system error line\n'
+fi
+"#,
+            log = journalctl_log.display()
+        );
+        crate::test_script::write_script(&journalctl_bin, &journalctl_script);
+
+        let systemctl_str = systemctl_bin.to_string_lossy().into_owned();
+        let journalctl_str = journalctl_bin.to_string_lossy().into_owned();
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 14, 0, 0).unwrap();
+        let timeout = Duration::from_secs(4);
+
+        // 1. Collect both system and user services concurrently.
+        let tel = TelemetryConfig {
+            systemd_services: vec!["tailscaled.service".to_owned()],
+            systemd_user_services: vec![
+                "agent-board-watch.service".to_owned(),
+                "desktopd.service".to_owned(),
+            ],
+            ..TelemetryConfig::default()
+        };
+        let services = collect_services_with_systemctl(&systemctl_str, &tel, now, timeout).await;
+        assert_eq!(services.len(), 3);
+        let tailscaled = services
+            .iter()
+            .find(|s| s.name == "tailscaled.service")
+            .unwrap();
+        assert_eq!(tailscaled.kind, "systemd");
+        assert_eq!(tailscaled.state, ServiceState::Running);
+        assert_eq!(tailscaled.pid, Some(401));
+
+        let watch = services
+            .iter()
+            .find(|s| s.name == "agent-board-watch.service")
+            .unwrap();
+        assert_eq!(watch.kind, "systemd-user");
+        assert_eq!(watch.state, ServiceState::Running);
+        assert_eq!(watch.pid, Some(1327));
+
+        let desktopd = services
+            .iter()
+            .find(|s| s.name == "desktopd.service")
+            .unwrap();
+        assert_eq!(desktopd.kind, "systemd-user");
+        assert_eq!(desktopd.restarts, Some(1));
+
+        // 2. Schedules disabled for both system & user -> None without invoking systemctl.
+        let _ = std::fs::remove_file(&systemctl_log);
+        let neither_cfg = SchedulesConfig::default();
+        assert!(
+            collect_systemd_schedule_jobs_with_bins(
+                &systemctl_str,
+                &journalctl_str,
+                &neither_cfg,
+                timeout,
+            )
+            .await
+            .is_none()
+        );
+        assert!(!systemctl_log.exists());
+
+        // 3. User-only timers -> invokes only `--user` for systemctl & journalctl.
+        let user_only_cfg = SchedulesConfig {
+            enabled: true,
+            systemd_timers: false,
+            systemd_user_timers: true,
+            ..SchedulesConfig::default()
+        };
+        let user_only_jobs = collect_systemd_schedule_jobs_with_bins(
+            &systemctl_str,
+            &journalctl_str,
+            &user_only_cfg,
+            timeout,
+        )
+        .await
+        .expect("user-only timers should produce a systemd batch");
+        assert_eq!(user_only_jobs.len(), 2);
+        assert_eq!(
+            user_only_jobs
+                .iter()
+                .map(|j| j.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "user:disk-space-alert.timer",
+                "user:systemd-tmpfiles-clean.timer"
+            ]
+        );
+        let user_fail = &user_only_jobs[0];
+        assert_eq!(user_fail.state, ScheduleState::Failing);
+        let err = user_fail.last_error.as_deref().unwrap();
+        assert!(err.contains("user error"));
+        assert!(!err.contains("ghp_1234567890"));
+        let sc_calls = std::fs::read_to_string(&systemctl_log).unwrap();
+        assert!(sc_calls.lines().all(|l| l.starts_with("--user ")));
+        let jc_calls = std::fs::read_to_string(&journalctl_log).unwrap();
+        assert_eq!(
+            jc_calls.trim(),
+            "--user -u disk-space-alert-run.service -n 20 --no-pager -o cat"
+        );
+
+        // 4. Both system and user timers enabled -> merged with zero ID collision even for
+        //    identically named units (`systemd-tmpfiles-clean.timer`), and separate journal buses.
+        let _ = std::fs::remove_file(&systemctl_log);
+        let _ = std::fs::remove_file(&journalctl_log);
+        let both_cfg = SchedulesConfig {
+            enabled: true,
+            systemd_timers: true,
+            systemd_user_timers: true,
+            ..SchedulesConfig::default()
+        };
+        let merged_jobs = collect_systemd_schedule_jobs_with_bins(
+            &systemctl_str,
+            &journalctl_str,
+            &both_cfg,
+            timeout,
+        )
+        .await
+        .expect("combined timers should produce a systemd batch");
+        assert_eq!(
+            merged_jobs
+                .iter()
+                .map(|j| j.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "sys-check.timer",
+                "systemd-tmpfiles-clean.timer",
+                "user:disk-space-alert.timer",
+                "user:systemd-tmpfiles-clean.timer",
+            ]
+        );
+        let sys_fail = merged_jobs
+            .iter()
+            .find(|j| j.id == "sys-check.timer")
+            .unwrap();
+        assert_eq!(sys_fail.last_error.as_deref(), Some("system error line"));
+        let user_fail = merged_jobs
+            .iter()
+            .find(|j| j.id == "user:disk-space-alert.timer")
+            .unwrap();
+        assert!(
+            user_fail
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("user error")
+        );
+        let jc_both = std::fs::read_to_string(&journalctl_log).unwrap();
+        assert!(
+            jc_both
+                .lines()
+                .any(|l| l == "-u sys-check-worker.service -n 20 --no-pager -o cat"),
+            "expected system journalctl call without --user, got:\n{jc_both}"
+        );
+        assert!(
+            jc_both
+                .lines()
+                .any(|l| l == "--user -u disk-space-alert-run.service -n 20 --no-pager -o cat"),
+            "expected user journalctl call with --user, got:\n{jc_both}"
+        );
+
+        // 5. If user bus is unavailable, system timers still succeed cleanly.
+        std::fs::write(&user_fail_flag, "1").unwrap();
+        let fallback_jobs = collect_systemd_schedule_jobs_with_bins(
+            &systemctl_str,
+            &journalctl_str,
+            &both_cfg,
+            timeout,
+        )
+        .await
+        .expect("system timers must still be returned when user bus fails");
+        assert_eq!(
+            fallback_jobs
+                .iter()
+                .map(|j| j.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sys-check.timer", "systemd-tmpfiles-clean.timer"]
+        );
     }
 }

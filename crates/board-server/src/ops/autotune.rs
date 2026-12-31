@@ -1229,6 +1229,30 @@ fn score_candidate(
     {
         rejections.push(format!("fair_share_gini regressed by {:.1}%", -d));
     }
+    if baseline.primary_tier_share > 0.0
+        && candidate.primary_tier_share + 0.05 < baseline.primary_tier_share
+    {
+        rejections.push(format!(
+            "primary_tier_share regressed ({:.1}% < {:.1}%)",
+            candidate.primary_tier_share * 100.0,
+            baseline.primary_tier_share * 100.0
+        ));
+    }
+    match (
+        baseline.spillover_p90_wait_secs,
+        candidate.spillover_p90_wait_secs,
+    ) {
+        (Some(b), Some(c)) if b > 0.0 && c > b * 1.10 => {
+            rejections.push(format!(
+                "spillover_p90_wait regressed ({c:.1}s > {:.1}s)",
+                b * 1.10
+            ));
+        }
+        (Some(b), Some(c)) if b == 0.0 && c > 1.0 => {
+            rejections.push(format!("spillover_p90_wait regressed ({c:.1}s > 0.0s)"));
+        }
+        _ => {}
+    }
 
     let score_delta_pct = match (p90_delta_pct, gini_delta_pct) {
         (Some(p), Some(g)) => 0.5 * p + 0.5 * g,
@@ -1337,6 +1361,8 @@ fn file_proposal_task(
          | p50_wait_secs | {} | {} |\n\
          | p90_wait_secs | {} | {} |\n\
          | fair_share_gini | {:.4} | {:.4} |\n\
+         | primary_tier_share | {:.1}% ({}/{}) | {:.1}% ({}/{}) |\n\
+         | spillover_runs | {} (p90 {}) | {} (p90 {}) |\n\
          | conflict_blocks | {} | {} |\n\
          | backfill_count | {} | {} |\n\
          | locality_hits | {} | {} |\n\n\
@@ -1353,6 +1379,16 @@ fn file_proposal_task(
         fmt_opt_secs(winner.metrics.p90_wait_secs),
         baseline.fair_share_gini,
         winner.metrics.fair_share_gini,
+        baseline.primary_tier_share * 100.0,
+        baseline.primary_tier_runs,
+        baseline.tasks_scheduled,
+        winner.metrics.primary_tier_share * 100.0,
+        winner.metrics.primary_tier_runs,
+        winner.metrics.tasks_scheduled,
+        baseline.spillover_runs,
+        fmt_opt_secs(baseline.spillover_p90_wait_secs),
+        winner.metrics.spillover_runs,
+        fmt_opt_secs(winner.metrics.spillover_p90_wait_secs),
         baseline.conflict_blocks,
         winner.metrics.conflict_blocks,
         baseline.backfill_count,

@@ -467,6 +467,8 @@ describe("api client parsing", () => {
     expect(dispatchHoldReason("spawn_backoff", "reason")).toBe("spawn_backoff");
     expect(DISPATCH_HOLD_REASONS).toContain("load_spread");
     expect(dispatchHoldReason("load_spread", "reason")).toBe("load_spread");
+    expect(DISPATCH_HOLD_REASONS).toContain("tier_yield");
+    expect(dispatchHoldReason("tier_yield", "reason")).toBe("tier_yield");
     expect(dispatchHoldReason("future_hold", "reason")).toBe("unknown");
   });
 

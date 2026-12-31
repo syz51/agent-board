@@ -12508,8 +12508,9 @@ async fn load_spread_yields_to_less_loaded_peer_records_trail_hold_and_never_str
     t.register(WORKER, Some(REPO), None).await;
     autopilot_board(&t, "fleet", &[REPO], 4).await;
 
-    // Configure heterogeneous runners matching production baseline (24u pref=10 vs 8u pref=5).
-    for (dev, pref) in [("runner-a", 10), ("runner-b", 5)] {
+    // Configure same-tier heterogeneous runners (24u vs 8u, both pref=20) so LeastAllocated
+    // spreading distributes work proportionally within the primary tier.
+    for (dev, pref) in [("runner-a", 20), ("runner-b", 20)] {
         let (s, v) = t
             .as_user(
                 "PATCH",
@@ -28246,5 +28247,626 @@ async fn non_rust_extensions_and_root_files_gate_lease_overlap() {
              WHERE reason = 'lease_overlap' AND task_id IN ('{blood_task}', '{readme_task}')"
         )),
         2
+    );
+}
+
+#[tokio::test]
+async fn tiered_spillover_cross_tier_idle_yield_zero_wait_saturation_and_20s_grace() {
+    let t = T::new();
+    let air_tok = create_device(&t, "laptop-air").await;
+    let mbp_tok = create_device(&t, "laptop-mbp").await;
+    let pro_tok = create_device(&t, "laptop-pro").await;
+    let repo_b = "github.com/example/fleet-spill-b";
+    let all_repos = [REPO, repo_b];
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "fleet", &[REPO], 4).await;
+    autopilot_board(&t, "fleet-b", &[repo_b], 4).await;
+
+    for (dev, pref) in [("laptop-air", 20), ("laptop-mbp", 20), ("laptop-pro", 5)] {
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/admin/devices/{dev}"),
+                Some(json!({ "preference": pref })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+
+    let hb = |units: u32, free: u32| {
+        json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": units, "mem_gib": 16, "cpu_cores": 8 },
+            "free_units": free,
+            "capabilities": [],
+            "runners": ["acp", "deterministic"],
+            "repos": all_repos,
+            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1", "sse-v1"]
+        })
+    };
+    let t_ref = &t;
+    let send_hb = |tok: &str, name: &str, units: u32, free: u32| {
+        let tok = tok.to_owned();
+        let name = name.to_owned();
+        let body = hb(units, free);
+        async move {
+            assert_eq!(
+                send_as(
+                    t_ref,
+                    &tok,
+                    "PUT",
+                    &format!("/v1/devices/{name}/heartbeat"),
+                    None,
+                    Some(body),
+                )
+                .await
+                .0,
+                200
+            );
+        }
+    };
+    send_hb(&air_tok, "laptop-air", 4, 4).await;
+    send_hb(&mbp_tok, "laptop-mbp", 4, 4).await;
+    send_hb(&pro_tok, "laptop-pro", 12, 12).await;
+
+    let t1 = t.task(WORKER, "fleet", "Primary task 1").await;
+    let t2 = t.task(WORKER, "fleet", "Primary task 2").await;
+    let t3 = t.task(WORKER, "fleet", "Primary task 3").await;
+    let t4 = t.task(WORKER, "fleet", "Primary task 4").await;
+    let t5 = t.task(WORKER, "fleet-b", "Spillover task 5").await;
+
+    // 1. Cross-tier IDLE yield: laptop-pro (pref=5, 0u active, 12/12u free) MUST yield
+    //    even while completely idle because primary tier peers (pref=20) report headroom.
+    let (s, c_pro_yield) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 12, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_pro_yield}");
+    assert!(
+        c_pro_yield["claimed"].as_array().unwrap().is_empty(),
+        "idle lower-tier Pro must yield to online higher-tier primary peers: {c_pro_yield}"
+    );
+    let ty_hold = c_pro_yield["holds_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["reason"] == "tier_yield")
+        .unwrap_or_else(|| panic!("expected tier_yield hold summary: {c_pro_yield}"));
+    let ty_detail = ty_hold["detail"].as_str().unwrap();
+    assert!(
+        ty_detail.contains("tier(home=false, pref=5)")
+            && ty_detail.contains("tier(home=false, pref=20)")
+            && ty_detail.contains("12/12u free")
+            && ty_detail.contains("0u active")
+            && ty_detail.contains("4/4u free")
+            && ty_detail.contains("grace 20s"),
+        "tier_yield Trail Rule detail must include tiers, effective_free, active/cap, and grace: {ty_detail}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{t1}' AND reason = 'tier_yield'"
+        )),
+        1,
+        "top candidate t1 must record its tier_yield hold"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{t2}' AND reason = 'tier_yield'"
+        )),
+        0,
+        "shadowed t2 on the same board must not accumulate premature tier_yield holds"
+    );
+    // Verify `GET /v1/scheduler/holds?reason=tier_yield` accepts and returns the new reason.
+    let holds_resp = t
+        .ok("GET", "/v1/scheduler/holds?reason=tier_yield", None, None)
+        .await;
+    assert!(
+        holds_resp["total"].as_u64().unwrap_or(0) >= 1,
+        "{holds_resp}"
+    );
+    assert!(
+        holds_resp["holds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "tier_yield" && h["task_id"] == t1),
+        "{holds_resp}"
+    );
+
+    // 2. Same-tier LeastAllocated spreading + higher-tier non-yield:
+    //    - Air claims t1 (drops to 2/4 = 50%).
+    //    - Busy Air yields to idle same-tier laptop-mbp (4/4 = 100%) with `load_spread`.
+    //    - laptop-mbp claims t2 (drops to 2/4 = 50%).
+    //    - Now BOTH Air (2/4 = 50%) and laptop-mbp (2/4 = 50%) are busier than idle Pro (12/12 = 100%),
+    //      yet Air NEVER yields to lower-tier Pro and claims t3 (drops to 0/4 = 0%)!
+    //    - laptop-mbp claims t4 (drops to 0/4 = 0%) — NEVER yields to lower-tier Pro!
+    let (s, ca1) = claim_as(
+        &t,
+        &air_tok,
+        default_claim_body("laptop-air", 4, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{ca1}");
+    assert_eq!(ca1["claimed"].as_array().unwrap().len(), 1);
+
+    let (s, ca_spread) = claim_as(
+        &t,
+        &air_tok,
+        default_claim_body("laptop-air", 2, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{ca_spread}");
+    assert!(
+        ca_spread["claimed"].as_array().unwrap().is_empty(),
+        "busy Air must yield to idle same-tier laptop-mbp: {ca_spread}"
+    );
+    assert!(
+        ca_spread["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "load_spread"),
+        "same-tier spread must emit load_spread (not tier_yield): {ca_spread}"
+    );
+
+    let (s, cm1) = claim_as(
+        &t,
+        &mbp_tok,
+        default_claim_body("laptop-mbp", 4, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{cm1}");
+    assert_eq!(cm1["claimed"].as_array().unwrap().len(), 1);
+
+    let (s, ca2) = claim_as(
+        &t,
+        &air_tok,
+        default_claim_body("laptop-air", 2, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{ca2}");
+    assert_eq!(
+        ca2["claimed"].as_array().unwrap().len(),
+        1,
+        "higher-tier Air (50%) must never yield to idle lower-tier Pro (100%): {ca2}"
+    );
+
+    let (s, cm2) = claim_as(
+        &t,
+        &mbp_tok,
+        default_claim_body("laptop-mbp", 2, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{cm2}");
+    assert_eq!(
+        cm2["claimed"].as_array().unwrap().len(),
+        1,
+        "higher-tier laptop-mbp (50%) must never yield to idle lower-tier Pro (100%): {cm2}"
+    );
+
+    // 3. Zero-wait saturation spillover: BOTH Air (0/4u) and laptop-mbp (0/4u) are now saturated
+    //    (effective_free = 0 < cost_units = 2). Pro immediately claims the 5th task at t + 0s!
+    let (s, c_spill) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 12, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_spill}");
+    assert_eq!(
+        c_spill["claimed"].as_array().unwrap().len(),
+        1,
+        "Pro must spill over immediately (0s) once all higher-tier peers lack capacity: {c_spill}"
+    );
+    let mut claimed_ids: Vec<String> = [&ca1, &cm1, &ca2, &cm2, &c_spill]
+        .iter()
+        .map(|r| r["claimed"][0]["task_id"].as_str().unwrap().to_owned())
+        .collect();
+    claimed_ids.sort();
+    let mut expected_ids = vec![t1, t2, t3, t4, t5];
+    expected_ids.sort();
+    assert_eq!(claimed_ids, expected_ids);
+
+    // 4. 20s anti-stranding grace expiry: complete Air's runs and tasks so Air advertises
+    //    headroom (4/4u) while never claiming a newly queued task t6. Pro yields at t=0s and
+    //    t=15s (deduped), then rescues at t=21s (>= 20s grace)!
+    for resp in [&ca1, &ca2] {
+        let rid = resp["claimed"][0]["run"]["id"].as_str().unwrap();
+        let tid = resp["claimed"][0]["task_id"].as_str().unwrap();
+        for st in ["running", "succeeded"] {
+            assert_eq!(
+                send_as(
+                    &t,
+                    &air_tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": st })),
+                )
+                .await
+                .0,
+                200
+            );
+        }
+        assert_eq!(t.claim(WORKER, tid).await.0, 200);
+        assert_eq!(t.done(WORKER, tid, check(0)).await.0.as_u16(), 200);
+    }
+    send_hb(&air_tok, "laptop-air", 4, 4).await;
+    send_hb(&pro_tok, "laptop-pro", 12, 10).await;
+
+    let t6 = t.task(WORKER, "fleet", "Anti-stranding grace task 6").await;
+    let (s, cg0) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 10, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{cg0}");
+    assert!(cg0["claimed"].as_array().unwrap().is_empty(), "{cg0}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{t6}' AND reason = 'tier_yield'"
+        )),
+        1
+    );
+
+    // At +15s (< 20s grace), still yields and deduplicates the Trail Rule hold row.
+    t.advance(TimeDelta::seconds(15));
+    let (s, cg15) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 10, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{cg15}");
+    assert!(
+        cg15["claimed"].as_array().unwrap().is_empty(),
+        "must still hold before 20s grace expires: {cg15}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{t6}' AND reason = 'tier_yield'"
+        )),
+        1,
+        "tier_yield holds must deduplicate within the 20s grace window"
+    );
+
+    // At +21s (>= 20s grace), Pro rescues t6 even while Air is still online with 4/4u free.
+    t.advance(TimeDelta::seconds(6));
+    let (s, cg21) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 10, &all_repos),
+    )
+    .await;
+    assert_eq!(s, 200, "{cg21}");
+    assert_eq!(
+        cg21["claimed"][0]["task_id"], t6,
+        "Pro must claim once 20s anti-stranding grace elapses: {cg21}"
+    );
+}
+
+#[tokio::test]
+async fn tiered_spillover_preserves_heavy_home_devices_affinity_warm_repo_and_spawn_backoff() {
+    let t = T::new();
+    let air_tok = create_device(&t, "laptop-air").await;
+    let pro_tok = create_device(&t, "laptop-pro").await;
+    let repo_only_pro = "github.com/example/pro-local-only";
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "shared", &[REPO], 4).await;
+    autopilot_board(&t, "pro-home", &[REPO], 4).await;
+    autopilot_board(&t, "pro-warm", &[repo_only_pro], 4).await;
+
+    // Pin `pro-home` board to `laptop-pro`.
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/boards/pro-home",
+            Some(json!({ "home_devices": ["laptop-pro"] })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    // Air: pref=20 with `weight=heavy:PreferNoSchedule`. Pro: pref=5 untainted.
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/admin/devices/laptop-air",
+            Some(json!({
+                "preference": 20,
+                "taints": [{ "key": "weight", "value": "heavy", "effect": "prefer_no_schedule" }]
+            })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/admin/devices/laptop-pro",
+            Some(json!({ "preference": 5 })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+
+    let t_ref = &t;
+    let send_hb = |tok: &str, name: &str, units: u32, free: u32, caps: &[&str], repos: &[&str]| {
+        let tok = tok.to_owned();
+        let name = name.to_owned();
+        let body = json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": units, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": free,
+            "capabilities": caps,
+            "runners": ["acp", "deterministic"],
+            "repos": repos,
+            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1", "git-clone-on-demand-v1"]
+        });
+        async move {
+            assert_eq!(
+                send_as(
+                    t_ref,
+                    &tok,
+                    "PUT",
+                    &format!("/v1/devices/{name}/heartbeat"),
+                    None,
+                    Some(body),
+                )
+                .await
+                .0,
+                200
+            );
+        }
+    };
+    send_hb(&air_tok, "laptop-air", 14, 14, &["git:cloneable"], &[REPO]).await;
+    send_hb(
+        &pro_tok,
+        "laptop-pro",
+        12,
+        12,
+        &["git:cloneable"],
+        &[REPO, repo_only_pro],
+    )
+    .await;
+
+    let complete_run_and_task = |tok: &str, run_id: &str, task_id: &str| {
+        let tok = tok.to_owned();
+        let run_id = run_id.to_owned();
+        let task_id = task_id.to_owned();
+        async move {
+            for st in ["running", "succeeded"] {
+                assert_eq!(
+                    send_as(
+                        t_ref,
+                        &tok,
+                        "PATCH",
+                        &format!("/v1/runs/{run_id}"),
+                        None,
+                        Some(json!({ "state": st })),
+                    )
+                    .await
+                    .0,
+                    200
+                );
+            }
+            assert_eq!(t_ref.claim(WORKER, &task_id).await.0, 200);
+            assert_eq!(t_ref.done(WORKER, &task_id, check(0)).await.0.as_u16(), 200);
+        }
+    };
+
+    // 1. `weight=heavy` task: idle Air yields to untainted Pro (`tier_yield`), and Pro claims
+    //    directly without yielding to higher-pref Air.
+    let heavy_id = t
+        .task_with(
+            WORKER,
+            json!({ "board": "shared", "title": "Heavy Rust build", "weight": "heavy" }),
+        )
+        .await;
+    let (s, c_air_heavy) =
+        claim_as(&t, &air_tok, default_claim_body("laptop-air", 14, &[REPO])).await;
+    assert_eq!(s, 200, "{c_air_heavy}");
+    assert!(
+        c_air_heavy["claimed"].as_array().unwrap().is_empty()
+            && c_air_heavy["holds_summary"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["reason"] == "tier_yield"),
+        "soft-tainted Air must yield weight=heavy to untainted Pro: {c_air_heavy}"
+    );
+    let (s, c_pro_heavy) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 12, &[REPO, repo_only_pro]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_pro_heavy}");
+    assert_eq!(c_pro_heavy["claimed"][0]["task_id"], heavy_id);
+    complete_run_and_task(
+        &pro_tok,
+        c_pro_heavy["claimed"][0]["run"]["id"].as_str().unwrap(),
+        &heavy_id,
+    )
+    .await;
+    send_hb(
+        &pro_tok,
+        "laptop-pro",
+        12,
+        12,
+        &["git:cloneable"],
+        &[REPO, repo_only_pro],
+    )
+    .await;
+
+    // 2. Pro-pinned `home_devices`: idle Air yields to Pro (`tier_yield`), and Pro claims directly.
+    let home_id = t.task(WORKER, "pro-home", "Pro-pinned board task").await;
+    let (s, c_air_home) =
+        claim_as(&t, &air_tok, default_claim_body("laptop-air", 14, &[REPO])).await;
+    assert_eq!(s, 200, "{c_air_home}");
+    assert!(
+        c_air_home["claimed"].as_array().unwrap().is_empty()
+            && c_air_home["holds_summary"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["reason"] == "tier_yield"),
+        "Air must yield pro-home task to home_device Pro: {c_air_home}"
+    );
+    let (s, c_pro_home) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 12, &[REPO, repo_only_pro]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_pro_home}");
+    assert_eq!(c_pro_home["claimed"][0]["task_id"], home_id);
+    complete_run_and_task(
+        &pro_tok,
+        c_pro_home["claimed"][0]["run"]["id"].as_str().unwrap(),
+        &home_id,
+    )
+    .await;
+    send_hb(
+        &pro_tok,
+        "laptop-pro",
+        12,
+        12,
+        &["git:cloneable"],
+        &[REPO, repo_only_pro],
+    )
+    .await;
+
+    // 3. Explicit `affinity.prefer_device = "laptop-pro"`: Air yields to Pro, Pro claims directly.
+    let aff_id = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "shared",
+                "title": "Affinity pinned to Pro",
+                "affinity": { "prefer_device": "laptop-pro" }
+            }),
+        )
+        .await;
+    let (s, c_air_aff) =
+        claim_as(&t, &air_tok, default_claim_body("laptop-air", 14, &[REPO])).await;
+    assert_eq!(s, 200, "{c_air_aff}");
+    assert!(
+        c_air_aff["claimed"].as_array().unwrap().is_empty()
+            && c_air_aff["holds_summary"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["reason"] == "tier_yield"),
+        "Air must yield prefer_device=laptop-pro task to Pro: {c_air_aff}"
+    );
+    let (s, c_pro_aff) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 12, &[REPO, repo_only_pro]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_pro_aff}");
+    assert_eq!(c_pro_aff["claimed"][0]["task_id"], aff_id);
+    complete_run_and_task(
+        &pro_tok,
+        c_pro_aff["claimed"][0]["run"]["id"].as_str().unwrap(),
+        &aff_id,
+    )
+    .await;
+    send_hb(
+        &pro_tok,
+        "laptop-pro",
+        12,
+        12,
+        &["git:cloneable"],
+        &[REPO, repo_only_pro],
+    )
+    .await;
+
+    // 4. Warm-repo preservation: Pro has `repo_only_pro` warm while Air only has `git:cloneable`
+    //    (cold), so Pro claims directly without yielding to Air.
+    let warm_id = t.task(WORKER, "pro-warm", "Warm repo on Pro").await;
+    let (s, c_pro_warm) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 12, &[REPO, repo_only_pro]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_pro_warm}");
+    assert_eq!(
+        c_pro_warm["claimed"][0]["task_id"], warm_id,
+        "Pro with warm repo must not yield to higher-pref peer lacking warm repo: {c_pro_warm}"
+    );
+    complete_run_and_task(
+        &pro_tok,
+        c_pro_warm["claimed"][0]["run"]["id"].as_str().unwrap(),
+        &warm_id,
+    )
+    .await;
+    send_hb(
+        &pro_tok,
+        "laptop-pro",
+        12,
+        12,
+        &["git:cloneable"],
+        &[REPO, repo_only_pro],
+    )
+    .await;
+
+    // 5. Higher-tier peer in `spawn_backoff`: Pro claims immediately (0s spillover) instead of
+    //    yielding to backed-off Air.
+    let bo_id = t.task(WORKER, "shared", "Backed off on Air").await;
+    let (s, fail_run) = send_as(
+        &t,
+        &air_tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": bo_id,
+            "board": "shared",
+            "kind": "worker",
+            "device": "laptop-air",
+            "runner": "acp",
+            "state": "leased"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{fail_run}");
+    let fr_id = fail_run["id"].as_str().unwrap();
+    assert_eq!(
+        send_as(
+            &t,
+            &air_tok,
+            "PATCH",
+            &format!("/v1/runs/{fr_id}"),
+            None,
+            Some(json!({ "state": "failed" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_pro_bo) = claim_as(
+        &t,
+        &pro_tok,
+        default_claim_body("laptop-pro", 12, &[REPO, repo_only_pro]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_pro_bo}");
+    assert_eq!(
+        c_pro_bo["claimed"][0]["task_id"], bo_id,
+        "Pro must spill over immediately when higher-tier Air is in spawn_backoff: {c_pro_bo}"
     );
 }

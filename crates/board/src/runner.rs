@@ -1131,6 +1131,8 @@ impl<T: T3 + 'static> Runner for T3Runner<T> {
         workdir: &'a Path,
     ) -> BoxFuture<'a, Result<RunHandle>> {
         Box::pin(async move {
+            crate::worktree::verify_workdir_exists(workdir)
+                .with_context(|| format!("cannot spawn T3 thread for {}", spec.run_id))?;
             let thread_id = self
                 .t3
                 .start_thread(
@@ -2594,5 +2596,30 @@ mod tests {
         assert_eq!(encoded["reason"], "ACP stream idle timeout");
         let decoded: RunnerStatus = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, with_reason);
+    }
+
+    #[tokio::test]
+    async fn t3_runner_spawn_rejects_missing_workdir_without_starting_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let stub = Arc::new(StubT3::default());
+        let runner = T3Runner::new(Arc::clone(&stub), home);
+        let spec = RunSpec {
+            run_id: "run-t3-missing-wt".to_owned(),
+            title: "demo-1 missing worktree".to_owned(),
+            prompt: "work".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::new(),
+        };
+        let err = runner
+            .spawn(&spec, &dir.path().join("deleted-worktree"))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
+        assert!(
+            stub.started.lock().unwrap().is_empty(),
+            "T3::start_thread must not be called when workdir is missing"
+        );
     }
 }

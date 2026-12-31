@@ -544,6 +544,9 @@ pub struct TelemetryConfig {
     /// Systemd unit names to inspect as long-running services on Linux.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub systemd_services: Vec<String>,
+    /// User systemd (`systemctl --user`) unit names to inspect as long-running services on Linux.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub systemd_user_services: Vec<String>,
     /// macOS LaunchAgent labels (e.g. KeepAlive daemons) to inspect as services.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launchd_services: Vec<String>,
@@ -570,6 +573,7 @@ impl Default for TelemetryConfig {
             tailscale: false,
             docker: false,
             systemd_services: Vec::new(),
+            systemd_user_services: Vec::new(),
             launchd_services: Vec::new(),
             version_probes: BTreeMap::new(),
             cpu_cap_slice: None,
@@ -600,6 +604,9 @@ pub struct SchedulesConfig {
     /// Collect Linux `systemctl list-timers --all --output=json`.
     #[serde(default)]
     pub systemd_timers: bool,
+    /// Collect Linux user-session `systemctl --user list-timers --all --output=json`.
+    #[serde(default)]
+    pub systemd_user_timers: bool,
     /// Additional timer unit prefixes classified as `os` maintenance timers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub os_timer_prefixes: Vec<String>,
@@ -3723,5 +3730,60 @@ allowed_repos = ["https://github.com/Org/Investment.git", "/srv/local-repo"]
         let bad_field: Result<Config, _> =
             toml::from_str("[orca_setup]\nallowed_repos = []\nunknown = true\n");
         assert!(bad_field.is_err());
+    }
+
+    #[test]
+    fn telemetry_and_schedules_systemd_user_fields_default_parse_and_serialize() {
+        let default_tel = TelemetryConfig::default();
+        assert!(default_tel.systemd_user_services.is_empty());
+        assert!(
+            !toml::to_string(&default_tel)
+                .unwrap()
+                .contains("systemd_user_services")
+        );
+
+        let default_sched = SchedulesConfig::default();
+        assert!(!default_sched.systemd_user_timers);
+
+        let cfg: Config = toml::from_str(
+            r#"
+[telemetry]
+enabled = true
+systemd_services = ["tailscaled.service"]
+systemd_user_services = ["agent-board-watch.service", "desktopd.service"]
+
+[schedules]
+enabled = true
+systemd_timers = true
+systemd_user_timers = true
+"#,
+        )
+        .unwrap();
+        let tel = cfg.telemetry.expect("telemetry config");
+        assert_eq!(tel.systemd_services, vec!["tailscaled.service"]);
+        assert_eq!(
+            tel.systemd_user_services,
+            vec!["agent-board-watch.service", "desktopd.service"]
+        );
+
+        let sched = cfg.schedules.expect("schedules config");
+        assert!(sched.systemd_timers);
+        assert!(sched.systemd_user_timers);
+
+        // Legacy configs without the new fields continue to parse cleanly.
+        let legacy: Config = toml::from_str(
+            r#"
+[telemetry]
+enabled = true
+systemd_services = ["docker.service"]
+
+[schedules]
+enabled = true
+systemd_timers = true
+"#,
+        )
+        .unwrap();
+        assert!(legacy.telemetry.unwrap().systemd_user_services.is_empty());
+        assert!(!legacy.schedules.unwrap().systemd_user_timers);
     }
 }

@@ -1492,6 +1492,26 @@ impl Daemon {
             }
         }
 
+        // Verify the worktree / working directory still exists on disk before transitioning
+        // to `starting` (build-cache seeding and task eligibility checks can take seconds).
+        if let Err(err) = self.verify_run_workdir_before_spawn(
+            &claimed.board,
+            claimed.task_id.as_ref(),
+            Some(run_id),
+            run_kind_str(claimed.run.kind),
+            &runner_kind,
+            &workdir,
+            worktree_id.as_deref(),
+            branch.as_deref(),
+            "pre_starting",
+            now,
+        ) {
+            if let Some(wt_id) = worktree_id.as_deref() {
+                self.cleanup_worktree(wt_id, now).await;
+            }
+            return Err(err);
+        }
+
         // Transition local + server state to `starting` before spawning.
         local_run.runner = runner_kind.clone();
         local_run.worktree_path = worktree_path.clone().or_else(|| Some(workdir.clone()));
@@ -1565,6 +1585,25 @@ impl Daemon {
             worktree: spec_worktree,
             metadata,
         };
+        // Re-verify workdir/worktree existence right before invoking `runner.spawn` in case
+        // the directory disappeared during the `starting` network round-trip.
+        if let Err(err) = self.verify_run_workdir_before_spawn(
+            &claimed.board,
+            claimed.task_id.as_ref(),
+            Some(run_id),
+            run_kind_str(claimed.run.kind),
+            &runner_kind,
+            &workdir,
+            worktree_id.as_deref(),
+            branch.as_deref(),
+            "pre_spawn",
+            now,
+        ) {
+            if let Some(wt_id) = worktree_id.as_deref() {
+                self.cleanup_worktree(wt_id, now).await;
+            }
+            return Err(err);
+        }
         let handle = match runner.spawn(&spec, &workdir).await {
             Ok(handle) => {
                 spawn_progress.handle = Some(handle.clone());
@@ -1800,6 +1839,60 @@ impl Daemon {
             claimed.board
         );
         Ok((ClaimedExecution::default(), git_verified))
+    }
+
+    /// Verifies that `workdir` exists as a directory (and, for daemon-managed git worktrees,
+    /// still contains its `.git` metadata) before launching an agent session.
+    ///
+    /// On failure, writes a Trail Rule drop record (`missing_worktree_before_spawn`) before
+    /// returning an error so the caller cleans up and fails/retries dispatch cleanly without
+    /// launching a broken empty-cwd session.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_run_workdir_before_spawn(
+        &self,
+        board: &BoardSlug,
+        task_id: Option<&TaskId>,
+        run_id: Option<&RunId>,
+        kind: &str,
+        runner_kind: &str,
+        workdir: &Path,
+        worktree_id: Option<&str>,
+        branch: Option<&str>,
+        stage: &str,
+        now: Timestamp,
+    ) -> Result<()> {
+        let check = if worktree_id.is_some() {
+            crate::worktree::verify_worktree_dir(workdir)
+        } else {
+            crate::worktree::verify_workdir_exists(workdir)
+        };
+        if let Err(err) = check {
+            let error_msg = format!("{err:#}");
+            let cause = format!(
+                "refusing to launch {kind} session ({runner_kind}) at {stage}: {error_msg}"
+            );
+            self.record_drop(
+                "missing_worktree_before_spawn",
+                Some(board),
+                task_id,
+                None,
+                &cause,
+                serde_json::json!({
+                    "run_id": run_id,
+                    "kind": kind,
+                    "runner": runner_kind,
+                    "stage": stage,
+                    "workdir": workdir,
+                    "worktree_id": worktree_id,
+                    "branch": branch,
+                    "error": error_msg,
+                }),
+                now,
+            );
+            tracing::warn!("{board}: {cause}");
+            anyhow::bail!("{cause}");
+        }
+        Ok(())
     }
 
     pub(super) async fn cancel_and_maybe_cleanup_after_spawn(

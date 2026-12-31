@@ -1415,6 +1415,29 @@ impl Daemon {
             worktree: spec_worktree,
             metadata,
         };
+        if let Err(err) = self.verify_run_workdir_before_spawn(
+            &board.slug,
+            Some(&task.id),
+            None,
+            "worker",
+            self.runner.kind(),
+            &workdir,
+            worker.worktree_id.as_deref(),
+            worker.branch.as_deref(),
+            "pre_spawn",
+            now,
+        ) {
+            self.state.workers.remove(&task.id);
+            let _ = self
+                .db
+                .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
+            self.sync_resource_ledger(now);
+            let _ = self.db.save_kv_json("workers", &self.state.workers, now);
+            if let Some(wt_id) = worker.worktree_id.as_deref() {
+                self.cleanup_worktree(wt_id, now).await;
+            }
+            return Err(err);
+        }
         let handle = match self.runner.spawn(&spec, &workdir).await {
             Ok(handle) => {
                 self.invalidate_interactive_running_cache();
