@@ -1,13 +1,15 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { createColumnHelper, tableFeatures, useTable } from "@tanstack/react-table";
-import { useMemo, useState } from "react";
-import { api } from "@/api/client.ts";
-import type { Agent, Board, Task } from "@/api/schema.ts";
+import { Fragment, useMemo, useState } from "react";
+import { ApiFailure, api } from "@/api/client.ts";
+import type { Agent, Board, BoardStatus, Task } from "@/api/schema.ts";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import { Switch } from "@/components/ui/switch.tsx";
 import { cn } from "@/lib/utils.ts";
-import { fetching, invalidateTags, queries } from "@/live/query.ts";
+import { fetching, invalidateTags, queries, toFailure } from "@/live/query.ts";
 import { tags } from "@/live/refresh.ts";
 import { useNow } from "@/live/runtime.ts";
 import { PlainText } from "@/text/markdown.tsx";
@@ -26,7 +28,7 @@ import {
 } from "@/ui/common.tsx";
 import { ConfirmDialog } from "@/ui/confirm.tsx";
 import { Icon, StatusIcon, statusLabel } from "@/ui/icons.tsx";
-import { ArrangedSections, Section } from "@/ui/sections.tsx";
+import { ArrangedSections, Section, type SectionPlace } from "@/ui/sections.tsx";
 import { boardTally, StatusTally } from "@/ui/tally.tsx";
 import { AskRows, useOpenAsks } from "./asks.tsx";
 import { TaskBoard, TaskGroupSection, TaskList } from "./board.tsx";
@@ -110,21 +112,7 @@ export function HomeScreen() {
                 </Section>
               );
             case "boards":
-              return (
-                <Section title="Boards" count={boards.data?.length} {...state}>
-                  <QueryFrame query={boards} label="Loading boards">
-                    {(list) =>
-                      list.length === 0 ? (
-                        <Empty title="No boards yet">
-                          Create one with <code>board create</code>; it appears here.
-                        </Empty>
-                      ) : (
-                        <BoardTable boards={list} agents={agents} />
-                      )
-                    }
-                  </QueryFrame>
-                </Section>
-              );
+              return <BoardsSection boards={boards} agents={agents} {...state} />;
           }
         }}
       />
@@ -134,6 +122,282 @@ export function HomeScreen() {
 
 /** How many open asks Home lists; Needs you lists them all. */
 export const HOME_ROWS = 4;
+
+type BulkBoardTarget = Extract<BoardStatus, "active" | "paused">;
+
+interface BulkBoardStatusResult {
+  status: BulkBoardTarget;
+  changed: Board[];
+  kept: Board[];
+  failures: Array<{ board: Board; error: ApiFailure }>;
+}
+
+/**
+ * The Boards section on Home, with one Pause all / Resume all control that pauses every
+ * active pausable board (or resumes every paused board) and names the boards it changed.
+ */
+function BoardsSection({
+  boards,
+  agents,
+  collapsed,
+  onToggle,
+  place,
+}: {
+  boards: UseQueryResult<Board[], ApiFailure>;
+  agents: Map<string, Agent>;
+  collapsed: boolean;
+  onToggle: () => void;
+  place: SectionPlace;
+}) {
+  const queryClient = useQueryClient();
+  const [bulkResult, setBulkResult] = useState<BulkBoardStatusResult | null>(null);
+  const [keptActiveSlugs, setKeptActiveSlugs] = useState<ReadonlySet<string>>(() => new Set());
+
+  const pausableActive = useMemo(
+    () =>
+      (boards.data ?? []).filter(
+        (board) =>
+          board.status === "active" && board.kind !== "inbox" && !keptActiveSlugs.has(board.slug),
+      ),
+    [boards.data, keptActiveSlugs],
+  );
+  const pausedBoards = useMemo(
+    () => (boards.data ?? []).filter((board) => board.status === "paused"),
+    [boards.data],
+  );
+
+  const bulkTarget: BulkBoardTarget | null =
+    pausableActive.length > 0 ? "paused" : pausedBoards.length > 0 ? "active" : null;
+  const targets =
+    bulkTarget === "paused" ? pausableActive : bulkTarget === "active" ? pausedBoards : [];
+
+  const bulkMutation = useMutation<
+    BulkBoardStatusResult,
+    never,
+    { status: BulkBoardTarget; targets: Board[] }
+  >({
+    mutationFn: async ({ status, targets: batch }) => {
+      const outcomes = await Promise.allSettled(
+        batch.map((board) => api.setBoardStatus(board.slug, status)),
+      );
+      const changed: Board[] = [];
+      const kept: Board[] = [];
+      const failures: Array<{ board: Board; error: ApiFailure }> = [];
+      outcomes.forEach((outcome, index) => {
+        const board = batch[index]!;
+        if (outcome.status === "fulfilled") {
+          if (outcome.value.status === status) changed.push(outcome.value);
+          else kept.push(outcome.value);
+        } else {
+          failures.push({ board, error: toFailure(outcome.reason) });
+        }
+      });
+      return { status, changed, kept, failures };
+    },
+    async onMutate() {
+      setBulkResult(null);
+      await queryClient.cancelQueries({ queryKey: queries.boards().queryKey });
+    },
+    onSuccess(result) {
+      const updatedBySlug = new Map(
+        [...result.changed, ...result.kept].map((board) => [board.slug, board]),
+      );
+      if (updatedBySlug.size > 0) {
+        queryClient.setQueryData<Board[]>(queries.boards().queryKey, (prev) =>
+          prev?.map((board) => updatedBySlug.get(board.slug) ?? board),
+        );
+      }
+      if (result.kept.some((board) => board.status === "active")) {
+        setKeptActiveSlugs((prev) => {
+          const next = new Set(prev);
+          for (const board of result.kept) {
+            if (board.status === "active") next.add(board.slug);
+          }
+          return next;
+        });
+      }
+      setBulkResult(result);
+      if (result.changed.length > 0) {
+        void invalidateTags(queryClient, [
+          tags.boards,
+          ...result.changed.map((board) => tags.board(board.slug)),
+        ]);
+      }
+    },
+  });
+
+  const showingPauseAction = bulkMutation.isPending
+    ? bulkMutation.variables?.status === "paused"
+    : bulkTarget === "paused";
+  const showControl = bulkTarget !== null || bulkMutation.isPending;
+
+  return (
+    <Section
+      title="Boards"
+      count={boards.data?.length}
+      aside={
+        showControl && (
+          <Button
+            type="button"
+            variant={showingPauseAction ? "outline" : "default"}
+            size="sm"
+            className="max-md:min-h-10"
+            disabled={bulkMutation.isPending || targets.length === 0}
+            aria-busy={bulkMutation.isPending}
+            onClick={() => {
+              if (bulkTarget && targets.length > 0) {
+                bulkMutation.mutate({ status: bulkTarget, targets });
+              }
+            }}
+          >
+            {showingPauseAction && <Icon name="pause" className="size-3.5" />}
+            {bulkMutation.isPending
+              ? bulkMutation.variables?.status === "paused"
+                ? "Pausing…"
+                : "Resuming…"
+              : bulkTarget === "active"
+                ? "Resume all"
+                : "Pause all"}
+          </Button>
+        )
+      }
+      collapsed={collapsed}
+      onToggle={onToggle}
+      place={place}
+    >
+      {bulkResult && <BulkStatusNotice result={bulkResult} onDismiss={() => setBulkResult(null)} />}
+      <QueryFrame query={boards} label="Loading boards">
+        {(loaded) =>
+          loaded.length === 0 ? (
+            <Empty title="No boards yet">
+              Create one with <code>board create</code>; it appears here.
+            </Empty>
+          ) : (
+            <BoardTable boards={loaded} agents={agents} />
+          )
+        }
+      </QueryFrame>
+    </Section>
+  );
+}
+
+function BoardNameList({ boards }: { boards: Board[] }) {
+  return (
+    <>
+      {boards.map((board, index) => (
+        <Fragment key={board.slug}>
+          {index > 0 && ", "}
+          <Link
+            to="/boards/$slug"
+            params={{ slug: board.slug }}
+            className="font-medium text-current underline decoration-current/40 underline-offset-2 hover:decoration-current"
+          >
+            <PlainText className="whitespace-normal" text={board.title} />
+          </Link>
+          {board.title !== board.slug && (
+            <>
+              {" "}
+              <span className="ident text-xs opacity-75">({board.slug})</span>
+            </>
+          )}
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+function BulkStatusNotice({
+  result,
+  onDismiss,
+}: {
+  result: BulkBoardStatusResult;
+  onDismiss: () => void;
+}) {
+  const { status, changed, kept, failures } = result;
+  const hasSummary = changed.length > 0 || kept.length > 0;
+  const isPause = status === "paused";
+  const verbPast = isPause ? "Paused" : "Resumed";
+  const verbInfinitive = isPause ? "pause" : "resume";
+
+  const failureError = useMemo(() => {
+    const first = failures[0];
+    if (!first) return null;
+    const targetText =
+      failures.length === 1
+        ? first.board.slug
+        : `${failures.length} boards (${failures.map((item) => item.board.slug).join(", ")})`;
+    return new ApiFailure(
+      first.error.status,
+      first.error.code,
+      `Could not ${verbInfinitive} ${targetText}: ${first.error.message}`,
+      first.error.next,
+    );
+  }, [failures, verbInfinitive]);
+
+  return (
+    <>
+      {hasSummary && (
+        <Alert
+          variant={isPause && changed.length > 0 ? "warn" : "default"}
+          role="status"
+          className="mb-3 pr-10"
+        >
+          <Icon name={isPause && changed.length > 0 ? "pause" : "check"} />
+          <AlertTitle className="text-sm font-semibold">
+            {changed.length > 0
+              ? `${verbPast} ${changed.length} ${changed.length === 1 ? "board" : "boards"}`
+              : `No boards ${isPause ? "paused" : "resumed"}`}
+          </AlertTitle>
+          <AlertDescription
+            className={isPause && changed.length > 0 ? "text-warn" : "text-foreground/85"}
+          >
+            {changed.length > 0 && (
+              <p>
+                <BoardNameList boards={changed} />
+              </p>
+            )}
+            {kept.length > 0 && (
+              <p>
+                Stayed active: <BoardNameList boards={kept} /> — the server never pauses its
+                feedback board.
+              </p>
+            )}
+          </AlertDescription>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className="absolute top-2.5 right-2.5"
+            aria-label="Dismiss"
+            onClick={onDismiss}
+          >
+            <Icon name="cross" className="size-3.5" />
+          </Button>
+        </Alert>
+      )}
+      {failureError &&
+        (hasSummary ? (
+          <ErrorNotice error={failureError} compact />
+        ) : (
+          <div className="mb-3 flex items-start gap-2">
+            <div className="min-w-0 flex-1">
+              <ErrorNotice error={failureError} compact />
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              className="mt-2"
+              aria-label="Dismiss error"
+              onClick={onDismiss}
+            >
+              <Icon name="cross" className="size-3.5" />
+            </Button>
+          </div>
+        ))}
+    </>
+  );
+}
 
 /**
  * Tasks in progress, under Doing and Review headings as on a board, so the two read apart at

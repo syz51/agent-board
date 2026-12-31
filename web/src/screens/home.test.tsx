@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, test } from "vite-plus/test";
 import type { QueryClient } from "@tanstack/react-query";
-import { fireEvent, screen, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { DevState } from "../../dev/state.ts";
 import { renderInApp } from "../../test/render.tsx";
+import type { Board } from "../api/schema.ts";
 import { queries } from "../live/query.ts";
 import { HOME_ROWS, HomeScreen, inProgress } from "./boards.tsx";
 
 const now = Date.parse("2026-11-06T12:00:00Z");
+const originalFetch = globalThis.fetch;
 const state = new DevState(() => now);
 const none = new URLSearchParams();
 const active = () => [
@@ -14,7 +16,10 @@ const active = () => [
   ...state.tasks(new URLSearchParams({ status: "review" })),
 ];
 
-afterEach(() => localStorage.clear());
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  localStorage.clear();
+});
 
 function seed(client: QueryClient) {
   client.setQueryData(queries.boards().queryKey, state.boards());
@@ -154,5 +159,251 @@ describe("home", () => {
     expect(confirmTitle?.textContent).toContain("Ops <script>alert(1)</script>?");
     expect(rawTagsIn(confirmTitle)).toEqual(["<script>", "</script>"]);
     expect(container.querySelector("script, img")).toBeNull();
+  });
+});
+
+interface RecordedPatch {
+  slug: string;
+  body: unknown;
+}
+
+function setupBoardServer(
+  initialBoards?: Board[],
+  options: {
+    failSlugs?: ReadonlySet<string>;
+    keepActiveSlugs?: ReadonlySet<string>;
+  } = {},
+) {
+  const localState = new DevState(() => now);
+  const boards = (initialBoards ?? localState.boards()).map((board) => ({ ...board }));
+  const patches: RecordedPatch[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const rawUrl =
+      typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const url = new URL(rawUrl, "http://localhost");
+    const method = init?.method ?? "GET";
+    const parsedBody: unknown =
+      typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+
+    if (method === "GET" && url.pathname === "/v1/boards") {
+      return Response.json(boards.map((board) => ({ ...board })));
+    }
+    if (method === "PATCH" && url.pathname.startsWith("/v1/boards/")) {
+      const slug = decodeURIComponent(url.pathname.slice("/v1/boards/".length));
+      patches.push({ slug, body: parsedBody });
+      if (options.failSlugs?.has(slug)) {
+        return Response.json(
+          {
+            code: "forbidden",
+            message: "Unable to update board status.",
+            next: "Try again shortly.",
+          },
+          { status: 403 },
+        );
+      }
+      const target = boards.find((board) => board.slug === slug);
+      if (!target) {
+        return Response.json(
+          { code: "not_found", message: `board ${slug} not found`, next: null },
+          { status: 404 },
+        );
+      }
+      const nextStatus = (parsedBody as { status?: Board["status"] } | undefined)?.status;
+      if (nextStatus) {
+        const keepActive =
+          nextStatus === "paused" &&
+          (target.kind === "inbox" || options.keepActiveSlugs?.has(slug));
+        if (!keepActive) {
+          target.status = nextStatus;
+          target.paused_at = nextStatus === "paused" ? new Date(now).toISOString() : null;
+        }
+      }
+      return Response.json({ ...target });
+    }
+    return Response.json(
+      { code: "not_found", message: `No fixture for ${url.pathname}`, next: null },
+      { status: 404 },
+    );
+  }) as typeof fetch;
+
+  const seedBoards = (client: QueryClient) => {
+    seed(client);
+    client.setQueryData(
+      queries.boards().queryKey,
+      boards.map((board) => ({ ...board })),
+    );
+  };
+
+  return { boards, patches, seedBoards };
+}
+
+describe("home pause-all and resume-all", () => {
+  test("pauses every active board, names the boards changed, then resumes every paused board", async () => {
+    const { patches, seedBoards } = setupBoardServer();
+    await renderInApp(<HomeScreen />, { seed: seedBoards });
+
+    const boardsSection = screen.getByRole("region", { name: /Boards/ });
+    const pauseAll = within(boardsSection).getByRole("button", { name: "Pause all" });
+    expect(within(boardsSection).queryByRole("button", { name: "Resume all" })).toBeNull();
+
+    fireEvent.click(pauseAll);
+
+    await waitFor(() =>
+      expect(within(boardsSection).getByRole("button", { name: "Resume all" })).toBeTruthy(),
+    );
+
+    // Only the 4 active boards are patched; sandbox was already paused.
+    expect(patches).toEqual([
+      { slug: "factory", body: { status: "paused" } },
+      { slug: "web-view", body: { status: "paused" } },
+      { slug: "docs", body: { status: "paused" } },
+      { slug: "release-engineering", body: { status: "paused" } },
+    ]);
+
+    const pauseNotice = within(boardsSection).getByRole("status");
+    expect(pauseNotice.textContent).toContain("Paused 4 boards");
+    expect(pauseNotice.textContent).toContain("Agent factory");
+    expect(pauseNotice.textContent).toContain("Board web view");
+    expect(pauseNotice.textContent).toContain("Docs refresh");
+    expect(pauseNotice.textContent).toContain("Release engineering");
+    expect(pauseNotice.textContent).not.toContain("Sandbox");
+
+    patches.length = 0;
+
+    // Now the single control resumes all 5 paused boards (including sandbox).
+    fireEvent.click(within(boardsSection).getByRole("button", { name: "Resume all" }));
+
+    await waitFor(() =>
+      expect(within(boardsSection).getByRole("button", { name: "Pause all" })).toBeTruthy(),
+    );
+
+    expect(patches).toEqual([
+      { slug: "factory", body: { status: "active" } },
+      { slug: "web-view", body: { status: "active" } },
+      { slug: "docs", body: { status: "active" } },
+      { slug: "release-engineering", body: { status: "active" } },
+      { slug: "sandbox", body: { status: "active" } },
+    ]);
+
+    const resumeNotice = within(boardsSection).getByRole("status");
+    expect(resumeNotice.textContent).toContain("Resumed 5 boards");
+    expect(resumeNotice.textContent).toContain("Agent factory");
+    expect(resumeNotice.textContent).toContain("Sandbox");
+
+    fireEvent.click(within(resumeNotice).getByRole("button", { name: "Dismiss" }));
+    expect(within(boardsSection).queryByRole("status")).toBeNull();
+  });
+
+  test("skips closed and inbox boards on Pause all, and handles older servers keeping feedback active", async () => {
+    const base = state.boards();
+    const customBoards: Board[] = [
+      { ...base[0]!, status: "active", kind: "project" },
+      { ...base[1]!, slug: "inbox-board", title: "Feedback", status: "active", kind: "inbox" },
+      { ...base[2]!, slug: "legacy-feedback", title: "Legacy FB", status: "active", kind: null },
+      { ...base[3]!, slug: "archived", title: "Archived", status: "closed", kind: "project" },
+      { ...base[4]!, status: "paused", kind: "project" },
+    ];
+    const { patches, seedBoards } = setupBoardServer(customBoards, {
+      keepActiveSlugs: new Set(["legacy-feedback"]),
+    });
+
+    await renderInApp(<HomeScreen />, { seed: seedBoards });
+    const boardsSection = screen.getByRole("region", { name: /Boards/ });
+
+    fireEvent.click(within(boardsSection).getByRole("button", { name: "Pause all" }));
+
+    await waitFor(() =>
+      expect(within(boardsSection).getByRole("button", { name: "Resume all" })).toBeTruthy(),
+    );
+
+    // Skipped inbox-board (kind === "inbox"), archived (closed), and sandbox (already paused).
+    expect(patches).toEqual([
+      { slug: "factory", body: { status: "paused" } },
+      { slug: "legacy-feedback", body: { status: "paused" } },
+    ]);
+
+    const notice = within(boardsSection).getByRole("status");
+    expect(notice.textContent).toContain("Paused 1 board");
+    expect(notice.textContent).toContain("Agent factory");
+    expect(notice.textContent).toContain("Stayed active: Legacy FB");
+    expect(notice.textContent).not.toContain("Archived");
+
+    patches.length = 0;
+
+    // Resuming touches only paused boards (factory and sandbox), never archived or inbox.
+    fireEvent.click(within(boardsSection).getByRole("button", { name: "Resume all" }));
+    await waitFor(() =>
+      expect(within(boardsSection).getByRole("button", { name: "Pause all" })).toBeTruthy(),
+    );
+    expect(patches).toEqual([
+      { slug: "factory", body: { status: "active" } },
+      { slug: "sandbox", body: { status: "active" } },
+    ]);
+  });
+
+  test("hides the control when no boards can be paused or resumed", async () => {
+    const base = state.boards();
+    const onlyNonToggleable: Board[] = [
+      { ...base[0]!, status: "closed", kind: "project" },
+      { ...base[1]!, status: "active", kind: "inbox" },
+    ];
+    const { seedBoards } = setupBoardServer(onlyNonToggleable);
+    await renderInApp(<HomeScreen />, { seed: seedBoards });
+
+    const boardsSection = screen.getByRole("region", { name: /Boards/ });
+    expect(
+      within(boardsSection).queryByRole("button", { name: /Pause all|Resume all/ }),
+    ).toBeNull();
+  });
+
+  test("reports partial failures alongside changed boards and renders hostile titles safely", async () => {
+    const base = state.boards();
+    const boards: Board[] = [
+      { ...base[0]!, title: "Ops <script>alert(1)</script>", status: "active" },
+      { ...base[1]!, status: "active" },
+    ];
+    const { seedBoards } = setupBoardServer(boards, {
+      failSlugs: new Set(["web-view"]),
+    });
+
+    const { container } = await renderInApp(<HomeScreen />, { seed: seedBoards });
+    const boardsSection = screen.getByRole("region", { name: /Boards/ });
+    fireEvent.click(within(boardsSection).getByRole("button", { name: "Pause all" }));
+
+    const notice = await waitFor(() => within(boardsSection).getByRole("status"));
+    expect(notice.textContent).toContain("Paused 1 board");
+    expect(notice.textContent).toContain("Ops <script>alert(1)</script>");
+    expect([...notice.querySelectorAll("code.raw-tag")].map((node) => node.textContent)).toEqual([
+      "<script>",
+      "</script>",
+    ]);
+    expect(container.querySelector("script")).toBeNull();
+
+    const alert = within(boardsSection).getByRole("alert");
+    expect(alert.textContent).toContain("Could not pause web-view");
+    expect(alert.textContent).toContain("Unable to update board status.");
+  });
+
+  test("shows only the error notice when every board update fails", async () => {
+    const base = state.boards();
+    const boards: Board[] = [
+      { ...base[0]!, status: "active" },
+      { ...base[1]!, status: "active" },
+    ];
+    const { seedBoards } = setupBoardServer(boards, {
+      failSlugs: new Set(["factory", "web-view"]),
+    });
+
+    await renderInApp(<HomeScreen />, { seed: seedBoards });
+    const boardsSection = screen.getByRole("region", { name: /Boards/ });
+    fireEvent.click(within(boardsSection).getByRole("button", { name: "Pause all" }));
+
+    const alert = await waitFor(() => within(boardsSection).getByRole("alert"));
+    expect(alert.textContent).toContain("Could not pause 2 boards (factory, web-view)");
+    expect(within(boardsSection).queryByRole("status")).toBeNull();
+
+    fireEvent.click(within(boardsSection).getByRole("button", { name: "Dismiss error" }));
+    expect(within(boardsSection).queryByRole("alert")).toBeNull();
   });
 });
