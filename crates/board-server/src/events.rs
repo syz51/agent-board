@@ -5,7 +5,8 @@ use std::convert::Infallible;
 
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use board_proto::{
-    BoardSlug, Event, EventType, EventsPage, RUN_EVENTS_LIMIT_MAX, RunEventRecord, RunId,
+    BoardSlug, EVENTS_LIMIT_DEFAULT, EVENTS_LIMIT_MAX, Event, EventType, EventsPage,
+    RUN_EVENTS_LIMIT_MAX, RunEventRecord, RunId,
 };
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{broadcast, mpsc};
@@ -21,8 +22,8 @@ use crate::store::{
 };
 
 /// Events per page when the request names no limit, and the most it may ask for.
-pub(crate) const DEFAULT_LIMIT: u32 = 100;
-pub(crate) const MAX_LIMIT: u32 = 1000;
+pub(crate) const DEFAULT_LIMIT: u32 = EVENTS_LIMIT_DEFAULT;
+pub(crate) const MAX_LIMIT: u32 = EVENTS_LIMIT_MAX;
 
 pub(crate) fn page(
     cx: &Ctx<'_>,
@@ -31,12 +32,21 @@ pub(crate) fn page(
     types: &[EventType],
     limit: u32,
 ) -> Result<EventsPage> {
-    page_query(cx, Some(Since::Seq(since)), board, types, limit, false)
+    page_query(
+        cx,
+        Some(Since::Seq(since)),
+        None,
+        board,
+        types,
+        limit,
+        false,
+    )
 }
 
 pub(crate) fn page_query(
     cx: &Ctx<'_>,
     since: Option<Since>,
+    before: Option<i64>,
     board: Option<&BoardSlug>,
     types: &[EventType],
     limit: u32,
@@ -48,6 +58,10 @@ pub(crate) fn page_query(
     let board_str = board.map(BoardSlug::as_str);
     let mut clauses: Vec<String> = Vec::new();
     let mut params: NamedParams<'_> = Vec::new();
+    if let Some(ref b) = before {
+        clauses.push("seq < :before".to_owned());
+        params.push((":before", b));
+    }
     if let Some(ref b) = board_str {
         clauses.push("board = :board".to_owned());
         params.push((":board", b));

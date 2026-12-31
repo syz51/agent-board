@@ -2339,13 +2339,14 @@ impl Client {
         limit: Option<u32>,
     ) -> Result<EventsPage> {
         let since_str = since.map(|s| s.to_string());
-        self.events_log(since_str.as_deref(), board, types, limit, false)
+        self.events_log(since_str.as_deref(), None, board, types, limit, false)
             .await
     }
 
     pub async fn events_log(
         &self,
         since: Option<&str>,
+        before: Option<i64>,
         board: Option<&BoardSlug>,
         types: &[EventType],
         limit: Option<u32>,
@@ -2354,6 +2355,9 @@ impl Client {
         let mut q: Vec<(&str, String)> = Vec::new();
         if let Some(since) = since {
             q.push(("since", since.to_owned()));
+        }
+        if let Some(before) = before {
+            q.push(("before", before.to_string()));
         }
         if let Some(board) = board {
             q.push(("board", board.to_string()));

@@ -1848,12 +1848,30 @@ async fn show_snapshot(
 #[derive(Deserialize)]
 struct EventsQuery {
     since: Option<String>,
+    before: Option<String>,
     board: Option<BoardSlug>,
     #[serde(rename = "type")]
     event_type: Option<String>,
     limit: Option<u32>,
     #[serde(default)]
     latest: bool,
+}
+
+fn parse_before(raw: Option<&str>) -> Result<Option<i64>> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = if raw.bytes().all(|b| b.is_ascii_digit()) {
+        raw.parse::<i64>().ok()
+    } else {
+        None
+    };
+    parsed.map(Some).ok_or_else(|| {
+        invalid(
+            "before must be a non-negative event sequence number",
+            "send before=<seq> (an event's seq) for JSON pages, or omit before",
+        )
+    })
 }
 
 fn parse_event_types(raw: Option<&str>) -> Result<Vec<EventType>> {
@@ -1897,6 +1915,7 @@ async fn show_events(
 ) -> Result<Response> {
     let types = parse_event_types(q.event_type.as_deref())?;
     let since = tasks::parse_since(q.since.as_deref())?;
+    let before = parse_before(q.before.as_deref())?;
     let wants_stream = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -1906,6 +1925,12 @@ async fn show_events(
             return Err(invalid(
                 "latest is not supported on text/event-stream",
                 "omit latest for SSE streaming, or omit Accept: text/event-stream for a JSON page",
+            ));
+        }
+        if before.is_some() {
+            return Err(invalid(
+                "before is not supported on text/event-stream",
+                "omit before for SSE streaming, or omit Accept: text/event-stream for a JSON page",
             ));
         }
         let resume = headers
@@ -1941,7 +1966,9 @@ async fn show_events(
         .clamp(1, events::MAX_LIMIT);
     let latest = q.latest;
     let page = state
-        .read(move |cx| events::page_query(cx, since, q.board.as_ref(), &types, limit, latest))
+        .read(move |cx| {
+            events::page_query(cx, since, before, q.board.as_ref(), &types, limit, latest)
+        })
         .await?;
     Ok(Json(page).into_response())
 }
