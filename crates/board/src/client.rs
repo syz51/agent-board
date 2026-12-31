@@ -724,6 +724,9 @@ pub struct TaskQuery {
     /// Only tasks whose id, title, body, acceptance or notes hold every word; servers
     /// before it ignore it.
     pub q: Option<String>,
+    /// With `q`, list tasks holding any word instead of requiring every word first; servers
+    /// before it ignore it.
+    pub any_word: Option<bool>,
     /// Only tasks changed after this event sequence number or RFC 3339 time; servers
     /// before it ignore it.
     pub since: Option<String>,
@@ -774,6 +777,8 @@ struct WireTaskQuery<'a> {
     icebox: &'a Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     q: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    any_word: &'a Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     since: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1946,6 +1951,7 @@ impl Client {
             closed: &q.closed,
             icebox: &q.icebox,
             q: &q.q,
+            any_word: &q.any_word,
             since: &q.since,
             after: &q.after,
             limit: &q.limit,

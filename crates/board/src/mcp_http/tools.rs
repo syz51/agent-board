@@ -202,6 +202,13 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 (
+                    "any_word",
+                    b(
+                        "With q, list tasks matching any word instead of requiring every word first.",
+                    ),
+                    false,
+                ),
+                (
                     "include_closed",
                     b("Include done and dropped tasks."),
                     false,
@@ -1518,6 +1525,11 @@ impl FleetMcp {
             }
             "tasks_list" => {
                 let a: TasksListArgs = parse(name, args)?;
+                if a.any_word && a.q.as_deref().is_none_or(|q| q.trim().is_empty()) {
+                    anyhow::bail!(
+                        "any_word=true requires a non-empty q search; send q with any_word=true, or omit any_word"
+                    );
+                }
                 let closed = (!a.include_closed && a.status.statuses.is_empty()).then_some(false);
                 let q = TaskQuery {
                     board: a.board,
@@ -1532,12 +1544,13 @@ impl FleetMcp {
                     closed,
                     icebox: None,
                     q: a.q,
+                    any_word: a.any_word.then_some(true),
                     since: None,
                     after: None,
                     limit: Some(a.limit.unwrap_or(30)),
                 };
                 let tasks = self.user_client.tasks(&q).await?;
-                let notice = crate::ops::dropped_words_notice(&tasks, q.q.as_deref());
+                let notice = crate::ops::task_list_notices(&tasks, &q, "");
                 Ok(render::task_list(&tasks) + &notice)
             }
             "task_show" => {
@@ -2719,6 +2732,8 @@ struct TasksListArgs {
     live: bool,
     q: Option<String>,
     #[serde(default)]
+    any_word: bool,
+    #[serde(default)]
     include_closed: bool,
     limit: Option<u32>,
 }
@@ -3302,6 +3317,13 @@ mod tests {
             "{desc}"
         );
         assert_eq!(q["maxLength"], board_proto::TASKS_Q_CHARS_MAX);
+        assert_eq!(
+            list.input_schema["properties"]["any_word"]["type"],
+            "boolean"
+        );
+        let parsed: TasksListArgs =
+            parse("tasks_list", json!({"q": "foo bar", "any_word": true})).unwrap();
+        assert!(parsed.any_word);
     }
 
     #[test]

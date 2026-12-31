@@ -71,10 +71,11 @@ fn ls_sends_a_search_and_says_when_the_limit_cut_the_list() {
     let out = e.run(&["ls", "--grep", "key", "--limit", "1"]);
     let lines: Vec<String> = stdout(&out).lines().map(str::to_owned).collect();
     assert_eq!(lines.len(), 3, "{lines:?}");
-    // No board was named, so the list says which boards it holds.
+    // No board was named, so a search states that all boards were searched apart from
+    // the boards that matched.
     assert_eq!(
         lines[2],
-        "boards listed: factory; name a board to narrow it"
+        "searched: all boards; matched boards: factory; name a board to narrow it"
     );
     assert!(
         lines[1].starts_with("listed the first 1; more match"),
@@ -132,14 +133,15 @@ fn ls_shows_the_text_a_search_found_and_says_when_no_task_holds_every_word() {
     );
 
     // The snippet stands below its task, quoted; a task without one has no such line.
-    // A named board keeps the line that names the boards of a list out.
+    // A single-board search still states the searched board scope.
     let out = e.run(&["ls", "--board", "factory", "--search", "signing"]);
     let lines: Vec<String> = stdout(&out).lines().map(str::to_owned).collect();
-    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
     assert_eq!(lines[1], r#"  "the [signing] key \"k1\" expires""#);
+    assert_eq!(lines[3], "searched: board factory");
     assert!(!stdout(&out).contains("no task holds every word"));
 
-    // `--fields` can pick the two search fields.
+    // `--fields` can pick the search fields.
     let out = e.run(&[
         "ls",
         "--search",
@@ -162,10 +164,120 @@ fn ls_shows_the_text_a_search_found_and_says_when_no_task_holds_every_word() {
     found.any_word = true;
     e.stub.on("GET /v1/tasks", [found]);
     let out = e.run(&["ls", "--board", "factory", "--search", "signing lantern"]);
+    let lines: Vec<String> = stdout(&out).lines().map(str::to_owned).collect();
     assert_eq!(
-        stdout(&out).lines().last(),
-        Some("no task holds every word of the search; these hold at least one")
+        lines[lines.len() - 2],
+        "no task holds every word of the search; these hold at least one"
     );
+    assert_eq!(lines[lines.len() - 1], "searched: board factory");
+}
+
+#[test]
+fn ls_search_reports_scope_partial_matches_and_any_word_flag() {
+    let e = env();
+    let mut fb = task_fixture("board-feedback-996", "syncctl put trailing slash");
+    fb.board = "board-feedback".parse().unwrap();
+    fb.partial_matches = 2;
+    fb.partial_match_boards = vec!["vps".parse().unwrap()];
+    e.stub.on("GET /v1/tasks", [fb.clone()]);
+
+    let query = "syncctl put trailing slash up subfolder";
+    let out = e.run(&["ls", "--all-boards", "--search", query]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(
+            "2 more hold some of the words (on vps): list them with any_word=true (CLI: --any-word)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "searched: all boards; matched boards: board-feedback; name a board to narrow it"
+        ),
+        "{text}"
+    );
+
+    // Singular partial match wording.
+    let mut one = fb.clone();
+    one.partial_matches = 1;
+    e.stub.on("GET /v1/tasks", [one]);
+    let out = e.run(&["ls", "--all-boards", "--search", query]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains(
+            "1 more holds some of the words (on vps): list it with any_word=true (CLI: --any-word)"
+        ),
+        "{}",
+        stdout(&out)
+    );
+
+    // `--fields` picks `partial_matches` and `partial_match_boards`.
+    e.stub.on("GET /v1/tasks", [fb.clone()]);
+    let out = e.run(&[
+        "ls",
+        "--all-boards",
+        "--search",
+        query,
+        "--json",
+        "--fields",
+        "id,partial_matches,partial_match_boards",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let picked: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        picked[0],
+        json!({
+            "id": "board-feedback-996",
+            "partial_matches": 2,
+            "partial_match_boards": ["vps"],
+        })
+    );
+
+    // Explicit `--any-word` sends `any_word=true` and avoids saying "no task holds every word".
+    let mut fb_any = fb;
+    fb_any.any_word = true;
+    fb_any.partial_matches = 0;
+    fb_any.partial_match_boards.clear();
+    let mut vps_any = task_fixture("vps-172", "syncctl put trailing slash");
+    vps_any.board = "vps".parse().unwrap();
+    vps_any.any_word = true;
+    e.stub.on("GET /v1/tasks", [fb_any, vps_any]);
+    let out = e.run(&["ls", "--all-boards", "--search", query, "--any-word"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let last_req = e.stub.requests_to("GET /v1/tasks").pop().unwrap();
+    assert_eq!(
+        last_req.query_pairs().get("any_word").map(String::as_str),
+        Some("true")
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("showing tasks holding any word of the search"),
+        "{text}"
+    );
+    assert!(!text.contains("no task holds every word"), "{text}");
+    assert!(
+        text.contains(
+            "searched: all boards; matched boards: board-feedback, vps; name a board to narrow it"
+        ),
+        "{text}"
+    );
+
+    // Empty all-boards search still states `searched: all boards`.
+    e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+    let out = e.run(&["ls", "--all-boards", "--search", "nothing matches"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("searched: all boards"),
+        "{}",
+        stdout(&out)
+    );
+
+    // `--any-word` without `--search` is refused locally before any request.
+    let before = e.stub.requests_to("GET /v1/tasks").len();
+    let refused = e.run(&["ls", "--any-word"]);
+    assert!(!refused.status.success());
+    assert_eq!(e.stub.requests_to("GET /v1/tasks").len(), before);
 }
 
 #[test]
