@@ -612,14 +612,23 @@ fn field_lines(detail: &TaskDetail) -> Vec<Value> {
     peer
 }
 
-/// Drop reason recorded on a `task_updated` event (from a direct user session without an
-/// agent id), formatted as a peer-text line alongside notes and task fields.
+/// Drop reason recorded on a `task_updated` event (from a direct user drop without an
+/// agent id, or an approved drop), formatted as a peer-text line alongside notes and task
+/// fields. Non-drop server `task_updated` events (such as `device_online`, `ttl_cooled`, or
+/// secret-broker updates) also set `payload["reason"]` and are ignored here.
 fn drop_reason_line(
     task: &TaskId,
     event: &Event,
     handles: &BTreeMap<String, String>,
 ) -> Option<Value> {
     if event.event_type != EventType::TaskUpdated {
+        return None;
+    }
+    let is_drop = event.payload["to"].as_str() == Some("dropped")
+        || event.payload["fields"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|f| f.as_str() == Some("reason")));
+    if !is_drop {
         return None;
     }
     let reason = event.payload["reason"].as_str()?;
@@ -3362,6 +3371,166 @@ mod tests {
         assert!(!since.contains("Superseded by v2"), "{since}");
         assert!(since.contains("\"field\":\"drop_reason\""), "{since}");
         assert!(since.contains("Confirmed obsolete"), "{since}");
+    }
+
+    #[test]
+    fn drop_reason_line_ignores_non_drop_task_updated_reasons() {
+        let at = |m: u32| format!("2026-12-31T10:{m:02}:00Z");
+        let detail: TaskDetail = serde_json::from_value(json!({
+            "task": {
+                "id": "factory-19", "board": "factory", "parent": null, "title": "Scoped drop reason",
+                "body": "", "acceptance": "", "status": "dropped", "priority": "p3",
+                "blocked_reason": null, "owner": null, "owner_stale": false,
+                "blockers": [], "ready": false, "not_before": null, "auto": true,
+                "created_by": "t3:a", "version": 6, "summary": null,
+                "created_at": at(0), "updated_at": at(7),
+            },
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [
+                {
+                    "seq": 1, "at": at(1), "board": "factory", "actor": "server",
+                    "type": "task_updated", "task": "factory-19",
+                    "payload": {
+                        "fields": ["wait_for_device", "status"],
+                        "from": "blocked",
+                        "to": "open",
+                        "device": "mac-mini",
+                        "reason": "device_online"
+                    },
+                },
+                {
+                    "seq": 2, "at": at(2), "board": "factory", "actor": "server",
+                    "type": "task_updated", "task": "factory-19",
+                    "payload": {
+                        "fields": ["cooled_at", "ready_at"],
+                        "reason": "ttl_cooled",
+                        "cause": "ttl_cooled"
+                    },
+                },
+                {
+                    "seq": 3, "at": at(3), "board": "factory", "actor": "server",
+                    "type": "task_updated", "task": "factory-19",
+                    "payload": {
+                        "fields": ["status", "blocked_reason"],
+                        "from": "doing",
+                        "to": "blocked",
+                        "reason": "secret_request_detached"
+                    },
+                },
+                {
+                    "seq": 4, "at": at(4), "board": "factory", "actor": "server",
+                    "type": "task_updated", "task": "factory-19",
+                    "payload": {
+                        "fields": ["blocked_reason"],
+                        "reason": "secret_answered_still_blocked"
+                    },
+                },
+                {
+                    "seq": 5, "at": at(5), "board": "factory", "actor": "server",
+                    "type": "task_updated", "task": "factory-19",
+                    "payload": {
+                        "fields": ["status", "blocked_reason"],
+                        "from": "blocked",
+                        "to": "open",
+                        "reason": "secret_answered"
+                    },
+                },
+                {
+                    "seq": 6, "at": at(6), "board": "factory", "actor": "server",
+                    "type": "task_updated", "task": "factory-19",
+                    "payload": {
+                        "fields": ["blocked_reason"],
+                        "reason": "secret_lost_on_restart"
+                    },
+                },
+                {
+                    "seq": 7, "at": at(7), "board": "factory", "actor": "user",
+                    "type": "task_updated", "task": "factory-19",
+                    "payload": {
+                        "fields": ["status"],
+                        "from": "open",
+                        "to": "dropped",
+                        "reason": "Real drop reason"
+                    },
+                },
+                {
+                    "seq": 8, "at": at(8), "board": "factory", "actor": "user",
+                    "type": "task_updated", "task": "factory-19",
+                    "payload": {
+                        "fields": ["reason"],
+                        "already_dropped": true,
+                        "reason": "Follow-up drop note"
+                    },
+                },
+            ],
+            "handles": {},
+        }))
+        .unwrap();
+
+        let full = task_detail(&detail, false);
+        for non_drop in [
+            "device_online",
+            "ttl_cooled",
+            "secret_request_detached",
+            "secret_answered_still_blocked",
+            "secret_answered",
+            "secret_lost_on_restart",
+        ] {
+            assert!(
+                !full.contains(non_drop),
+                "non-drop reason {non_drop} leaked into task_detail:\n{full}"
+            );
+        }
+        assert!(full.contains("Real drop reason"), "{full}");
+        assert!(full.contains("Follow-up drop note"), "{full}");
+        assert_eq!(
+            full.matches("\"field\":\"drop_reason\"").count(),
+            2,
+            "{full}"
+        );
+
+        // Incremental view covering only non-drop events emits no drop_reason lines.
+        let since_non_drop = task_changes(
+            &TaskDetail {
+                history: detail.history[..6].to_vec(),
+                ..detail.clone()
+            },
+            Since::Seq(1),
+        );
+        assert!(
+            !since_non_drop.contains("\"field\":\"drop_reason\""),
+            "non-drop events leaked into task_changes:\n{since_non_drop}"
+        );
+        for non_drop in [
+            "ttl_cooled",
+            "secret_request_detached",
+            "secret_answered_still_blocked",
+            "secret_answered",
+            "secret_lost_on_restart",
+        ] {
+            assert!(
+                !since_non_drop.contains(non_drop),
+                "non-drop reason {non_drop} leaked into task_changes:\n{since_non_drop}"
+            );
+        }
+
+        // Incremental view covering both non-drop and genuine drop events renders only the drops.
+        let since_mixed = task_changes(&detail, Since::Seq(2));
+        assert_eq!(
+            since_mixed.matches("\"field\":\"drop_reason\"").count(),
+            2,
+            "{since_mixed}"
+        );
+        assert!(since_mixed.contains("Real drop reason"), "{since_mixed}");
+        assert!(since_mixed.contains("Follow-up drop note"), "{since_mixed}");
+        assert!(!since_mixed.contains("secret_answered"), "{since_mixed}");
+        assert!(
+            !since_mixed.contains("secret_lost_on_restart"),
+            "{since_mixed}"
+        );
     }
 
     #[test]
