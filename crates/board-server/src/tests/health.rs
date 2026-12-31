@@ -5002,3 +5002,109 @@ async fn launchd_single_slot_calendar_rejects_premature_timezone_shifted_next_ru
         iso(silent_report + TimeDelta::hours(24))
     );
 }
+
+#[tokio::test]
+async fn lease_hygiene_counts_preempted_managed_run_on_idle_or_paused_agent_as_stale() {
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+
+    let idle_agent = "t3:preempted-idle";
+    let paused_agent = "t3:preempted-paused";
+    let resumed_agent = "t3:preempted-resumed";
+    for (agent, glob, state) in [
+        (idle_agent, "crates/board-server/src/ops/health.rs", "idle"),
+        (
+            paused_agent,
+            "crates/board-server/src/ops/runs.rs",
+            "paused",
+        ),
+        (
+            resumed_agent,
+            "crates/board-server/src/ops/tasks.rs",
+            "idle",
+        ),
+    ] {
+        t.register(agent, Some(REPO), Some("main")).await;
+        t.ok(
+            "POST",
+            "/v1/leases",
+            Some(agent),
+            Some(json!({ "agent": agent, "repo": REPO, "globs": [glob] })),
+        )
+        .await;
+        let run_id = t
+            .ok(
+                "POST",
+                "/v1/runs",
+                None,
+                Some(json!({
+                    "board": "app",
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "mac",
+                    "runner": "t3",
+                    "agent_id": agent,
+                    "state": "running",
+                })),
+            )
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        t.ok(
+            "POST",
+            &format!("/v1/agents/{agent}/state"),
+            Some(agent),
+            Some(json!({ "state": state })),
+        )
+        .await;
+        t.ok(
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({ "state": "preempted", "reason": "host reboot" })),
+        )
+        .await;
+    }
+
+    // Start a fresh active managed run for `resumed_agent` to confirm the NOT EXISTS active-run
+    // guard keeps its lease non-stale despite the earlier preempted run.
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "app",
+            "kind": "worker",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "t3",
+            "agent_id": resumed_agent,
+            "state": "running",
+        })),
+    )
+    .await;
+
+    assert_eq!(t.state_of(idle_agent), "idle");
+    assert_eq!(t.state_of(paused_agent), "paused");
+    assert_eq!(t.state_of(resumed_agent), "idle");
+
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(overview["factory"]["leases"]["active_count"], 3);
+    assert_eq!(overview["factory"]["leases"]["stale_holder_count"], 2);
+    assert_eq!(overview["incidents"]["stale_leases"], 2);
+
+    let items = overview["factory"]["leases"]["items"].as_array().unwrap();
+    let stale_for = |agent: &str| {
+        items
+            .iter()
+            .find(|item| item["agent"] == agent)
+            .unwrap_or_else(|| panic!("missing lease hygiene item for {agent}: {items:?}"))
+            ["stale_holder"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(stale_for(idle_agent));
+    assert!(stale_for(paused_agent));
+    assert!(!stale_for(resumed_agent));
+}
