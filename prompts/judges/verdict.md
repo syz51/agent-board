@@ -30,13 +30,13 @@ Skip ones you proposed or judged.
 
 **Verdicts**:
 - **Accept**: confirm priority; once accepts are met, set `auto=true` (`--cool` for `p3`
-  Icebox; live host/board config fixes take `auto=true` + `--requires device:<host>` if
-  host-local), or `--proposal=false` only when user action/decision is needed; else leave
-  for second judge.
-- **Merge / decline**: set `dropped` citing exact `<task id>`, `<commit sha>`, or `file:line`
-  (merge also notes evidence on the target).
-- **Escalate**: ask once per batch (Shared-rules reasons only) with a recommendation and
-  set `blocked`; record the answer as a `verdict:` note citing the ask.
+  Icebox; live host/board config fixes take `auto=true`, plus `--requires device:<host>`
+  keeping prior `--requires` if host-local), or `--proposal=false` only when user
+  action/decision is needed; else leave for second judge.
+- **Merge / decline**: set `dropped` citing `<task id>`, `<commit sha>`, or `file:line`
+  (merge notes evidence on target).
+- **Escalate**: ask once/batch (Shared-rules reasons only) with recommendation, set
+  `blocked`; record answer as `verdict:` note citing ask.
 - If routed from feedback, note your verdict on it; on a merge, also re-route each
   feedback item routed to the dropped proposal onto the merge target in one call
   (`board resolve <item> --routed <target>`) without reopening it so repeats keep counting.

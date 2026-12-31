@@ -1734,7 +1734,7 @@ mod tests {
         );
         let verdict = flat(&verdict_raw);
         for rule in [
-            "live host/board config fixes take `auto=true` + `--requires device:<host>` if host-local",
+            "live host/board config fixes take `auto=true`, plus `--requires device:<host>` keeping prior `--requires` if host-local",
             "`--proposal=false` only when user action/decision is needed",
             "live daemon/service config",
         ] {
@@ -1742,6 +1742,21 @@ mod tests {
                 verdict.contains(rule),
                 "verdict missing {rule:?}: {verdict}"
             );
+        }
+
+        let curate_raw = judge_brief(JudgeKind::Curate, &board(), &[]);
+        assert!(
+            curate_raw.chars().count() < JUDGE_BRIEF_CHARS_MAX,
+            "curate brief has {} chars (limit {JUDGE_BRIEF_CHARS_MAX})",
+            curate_raw.chars().count()
+        );
+        let curate = flat(&curate_raw);
+        for rule in [
+            "live daemon/service config",
+            "live host/board config fixes take `--auto true`, plus `--requires device:<host>` keeping prior `--requires` if host-local",
+            "only when user action/decision is needed",
+        ] {
+            assert!(curate.contains(rule), "curate missing {rule:?}: {curate}");
         }
 
         let review_raw = judge_brief(JudgeKind::Review, &board(), &[task(7)]);
@@ -1752,8 +1767,8 @@ mod tests {
         );
         let review = flat(&review_raw);
         for rule in [
-            "enable `auto=true` on non-user ops children (`proposal=true` if new scope)",
-            "Prefer `after merge:` over child tasks for one-off post-deploy commands",
+            "mark new scope or live daemon/service config `--proposal true` (keep `auto=false`)",
+            "set `--auto true` on routine non-user ops children (`--requires device:<host>` keeping prior `--requires` if host-local)",
         ] {
             assert!(review.contains(rule), "review missing {rule:?}: {review}");
         }
@@ -1767,7 +1782,7 @@ mod tests {
         let worker = flat(&worker_raw);
         for rule in [
             "Do not split one-off post-deploy commands into `auto=false` child tasks when the board's `after-merge` review handles them",
-            "For no-PR live host/board config tasks, back up the config before editing, validate with a dry-run/reload check, and park in `review` with `--skip-git-check` and `pr: none`",
+            "add a `board note` with `pr: none` on its own line, and park via `board update <id> --status review --skip-git-check`",
         ] {
             assert!(worker.contains(rule), "worker missing {rule:?}: {worker}");
         }

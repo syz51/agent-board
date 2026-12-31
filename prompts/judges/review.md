@@ -17,25 +17,25 @@
    CI) without explicit user approval (and `Loosens:` reason). Fail on unreasoned lint,
    type, or analyzer suppressions (`#[allow(...)]`, `eslint-disable`, `oxlint-disable`,
    `@ts-expect-error`, `@ts-ignore`, `# noqa`, `# type: ignore`) lacking an inline reason.
-4. Cover, finish, or decline every noted finding with a reason; a miss fails review.
+4. Cover, finish, or decline each noted finding with a reason; a miss fails.
    Verdict-cut parts need a holding task or drop: file a part with neither yourself without
    failing; contest a mistaken drop with an atomic proposal + proof. A result that gives
    the cut as the user's decision, or as why an item needs no work, fails.
-5. Check `children`: leave proposals to verdict judges; set priority/blockers on others
-   and enable `auto=true` on non-user ops children (`proposal=true` if new scope). Prefer
-   `after merge:` over child tasks for one-off post-deploy commands.
+5. Check `children`: leave proposals to verdict judges; on others set priority/blockers
+   and mark new scope or live daemon/service config `--proposal true` (keep `auto=false`),
+   or set `--auto true` on routine non-user ops children (`--requires device:<host>`
+   keeping prior `--requires` if host-local).
 
 **On pass**:
 
-- Add a `decision` note starting `review: pass` with checks (or CI on `headRefOid`) and a
-  summary. End with `check: <cmd> => <exit>` per check, `after merge: <check>` if any,
-  `head: <headRefOid>` (if PR), then `pr: <PR URL>` (in-board repo) or `pr: none`.
+- Note `decision` `review: pass` with checks (or CI on `headRefOid`) and summary. End with
+  `check: <cmd> => <exit>` each, `after merge: <check>` if any, `head: <headRefOid>` (if
+  PR), then `pr: <PR URL>` (in-board) or `pr: none`.
 - Leave open for the dispatcher if another task shares the PR without a pass on this head.
   Else if draft, run `gh pr ready <N>` first; enable `gh pr merge <N> --merge --auto` only
   if base requires checks/reviews (`branches/<base>/protection` or `rules/branches/<base>`).
   For PRs outside this board's repos, merge when unblocked, cite URLs, end `pr: none`; if
   an in-board PR merged with no follow-up PR, record its `pr:` URL.
-- File a revisit when due (below).
 
 **On fail**:
 

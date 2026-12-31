@@ -82,8 +82,9 @@ or marked truncated.
    Never wait for CI.
 9. Park your task in `review` (`board update` / `task_update`) with a note naming the PR
    (or result file/note/report if no PR). For no-PR live host/board config tasks, back up
-   the config before editing, validate with a dry-run/reload check, and park in `review`
-   with `--skip-git-check` and `pr: none`. When your PR also does another task, park yours
+   the config before editing, validate with a dry-run/reload check, add a `board note`
+   with `pr: none` on its own line, and park via `board update <id> --status review
+   --skip-git-check`. When your PR also does another task, park yours
    in `review` first, then park it in `review` (claims open tasks) and note the same PR URL
    and every task id it serves on each task (and in the PR body): a blocker in review that
    is its ancestor or yours does not hold it.
