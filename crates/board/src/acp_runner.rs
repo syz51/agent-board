@@ -1895,13 +1895,20 @@ impl Runner for AcpRunner {
                     Ok(SendAttempt::Delivered) => return Ok(()),
                     Ok(SendAttempt::Rejected(reason)) => bail!("{reason}"),
                     Ok(SendAttempt::ProcessGone) | Err(_) => {
+                        // Keep `cmd_tx` alive while reaping the exiting supervisor so a
+                        // supervisor waiting for child exit after stdout EOF does not see a
+                        // spurious `channel_closed` (`runner_dropped`) before inspecting the
+                        // child's real exit status, and `cancel()` can still reach it.
                         let task = {
                             let mut control = slot.control.lock().await;
-                            control.cmd_tx = None;
                             control.supervisor.take()
                         };
                         if let Some(task) = task {
                             let _ = task.await;
+                        }
+                        let mut control = slot.control.lock().await;
+                        if control.supervisor.is_none() {
+                            control.cmd_tx = None;
                         }
                     }
                 }
@@ -3167,190 +3174,14 @@ async fn run_supervisor(
         .turn_timeout
         .map(|cap| Box::pin(tokio::time::sleep(cap)));
     let mut line_buf = String::new();
+    let mut wait_for_exit = false;
 
     loop {
         tokio::select! {
             read_res = proc.stdout.read_line(&mut line_buf) => {
                 match read_res {
                     Ok(0) => {
-                        // EOF on stdout: wait boundedly for the child to exit (while still
-                        // honoring Cancel) and ensure any surviving grandchildren in proc.pgid
-                        // are torn down so nothing leaks.
-                        let wait_limit = ctx.cancel_grace.clamp(
-                            Duration::from_millis(200),
-                            Duration::from_secs(2),
-                        );
-                        let mut cancel_req: Option<(String, oneshot::Sender<()>)> = None;
-                        let mut channel_closed = false;
-                        let exit_status = tokio::select! {
-                            res = tokio::time::timeout(wait_limit, proc.child.wait()) => {
-                                res.ok().and_then(Result::ok)
-                            }
-                            cmd = cmd_rx.recv() => {
-                                match cmd {
-                                    Some(SupervisorCommand::Cancel { reason, done }) => {
-                                        cancel_req = Some((reason, done));
-                                    }
-                                    Some(SupervisorCommand::SendPrompt { ack, .. }) => {
-                                        let _ = ack.send(SendAttempt::ProcessGone);
-                                    }
-                                    None => {
-                                        channel_closed = true;
-                                    }
-                                }
-                                None
-                            }
-                        };
-
-                        if channel_closed {
-                            record_dropped_prompts(
-                                &ctx,
-                                &slot,
-                                &run_id,
-                                &session_id,
-                                "runner_dropped",
-                                &mut pending_prompts,
-                            );
-                            let _ = proc.stdin.shutdown().await;
-                            let _ = teardown_process_group(
-                                &mut proc.child,
-                                proc.pgid,
-                                ctx.cancel_grace.min(CLOSE_TEARDOWN_GRACE),
-                            )
-                            .await;
-                            {
-                                let mut shared =
-                                    slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                                shared.pid = None;
-                                shared.pgid = None;
-                                shared.process_identity = None;
-                                shared.detached_from_db = false;
-                            }
-                            break;
-                        }
-
-                        if let Some((reason, done)) = cancel_req {
-                            record_dropped_prompts(
-                                &ctx,
-                                &slot,
-                                &run_id,
-                                &session_id,
-                                "cancelled",
-                                &mut pending_prompts,
-                            );
-                            let outcome = teardown_process_group(
-                                &mut proc.child,
-                                proc.pgid,
-                                ctx.cancel_grace,
-                            )
-                            .await;
-                            let now = (ctx.clock)();
-                            {
-                                let mut shared =
-                                    slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                                shared.state = RunnerState::Cancelled;
-                                shared.runnable = false;
-                                shared.busy = false;
-                                shared.reason = non_empty_reason(&reason);
-                                shared.pid = None;
-                                shared.pgid = None;
-                                shared.process_identity = None;
-                                shared.detached_from_db = false;
-                                let mut meta = BTreeMap::new();
-                                meta.insert("reason".to_owned(), reason.clone());
-                                meta.insert("teardown".to_owned(), outcome.to_owned());
-                                shared.push_event(now, RunEventKind::Cancelled, &reason, meta);
-                            }
-                            let _ = ctx.local_db.update_local_run_runtime(
-                                &run_id,
-                                LocalRunState::Cancelled,
-                                None,
-                                None,
-                                None,
-                                true,
-                                now,
-                            );
-                            let _ = done.send(());
-                            break;
-                        }
-
-                        // Tear down any lingering child or surviving grandchildren in the group.
-                        let had_lingering =
-                            exit_status.is_none() || raw_process_group_alive(proc.pgid);
-                        if had_lingering {
-                            let _ = teardown_process_group(
-                                &mut proc.child,
-                                proc.pgid,
-                                ctx.cancel_grace.min(Duration::from_secs(2)),
-                            )
-                            .await;
-                        }
-
-                        if !pending_prompts.is_empty() {
-                            record_dropped_prompts(
-                                &ctx,
-                                &slot,
-                                &run_id,
-                                &session_id,
-                                "process_exited_with_queued_prompts",
-                                &mut pending_prompts,
-                            );
-                        }
-
-                        let now = (ctx.clock)();
-                        let final_db_state = {
-                            let mut shared =
-                                slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                            shared.pid = None;
-                            shared.pgid = None;
-                            shared.process_identity = None;
-                            shared.detached_from_db = false;
-                            if in_flight_prompt_id.is_some() {
-                                let detail = format_exit_detail(exit_status, &proc.stderr_tail);
-                                let reason = format!("ACP process exited mid-turn ({detail})");
-                                shared.push_event(
-                                    now,
-                                    RunEventKind::Error,
-                                    &reason,
-                                    BTreeMap::new(),
-                                );
-                                shared.state = RunnerState::Failed;
-                                shared.runnable = false;
-                                shared.busy = false;
-                                shared.reason = Some(reason);
-                                LocalRunState::Failed
-                            } else if exit_status.is_some_and(|s| s.success()) {
-                                // Clean idle exit: session remains resumable via session/load.
-                                shared.state = RunnerState::Idle;
-                                shared.runnable = true;
-                                shared.busy = false;
-                                LocalRunState::Finished
-                            } else {
-                                let detail = format_exit_detail(exit_status, &proc.stderr_tail);
-                                let reason =
-                                    format!("ACP process exited unexpectedly ({detail})");
-                                shared.push_event(
-                                    now,
-                                    RunEventKind::Error,
-                                    &reason,
-                                    BTreeMap::new(),
-                                );
-                                shared.state = RunnerState::Failed;
-                                shared.runnable = false;
-                                shared.busy = false;
-                                shared.reason = Some(reason);
-                                LocalRunState::Failed
-                            }
-                        };
-                        let _ = ctx.local_db.update_local_run_runtime(
-                            &run_id,
-                            final_db_state,
-                            None,
-                            None,
-                            None,
-                            true,
-                            now,
-                        );
+                        wait_for_exit = true;
                         break;
                     }
                     Ok(_) => {
@@ -3880,6 +3711,8 @@ async fn run_supervisor(
                             }
                             Err(_) => {
                                 let _ = ack.send(SendAttempt::ProcessGone);
+                                wait_for_exit = true;
+                                break;
                             }
                         }
                     }
@@ -4061,6 +3894,174 @@ async fn run_supervisor(
             }
         }
     }
+
+    if wait_for_exit {
+        // Stdout hit EOF (or stdin broke while idle): wait boundedly for the child to exit,
+        // replying `ProcessGone` and continuing to await exit if follow-up `SendPrompt`
+        // commands arrive, while still breaking early on `Cancel` or channel close, and
+        // ensuring any surviving grandchildren in `proc.pgid` are torn down so nothing leaks.
+        let wait_limit = ctx
+            .cancel_grace
+            .clamp(Duration::from_millis(200), Duration::from_secs(2));
+        let wait_deadline = tokio::time::Instant::now() + wait_limit;
+        let mut cancel_req: Option<(String, oneshot::Sender<()>)> = None;
+        let mut channel_closed = false;
+        let exit_status = {
+            let wait_fut = proc.child.wait();
+            tokio::pin!(wait_fut);
+            let wait_timeout = tokio::time::sleep_until(wait_deadline);
+            tokio::pin!(wait_timeout);
+            loop {
+                tokio::select! {
+                    res = &mut wait_fut => break res.ok(),
+                    () = &mut wait_timeout => break None,
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(SupervisorCommand::Cancel { reason, done }) => {
+                                cancel_req = Some((reason, done));
+                                break None;
+                            }
+                            Some(SupervisorCommand::SendPrompt { ack, .. }) => {
+                                let _ = ack.send(SendAttempt::ProcessGone);
+                            }
+                            None => {
+                                channel_closed = true;
+                                break None;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if channel_closed {
+            record_dropped_prompts(
+                &ctx,
+                &slot,
+                &run_id,
+                &session_id,
+                "runner_dropped",
+                &mut pending_prompts,
+            );
+            let _ = proc.stdin.shutdown().await;
+            let _ = teardown_process_group(
+                &mut proc.child,
+                proc.pgid,
+                ctx.cancel_grace.min(CLOSE_TEARDOWN_GRACE),
+            )
+            .await;
+            {
+                let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                shared.pid = None;
+                shared.pgid = None;
+                shared.process_identity = None;
+                shared.detached_from_db = false;
+            }
+        } else if let Some((reason, done)) = cancel_req {
+            record_dropped_prompts(
+                &ctx,
+                &slot,
+                &run_id,
+                &session_id,
+                "cancelled",
+                &mut pending_prompts,
+            );
+            let outcome =
+                teardown_process_group(&mut proc.child, proc.pgid, ctx.cancel_grace).await;
+            let now = (ctx.clock)();
+            {
+                let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                shared.state = RunnerState::Cancelled;
+                shared.runnable = false;
+                shared.busy = false;
+                shared.reason = non_empty_reason(&reason);
+                shared.pid = None;
+                shared.pgid = None;
+                shared.process_identity = None;
+                shared.detached_from_db = false;
+                let mut meta = BTreeMap::new();
+                meta.insert("reason".to_owned(), reason.clone());
+                meta.insert("teardown".to_owned(), outcome.to_owned());
+                shared.push_event(now, RunEventKind::Cancelled, &reason, meta);
+            }
+            let _ = ctx.local_db.update_local_run_runtime(
+                &run_id,
+                LocalRunState::Cancelled,
+                None,
+                None,
+                None,
+                true,
+                now,
+            );
+            let _ = done.send(());
+        } else {
+            // Tear down any lingering child or surviving grandchildren in the group.
+            let had_lingering = exit_status.is_none() || raw_process_group_alive(proc.pgid);
+            if had_lingering {
+                let _ = teardown_process_group(
+                    &mut proc.child,
+                    proc.pgid,
+                    ctx.cancel_grace.min(Duration::from_secs(2)),
+                )
+                .await;
+            }
+
+            if !pending_prompts.is_empty() {
+                record_dropped_prompts(
+                    &ctx,
+                    &slot,
+                    &run_id,
+                    &session_id,
+                    "process_exited_with_queued_prompts",
+                    &mut pending_prompts,
+                );
+            }
+
+            let now = (ctx.clock)();
+            let final_db_state = {
+                let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                shared.pid = None;
+                shared.pgid = None;
+                shared.process_identity = None;
+                shared.detached_from_db = false;
+                if in_flight_prompt_id.is_some() {
+                    let detail = format_exit_detail(exit_status, &proc.stderr_tail);
+                    let reason = format!("ACP process exited mid-turn ({detail})");
+                    shared.push_event(now, RunEventKind::Error, &reason, BTreeMap::new());
+                    shared.state = RunnerState::Failed;
+                    shared.runnable = false;
+                    shared.busy = false;
+                    shared.reason = Some(reason);
+                    LocalRunState::Failed
+                } else if exit_status.is_some_and(|s| s.success()) {
+                    // Clean idle exit: session remains resumable via session/load.
+                    shared.state = RunnerState::Idle;
+                    shared.runnable = true;
+                    shared.busy = false;
+                    LocalRunState::Finished
+                } else {
+                    let detail = format_exit_detail(exit_status, &proc.stderr_tail);
+                    let reason = format!("ACP process exited unexpectedly ({detail})");
+                    shared.push_event(now, RunEventKind::Error, &reason, BTreeMap::new());
+                    shared.state = RunnerState::Failed;
+                    shared.runnable = false;
+                    shared.busy = false;
+                    shared.reason = Some(reason);
+                    LocalRunState::Failed
+                }
+            };
+            let _ = ctx.local_db.update_local_run_runtime(
+                &run_id,
+                final_db_state,
+                None,
+                None,
+                None,
+                true,
+                now,
+            );
+        }
+    }
+
     finish_stderr_task(&mut proc.stderr_task, Duration::from_millis(500)).await;
     drop(proc);
     ctx.transcripts.close(&run_id);
@@ -7973,5 +7974,219 @@ done
             db.get_local_run("run-del-sess").unwrap().is_none(),
             "local_runs must not record Running when workdir vanishes before prompt launch"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_runner_waits_for_child_exit_when_send_arrives_during_stdout_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let script_path = dir.path().join("mock-acp-eof-send-race.sh");
+        let script = r#"#!/bin/sh
+mode="$1"
+eof_flag="$2"
+release_flag="$3"
+exited_flag="$4"
+is_resumed=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-${mode}\"}}"
+      ;;
+    *'"method":"session/load"'*)
+      is_resumed=1
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"stopReason\":\"end_turn\"}}"
+      if [ "$is_resumed" -eq 1 ]; then
+        exit 0
+      fi
+      # Close stdin and stdout so the supervisor hits stdout EOF while this process
+      # is still alive awaiting the release gate.
+      exec 0<&- 1>&-
+      if [ "$mode" != "clean_exit" ]; then
+        printf 'post-turn crash during eof wait\n' >&2
+      fi
+      printf '1' > "$eof_flag"
+      waited=0
+      while [ ! -f "$release_flag" ] && [ "$waited" -lt 200 ]; do
+        sleep 0.01
+        waited=$((waited + 1))
+      done
+      if [ "$mode" = "clean_exit" ]; then
+        printf '0' > "$exited_flag"
+        exit 0
+      else
+        printf '23' > "$exited_flag"
+        exit 23
+      fi
+      ;;
+  esac
+done
+"#;
+        crate::test_script::write_script(&script_path, script);
+
+        let wait_for_file = |path: &Path| {
+            let path = path.to_path_buf();
+            async move {
+                for _ in 0..200 {
+                    if path.exists() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("timed out waiting for {}", path.display());
+            }
+        };
+
+        // 1. Clean exit 0: follow-up send() arriving during stdout-EOF wait must keep waiting
+        //    for exit 0, transition to Idle, and respawn cleanly via session/load.
+        {
+            let eof_flag = dir.path().join("clean-eof.flag");
+            let release_flag = dir.path().join("clean-release.flag");
+            let exited_flag = dir.path().join("clean-exited.flag");
+            let runner = AcpRunner::new(
+                AcpRunnerConfig {
+                    bin: Some(script_path.clone()),
+                    args: vec![
+                        "clean_exit".to_owned(),
+                        eof_flag.display().to_string(),
+                        release_flag.display().to_string(),
+                        exited_flag.display().to_string(),
+                    ],
+                    cancel_grace_secs: 2,
+                    ..AcpRunnerConfig::default()
+                },
+                home.clone(),
+                db.clone(),
+            );
+            let spec = RunSpec {
+                run_id: "run-eof-send-clean".to_owned(),
+                title: "eof send clean".to_owned(),
+                prompt: "turn 1".to_owned(),
+                model: None,
+                worktree: None,
+                metadata: BTreeMap::new(),
+            };
+            let handle = runner.spawn(&spec, dir.path()).await.unwrap();
+            wait_for_file(&eof_flag).await;
+            let idle = wait_for_runner_state(&runner, &handle, RunnerState::Idle).await;
+            assert_eq!(idle.reason, None);
+            // Allow the supervisor to observe stdout EOF and enter its child-exit wait loop.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let runner_for_send = runner.clone();
+            let handle_for_send = handle.clone();
+            let send_task = tokio::spawn(async move {
+                runner_for_send
+                    .send(&handle_for_send, &SteerMessage::new("turn 2"))
+                    .await
+            });
+
+            // Wait long enough for both fast-path and retry-path SendPrompt commands to reach
+            // the EOF wait loop while the child is still gated on release_flag.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !send_task.is_finished(),
+                "send() must wait for the exiting supervisor instead of failing or prematurely closing cmd_tx"
+            );
+            assert!(
+                !exited_flag.exists(),
+                "child must still be waiting on release_flag"
+            );
+
+            std::fs::write(&release_flag, "go").unwrap();
+            send_task
+                .await
+                .unwrap()
+                .expect("follow-up send() during clean stdout EOF must respawn cleanly");
+            assert!(
+                exited_flag.exists(),
+                "child must finish exiting cleanly instead of being killed on SendPrompt"
+            );
+
+            let resumed = wait_for_runner_state(&runner, &handle, RunnerState::Idle).await;
+            assert_eq!(resumed.runs, Some(2));
+            assert_eq!(resumed.reason, None);
+        }
+
+        // 2. Non-zero exit 23: follow-up send() arriving during stdout-EOF wait must still
+        //    observe the real non-zero exit status (not trigger `channel_closed`/`runner_dropped`)
+        //    and fail with RunnerState::Failed.
+        {
+            let eof_flag = dir.path().join("fail-eof.flag");
+            let release_flag = dir.path().join("fail-release.flag");
+            let exited_flag = dir.path().join("fail-exited.flag");
+            let runner = AcpRunner::new(
+                AcpRunnerConfig {
+                    bin: Some(script_path.clone()),
+                    args: vec![
+                        "fail_exit".to_owned(),
+                        eof_flag.display().to_string(),
+                        release_flag.display().to_string(),
+                        exited_flag.display().to_string(),
+                    ],
+                    cancel_grace_secs: 2,
+                    ..AcpRunnerConfig::default()
+                },
+                home.clone(),
+                db.clone(),
+            );
+            let spec = RunSpec {
+                run_id: "run-eof-send-fail".to_owned(),
+                title: "eof send fail".to_owned(),
+                prompt: "turn 1".to_owned(),
+                model: None,
+                worktree: None,
+                metadata: BTreeMap::new(),
+            };
+            let handle = runner.spawn(&spec, dir.path()).await.unwrap();
+            wait_for_file(&eof_flag).await;
+            let _ = wait_for_runner_state(&runner, &handle, RunnerState::Idle).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let runner_for_send = runner.clone();
+            let handle_for_send = handle.clone();
+            let send_task = tokio::spawn(async move {
+                runner_for_send
+                    .send(&handle_for_send, &SteerMessage::new("turn 2"))
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !send_task.is_finished(),
+                "send() must wait for the child's actual exit status before deciding to respawn"
+            );
+
+            std::fs::write(&release_flag, "go").unwrap();
+            let err = send_task
+                .await
+                .unwrap()
+                .expect_err("non-zero exit during EOF wait must mark session Failed");
+            assert!(
+                format!("{err:#}").contains("not runnable (state: Failed)"),
+                "unexpected send() error after non-zero exit: {err:#}"
+            );
+            assert!(
+                exited_flag.exists(),
+                "child must reach exit 23 rather than being torn down by channel_closed"
+            );
+
+            let failed = runner.status(&handle).await.unwrap();
+            assert_eq!(failed.state, RunnerState::Failed);
+            let reason = failed.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("23") && reason.contains("post-turn crash during eof wait"),
+                "unexpected failure reason: {failed:?}"
+            );
+        }
     }
 }
