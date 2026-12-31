@@ -1700,9 +1700,12 @@ pub struct Task {
     /// when unset or from older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_for_device: Option<DeviceName>,
-    /// Set on `POST /v1/tasks` when `claim=true` was requested on a paused or full board:
-    /// the task was stored as `open` and this explains why the claim was held. Absent on
-    /// all other responses and from servers that predate it.
+    /// Set when an operation that normally moves a task into `doing` held the move and kept
+    /// the task out of `doing`: on `POST /v1/tasks` with `claim=true` on a paused or full
+    /// board (stored as `open`), and on `POST /v1/tasks/{id}/take` of a `review` task that
+    /// still waits on undone holding blockers or a future `not_before` (handed over while
+    /// staying in `review`). Explains why the move into `doing` was held; absent on all
+    /// other responses and from servers that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_held: Option<String>,
 }

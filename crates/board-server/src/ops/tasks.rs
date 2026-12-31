@@ -2730,8 +2730,28 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId, by_user: bool
         ));
     }
     check_active_managed_worker_run(cx, id, agent, "take")?;
+    let mut claim_held: Option<String> = None;
     let status = match task.status {
         TaskStatus::Blocked => TaskStatus::Blocked,
+        TaskStatus::Review => {
+            let waiting = holding_blockers(cx, task.parent.as_ref(), &task.blockers, agent)?;
+            let mut waits: Vec<String> = Vec::new();
+            if !waiting.is_empty() {
+                waits.push(format!("on {}", waiting.join(", ")));
+            }
+            if let Some(at) = task.not_before.filter(|&at| at > cx.now) {
+                waits.push(format!("until {}", at.format("%Y-%m-%d %H:%MZ")));
+            }
+            if waits.is_empty() {
+                TaskStatus::Doing
+            } else {
+                claim_held = Some(format!(
+                    "{id} waits {}, so it stayed in review",
+                    waits.join(" and ")
+                ));
+                TaskStatus::Review
+            }
+        }
         _ => TaskStatus::Doing,
     };
     if task.status == TaskStatus::Open {
@@ -2776,27 +2796,31 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId, by_user: bool
         params![id.as_str(), agent.as_str(), status_str(status), now],
     )?;
     join_board(cx, &task.board, agent)?;
+    let mut payload = if stand_in {
+        serde_json::json!({ "from": owner, "status": status, "stand_in": true })
+    } else if let Some(state) = interactive_recovery {
+        let owner_state = match state {
+            OwnerStandInState::Ended => "ended",
+            OwnerStandInState::Idle => "idle",
+        };
+        serde_json::json!({
+            "from": owner,
+            "status": status,
+            "interactive_recovery": true,
+            "owner_state": owner_state,
+        })
+    } else {
+        serde_json::json!({ "from": owner, "status": status })
+    };
+    if let Some(ref cause) = claim_held {
+        payload["claim_held"] = cause.as_str().into();
+    }
     cx.emit(
         Some(&task.board),
         agent.as_str(),
         EventType::TaskTaken,
         Some(id),
-        if stand_in {
-            serde_json::json!({ "from": owner, "status": status, "stand_in": true })
-        } else if let Some(state) = interactive_recovery {
-            let owner_state = match state {
-                OwnerStandInState::Ended => "ended",
-                OwnerStandInState::Idle => "idle",
-            };
-            serde_json::json!({
-                "from": owner,
-                "status": status,
-                "interactive_recovery": true,
-                "owner_state": owner_state,
-            })
-        } else {
-            serde_json::json!({ "from": owner, "status": status })
-        },
+        payload,
     )?;
     crate::ops::runs::sync_agent_doing_task(cx, agent)?;
     crate::ops::runs::sync_agent_doing_task(cx, &owner)?;
@@ -2808,7 +2832,9 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId, by_user: bool
             &format!("task {id} was taken into {}", status_str(status)),
         )?;
     }
-    get_task(cx, id)
+    let mut taken = get_task(cx, id)?;
+    taken.claim_held = claim_held;
+    Ok(taken)
 }
 
 /// Checks the user's quoted words on an approved task takeover.
