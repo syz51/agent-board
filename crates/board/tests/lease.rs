@@ -1611,11 +1611,11 @@ fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
     let home = home_for(dir.path(), &stub.url);
-    let repo = git_repo(dir.path(), "git@github.com:acme/guwen.git");
+    let repo = git_repo(dir.path(), "git@github.com:acme/docs.git");
 
     std::fs::create_dir_all(repo.join("research/texts")).unwrap();
     std::fs::create_dir_all(repo.join("research/scripts")).unwrap();
-    std::fs::write(repo.join("research/texts/shiji.md"), "# shiji\n").unwrap();
+    std::fs::write(repo.join("research/texts/intro.md"), "# intro\n").unwrap();
     std::fs::write(repo.join("research/scripts/search.py"), "# py\n").unwrap();
     // Untracked file matching both globs must not be reported as a tracked match.
     std::fs::write(repo.join("research/texts/search_untracked.md"), "# tmp\n").unwrap();
@@ -1625,7 +1625,7 @@ fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
             .arg(&repo)
             .args([
                 "add",
-                "research/texts/shiji.md",
+                "research/texts/intro.md",
                 "research/scripts/search.py"
             ])
             .status()
@@ -1641,10 +1641,10 @@ fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
     peer.handle = "t3:3333".into();
     stub.on(&format!("GET /v1/agents/{}", enc(PEER)), peer);
     stub.on(
-        "GET /v1/boards/guwen",
-        board_fixture("guwen", &["github.com/acme/guwen"]),
+        "GET /v1/boards/docs",
+        board_fixture("docs", &["github.com/acme/docs"]),
     );
-    for (id, title) in [("guwen-29", "Texts"), ("guwen-33", "Search")] {
+    for (id, title) in [("docs-29", "Texts"), ("docs-33", "Search")] {
         stub.on(
             &format!("GET /v1/tasks/{id}"),
             TaskDetail {
@@ -1662,11 +1662,11 @@ fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
     }
 
     let now = Utc::now();
-    let mut mine = lease(90, ME, Some("guwen-29"), "research/texts/*.md");
-    mine.repo = "github.com/acme/guwen".into();
+    let mut mine = lease(90, ME, Some("docs-29"), "research/texts/*.md");
+    mine.repo = "github.com/acme/docs".into();
     mine.created_at = Some(now);
-    let mut theirs = lease(52, PEER, Some("guwen-33"), "research/**/search*");
-    theirs.repo = "github.com/acme/guwen".into();
+    let mut theirs = lease(52, PEER, Some("docs-33"), "research/**/search*");
+    theirs.repo = "github.com/acme/docs".into();
     theirs.created_at = Some(now - TimeDelta::minutes(5));
     stub.on(
         "POST /v1/leases",
@@ -1719,7 +1719,7 @@ fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
                 "method": "tools/call",
                 "params": {
                     "name": "lease_paths",
-                    "arguments": {"globs": ["research/texts/*.md"], "task": "guwen-29"}
+                    "arguments": {"globs": ["research/texts/*.md"], "task": "docs-29"}
                 }
             })
         )
@@ -1749,7 +1749,7 @@ fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
         &home,
         &repo,
         &[("T3CODE_THREAD_ID", "thread-1")],
-        &["lease", "research/texts/*.md", "--task", "guwen-29"],
+        &["lease", "research/texts/*.md", "--task", "docs-29"],
         "",
     );
     assert!(out.status.success(), "{}", stderr(&out));
@@ -1757,7 +1757,7 @@ fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
     assert!(
         text.contains("(possible overlap; no current file matches both)")
             && text.contains(
-                "earlier lease holds (t3:3333 on guwen-33): note the overlap and go on unless you will create a file matching their lease"
+                "earlier lease holds (t3:3333 on docs-33): note the overlap and go on unless you will create a file matching their lease"
             ),
         "{text}"
     );
@@ -1783,15 +1783,14 @@ fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
         &home,
         &repo,
         &[("T3CODE_THREAD_ID", "thread-1")],
-        &["lease", "research/texts/*.md", "--task", "guwen-29"],
+        &["lease", "research/texts/*.md", "--task", "docs-29"],
         "",
     );
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stdout(&out);
     assert!(
         text.contains("(matching file: research/texts/search.md)")
-            && text
-                .contains("earlier lease holds (t3:3333 on guwen-33): stop or narrow your globs"),
+            && text.contains("earlier lease holds (t3:3333 on docs-33): stop or narrow your globs"),
         "{text}"
     );
     let mcp_one = call_mcp_lease_paths();
@@ -1818,7 +1817,7 @@ fn lease_overlap_reports_tracked_files_matching_both_globs_or_none() {
         &home,
         &repo,
         &[("T3CODE_THREAD_ID", "thread-1")],
-        &["lease", "research/texts/*.md", "--task", "guwen-29"],
+        &["lease", "research/texts/*.md", "--task", "docs-29"],
         "",
     );
     assert!(out.status.success(), "{}", stderr(&out));

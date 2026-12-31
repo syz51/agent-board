@@ -274,8 +274,12 @@ fn scan_for_secrets(rel: &str, content: &str, findings: &mut Vec<String>) {
                     "{rel}:{lineno}: personal fleet hostname `{tok}` detected (use `board-server`, `worker-host`, or `worker-linux`)"
                 ));
             }
+            let base = tok
+                .rsplit_once('-')
+                .filter(|(_, tail)| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()))
+                .map_or(tok, |(head, _)| head);
             if matches!(
-                tok,
+                base,
                 "guwen" | "haishitown" | "kb-rag" | "email-agent" | "hilbertpolya" | "riemann"
             ) {
                 findings.push(format!(
@@ -328,12 +332,13 @@ fn secret_scanner_catches_real_leaks_and_allows_placeholders() {
         "The user said sailing is fine on board-server and worker-host",
         "Deploy to sai and svps from intel-mbp",
         "Repos: guwen, haishitown, kb-rag, email-agent, HilbertPolya, riemann",
+        "Tasks: guwen-33, kb-rag-42",
         "Run storagectl get and bun ~/.config/agents/factory/cli.js climb",
         "Bootstrap with factory init and factory evolve",
     ]
     .join("\n");
     scan_for_secrets("docs/sample.md", &sample, &mut findings);
-    assert_eq!(findings.len(), 25, "expected 25 findings, got {findings:?}");
+    assert_eq!(findings.len(), 27, "expected 27 findings, got {findings:?}");
 }
 
 #[test]
