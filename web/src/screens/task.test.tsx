@@ -1031,4 +1031,177 @@ describe("a task's page", () => {
     expect(within(pastRegion).getByRole("link", { name: "Ask #4" })).toBeTruthy();
     expect(within(pastRegion).getByText("The agent withdrew this ask.")).toBeTruthy();
   });
+
+  test("lists cross-board blockers and blocks with their titles and statuses", async () => {
+    const localState = new DevState(() => now);
+    const original = globalThis.fetch;
+    const requested: string[] = [];
+    const baseDetail = localState.task("factory-12");
+    const doneBlocker = localState.task("docs-2");
+    const openBlocker = localState.task("web-view-2");
+    const crossBlocked = localState.task("web-view-4");
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://localhost");
+      requested.push(url.pathname);
+      if (url.pathname.startsWith("/v1/tasks/")) {
+        const taskId = decodeURIComponent(url.pathname.slice("/v1/tasks/".length));
+        return Response.json(localState.task(taskId));
+      }
+      return Response.json(
+        { code: "not_found", message: url.pathname, next: null },
+        { status: 404 },
+      );
+    }) as typeof fetch;
+
+    try {
+      await renderRoute("/tasks/factory-12", {
+        seed: (client) => {
+          client.setQueryData(queries.boards().queryKey, localState.boards());
+          client.setQueryData(queries.openAsks().queryKey, []);
+          client.setQueryData(queries.agents().queryKey, localState.agents(none));
+          client.setQueryData(queries.devices().queryKey, []);
+          client.setQueryData(
+            queries.boardTasks("factory").queryKey,
+            localState.tasks(new URLSearchParams({ board: "factory" })),
+          );
+          client.setQueryData(queries.task("factory-12").queryKey, {
+            ...baseDetail,
+            task: { ...baseDetail.task, blockers: ["docs-2", "web-view-2"] },
+            blocks: ["web-view-4"],
+          });
+        },
+      });
+
+      const blockedBy = await waitFor(() => {
+        const section = document.getElementById("task-blocked-by");
+        expect(section).not.toBeNull();
+        expect(section?.textContent).toContain(doneBlocker.task.title);
+        expect(section?.textContent).toContain(openBlocker.task.title);
+        return section!;
+      });
+
+      const doneLink = within(blockedBy).getByRole("link", {
+        name: new RegExp(`docs-2.*${doneBlocker.task.title}`),
+      });
+      expect(doneLink.getAttribute("href")).toBe("/tasks/docs-2");
+      expect(doneLink.querySelector("[role=img]")?.getAttribute("aria-label")).toBe("Done");
+
+      const openLink = within(blockedBy).getByRole("link", {
+        name: new RegExp(`web-view-2.*${openBlocker.task.title}`),
+      });
+      expect(openLink.getAttribute("href")).toBe("/tasks/web-view-2");
+      expect(openLink.querySelector("[role=img]")?.getAttribute("aria-label")).toBe("Ready");
+
+      const blocksSection = document.getElementById("task-blocks")!;
+      await waitFor(() => {
+        expect(blocksSection.textContent).toContain(crossBlocked.task.title);
+      });
+      const blockedLink = within(blocksSection).getByRole("link", {
+        name: /web-view-4/,
+      });
+      expect(blockedLink.getAttribute("href")).toBe("/tasks/web-view-4");
+      expect(blockedLink.querySelector("[role=img]")?.getAttribute("aria-label")).toBe("Open");
+
+      expect(requested).toContain("/v1/tasks/docs-2");
+      expect(requested).toContain("/v1/tasks/web-view-2");
+      expect(requested).toContain("/v1/tasks/web-view-4");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test("shows a cross-board feedback resolution task with its status badge", async () => {
+    const localState = new DevState(() => now);
+    const original = globalThis.fetch;
+    const baseDetail = localState.task("docs-3");
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://localhost");
+      if (url.pathname === "/v1/tasks/factory-12") {
+        return Response.json(localState.task("factory-12"));
+      }
+      return Response.json(
+        { code: "not_found", message: url.pathname, next: null },
+        { status: 404 },
+      );
+    }) as typeof fetch;
+
+    try {
+      await renderRoute("/tasks/docs-3", {
+        seed: (client) => {
+          client.setQueryData(queries.boards().queryKey, localState.boards());
+          client.setQueryData(queries.openAsks().queryKey, []);
+          client.setQueryData(queries.agents().queryKey, localState.agents(none));
+          client.setQueryData(queries.devices().queryKey, []);
+          client.setQueryData(
+            queries.boardTasks("docs").queryKey,
+            localState.tasks(new URLSearchParams({ board: "docs" })),
+          );
+          client.setQueryData(queries.task("docs-3").queryKey, {
+            ...baseDetail,
+            task: {
+              ...baseDetail.task,
+              feedback: {
+                ...baseDetail.task.feedback!,
+                resolution: {
+                  ...baseDetail.task.feedback!.resolution!,
+                  task: "factory-12",
+                },
+              },
+            },
+          });
+        },
+      });
+
+      const feedbackSection = await waitFor(() => screen.getByRole("region", { name: "Feedback" }));
+      await waitFor(() => {
+        expect(within(feedbackSection).getByText("Doing")).toBeTruthy();
+      });
+      expect(
+        within(feedbackSection).getByRole("link", { name: "factory-12" }).getAttribute("href"),
+      ).toBe("/tasks/factory-12");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test("falls back to the bare cross-board blocker id when fetching it fails", async () => {
+    const localState = new DevState(() => now);
+    const original = globalThis.fetch;
+    const baseDetail = localState.task("factory-12");
+
+    globalThis.fetch = (async () =>
+      Response.json(
+        { code: "not_found", message: "missing", next: null },
+        { status: 404 },
+      )) as unknown as typeof fetch;
+
+    try {
+      await renderRoute("/tasks/factory-12", {
+        seed: (client) => {
+          seed("factory-12")(client);
+          client.setQueryData(queries.task("factory-12").queryKey, {
+            ...baseDetail,
+            task: { ...baseDetail.task, blockers: ["other-99"] },
+          });
+        },
+      });
+
+      const blockedBy = await waitFor(() => {
+        const section = document.getElementById("task-blocked-by");
+        expect(section).not.toBeNull();
+        return section!;
+      });
+      const link = within(blockedBy).getByRole("link", { name: "other-99" });
+      expect(link.getAttribute("href")).toBe("/tasks/other-99");
+      expect(link.querySelector("[role=img]")).toBeNull();
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
 });

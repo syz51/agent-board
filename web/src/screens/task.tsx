@@ -35,6 +35,7 @@ import {
   SectionTitle,
   StatusBadge,
   useAgents,
+  useTasksById,
   useTitle,
   Who,
 } from "@/ui/common.tsx";
@@ -64,15 +65,43 @@ export function TaskScreen() {
   const detail = useQuery(queries.task(id));
   const agentList = useAgents().data;
   const agents = useMemo(() => agentIndex(agentList), [agentList]);
+  // The crumb names the board as its page does, from the list the sidebar already holds.
+  const slug = detail.data?.task.board ?? board;
   // Titles and statuses of blockers, subtasks and the parent (shared with the board screen).
-  const boardTasks = useQuery(queries.boardTasks(board));
-  const related = useMemo(
+  const boardTasks = useQuery(queries.boardTasks(slug));
+  const boardTasksById = useMemo(
     () => new Map((boardTasks.data ?? []).map((task) => [task.id, task])),
     [boardTasks.data],
   );
+  // Fetch related tasks not present on this board (cross-board blockers/blocks/parent/feedback,
+  // or same-board tasks omitted from the capped/non-icebox board list).
+  const missingRelatedIds = useMemo(() => {
+    if (!detail.data) return [];
+    const { task, blocks } = detail.data;
+    const candidates = new Set<string>();
+    if (task.parent) candidates.add(task.parent);
+    for (const blockerId of task.blockers) candidates.add(blockerId);
+    for (const blockedId of blocks) candidates.add(blockedId);
+    if (task.feedback?.resolution?.task) candidates.add(task.feedback.resolution.task);
+    if (task.feedback?.recurs) candidates.add(task.feedback.recurs);
+    candidates.delete(task.id);
+    const missing: string[] = [];
+    for (const refId of candidates) {
+      if (boardTasksById.has(refId)) continue;
+      if (boardOfTask(refId) !== slug || boardTasks.data !== undefined) {
+        missing.push(refId);
+      }
+    }
+    return missing;
+  }, [detail.data, boardTasksById, boardTasks.data, slug]);
+  const externalRelated = useTasksById(missingRelatedIds);
+  const related = useMemo(() => {
+    if (externalRelated.size === 0) return boardTasksById;
+    const map = new Map(boardTasksById);
+    for (const [taskId, task] of externalRelated) map.set(taskId, task);
+    return map;
+  }, [boardTasksById, externalRelated]);
   useTitle(detail.data ? `${detail.data.task.id} ${detail.data.task.title}` : id);
-  // The crumb names the board as its page does, from the list the sidebar already holds.
-  const slug = detail.data?.task.board ?? board;
   const boardInfo = useQuery(queries.boards()).data?.find((item) => item.slug === slug);
   const boardTitle = boardInfo?.title;
   const boardRepos = boardInfo?.repos ?? [];
@@ -859,7 +888,7 @@ function FeedbackFacts({
   );
 }
 
-/** A link to a task, with its status and title when it is on this board. */
+/** A link to a task, with its status when known. */
 function TaskRef({ id, related }: { id: string; related: Map<string, Task> }) {
   const task = related.get(id);
   return (

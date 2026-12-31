@@ -1,5 +1,5 @@
-import { describe, expect, test } from "vite-plus/test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, test } from "vite-plus/test";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { DevState } from "../../dev/state.ts";
 import { renderInApp, renderRoute } from "../../test/render.tsx";
 import type { Task } from "../api/schema.ts";
@@ -207,5 +207,186 @@ describe("multi-repo board task rows", () => {
     });
     const singleUpNext = await waitFor(() => screen.getByRole("region", { name: /Up Next/ }));
     expect(singleUpNext.querySelector("[data-badge=repo]")).toBeNull();
+  });
+});
+
+describe("cross-board blockers on a board page", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    localStorage.clear();
+  });
+
+  function mockTaskFetch(
+    localState: DevState,
+    options: { failIds?: ReadonlySet<string> } = {},
+  ): string[] {
+    const requested: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://localhost");
+      requested.push(url.pathname);
+      if (url.pathname.startsWith("/v1/tasks/")) {
+        const taskId = decodeURIComponent(url.pathname.slice("/v1/tasks/".length));
+        if (options.failIds?.has(taskId)) {
+          return Response.json(
+            { code: "not_found", message: `${taskId} not found`, next: null },
+            { status: 404 },
+          );
+        }
+        return Response.json(localState.task(taskId));
+      }
+      return Response.json(
+        { code: "not_found", message: `No fixture for ${url.pathname}`, next: null },
+        { status: 404 },
+      );
+    }) as typeof fetch;
+    return requested;
+  }
+
+  test("omits the blocked by chip when a cross-board blocker is done", async () => {
+    const localState = new DevState(() => now);
+    const doneCrossBoard = localState.task("docs-2").task;
+    expect(doneCrossBoard.status).toBe("done");
+    const requested = mockTaskFetch(localState);
+
+    const factoryTasks = localState
+      .tasks(new URLSearchParams({ board: "factory" }))
+      .map((task) =>
+        task.id === "factory-15" ? { ...task, blockers: ["docs-2"], ready: true } : task,
+      );
+
+    await renderRoute("/boards/factory", {
+      seed: (client) => {
+        client.setQueryData(queries.boards().queryKey, localState.boards());
+        client.setQueryData(queries.openAsks().queryKey, []);
+        client.setQueryData(queries.agents().queryKey, localState.agents(new URLSearchParams()));
+        client.setQueryData(queries.devices().queryKey, []);
+        client.setQueryData(queries.boardTasks("factory").queryKey, factoryTasks);
+      },
+    });
+
+    const upNext = await waitFor(() => screen.getByRole("region", { name: /Up Next/ }));
+    const taskRow = within(upNext)
+      .getByRole("link", { name: /Renew leases from PostToolUse heartbeat/ })
+      .closest("li")!;
+
+    await waitFor(() => {
+      expect(requested).toContain("/v1/tasks/docs-2");
+      expect(taskRow.querySelector("[data-dependency=blockers]")).toBeNull();
+    });
+  });
+
+  test("keeps open cross-board blockers and filters out done ones on the same row", async () => {
+    const localState = new DevState(() => now);
+    expect(localState.task("docs-2").task.status).toBe("done");
+    expect(localState.task("docs-4").task.status).toBe("open");
+    const requested = mockTaskFetch(localState);
+
+    const factoryTasks = localState
+      .tasks(new URLSearchParams({ board: "factory" }))
+      .map((task) =>
+        task.id === "factory-15" ? { ...task, blockers: ["docs-2", "docs-4"], ready: false } : task,
+      );
+
+    await renderRoute("/boards/factory?tab=backlog", {
+      seed: (client) => {
+        client.setQueryData(queries.boards().queryKey, localState.boards());
+        client.setQueryData(queries.openAsks().queryKey, []);
+        client.setQueryData(queries.agents().queryKey, localState.agents(new URLSearchParams()));
+        client.setQueryData(queries.devices().queryKey, []);
+        client.setQueryData(queries.boardTasks("factory").queryKey, factoryTasks);
+      },
+    });
+
+    const waiting = await waitFor(() => screen.getByRole("region", { name: /Waiting/ }));
+    const taskRow = within(waiting)
+      .getByRole("link", { name: /Renew leases from PostToolUse heartbeat/ })
+      .closest("li")!;
+
+    await waitFor(() => {
+      expect(requested).toContain("/v1/tasks/docs-2");
+      expect(requested).toContain("/v1/tasks/docs-4");
+      expect(taskRow.querySelector("[data-dependency=blockers]")?.textContent).toBe(
+        "blocked by docs-4",
+      );
+    });
+    expect(within(taskRow).getByRole("link", { name: "docs-4" }).getAttribute("href")).toBe(
+      "/tasks/docs-4",
+    );
+  });
+
+  test("waits to fetch cross-board blockers for collapsed sections until expanded", async () => {
+    const localState = new DevState(() => now);
+    const requested = mockTaskFetch(localState);
+    const recentIso = new Date().toISOString();
+
+    const factoryTasks = localState
+      .tasks(new URLSearchParams({ board: "factory" }))
+      .map((task) =>
+        task.id === "factory-9" ? { ...task, blockers: ["docs-2"], updated_at: recentIso } : task,
+      );
+
+    await renderRoute("/boards/factory", {
+      seed: (client) => {
+        client.setQueryData(queries.boards().queryKey, localState.boards());
+        client.setQueryData(queries.openAsks().queryKey, []);
+        client.setQueryData(queries.agents().queryKey, localState.agents(new URLSearchParams()));
+        client.setQueryData(queries.devices().queryKey, []);
+        client.setQueryData(queries.boardTasks("factory").queryKey, factoryTasks);
+      },
+    });
+
+    const doneToggle = await waitFor(() =>
+      screen.getByRole("button", { name: /Done in the last 30 days/ }),
+    );
+    expect(doneToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(requested).not.toContain("/v1/tasks/docs-2");
+
+    fireEvent.click(doneToggle);
+    const doneSection = screen.getByRole("region", { name: /Done in the last 30 days/ });
+    const doneRow = within(doneSection)
+      .getByRole("link", { name: /Fix CRLF split in stream parser/ })
+      .closest("li")!;
+
+    await waitFor(() => {
+      expect(requested).toContain("/v1/tasks/docs-2");
+      expect(doneRow.querySelector("[data-dependency=blockers]")).toBeNull();
+    });
+  });
+
+  test("degrades gracefully when a cross-board blocker fetch fails", async () => {
+    const localState = new DevState(() => now);
+    const requested = mockTaskFetch(localState, { failIds: new Set(["docs-2"]) });
+
+    const factoryTasks = localState
+      .tasks(new URLSearchParams({ board: "factory" }))
+      .map((task) =>
+        task.id === "factory-15" ? { ...task, blockers: ["docs-2"], ready: false } : task,
+      );
+
+    await renderRoute("/boards/factory?tab=backlog", {
+      seed: (client) => {
+        client.setQueryData(queries.boards().queryKey, localState.boards());
+        client.setQueryData(queries.openAsks().queryKey, []);
+        client.setQueryData(queries.agents().queryKey, localState.agents(new URLSearchParams()));
+        client.setQueryData(queries.devices().queryKey, []);
+        client.setQueryData(queries.boardTasks("factory").queryKey, factoryTasks);
+      },
+    });
+
+    const waiting = await waitFor(() => screen.getByRole("region", { name: /Waiting/ }));
+    const taskRow = within(waiting)
+      .getByRole("link", { name: /Renew leases from PostToolUse heartbeat/ })
+      .closest("li")!;
+
+    await waitFor(() => {
+      expect(requested).toContain("/v1/tasks/docs-2");
+    });
+    expect(taskRow.querySelector("[data-dependency=blockers]")?.textContent).toBe(
+      "blocked by docs-2",
+    );
   });
 });
