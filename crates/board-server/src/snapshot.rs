@@ -4,8 +4,9 @@
 //!
 //! Only board-generated state goes in: ids, statuses, counts, handles, times, paths, plus
 //! titles (JSON-quoted, cut to 80 characters) and trimmed user answers in answered-ask
-//! alerts (JSON-quoted, cut to 60 characters). Peer free text (bodies, notes, other agents'
-//! handoffs, questions) never does.
+//! alerts (JSON-quoted, cut to 60 characters) and `recent` lines (JSON-quoted, cut to 120
+//! characters). Peer free text (bodies, notes, other agents' handoffs, questions) never
+//! does.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
@@ -45,6 +46,10 @@ const TITLE_CHARS: usize = 80;
 /// Answered-ask previews in alerts are cut so the JSON-quoted literal fits within
 /// `ANSWER_CHARS + 2` characters and leaves room for the action inside `snapshot_alerts_chars`.
 const ANSWER_CHARS: usize = 60;
+/// Answered-ask previews in `recent` lines are cut so the JSON-quoted literal fits within
+/// `RECENT_ANSWER_CHARS + 2` characters, letting peer agents on the board see user rules
+/// without overflowing the full-snapshot cap.
+const RECENT_ANSWER_CHARS: usize = 120;
 /// Paths and globs are cut to this many characters in hook text.
 const PATH_CHARS: usize = 80;
 /// A handoff's `now`, then `next`, are cut to this many characters before the size cap
@@ -894,16 +899,16 @@ fn title(t: &str) -> String {
     cut(t, TITLE_CHARS)
 }
 
-/// Trimmed, single-line JSON-quoted preview of an ask's answer for an `ANSWERED` alert.
-/// Shrinks if JSON/angle-bracket escaping expands the literal past `ANSWER_CHARS + 2`
-/// characters so a single alert never overflows `snapshot_alerts_chars`.
-fn answer_preview(answer: &str) -> Option<String> {
+/// Trimmed, single-line JSON-quoted preview of an ask's answer for snapshot alerts or
+/// `recent` lines. Cuts at a character boundary (ending with `…` when longer) and shrinks
+/// if JSON/angle-bracket escaping expands the literal past `max_chars + 2` characters.
+fn answer_preview(answer: &str, max_chars: usize) -> Option<String> {
     let collapsed = answer.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
     }
-    let max_quoted = ANSWER_CHARS + 2;
-    let mut limit = ANSWER_CHARS;
+    let max_quoted = max_chars + 2;
+    let mut limit = max_chars.min(collapsed.chars().count());
     loop {
         let quoted = quote(&cut(&collapsed, limit));
         if quoted.chars().count() <= max_quoted || limit <= 1 {
@@ -927,7 +932,7 @@ fn answered_ask_alert(cx: &Ctx<'_>, event: &Event, me: &str, rank: (u8, i64)) ->
     let preview = ask
         .as_ref()
         .and_then(|a| a.answer.as_deref())
-        .and_then(answer_preview);
+        .and_then(|a| answer_preview(a, ANSWER_CHARS));
     let alert = match preview {
         Some(text) => format!("ask {raw_id} answered by the user: {text}"),
         None => format!("ask {raw_id} answered by the user"),
@@ -1278,44 +1283,81 @@ fn actor_name(cx: &Ctx<'_>, actor: &str, handles: &mut HashMap<String, String>) 
     Ok(handle)
 }
 
-fn describe(event: &Event) -> Option<String> {
+fn describe(cx: &Ctx<'_>, event: &Event) -> Result<Option<String>> {
     let task = event.task.as_ref().map(|t| t.to_string());
     let p = &event.payload;
-    Some(match event.event_type {
-        EventType::TaskCreated => format!("added {}", task?),
-        EventType::TaskClaimed => format!("claimed {}", task?),
-        EventType::TaskReleased => format!("released {}", task?),
-        EventType::TaskTaken => format!("took {}", task?),
-        EventType::TaskDone => match commit_of(event) {
-            Some(commit) => format!("done {} (commit {commit})", task?),
-            None => format!("done {}", task?),
-        },
+    let what = match event.event_type {
+        EventType::TaskCreated => {
+            let Some(task) = task else { return Ok(None) };
+            format!("added {task}")
+        }
+        EventType::TaskClaimed => {
+            let Some(task) = task else { return Ok(None) };
+            format!("claimed {task}")
+        }
+        EventType::TaskReleased => {
+            let Some(task) = task else { return Ok(None) };
+            format!("released {task}")
+        }
+        EventType::TaskTaken => {
+            let Some(task) = task else { return Ok(None) };
+            format!("took {task}")
+        }
+        EventType::TaskDone => {
+            let Some(task) = task else { return Ok(None) };
+            match commit_of(event) {
+                Some(commit) => format!("done {task} (commit {commit})"),
+                None => format!("done {task}"),
+            }
+        }
         EventType::TaskUpdated => match p.get("to") {
             Some(to) => {
-                let to: TaskStatus = serde_json::from_value(to.clone()).ok()?;
+                let Some(task) = task else { return Ok(None) };
+                let Ok(to) = serde_json::from_value::<TaskStatus>(to.clone()) else {
+                    return Ok(None);
+                };
                 if p.get("reason").and_then(|v| v.as_str()) == Some("device_online")
                     && let Some(dev) = p.get("device").and_then(|v| v.as_str())
                 {
-                    format!("unparked {} to {} ({dev} online)", task?, status_str(to))
+                    format!("unparked {task} to {} ({dev} online)", status_str(to))
                 } else {
-                    format!("moved {} to {}", task?, status_str(to))
+                    format!("moved {task} to {}", status_str(to))
                 }
             }
             // The server's notice that the task's owner is away from it.
             None if p.get("idle_doing").is_some() => {
-                format!("found {} away from {}", p.get("away")?.as_str()?, task?)
+                let (Some(away), Some(task)) = (p.get("away").and_then(|v| v.as_str()), task)
+                else {
+                    return Ok(None);
+                };
+                format!("found {away} away from {task}")
             }
             // The server cleared a device wait once the device heartbeated online.
             None if p.get("reason").and_then(|v| v.as_str()) == Some("device_online") => {
-                format!("unparked {} ({} online)", task?, p.get("device")?.as_str()?)
+                let (Some(task), Some(dev)) = (task, p.get("device").and_then(|v| v.as_str()))
+                else {
+                    return Ok(None);
+                };
+                format!("unparked {task} ({dev} online)")
             }
             // A handover without a status change.
-            None => format!("handed {} to {}", task?, p.get("owner")?.as_str()?),
+            None => {
+                let (Some(task), Some(owner)) = (task, p.get("owner").and_then(|v| v.as_str()))
+                else {
+                    return Ok(None);
+                };
+                format!("handed {task} to {owner}")
+            }
         },
-        EventType::NoteAdded => format!("noted {}", task?),
+        EventType::NoteAdded => {
+            let Some(task) = task else { return Ok(None) };
+            format!("noted {task}")
+        }
         EventType::FilesTouched => {
             let paths = str_list(p, "paths");
-            let first = paths.first()?;
+            let Some(first) = paths.first() else {
+                return Ok(None);
+            };
             match paths.len() {
                 1 => format!("edited {}", path(first)),
                 n => format!("edited {} and {} more", path(first), n - 1),
@@ -1323,16 +1365,49 @@ fn describe(event: &Event) -> Option<String> {
         }
         EventType::LeaseCreated => {
             let globs = str_list(p, "globs");
-            let first = globs.first()?;
+            let Some(first) = globs.first() else {
+                return Ok(None);
+            };
             match globs.len() {
                 1 => format!("leased {}", path(first)),
                 n => format!("leased {} and {} more", path(first), n - 1),
             }
         }
-        EventType::AskCreated => format!("asked the user (ask {})", p.get("id")?),
-        EventType::AskAnswered => format!("answered ask {}", p.get("id")?),
-        _ => return None,
-    })
+        EventType::AskCreated => {
+            let Some(id) = p.get("id") else {
+                return Ok(None);
+            };
+            format!("asked the user (ask {id})")
+        }
+        EventType::AskAnswered => {
+            let Some(raw_id) = p.get("id") else {
+                return Ok(None);
+            };
+            let ask = raw_id
+                .as_i64()
+                .map(|id| find_ask(cx, id))
+                .transpose()?
+                .flatten();
+            let task_id = ask
+                .as_ref()
+                .and_then(|a| a.task.as_ref())
+                .or(event.task.as_ref());
+            let preview = ask
+                .as_ref()
+                .and_then(|a| a.answer.as_deref())
+                .and_then(|a| answer_preview(a, RECENT_ANSWER_CHARS));
+            let mut out = format!("answered ask {raw_id}");
+            if let Some(task_id) = task_id {
+                let _ = write!(out, " on {task_id}");
+            }
+            if let Some(preview) = preview {
+                let _ = write!(out, ": {preview}");
+            }
+            out
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(what))
 }
 
 /// How many of the newest events [`recent`] looks through.
@@ -1356,7 +1431,7 @@ fn recent(cx: &Ctx<'_>, agent: &Agent, board: &BoardSlug, seq: i64) -> Result<Ve
         {
             continue;
         }
-        let Some(what) = describe(&event) else {
+        let Some(what) = describe(cx, &event)? else {
             continue;
         };
         out.push(Recent {

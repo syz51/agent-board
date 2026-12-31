@@ -4305,3 +4305,203 @@ async fn primary_board_prefers_live_rights_and_supports_explicit_board_override(
         );
     }
 }
+
+#[tokio::test]
+async fn answered_ask_recent_line_shows_task_and_answer_preview_to_peers() {
+    let t = T::new();
+    t.board("t3code", &[REPO]).await;
+    t.register("t3:asker", Some(REPO), None).await;
+    t.register("t3:peer", Some(REPO), None).await;
+
+    let task = t.task("t3:asker", "t3code", "Run paid evals").await;
+
+    // 1. Short answer on a task-attached ask: peer sees ask id, task id, and full answer in recent.
+    let short_ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some("t3:asker"),
+            Some(json!({
+                "agent": "t3:asker",
+                "board": "t3code",
+                "task": task,
+                "kind": "decision",
+                "question": "Run paid evals now?",
+            })),
+        )
+        .await;
+    let short_answer = "no paid evals until 1 December, schedule a task";
+    let (st, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{}/answer", short_ask["id"]),
+            Some(json!({ "answer": short_answer })),
+        )
+        .await;
+    assert!(st.is_success());
+
+    let peer_snap = text(&snapshot(&t, "t3:peer", "kind=full").await).to_owned();
+    assert!(
+        peer_snap.contains(&format!(
+            " user answered ask {} on {task}: \"{short_answer}\"",
+            short_ask["id"]
+        )),
+        "peer full snapshot must show ask id, task id, and answer in recent:\n{peer_snap}"
+    );
+    assert!(
+        !peer_snap.contains("alerts:"),
+        "peer that did not ask must not receive an asker alert:\n{peer_snap}"
+    );
+
+    // 2. Long multi-line Unicode answer with angle brackets: cut at a UTF-8 char boundary
+    //    within ~120 chars, marked with `…`, single-line, and tag-escaped.
+    let long_ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some("t3:asker"),
+            Some(json!({
+                "agent": "t3:asker",
+                "board": "t3code",
+                "task": task,
+                "kind": "decision",
+                "question": "Details on eval schedule?",
+            })),
+        )
+        .await;
+    let unicode_tail = "暂".repeat(130);
+    let long_answer = format!("Hold <paid>\nevals:\n{unicode_tail}");
+    let (st, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{}/answer", long_ask["id"]),
+            Some(json!({ "answer": long_answer })),
+        )
+        .await;
+    assert!(st.is_success());
+
+    let peer_snap2 = text(&snapshot(&t, "t3:peer", "kind=full").await).to_owned();
+    let expected_prefix = format!(
+        " user answered ask {} on {task}: \"Hold \\u003cpaid\\u003e evals: ",
+        long_ask["id"]
+    );
+    let recent_line = peer_snap2
+        .lines()
+        .find(|line| line.contains(&expected_prefix))
+        .unwrap_or_else(|| {
+            panic!("expected recent line with prefix {expected_prefix:?} in:\n{peer_snap2}")
+        });
+    assert!(
+        recent_line.ends_with("…\""),
+        "over-length answer must be marked as cut with ellipsis:\n{recent_line}"
+    );
+    assert!(
+        !recent_line.contains("<paid>"),
+        "angle brackets must be escaped:\n{recent_line}"
+    );
+    let quoted_start = recent_line.find(": \"").unwrap() + 2;
+    let quoted_preview = &recent_line[quoted_start..];
+    assert!(
+        quoted_preview.chars().count() <= 122,
+        "quoted preview exceeded 120+2 chars ({}): {quoted_preview}",
+        quoted_preview.chars().count()
+    );
+
+    // 3. Exact 120-char answer is not cut; 121-char answer is cut to 119 chars + `…`.
+    let exact_120 = "a".repeat(120);
+    let exact_ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some("t3:asker"),
+            Some(json!({
+                "agent": "t3:asker",
+                "board": "t3code",
+                "task": task,
+                "kind": "decision",
+                "question": "Exact boundary?",
+            })),
+        )
+        .await;
+    let (st, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{}/answer", exact_ask["id"]),
+            Some(json!({ "answer": exact_120 })),
+        )
+        .await;
+    assert!(st.is_success());
+
+    let over_120 = "b".repeat(121);
+    let over_ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some("t3:asker"),
+            Some(json!({
+                "agent": "t3:asker",
+                "board": "t3code",
+                "task": task,
+                "kind": "decision",
+                "question": "Over boundary?",
+            })),
+        )
+        .await;
+    let (st, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{}/answer", over_ask["id"]),
+            Some(json!({ "answer": over_120 })),
+        )
+        .await;
+    assert!(st.is_success());
+
+    let peer_snap_boundary = text(&snapshot(&t, "t3:peer", "kind=full").await).to_owned();
+    assert!(
+        peer_snap_boundary.contains(&format!(
+            " user answered ask {} on {task}: \"{exact_120}\"",
+            exact_ask["id"]
+        )),
+        "120-char answer must not be cut:\n{peer_snap_boundary}"
+    );
+    let expected_cut = format!("{}…", "b".repeat(119));
+    assert!(
+        peer_snap_boundary.contains(&format!(
+            " user answered ask {} on {task}: \"{expected_cut}\"",
+            over_ask["id"]
+        )),
+        "121-char answer must be cut to 119 chars + ellipsis:\n{peer_snap_boundary}"
+    );
+
+    // 4. Board-level ask (no task): peer sees ask id and answer preview without `on <task>`.
+    let board_ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some("t3:asker"),
+            Some(json!({
+                "agent": "t3:asker",
+                "board": "t3code",
+                "kind": "decision",
+                "question": "Freeze deploys today?",
+            })),
+        )
+        .await;
+    let (st, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{}/answer", board_ask["id"]),
+            Some(json!({ "answer": "yes, freeze until Monday" })),
+        )
+        .await;
+    assert!(st.is_success());
+
+    let peer_snap3 = text(&snapshot(&t, "t3:peer", "kind=full").await).to_owned();
+    assert!(
+        peer_snap3.contains(&format!(
+            " user answered ask {}: \"yes, freeze until Monday\"",
+            board_ask["id"]
+        )),
+        "board-level ask recent line should omit task and show preview:\n{peer_snap3}"
+    );
+}
