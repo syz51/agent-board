@@ -87,6 +87,8 @@ export const board = object({
   home_devices: array(string),
   counts: statusCounts,
   open_asks: integer,
+  /** When the board entered `paused`, or `null` when not paused or from older servers. */
+  paused_at: nullable(timestamp),
   created_at: timestamp,
   updated_at: timestamp,
 });
@@ -1095,6 +1097,7 @@ export const secretPrompt = object({
 });
 
 export type Board = Decoded<typeof board>;
+export type BoardStatus = Board["status"];
 export type BoardKind = Board["kind"];
 export type StatusCounts = Decoded<typeof statusCounts>;
 export type Task = Decoded<typeof task>;

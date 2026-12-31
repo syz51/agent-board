@@ -3,7 +3,8 @@ import { getRouteApi, Link } from "@tanstack/react-router";
 import { createColumnHelper, tableFeatures, useTable } from "@tanstack/react-table";
 import { Fragment, type ReactNode, useEffect, useId, useMemo, useState } from "react";
 import { type ApiFailure, api, type UpdateTaskPatch } from "@/api/client.ts";
-import type { Agent, Priority, Task } from "@/api/schema.ts";
+import type { Agent, Board, BoardStatus, Priority, Task } from "@/api/schema.ts";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { NativeSelectOption } from "@/components/ui/native-select.tsx";
@@ -25,6 +26,7 @@ import {
   PriorityBadge,
   QueryFrame,
   RelTime,
+  StatePill,
   useAgents,
   useTitle,
 } from "@/ui/common.tsx";
@@ -257,8 +259,54 @@ export function BoardScreen() {
       return next;
     });
 
+  const boardsKey = queries.boards().queryKey;
   const boardKey = queries.boardTasks(slug).queryKey;
   const iceboxKey = queries.iceboxTasks(slug).queryKey;
+
+  const statusMutation = useMutation<
+    Board,
+    ApiFailure,
+    Extract<BoardStatus, "active" | "paused">,
+    { prevBoards?: Board[] | undefined }
+  >({
+    mutationFn: fetching((status: Extract<BoardStatus, "active" | "paused">) =>
+      api.setBoardStatus(slug, status),
+    ),
+    async onMutate(nextStatus) {
+      setActionError(null);
+      await queryClient.cancelQueries({ queryKey: boardsKey });
+      const prevBoards = queryClient.getQueryData<Board[]>(boardsKey);
+      const nowIso = new Date().toISOString();
+      if (prevBoards) {
+        queryClient.setQueryData<Board[]>(
+          boardsKey,
+          prevBoards.map((item) =>
+            item.slug === slug
+              ? {
+                  ...item,
+                  status: nextStatus,
+                  paused_at: nextStatus === "paused" ? (item.paused_at ?? nowIso) : null,
+                  updated_at: nowIso,
+                }
+              : item,
+          ),
+        );
+      }
+      return { prevBoards };
+    },
+    onSuccess(updated) {
+      queryClient.setQueryData<Board[]>(boardsKey, (prev) =>
+        prev ? prev.map((item) => (item.slug === updated.slug ? updated : item)) : prev,
+      );
+    },
+    onError(error, _vars, ctx) {
+      if (ctx?.prevBoards) queryClient.setQueryData(boardsKey, ctx.prevBoards);
+      setActionError(error);
+    },
+    onSettled() {
+      void invalidateTags(queryClient, [tags.boards, tags.board(slug)]);
+    },
+  });
 
   const updateMutation = useMutation<
     Task,
@@ -496,6 +544,12 @@ export function BoardScreen() {
         (!filters.parent && activeTab === "icebox" && iceboxTasks.length > 0)));
 
   const isMultiRepo = (board?.repos.length ?? 0) > 1;
+  const canTogglePause = board !== undefined && board.status !== "closed" && board.kind !== "inbox";
+  const pauseTarget: Extract<BoardStatus, "active" | "paused"> =
+    board?.status === "paused" ? "active" : "paused";
+  const showingPauseAction = statusMutation.isPending
+    ? statusMutation.variables === "paused"
+    : board?.status !== "paused";
 
   const hasAnyNonIceboxTask =
     tiers !== null &&
@@ -516,9 +570,45 @@ export function BoardScreen() {
       <PageHeader
         title={<PlainText className="whitespace-normal" text={name} />}
         sub={board?.goal && <PlainText text={board.goal} />}
+        aside={
+          canTogglePause && (
+            <Button
+              type="button"
+              variant={showingPauseAction ? "outline" : "default"}
+              size="sm"
+              disabled={statusMutation.isPending}
+              aria-busy={statusMutation.isPending}
+              onClick={() => statusMutation.mutate(pauseTarget)}
+            >
+              {showingPauseAction && <Icon name="pause" className="size-3.5" />}
+              {statusMutation.isPending
+                ? statusMutation.variables === "paused"
+                  ? "Pausing…"
+                  : "Resuming…"
+                : board.status === "paused"
+                  ? "Resume board"
+                  : "Pause board"}
+            </Button>
+          )
+        }
       >
         {board && board.title !== slug && (
           <span className="ident text-meta text-muted-foreground">{slug}</span>
+        )}
+        {board && board.status !== "active" && (
+          <StatePill state={board.status}>
+            {board.status === "paused" ? (
+              board.paused_at ? (
+                <>
+                  Paused <RelTime at={board.paused_at} />
+                </>
+              ) : (
+                "Paused"
+              )
+            ) : (
+              "Closed"
+            )}
+          </StatePill>
         )}
         {board?.autopilot && (
           <Badge variant="accent" shape="tag">
@@ -572,6 +662,18 @@ export function BoardScreen() {
           Temporary: the server closes this board once it is idle (never while it is paused), and
           deletes it some time after that.
         </p>
+      )}
+      {board?.status === "paused" && (
+        <Alert variant="warn" role="status" className="mb-5">
+          <Icon name="pause" />
+          <AlertTitle className="text-sm font-semibold">Board paused</AlertTitle>
+          <AlertDescription className="text-warn">
+            <p>
+              New claims, autopilot dispatch, and running turns are held until this board is
+              resumed.
+            </p>
+          </AlertDescription>
+        </Alert>
       )}
 
       <BoardAsks slug={slug} />
