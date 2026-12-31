@@ -1588,7 +1588,7 @@ async fn a_quiet_review_on_a_board_nobody_runs_goes_to_who_can_finish_it() {
     }
     let orphan = format!(
         "{id} has sat in review for 25h; its owner is gone and autopilot is off \
-         -> check its PR (no judge runs—merge it once checks pass, or ask the user); once merged, task_claim {id} take=true, then task_done {id}"
+         -> check its PR and acceptance checks (no judge runs—merge the PR once checks pass, or ask the user); once merged and every acceptance check passes, task_claim {id} take=true, then task_done {id}"
     );
 
     // While the owner lives, the reminder is the owner's alone.
@@ -1688,7 +1688,7 @@ async fn a_quiet_review_of_a_left_owner_names_the_one_step_close() {
     let delta = snapshot(&t, peer, "kind=delta").await;
     let want = format!(
         "{id} has sat in review for 25h; its owner is gone and autopilot is off \
-         -> check its PR (no judge runs—merge it once checks pass, or ask the user); once merged, close it with task_done {id} take=true and a pr or a \
+         -> check its PR and acceptance checks (no judge runs—merge the PR once checks pass, or ask the user); once merged and every acceptance check passes, close it with task_done {id} take=true and a pr or a \
          passed check, or board done {id} --take; if it will not merge, drop it with \
          task_update {id} status=dropped reason=<why>, or board update {id} --status dropped \
          --reason <why>"
@@ -1720,7 +1720,7 @@ async fn a_full_snapshot_names_the_reviews_nobody_is_left_to_close() {
     assert!(t.patch(owner, &id, review).await.0.is_success());
     let left = format!(
         "{id} is in review; its owner is gone and autopilot is off -> check its \
-         PR (no judge runs—merge it once checks pass, or ask the user); once merged, close it with task_done {id} take=true"
+         PR and acceptance checks (no judge runs—merge the PR once checks pass, or ask the user); once merged and every acceptance check passes, close it with task_done {id} take=true"
     );
     let full = |agent: &'static str, repo: &'static str| async {
         t.register(agent, Some(repo), None).await;
