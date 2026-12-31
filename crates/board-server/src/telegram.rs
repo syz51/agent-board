@@ -49,12 +49,16 @@ const POLL_SECS: u64 = 25;
 const RETRY: Duration = Duration::from_secs(5);
 /// How often the scheduled alerts are checked.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
+/// Telegram's hard character limit per message.
+const TELEGRAM_MAX_CHARS: usize = 4_096;
 /// Room for the digest, stuck and stalled texts: Telegram takes at most 4,096 characters per message.
 const DIGEST_CHARS: usize = 3_500;
 /// How long after its time a day's digest still goes out once the local date has turned.
 const DIGEST_GRACE_MINS: i64 = 60;
 /// Longest ask question or task title in the digest, in characters.
 const DIGEST_LINE_CHARS: usize = 140;
+/// Longest `task_change.reason` shown in a Telegram ask notification, in characters.
+const ASK_REASON_CHARS: usize = 300;
 
 /// When the scheduled alerts go out, from `[telegram]`.
 #[derive(Debug, Clone)]
@@ -429,6 +433,53 @@ async fn edit_withdrawn(
     Ok(())
 }
 
+/// Summarizes an ask's attached server-verified `change` or `task_change`, returning `None`
+/// for ordinary asks.
+fn ask_action_summary(ask: &board_proto::Ask) -> Option<String> {
+    if ask.change.is_none() && ask.task_change.is_none() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    if let Some(change) = &ask.change {
+        let settings = change.settings();
+        if settings.is_empty() {
+            lines.push(format!("Board {}: board settings update", ask.board));
+        } else {
+            lines.push(format!("Board {}: {settings}", ask.board));
+        }
+    }
+    if let Some(tc) = &ask.task_change {
+        let summary = match &ask.task {
+            Some(task_id) => tc.summary(task_id),
+            None if tc.drop => "drop task".to_owned(),
+            None => String::new(),
+        };
+        let action = if summary.is_empty() {
+            "update task".to_owned()
+        } else {
+            summary
+        };
+        lines.push(format!("Task action: {action}"));
+        if let Some(reason) = tc
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            lines.push(format!(
+                "Reason: {}",
+                crate::text::cut(reason, ASK_REASON_CHARS)
+            ));
+        }
+    }
+    let heading = if ask.status == AskStatus::Open {
+        "Option 1 applies automatically on the server:"
+    } else {
+        "Attached server action:"
+    };
+    Some(format!("{heading}\n{}", lines.join("\n")))
+}
+
 /// Ask `id` and the text of its Telegram message, which tells the user how to answer it
 /// or that it was withdrawn.
 async fn ask_text(state: &AppState, id: i64) -> Result<(board_proto::Ask, String)> {
@@ -450,25 +501,48 @@ async fn ask_text(state: &AppState, id: i64) -> Result<(board_proto::Ask, String
         board_proto::AskKind::Decision => "decision",
         board_proto::AskKind::Action => "action",
     };
-    let mut text = format!(
+    let mut header = format!(
         "Board {} · ask {} ({kind}) from {handle}\n",
         board.slug, ask.id
     );
     if let Some(task) = &task {
-        text.push_str(&format!("Task {}: {}\n", task.id, cut(&task.title)));
+        header.push_str(&format!("Task {}: {}\n", task.id, cut(&task.title)));
     }
-    text.push('\n');
-    text.push_str(&ask.question);
-    text.push_str("\n\n");
+    header.push('\n');
+
+    let action = ask_action_summary(&ask).map(|summary| format!("\n\n{summary}"));
+
+    let mut footer = String::from("\n\n");
     if ask.status == AskStatus::Withdrawn {
-        text.push_str("Withdrawn by the agent; no answer is needed.");
+        footer.push_str("Withdrawn by the agent; no answer is needed.");
     } else if ask.options.is_empty() {
-        text.push_str("Reply to this message to answer.");
+        footer.push_str("Reply to this message to answer.");
     } else {
-        text.push_str("Pick an option, or reply to this message to answer freely.");
+        footer.push_str("Pick an option, or reply to this message to answer freely.");
     }
     if let Some(url) = state.public_url() {
-        text.push_str(&format!("\n{url}/asks/{}", ask.id));
+        footer.push_str(&format!("\n{url}/asks/{}", ask.id));
+    }
+
+    let fixed_chars = header.chars().count()
+        + action.as_deref().map_or(0, |a| a.chars().count())
+        + footer.chars().count();
+    let question = if fixed_chars + ask.question.chars().count() <= TELEGRAM_MAX_CHARS {
+        ask.question.clone()
+    } else if TELEGRAM_MAX_CHARS > fixed_chars {
+        crate::text::cut(&ask.question, TELEGRAM_MAX_CHARS - fixed_chars)
+    } else {
+        String::new()
+    };
+
+    let mut text = header;
+    text.push_str(&question);
+    if let Some(action) = action {
+        text.push_str(&action);
+    }
+    text.push_str(&footer);
+    if text.chars().count() > TELEGRAM_MAX_CHARS {
+        text = crate::text::cut(&text, TELEGRAM_MAX_CHARS);
     }
     Ok((ask, text))
 }
@@ -1514,7 +1588,7 @@ async fn edit_resolved_secret_notice(state: &AppState, bot: &Bot, request_id: &s
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_callback, start_code};
+    use super::{ask_action_summary, parse_callback, start_code};
 
     #[test]
     fn start_commands_carry_one_code() {
@@ -1532,5 +1606,33 @@ mod tests {
         assert_eq!(parse_callback("ask:7"), None);
         assert_eq!(parse_callback("ask:7:1:2"), None);
         assert_eq!(parse_callback("task:7:1"), None);
+    }
+
+    #[test]
+    fn ask_action_summary_omits_whitespace_only_reason() {
+        let ask = board_proto::Ask {
+            id: 1,
+            board: "factory".parse().unwrap(),
+            task: Some("factory-1".parse().unwrap()),
+            agent: "t3:alpha".parse().unwrap(),
+            kind: board_proto::AskKind::Decision,
+            question: "Drop?".into(),
+            options: vec!["Apply: drop factory-1".into(), "Keep".into()],
+            status: board_proto::AskStatus::Open,
+            answer: None,
+            answered_via: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            answered_at: None,
+            change: None,
+            task_change: Some(board_proto::TaskChange {
+                drop: true,
+                reason: Some("  \n\t ".into()),
+            }),
+        };
+        let summary = ask_action_summary(&ask).expect("task_change produces summary");
+        assert_eq!(
+            summary,
+            "Option 1 applies automatically on the server:\nTask action: drop factory-1"
+        );
     }
 }
