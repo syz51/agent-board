@@ -40,6 +40,7 @@ use crate::identity::{
 use crate::local_db::LocalDb;
 use crate::mcp;
 use crate::render;
+use crate::runner::{Clock, system_clock};
 use crate::state::{
     self, AgentLocal, ClosingStep, PendingLaunchStep, SessionLocal, ThreadRead, ToolStart,
 };
@@ -322,9 +323,10 @@ pub async fn run(event: HookEvent, runtime: Runtime, explicit_agent: Option<&str
     } else {
         guard(started.elapsed(), share_override())
     };
+    let clock = system_clock();
     let reply = match tokio::time::timeout(
         guard,
-        handle(event, runtime, explicit_agent, &input, started),
+        handle(event, runtime, explicit_agent, &input, started, &clock),
     )
     .await
     {
@@ -1078,13 +1080,13 @@ fn is_counts_only_delta(text: &str) -> bool {
     saw_open && saw_close && saw_counts
 }
 
-#[allow(clippy::disallowed_methods)] // hook entrypoint wall-clock boundary
 async fn handle(
     event: HookEvent,
     runtime: Runtime,
     explicit_agent: Option<&str>,
     input: &Value,
     started: Instant,
+    clock: &Clock,
 ) -> Result<Reply> {
     let env = |name: &str| std::env::var(name).ok();
     let hooks_disabled = hooks_disabled_by_env(env);
@@ -1129,7 +1131,7 @@ async fn handle(
                 if let Some(ref resolved) = transcript_resolved {
                     finalize_antigravity_transcript_cache(&home, event, session, resolved);
                 }
-                let now = Utc::now();
+                let now = clock();
                 let managed_agent = format!("t3:{parent}").parse::<AgentId>().ok();
                 if runtime == Runtime::Antigravity
                     && let Some(ref agent_id) = managed_agent
@@ -1150,8 +1152,33 @@ async fn handle(
         }
         return Ok(Reply::Nothing);
     }
-    let mut steps = Steps::new(event, started);
     let home = Home::from_env()?;
+    handle_in(
+        home,
+        event,
+        runtime,
+        explicit_agent,
+        input,
+        started,
+        hooks_disabled,
+        clock,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_in(
+    home: Home,
+    event: HookEvent,
+    runtime: Runtime,
+    explicit_agent: Option<&str>,
+    input: &Value,
+    started: Instant,
+    hooks_disabled: bool,
+    clock: &Clock,
+) -> Result<Reply> {
+    let env = |name: &str| std::env::var(name).ok();
+    let mut steps = Steps::new(event, started);
     let shell_call = (input["tool_name"] == SHELL_TOOL)
         .then(|| input["tool_use_id"].as_str().filter(|s| !s.is_empty()))
         .flatten();
@@ -1163,7 +1190,7 @@ async fn handle(
             return Ok(reply);
         }
         if launch::is_launch(input) {
-            let reply = launch::check(&home, runtime, explicit_agent, input).await?;
+            let reply = launch::check(&home, runtime, explicit_agent, input, clock).await?;
             if reply != Reply::Nothing {
                 return Ok(reply);
             }
@@ -1178,7 +1205,7 @@ async fn handle(
             let session = input["session_id"].as_str().filter(|s| !s.is_empty());
             if let Ok(Some(agent)) =
                 resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), false)
-                && is_managed_local_run(&home, &agent, Utc::now())
+                && is_managed_local_run(&home, &agent, clock())
             {
                 return Ok(Reply::Nothing);
             }
@@ -1220,7 +1247,7 @@ async fn handle(
                             .is_none_or(|parent| parent == s)
                     });
                     if same_or_unset {
-                        local.last_subagent_launch_at = Some(Utc::now());
+                        local.last_subagent_launch_at = Some(clock());
                         state::save_agent(&home, &agent, &local)?;
                     }
                 }
@@ -1241,7 +1268,7 @@ async fn handle(
                 _ => (None, None),
             };
             // After HEAD is read, so a HEAD that moves in between is seen after the call.
-            let at = Utc::now();
+            let at = clock();
             let start = ToolStart { at, git_dir, head };
             state::save_tool_start(&home, runtime, tool_use, &start)?;
         }
@@ -1360,7 +1387,7 @@ async fn handle(
     // touching the relay socket or spawning a Keychain lookup.
     if suppressed_when_managed(event)
         && !hooks_explicitly_enabled_by_env(env)
-        && is_managed_local_run(&home, &agent, Utc::now())
+        && is_managed_local_run(&home, &agent, clock())
     {
         if subagent.is_none()
             && own_thread
@@ -1373,7 +1400,7 @@ async fn handle(
                     | HookEvent::SessionEnd
             ) || (runtime == Runtime::Antigravity && event == HookEvent::SessionStart))
         {
-            let now = Utc::now();
+            let now = clock();
             if runtime == Runtime::Antigravity {
                 let mut local = state::load_agent(&home, &agent);
                 flush_pending_antigravity_launch_steps(
@@ -1389,7 +1416,7 @@ async fn handle(
             }
         }
         if !sync_targets.is_empty() {
-            let now = Utc::now();
+            let now = clock();
             let breaker: Breaker = state::load_named(&home, BREAKER);
             if breaker.open_at(now).is_none() {
                 let resolved = resolve_target_t3_syncs(
@@ -1416,7 +1443,7 @@ async fn handle(
         }
         return Ok(Reply::Nothing);
     }
-    let now = Utc::now();
+    let now = clock();
     let mut local = state::load_agent(&home, &agent);
     if subagent.is_none()
         && runtime == Runtime::Antigravity
@@ -1903,6 +1930,16 @@ async fn handle(
         share.as_millis(),
         if fair { "" } else { ", too little to judge" }
     );
+    let saved_for_direct = hook.relayed.then(|| {
+        (
+            hook.local.clone(),
+            hook.touches.clone(),
+            hook.target_syncs.clone(),
+            hook.stop_said.clone(),
+            hook.stop_closing.clone(),
+            hook.registered,
+        )
+    });
     // `judged`: whether a failure says anything about the server.
     let online = tokio::time::timeout_at(server_deadline, hook.online()).await;
     let (reply, failure, judged) = match online {
@@ -1919,10 +1956,112 @@ async fn handle(
             tracing::debug!("hook {}: {err:#}", event.name());
             (Reply::Nothing, None, true)
         }
-        // The relay did not forward the request: nothing is known about the server.
-        Ok(Err(err)) if relay_failure(&err) == Some(RelayFailure::Refused) => {
-            tracing::debug!("hook {}: {err:#}", event.name());
-            (Reply::Nothing, None, false)
+        // The relay did not forward the request: fall back to calling the server directly
+        // within the remaining budget, or write a durable Trail Rule record if the direct
+        // call cannot run or does not reach the server.
+        Ok(Err(refusal_err)) if relay_failure(&refusal_err) == Some(RelayFailure::Refused) => {
+            tracing::debug!(
+                "hook {}: relay refused request ({refusal_err:#}); trying server directly",
+                event.name()
+            );
+            let direct_attempt = async {
+                let Some(saved) = saved_for_direct else {
+                    return Err("hook was not using the relay".to_owned());
+                };
+                let direct_token =
+                    match tokio::time::timeout_at(server_deadline, spawn_token(&hook.home)).await {
+                        Ok(Ok(Ok(Some(tok)))) => tok,
+                        Ok(Ok(Ok(None))) => {
+                            return Err("no device token available for direct fallback".to_owned());
+                        }
+                        Ok(Ok(Err(err))) => {
+                            return Err(format!("loading device token failed: {err:#}"));
+                        }
+                        Ok(Err(err)) => {
+                            return Err(format!("loading device token task failed: {err}"));
+                        }
+                        Err(_) => {
+                            return Err(
+                                "server budget exhausted while loading device token".to_owned()
+                            );
+                        }
+                    };
+                let remaining =
+                    server_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("server budget exhausted before direct fallback".to_owned());
+                }
+                let direct =
+                    direct_client(server, direct_token, Some(hook.agent.clone()), &connects)
+                        .map_err(|err| format!("building direct client failed: {err:#}"))?
+                        .with_timeout(remaining);
+                let (local, touches, target_syncs, stop_said, stop_closing, registered) = saved;
+                hook.local = local;
+                hook.touches = touches;
+                hook.target_syncs = target_syncs;
+                hook.stop_said = stop_said;
+                hook.stop_closing = stop_closing;
+                hook.registered = registered;
+                hook.client = direct;
+                hook.relayed = false;
+                Ok(tokio::time::timeout_at(server_deadline, hook.online()).await)
+            }
+            .await;
+
+            let record_refusal = |fallback_error: &str| {
+                let record = json!({
+                    "at": hook.now,
+                    "kind": "hook_relay_refused",
+                    "event": event.name(),
+                    "runtime": state::runtime_name(runtime),
+                    "agent": hook.agent,
+                    "cause": format!(
+                        "hook relay refused {}: {refusal_err:#}; direct fallback failed: {fallback_error}",
+                        event.name()
+                    ),
+                    "relay_error": format!("{refusal_err:#}"),
+                    "fallback_error": fallback_error,
+                    "input": hook.input,
+                });
+                if let Err(rec_err) = state::append_relay_refusal(&hook.home, &record) {
+                    tracing::warn!("recording relay refusal trail: {rec_err:#}");
+                }
+            };
+
+            match direct_attempt {
+                Ok(Ok(Ok(reply))) => {
+                    if !matches!(reply, Reply::Halt(_)) {
+                        hook.local.offline_notified = false;
+                    }
+                    (reply, None, true)
+                }
+                Ok(Ok(Err(err))) if crate::client::error_code(&err).is_some() => {
+                    tracing::debug!("hook {} direct fallback: {err:#}", event.name());
+                    (Reply::Nothing, None, true)
+                }
+                Ok(Ok(Err(err))) => {
+                    tracing::debug!("hook {} direct fallback: {err:#}", event.name());
+                    record_refusal(&format!("{err:#}"));
+                    let failure = Failure::of(&err);
+                    (hook.offline(failure), Some(failure), true)
+                }
+                Ok(Err(_)) => {
+                    tracing::debug!(
+                        "hook {} direct fallback: no answer within remaining budget",
+                        event.name()
+                    );
+                    record_refusal("direct fallback timed out before server answered");
+                    (hook.offline(Failure::Slow), Some(Failure::Slow), true)
+                }
+                Err(fallback_reason) => {
+                    tracing::debug!(
+                        "hook {}: direct fallback unavailable: {fallback_reason}",
+                        event.name()
+                    );
+                    record_refusal(&fallback_reason);
+                    (Reply::Nothing, None, false)
+                }
+            }
         }
         Ok(Err(err)) => {
             tracing::debug!("hook {}: {err:#}", event.name());
@@ -4072,12 +4211,19 @@ fn read_log(home: &Home) -> std::process::Stdio {
 /// `board read-thread`: reads `thread` within [`READ_LATER_BUDGET`] and keeps T3's answer,
 /// with the time it asked, for the session's next hooks. Errors go to its log
 /// ([`READ_LOG`]), never to the caller: a later hook reads again.
-#[allow(clippy::disallowed_methods)] // hook entrypoint wall-clock boundary
 pub async fn read_thread(runtime: Runtime, session: &str, thread: &str) {
+    let clock = system_clock();
+    let Ok(home) = Home::from_env() else {
+        tracing::warn!("reading thread {thread}: cannot determine board home");
+        return;
+    };
+    read_thread_in(&home, runtime, session, thread, &clock).await;
+}
+
+async fn read_thread_in(home: &Home, runtime: Runtime, session: &str, thread: &str, clock: &Clock) {
     let read = async {
-        let home = Home::from_env()?;
-        let at = Utc::now();
-        let facts = tokio::time::timeout(READ_LATER_BUDGET, t3_cli(&home).thread_facts(thread))
+        let at = clock();
+        let facts = tokio::time::timeout(READ_LATER_BUDGET, t3_cli(home).thread_facts(thread))
             .await
             .map_err(|_| anyhow::anyhow!("no answer within {READ_LATER_BUDGET:?}"))??;
         let Some(facts) = facts else {
@@ -4092,7 +4238,7 @@ pub async fn read_thread(runtime: Runtime, session: &str, thread: &str) {
             title: facts.title,
             link: facts.link,
         };
-        state::save_thread_read(&home, runtime, session, &read)
+        state::save_thread_read(home, runtime, session, &read)
     };
     if let Err(err) = read.await {
         tracing::warn!("reading thread {thread}: {err:#}");
@@ -8997,5 +9143,68 @@ mod tests {
             annotate_lease_overlaps_with_files(&edited, &one_tracked),
             edited
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_and_read_thread_use_the_injected_clock() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+
+        let fake_t3 = dir.path().join("fake-t3.sh");
+        std::fs::write(
+            &fake_t3,
+            "#!/bin/sh\nprintf '{\"thread\":{\"threadId\":\"t-clock\",\"title\":\"Injected Clock Title\"}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_t3, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = Config {
+            server: Some("http://127.0.0.1:1".into()),
+            device: Some("dev".parse().unwrap()),
+            t3_bin: Some(fake_t3),
+            ..Config::default()
+        };
+        cfg.save(&home).unwrap();
+
+        let fixed: Timestamp = "2030-04-05T06:07:08Z".parse().unwrap();
+        let clock: Clock = std::sync::Arc::new(move || fixed);
+
+        // 1. `handle_in` (PreToolUse shell call) stamps `ToolStart.at` from the injected clock.
+        let input = json!({
+            "session_id": "sess-clock",
+            "cwd": dir.path(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_clock",
+            "tool_input": {"command": "echo hi"},
+        });
+        let reply = handle_in(
+            home.clone(),
+            HookEvent::PreToolUse,
+            Runtime::Claude,
+            Some("claude:sess-clock"),
+            &input,
+            Instant::now(),
+            false,
+            &clock,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, Reply::Nothing);
+        let mark = state::take_tool_start(&home, Runtime::Claude, "toolu_clock")
+            .unwrap()
+            .expect("PreToolUse shell call must save a tool start mark");
+        assert_eq!(mark.at, fixed);
+
+        // 2. `read_thread_in` stamps `ThreadRead.at` from the injected clock.
+        read_thread_in(&home, Runtime::Claude, "sess-clock", "t-clock", &clock).await;
+        let saved = state::load_thread_read(&home, Runtime::Claude, "sess-clock")
+            .expect("read_thread_in must persist ThreadRead");
+        assert_eq!(saved.at, fixed);
+        assert_eq!(saved.thread, "t-clock");
+        assert_eq!(saved.title.as_deref(), Some("Injected Clock Title"));
     }
 }

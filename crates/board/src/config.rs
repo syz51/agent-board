@@ -1810,6 +1810,11 @@ fn store_token_in(
             write_private(&home.token_path(), token.as_bytes())?;
             return Ok(StoredToken { store, note });
         };
+        // Write the fallback file BEFORE deleting any older Keychain entry, so a failed
+        // file write never leaves the device without its previous readable token.
+        std::fs::create_dir_all(home.root())
+            .with_context(|| format!("creating {}", home.root().display()))?;
+        write_private(&home.token_path(), token.as_bytes())?;
         // An older token for this home would still be read before the file.
         keychain.delete(&account);
         let remove = format!(
@@ -1834,6 +1839,10 @@ fn store_token_in(
             text.push_str(&stale);
         }
         note = Some(text);
+        return Ok(StoredToken {
+            store: TokenStore::File,
+            note,
+        });
     }
     std::fs::create_dir_all(home.root())
         .with_context(|| format!("creating {}", home.root().display()))?;
@@ -3233,6 +3242,83 @@ protocol_features = ["v1-json", "sse-v1"]
             .unwrap()
             .as_deref(),
             Some("locked-tok")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_token_file_write_leaves_the_old_token_readable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Keychain write refused + fallback token file write fails (target path is a
+        //    directory): the old Keychain entry must NOT be deleted and stays readable.
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.token_path()).unwrap();
+        let account = keychain_account_for(&home);
+        let keychain = FakeKeychain {
+            refuse_write: true,
+            ..FakeKeychain::default()
+        };
+        keychain
+            .items
+            .borrow_mut()
+            .insert(account.clone(), "old-keychain-tok".into());
+
+        let err = store_token_in(&home, "new-tok", TokenStore::Keychain, &keychain)
+            .expect_err("writing fallback token over a directory must fail");
+        assert!(
+            format!("{err:#}").contains(&home.token_path().display().to_string()),
+            "{err:#}"
+        );
+        assert_eq!(
+            load_token_from(
+                &home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::Keychain,
+                &keychain,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("old-keychain-tok"),
+            "old Keychain token must remain readable after a failed fallback file write"
+        );
+
+        // 2. File-only token store: a failed write into a read-only home leaves the
+        //    existing token file readable.
+        let file_home = Home::at(dir.path().join("file-home"));
+        store_token_in(
+            &file_home,
+            "old-file-tok",
+            TokenStore::File,
+            &FakeKeychain::default(),
+        )
+        .unwrap();
+        std::fs::set_permissions(file_home.root(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = store_token_in(
+            &file_home,
+            "new-file-tok",
+            TokenStore::File,
+            &FakeKeychain::default(),
+        );
+        std::fs::set_permissions(file_home.root(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            err.is_err(),
+            "writing token into read-only home dir must fail"
+        );
+        assert_eq!(
+            load_token_from(
+                &file_home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::File,
+                &FakeKeychain::default(),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("old-file-tok"),
+            "old file token must remain readable after a failed atomic write"
         );
     }
 

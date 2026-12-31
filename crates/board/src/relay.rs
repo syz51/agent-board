@@ -785,7 +785,7 @@ async fn status(State(up): State<Arc<Upstream>>) -> Response {
             tracing::warn!("hook relay: {err:#}");
             refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "the hook relay cannot load this device's login; hooks call the server directly until board watch is restarted",
+                "the hook relay cannot load this device's login; hooks call the server directly until the login can be loaded again",
             )
         }
     }
@@ -1059,7 +1059,9 @@ async fn relay(State(up): State<Arc<Upstream>>, req: Request) -> Response {
     // Retry once on transient upstream failures so a single Tailscale/DERP TLS EOF, fast
     // connect reset, stale kept-alive socket, or reverse-proxy restart blip does not trip
     // the device-wide 60s offline breaker and inject PreInvocation warnings:
-    // - Stale kept-alive connection closed on reuse (`!is_timeout && !is_connect`): immediate.
+    // - Stale kept-alive connection closed on reuse / early EOF (`!is_timeout && !is_connect`):
+    //   immediate, ONLY for idempotent GETs — never for POST/writes, because a lost answer
+    //   after sending bytes may have applied the write.
     // - Fast connect error (`is_connect() && !is_timeout()`, safe for all methods because no
     //   HTTP request bytes were sent): bounded `RETRY_BACKOFF` then one retry on a fresh
     //   connection. Connect timeouts (`is_connect() && is_timeout()`) are NOT retried so a
@@ -1067,8 +1069,8 @@ async fn relay(State(up): State<Arc<Upstream>>, req: Request) -> Response {
     // - Transient reverse-proxy 502/503 (and 504 on non-cursor GETs) on idempotent GETs:
     //   bounded `RETRY_BACKOFF` then one retry.
     let answer = match send().await {
-        Err(err) if !err.is_timeout() && !err.is_connect() => {
-            tracing::debug!("hook relay: retrying immediately after {err}");
+        Err(err) if parts.method == Method::GET && !err.is_timeout() && !err.is_connect() => {
+            tracing::debug!("hook relay: retrying GET {path} immediately after {err}");
             send().await
         }
         Err(err) if err.is_connect() && !err.is_timeout() => {

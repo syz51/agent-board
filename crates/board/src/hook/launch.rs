@@ -27,7 +27,6 @@ use board_proto::{
     AddNote, AgentId, Board, BoardSlug, BoardStatus, NoteKind, Runtime, TaskId, TaskStatus,
     Timestamp,
 };
-use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -36,6 +35,7 @@ use crate::client::{Client, TaskQuery};
 use crate::config::{Config, Home};
 use crate::daemon::device;
 use crate::identity::{RepoInfo, T3_THREAD_ENV, resolve_agent};
+use crate::runner::Clock;
 use crate::state;
 
 /// The interactive-host / T3 tools that start a session/thread, as their MCP servers name them.
@@ -314,14 +314,14 @@ pub(super) async fn check(
     runtime: Runtime,
     explicit_agent: Option<&str>,
     input: &Value,
+    clock: &Clock,
 ) -> Result<Reply> {
     let config = Config::load(home)?;
     let Ok((server, device_name)) = config.require_login() else {
         return Ok(Reply::Nothing);
     };
     let session = input["session_id"].as_str().filter(|s| !s.is_empty());
-    #[allow(clippy::disallowed_methods)] // hook wall-clock boundary
-    let at = Utc::now();
+    let at = clock();
     let thread = std::env::var(T3_THREAD_ENV).ok();
     let thread = thread.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let tool = input["tool_name"].as_str().unwrap_or_default();
