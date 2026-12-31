@@ -1740,3 +1740,267 @@ async fn task_change_ask_validation_and_stale_closed_states() {
         "{detail}"
     );
 }
+
+#[tokio::test]
+async fn creating_an_ask_on_a_closed_task_is_refused_with_next_hint() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+
+    // 1. Done task without task_change is refused with 400 invalid_transition + reopen hint.
+    let done_tid = t.task(A, "factory", "Already finished").await;
+    assert!(t.claim(A, &done_tid).await.0.is_success());
+    let (s, v) = t
+        .done(
+            A,
+            &done_tid,
+            json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let (status, code, err) = t
+        .fail(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "task": done_tid,
+                "kind": "decision",
+                "question": "Follow-up on done task?",
+            })),
+        )
+        .await;
+    assert_eq!(
+        (status, code.as_str()),
+        (400, "invalid_transition"),
+        "{err}"
+    );
+    assert!(
+        err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("done") && m.contains(&done_tid)),
+        "{err}"
+    );
+    assert!(
+        err["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("status=open") && n.contains("without a task")),
+        "{err}"
+    );
+
+    // 2. Dropped task without task_change is refused with 400 invalid_transition + reopen hint.
+    let dropped_tid = t.task(A, "factory", "Already dropped").await;
+    let ver = t.get_task(&dropped_tid).await["version"].as_i64().unwrap();
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{dropped_tid}"),
+        Some(A),
+        Some(json!({ "agent": A, "version": ver, "status": "dropped" })),
+    )
+    .await;
+
+    let (status, code, err) = t
+        .fail(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "task": dropped_tid,
+                "kind": "decision",
+                "question": "Follow-up on dropped task?",
+            })),
+        )
+        .await;
+    assert_eq!(
+        (status, code.as_str()),
+        (400, "invalid_transition"),
+        "{err}"
+    );
+    assert!(
+        err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("dropped") && m.contains(&dropped_tid)),
+        "{err}"
+    );
+    assert!(
+        err["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("status=open") && n.contains("without a task")),
+        "{err}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM asks"), 0);
+
+    // 3. Reopening the task allows creating an ask on it again, and board-level asks still work.
+    let ver = t.get_task(&done_tid).await["version"].as_i64().unwrap();
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{done_tid}"),
+        Some(A),
+        Some(json!({ "agent": A, "version": ver, "status": "open" })),
+    )
+    .await;
+    let reopened_ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "task": done_tid,
+                "kind": "decision",
+                "question": "Now reopened?",
+            })),
+        )
+        .await;
+    assert_eq!(reopened_ask["status"], "open");
+}
+
+#[tokio::test]
+async fn answer_inner_enforces_status_open_guard() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "kind": "decision",
+                "question": "Raise parallel_tasks to 2?",
+                "options": ["Keep at 1"],
+                "change": { "parallel_tasks": 2 },
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+
+    // Provision a scoped `--approver` token to exercise `answer_approved` -> `answer_inner`.
+    let approver = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "guard-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(approver.0.as_u16(), 200, "{}", approver.1);
+    let approver_bearer = format!("Bearer {}", approver.1["token"].as_str().unwrap());
+
+    // Simulate the ask leaving `open` AFTER `require_open` succeeds and BEFORE `answer_inner`'s
+    // `UPDATE asks ... WHERE id = ?1 AND status = 'open'` executes (triggered by `touch_agent`).
+    t.exec(&format!(
+        "CREATE TRIGGER test_withdraw_before_answer AFTER UPDATE ON agents \
+         WHEN NEW.id = '{A}' BEGIN \
+             UPDATE asks SET status = 'withdrawn' WHERE id = {ask_id} AND status = 'open'; \
+         END"
+    ));
+
+    let (s, err) = t
+        .send(
+            "POST",
+            &format!("/v1/asks/{ask_id}/approved"),
+            &[
+                ("authorization", approver_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "Yes, bump parallel_tasks to 2",
+                "answer": "Apply: parallel_tasks=2",
+            })),
+        )
+        .await;
+    t.exec("DROP TRIGGER test_withdraw_before_answer");
+
+    assert_eq!(
+        (s.as_u16(), err["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{err}"
+    );
+    assert!(
+        err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("already withdrawn")),
+        "expected SQL status='open' guard to detect in-tx withdrawal: {err}"
+    );
+    assert!(
+        err["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("/v1/asks?status=open")),
+        "{err}"
+    );
+
+    // The SQL guard aborted the transaction (rolling back the trigger's change too),
+    // preventing answering, emitting ask_answered, or applying the attached board change.
+    let got = t.ok("GET", &format!("/v1/asks/{ask_id}"), None, None).await;
+    assert_eq!(got["status"], "open", "{got}");
+    assert!(got["answer"].is_null(), "{got}");
+    let board = t.ok("GET", "/v1/boards/factory", None, None).await;
+    assert_eq!(board["parallel_tasks"], 1, "{board}");
+    let events = t.ok("GET", "/v1/events?since=0", None, None).await;
+    assert!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["type"] != "ask_answered"),
+        "guard failure must not emit ask_answered: {events}"
+    );
+
+    // Withdrawing and then attempting to answer via both /answer and /approved is also refused.
+    t.ok(
+        "POST",
+        &format!("/v1/asks/{ask_id}/withdraw"),
+        Some(A),
+        Some(json!({ "agent": A })),
+    )
+    .await;
+    let (s, err) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": "Apply: parallel_tasks=2" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), err["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{err}"
+    );
+    let (s, err) = t
+        .send(
+            "POST",
+            &format!("/v1/asks/{ask_id}/approved"),
+            &[
+                ("authorization", approver_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "Yes, bump parallel_tasks to 2",
+                "answer": "Apply: parallel_tasks=2",
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), err["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{err}"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{ask_id}"), None, None).await["status"],
+        "withdrawn"
+    );
+    assert_eq!(
+        t.ok("GET", "/v1/boards/factory", None, None).await["parallel_tasks"],
+        1
+    );
+}
