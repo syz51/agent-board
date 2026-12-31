@@ -1589,6 +1589,10 @@ pub struct LsArgs {
     /// Only tasks on this board (same as positional `[BOARD]`).
     #[arg(long, value_name = "BOARD", conflicts_with = "board_pos")]
     board: Option<BoardSlug>,
+    /// List tasks across all boards (the default when no board is named; conflicts with
+    /// `--board` and positional `[BOARD]`).
+    #[arg(long)]
+    all_boards: bool,
     /// Only tasks with one of these statuses. Accepts comma-separated lists or repeated
     /// flags (`--status open,doing,blocked`); use `--open` to list all non-closed statuses
     /// or `--done` for done tasks.
@@ -2691,6 +2695,16 @@ impl Command {
     /// ids) before any request is sent.
     fn check_cli_guards(&self) -> Result<()> {
         match self {
+            Self::Ls(a) => {
+                if a.all_boards && a.resolved_board().is_some() {
+                    let flag = if a.board.is_some() {
+                        "--board"
+                    } else {
+                        "a board argument"
+                    };
+                    bail!("{flag} and --all-boards name different lists: pass one of them");
+                }
+            }
             Self::Show { ids, board, .. } | Self::Rank { ids, board, .. } => {
                 check_task_board(board.as_ref(), ids)?;
             }
@@ -6895,6 +6909,59 @@ mod tests {
         let conflict =
             try_parse_from(["board", "ls", "agent-board", "--board", "agent-board"]).unwrap_err();
         assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        // `board ls --all-boards` parses and conflicts with `--board` and positional `<BOARD>`.
+        for argv in [
+            &["board", "ls", "--all-boards"][..],
+            &["board", "list", "--all-boards", "--open"],
+            &[
+                "board",
+                "ls",
+                "--json",
+                "--all-boards",
+                "--search",
+                "worktree",
+            ],
+        ] {
+            let cli = try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            cli.command
+                .check_cli_guards()
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Command::Ls(ls) = cli.command else {
+                panic!("expected Ls for {argv:?}");
+            };
+            assert!(ls.all_boards, "{argv:?}");
+            assert!(ls.resolved_board().is_none(), "{argv:?}");
+        }
+        for (argv, expected_board_label) in [
+            (
+                &["board", "ls", "--all-boards", "--board", "factory"][..],
+                "--board",
+            ),
+            (
+                &["board", "ls", "--board", "factory", "--all-boards"],
+                "--board",
+            ),
+            (
+                &["board", "ls", "--all-boards", "factory"],
+                "a board argument",
+            ),
+        ] {
+            let cli = try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
+            assert!(
+                err.contains(expected_board_label)
+                    && err.contains("--all-boards")
+                    && err.contains("name different lists"),
+                "{argv:?}: {err}"
+            );
+        }
+        let mut cmd = command();
+        let ls_help = cmd
+            .try_get_matches_from_mut(["board", "ls", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(ls_help.contains("--all-boards"), "{ls_help}");
 
         // `board approved answer` and `board answer` accept both positional and `--answer`.
         for argv in [
