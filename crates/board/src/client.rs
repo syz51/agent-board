@@ -740,6 +740,8 @@ pub struct SnapshotQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<i64>,
     pub format: SnapshotFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
 }
 
 /// `GET /v1/errors` filters; absent ones are left out.
@@ -3392,6 +3394,7 @@ mod tests {
             kind: SnapshotKind::Delta,
             since: None,
             format: SnapshotFormat::Lines,
+            board: None,
         };
         let err = client.snapshot(&snap_q).await.unwrap_err();
         assert!(is_transient_body_error(&err), "{err:#}");

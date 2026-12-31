@@ -4051,3 +4051,80 @@ fn task_list_refuses_unknown_board_with_same_not_found_as_task_add() {
     drop(mcp);
     server_handle.abort();
 }
+
+#[test]
+fn board_snapshot_accepts_optional_board_slug() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(
+            board_proto::SnapshotKind::Full,
+            "<board board=\"beta\">ok</board>",
+            11,
+        ),
+    );
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Schema declares optional board slug parameter.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let snap_tool = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "board_snapshot")
+        .unwrap();
+    let board_prop = &snap_tool["inputSchema"]["properties"]["board"];
+    assert_eq!(board_prop["type"], "string", "{snap_tool}");
+    assert!(board_prop["maxLength"].as_u64().is_some(), "{snap_tool}");
+    let required = snap_tool["inputSchema"]
+        .get("required")
+        .and_then(Value::as_array);
+    assert!(
+        required.is_none_or(|r| !r.iter().any(|v| v == "board")),
+        "board must be optional: {snap_tool}"
+    );
+
+    // Omitting board omits the query parameter.
+    let res1 = mcp.call(3, "board_snapshot", json!({}));
+    assert_eq!(res1["isError"], false, "{res1}");
+    assert_eq!(text(&res1), "<board board=\"beta\">ok</board>");
+    let reqs = stub.requests_to("GET /v1/snapshot");
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        !reqs[0].query_pairs().contains_key("board"),
+        "{:?}",
+        reqs[0]
+    );
+
+    // Passing board forwards ?board=<slug> to GET /v1/snapshot.
+    let res2 = mcp.call(4, "board_snapshot", json!({"board": "beta"}));
+    assert_eq!(res2["isError"], false, "{res2}");
+    let reqs = stub.requests_to("GET /v1/snapshot");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[1].query_pairs().get("board").map(String::as_str),
+        Some("beta"),
+        "{:?}",
+        reqs[1]
+    );
+
+    // Invalid board slug is rejected before sending a server request.
+    let res3 = mcp.call(5, "board_snapshot", json!({"board": "NOT A SLUG!"}));
+    assert_eq!(res3["isError"], true, "{res3}");
+    assert_eq!(stub.requests_to("GET /v1/snapshot").len(), 2);
+}

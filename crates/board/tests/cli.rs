@@ -730,10 +730,16 @@ fn add_feedback_ask_answer_log_and_snapshot_send_their_bodies() {
         (
             q["agent"].as_str(),
             q["kind"].as_str(),
-            q["format"].as_str()
+            q["format"].as_str(),
+            q.get("board").map(String::as_str),
         ),
-        (ME, "full", "lines")
+        (ME, "full", "lines", None)
     );
+
+    let out = e.run(&["snapshot", "--board", "beta"]);
+    assert_eq!(stdout(&out).trim(), "<board>x</board>");
+    let q = e.stub.requests_to("GET /v1/snapshot")[1].query_pairs();
+    assert_eq!(q.get("board").map(String::as_str), Some("beta"));
 }
 
 #[test]

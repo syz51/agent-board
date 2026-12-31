@@ -179,14 +179,23 @@ const TOOLS: &[ToolSpec] = &[
             "Your board state: you, counts, your tasks, handoff, alerts, peers in this repo, ready tasks and recent events.",
         ),
         params: || {
-            vec![(
-                "kind",
-                one_of(
-                    &["full", "delta", "alerts"],
-                    "full (default), delta since last call, or alerts only.",
+            vec![
+                (
+                    "kind",
+                    one_of(
+                        &["full", "delta", "alerts"],
+                        "full (default), delta since last call, or alerts only.",
+                    ),
+                    false,
                 ),
-                false,
-            )]
+                (
+                    "board",
+                    board_arg(
+                        "Board slug. Defaults to your active task's, judge/run, or repo board.",
+                    ),
+                    false,
+                ),
+            ]
         },
     },
     ToolSpec {
@@ -1516,7 +1525,7 @@ impl BoardMcp {
                     SnapshotKind::Full => None,
                     _ => crate::state::load_agent(&ctx.home, ctx.agent()?).seq,
                 };
-                let out = ops::snapshot(&ctx, kind, SnapshotFormat::Lines, since).await?;
+                let out = ops::snapshot(&ctx, kind, SnapshotFormat::Lines, since, a.board).await?;
                 if let Some(seq) = out.json["seq"].as_i64() {
                     let agent = ctx.agent()?;
                     let mut local = crate::state::load_agent(&ctx.home, agent);
@@ -1990,6 +1999,7 @@ fn arg_hint(name: &str) -> String {
 #[serde(deny_unknown_fields)]
 struct SnapshotArgs {
     kind: Option<SnapshotKind>,
+    board: Option<BoardSlug>,
 }
 
 #[derive(Deserialize)]

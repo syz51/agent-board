@@ -1120,6 +1120,9 @@ pub enum Command {
         /// header, used with `--kind delta`).
         #[arg(long)]
         since: Option<i64>,
+        /// Board slug to snapshot instead of your default board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
     },
     /// Report something in a setup that cost a step: the server files a feedback item, or
     /// adds the report to the live one with the same signature.
@@ -3685,7 +3688,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             kind,
             format,
             since,
-        } => ops::snapshot(&ctx()?, kind, format, since).await?,
+            board,
+        } => ops::snapshot(&ctx()?, kind, format, since, board).await?,
         Command::Feedback {
             about,
             activity,
