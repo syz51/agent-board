@@ -294,10 +294,16 @@ export function BoardScreen() {
           nextStatus === "done" || nextStatus === "dropped"
             ? false
             : (patch.expedited ?? item.expedited);
+        const nextWaitForDevice =
+          nextStatus === "done" || nextStatus === "dropped"
+            ? null
+            : patch.wait_for_device !== undefined
+              ? patch.wait_for_device
+              : item.wait_for_device;
         const nextReady =
           nextStatus === "open" && nextCooled === null && !nextProposal
             ? item.proposal && !nextProposal
-              ? item.wait_for_device === null &&
+              ? nextWaitForDevice === null &&
                 (item.owner === null || item.owner_stale) &&
                 item.blockers.every((id) => done.has(id)) &&
                 (item.not_before === null || Date.parse(item.not_before) <= now)
@@ -314,6 +320,7 @@ export function BoardScreen() {
           is_proposal: nextIsProposal,
           proposal: nextProposal,
           expedited: nextExpedited,
+          wait_for_device: nextWaitForDevice,
           repo: patch.repo !== undefined ? patch.repo : item.repo,
           ready: nextReady,
           updated_at: updatedAt,
@@ -1727,6 +1734,18 @@ function TaskMain({ task, done, now, showRepo }: TaskRowData) {
           <Icon name="clock" className="size-3.5 flex-none" />
           <span>
             waits until <DayTime at={waitsUntil} now={now} />
+          </span>
+        </span>
+      )}
+      {task.wait_for_device && (
+        <span
+          className={DEPENDENCY}
+          data-dependency="device"
+          title={`Waiting for device ${task.wait_for_device} to come online`}
+        >
+          <Icon name="fleet" className="size-3.5 flex-none" />
+          <span>
+            waits for <PlainText text={task.wait_for_device} />
           </span>
         </span>
       )}

@@ -721,4 +721,124 @@ describe("a task's page", () => {
       capabilities.map((cap) => `Runner capability required: ${cap}`),
     );
   });
+
+  test("omits Waits for device row and Clear device wait button when wait_for_device is null", async () => {
+    await renderRoute("/tasks/factory-12", { seed: seed("factory-12") });
+    const aside = await waitFor(() => screen.getByRole("complementary", { name: "Properties" }));
+    expect(within(aside).queryByText("Waits for device")).toBeNull();
+    expect(aside.querySelector("[data-field=wait_for_device]")).toBeNull();
+    expect(within(aside).queryByRole("button", { name: "Clear device wait" })).toBeNull();
+  });
+
+  test("displays Waits for device and clears it via PATCH { wait_for_device: null } on non-closed tasks", async () => {
+    const localState = new DevState(() => now);
+    const calls: { url: string; method: string | undefined; body: string | undefined }[] = [];
+    const original = globalThis.fetch;
+    localState.updateTask("factory-15", {
+      version: localState.task("factory-15").task.version,
+      wait_for_device: "laptop-pro",
+    });
+    const waitingDetail = localState.task("factory-15");
+    expect(waitingDetail.task.wait_for_device).toBe("laptop-pro");
+    expect(waitingDetail.task.ready).toBe(false);
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, body });
+      if (url === "/v1/tasks/factory-15" && init?.method === "PATCH") {
+        return Response.json(localState.updateTask("factory-15", JSON.parse(body ?? "{}")));
+      }
+      if (url === "/v1/tasks/factory-15" && (!init?.method || init.method === "GET")) {
+        return Response.json(localState.task("factory-15"));
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      await renderRoute("/tasks/factory-15", {
+        seed: (client) => {
+          client.setQueryData(queries.boards().queryKey, localState.boards());
+          client.setQueryData(queries.openAsks().queryKey, []);
+          client.setQueryData(queries.agents().queryKey, localState.agents(none));
+          client.setQueryData(queries.devices().queryKey, []);
+          client.setQueryData(queries.task("factory-15").queryKey, waitingDetail);
+          client.setQueryData(
+            queries.boardTasks("factory").queryKey,
+            localState.tasks(new URLSearchParams({ board: "factory" })),
+          );
+        },
+      });
+
+      const aside = await waitFor(() => screen.getByRole("complementary", { name: "Properties" }));
+      expect(within(aside).getByText("Waits for device")).toBeTruthy();
+      expect(aside.querySelector("[data-field=wait_for_device]")?.textContent).toBe("laptop-pro");
+
+      const clearButton = within(aside).getByRole("button", { name: "Clear device wait" });
+      fireEvent.click(clearButton);
+
+      await waitFor(() => {
+        expect(calls.some((c) => c.method === "PATCH" && c.url === "/v1/tasks/factory-15")).toBe(
+          true,
+        );
+      });
+      const patch = calls.find((c) => c.method === "PATCH" && c.url === "/v1/tasks/factory-15");
+      expect(JSON.parse(patch?.body ?? "{}")).toEqual({
+        agent: "user",
+        version: waitingDetail.task.version,
+        wait_for_device: null,
+      });
+
+      await waitFor(() => {
+        expect(aside.querySelector("[data-field=wait_for_device]")).toBeNull();
+        expect(within(aside).queryByRole("button", { name: "Clear device wait" })).toBeNull();
+      });
+      expect(localState.task("factory-15").task.wait_for_device).toBeNull();
+      expect(localState.task("factory-15").task.ready).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test("exposes Clear device wait on review tasks waiting for a device", async () => {
+    const baseDetail = state.task("factory-13");
+    expect(baseDetail.task.status).toBe("review");
+
+    await renderRoute("/tasks/factory-13", {
+      seed: (client) => {
+        seed("factory-13")(client);
+        client.setQueryData(queries.task("factory-13").queryKey, {
+          ...baseDetail,
+          task: { ...baseDetail.task, wait_for_device: "mac-air" },
+        });
+      },
+    });
+
+    const aside = await waitFor(() => screen.getByRole("complementary", { name: "Properties" }));
+    expect(aside.querySelector("[data-field=wait_for_device]")?.textContent).toBe("mac-air");
+    expect(within(aside).getByRole("button", { name: "Clear device wait" })).toBeTruthy();
+  });
+
+  test("hides Clear device wait on closed tasks and escapes hostile device names", async () => {
+    const doneDetail = state.task("factory-9");
+    expect(doneDetail.task.status).toBe("done");
+
+    const { container } = await renderRoute("/tasks/factory-9", {
+      seed: (client) => {
+        seed("factory-9")(client);
+        client.setQueryData(queries.task("factory-9").queryKey, {
+          ...doneDetail,
+          task: { ...doneDetail.task, wait_for_device: "box<script>alert(1)</script>" },
+        });
+      },
+    });
+
+    const aside = await waitFor(() => screen.getByRole("complementary", { name: "Properties" }));
+    expect(container.querySelector("script")).toBeNull();
+    const field = aside.querySelector("[data-field=wait_for_device]");
+    expect(
+      [...(field?.querySelectorAll("code.raw-tag") ?? [])].map((node) => node.textContent),
+    ).toEqual(["<script>", "</script>"]);
+    expect(within(aside).queryByRole("button", { name: "Clear device wait" })).toBeNull();
+  });
 });

@@ -61,6 +61,37 @@ describe("task rows", () => {
     const item = await row({ ...base, status: "open", not_before: "2026-11-01T00:00:00Z" });
     expect(item.querySelector("[data-dependency=date]")).toBeNull();
   });
+
+  test("a task waiting on a device shows muted text, not a badge", async () => {
+    const item = await row({ ...base, status: "open", wait_for_device: "laptop-pro" });
+    const device = item.querySelector("[data-dependency=device]");
+    expect(device?.textContent).toBe("waits for laptop-pro");
+    expect(device?.getAttribute("title")).toBe("Waiting for device laptop-pro to come online");
+    expect(device?.closest("[data-slot=badge]")).toBeNull();
+  });
+
+  test("a review task waiting on a device also renders the device wait", async () => {
+    const item = await row({ ...base, status: "review", wait_for_device: "mac-air" });
+    expect(item.querySelector("[data-dependency=device]")?.textContent).toBe("waits for mac-air");
+  });
+
+  test("omits the device wait indicator when wait_for_device is null", async () => {
+    const item = await row({ ...base, status: "open", wait_for_device: null });
+    expect(item.querySelector("[data-dependency=device]")).toBeNull();
+  });
+
+  test("escapes HTML-like tags in wait_for_device as inert raw-tag chips", async () => {
+    const item = await row({
+      ...base,
+      status: "open",
+      wait_for_device: "dev<script>alert(1)</script>",
+    });
+    const device = item.querySelector("[data-dependency=device]");
+    expect(item.querySelector("script")).toBeNull();
+    expect(
+      [...(device?.querySelectorAll("code.raw-tag") ?? [])].map((node) => node.textContent),
+    ).toEqual(["<script>", "</script>"]);
+  });
 });
 
 describe("formatDay", () => {
