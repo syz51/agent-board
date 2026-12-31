@@ -395,6 +395,8 @@ fn post_tool_use_records_touches_warns_on_overlap_and_throttles_heartbeats() {
                 at: chrono::Utc::now() - chrono::Duration::minutes(3),
                 task: None,
                 your_lease_earlier: None,
+                other_checkout: false,
+                branch: None,
             }],
         },
     );
@@ -1095,6 +1097,8 @@ fn shell_calls_record_the_files_they_changed() {
                 at: chrono::Utc::now() - chrono::Duration::minutes(3),
                 task: None,
                 your_lease_earlier: None,
+                other_checkout: false,
+                branch: None,
             }],
         },
     );
@@ -1188,6 +1192,8 @@ fn shell_calls_record_the_files_they_changed() {
                 at: chrono::Utc::now() - chrono::Duration::minutes(1),
                 task: None,
                 your_lease_earlier: None,
+                other_checkout: false,
+                branch: None,
             }],
         },
     );
@@ -2279,6 +2285,8 @@ fn post_tool_use_edit_hook_tells_earlier_holder_their_lease_holds() {
                     at: chrono::Utc::now() - chrono::Duration::minutes(2),
                     task: Some("acme-104".parse().unwrap()),
                     your_lease_earlier: Some(true),
+                    other_checkout: false,
+                    branch: None,
                 },
                 Overlap {
                     path: "src/lib.rs".into(),
@@ -2288,6 +2296,8 @@ fn post_tool_use_edit_hook_tells_earlier_holder_their_lease_holds() {
                     at: chrono::Utc::now() - chrono::Duration::minutes(10),
                     task: Some("acme-92".parse().unwrap()),
                     your_lease_earlier: Some(false),
+                    other_checkout: false,
+                    branch: None,
                 },
             ],
         },
@@ -2313,6 +2323,88 @@ fn post_tool_use_edit_hook_tells_earlier_holder_their_lease_holds() {
         text.contains(
             "! t3:4c2a leases \"src/lib.rs\" for acme-92 10m ago (earlier than your lease) -> earlier lease holds (t3:4c2a on acme-92): stop or narrow your globs (unless the overlap is only append-only/generated paths or their diff touches only disjoint hunks)"
         ),
+        "{text}"
+    );
+}
+
+#[test]
+fn post_tool_use_words_other_checkout_overlaps_as_merge_risk_and_same_checkout_as_reread() {
+    let e = env();
+    e.agent_ok();
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Alerts, "", 1),
+    );
+    e.stub.on(
+        "POST /v1/touches",
+        TouchResult {
+            overlaps: vec![
+                Overlap {
+                    path: "src/lib.rs".into(),
+                    agent: "t3:other-edit".parse().unwrap(),
+                    handle: "t3:11aa".into(),
+                    via: "touch".into(),
+                    at: chrono::Utc::now() - chrono::Duration::minutes(3),
+                    task: None,
+                    your_lease_earlier: None,
+                    other_checkout: true,
+                    branch: Some("task/acme-10".into()),
+                },
+                Overlap {
+                    path: "src/lib.rs".into(),
+                    agent: "t3:other-lease".parse().unwrap(),
+                    handle: "t3:22bb".into(),
+                    via: "lease".into(),
+                    at: chrono::Utc::now() - chrono::Duration::minutes(5),
+                    task: Some("acme-11".parse().unwrap()),
+                    your_lease_earlier: None,
+                    other_checkout: true,
+                    branch: Some("task/acme-11".into()),
+                },
+                Overlap {
+                    path: "src/lib.rs".into(),
+                    agent: "t3:same-edit".parse().unwrap(),
+                    handle: "t3:33cc".into(),
+                    via: "touch".into(),
+                    at: chrono::Utc::now() - chrono::Duration::minutes(1),
+                    task: None,
+                    your_lease_earlier: None,
+                    other_checkout: false,
+                    branch: Some("main".into()),
+                },
+            ],
+        },
+    );
+    let edit = e.with(
+        "PostToolUse",
+        json!({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": e.repo.join("src/lib.rs"), "old_string": "a", "new_string": "b"},
+            "tool_response": {"filePath": e.repo.join("src/lib.rs"), "success": true},
+            "tool_use_id": "toolu_checkout_wording",
+        }),
+    );
+    let (reply, _) = e.hook("post-tool-use", "claude", edit);
+    let text = context(&reply, "PostToolUse");
+    assert!(
+        text.contains(&format!(
+            "! t3:11aa edited \"src/lib.rs\" (branch \"task/acme-10\") 3m ago -> {}",
+            board_proto::MERGE_RISK_OVERLAP_ACTION
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "! t3:22bb leases \"src/lib.rs\" for acme-11 (branch \"task/acme-11\") 5m ago -> {}",
+            board_proto::MERGE_RISK_OVERLAP_ACTION
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "! t3:33cc edited \"src/lib.rs\" 1m ago -> {}",
+            board_proto::EDIT_OVERLAP_ACTION
+        )),
         "{text}"
     );
 }
@@ -7796,6 +7888,8 @@ fn antigravity_post_tool_use_queues_context_and_flushes_once_on_pre_invocation()
                 at: chrono::Utc::now() - chrono::Duration::minutes(2),
                 task: None,
                 your_lease_earlier: None,
+                other_checkout: false,
+                branch: None,
             }],
         },
     );
@@ -8000,6 +8094,8 @@ fn antigravity_held_pr_update_halts_and_offline_pre_invocation_flushes_pending_s
                 at: chrono::Utc::now() - chrono::Duration::minutes(1),
                 task: None,
                 your_lease_earlier: None,
+                other_checkout: false,
+                branch: None,
             }],
         },
     );

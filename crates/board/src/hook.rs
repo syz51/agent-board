@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use board_proto::{
     AgentId, AgentSource, AgentState, AgentStateUpdate, AgentStopRecord, EDIT_OVERLAP_ACTION,
-    LEASE_OVERLAP_ACTION, PATH_CHARS_MAX, Runtime, Snapshot, SnapshotFormat, SnapshotKind,
-    T3_LINK_PREFIX, TOUCH_PATHS_MAX, TaskStatus, Timestamp, Touches,
+    LEASE_OVERLAP_ACTION, MERGE_RISK_OVERLAP_ACTION, PATH_CHARS_MAX, Runtime, Snapshot,
+    SnapshotFormat, SnapshotKind, T3_LINK_PREFIX, TOUCH_PATHS_MAX, TaskStatus, Timestamp, Touches,
 };
 use chrono::{DateTime, Local, NaiveTime, SubsecRound as _, TimeZone, Utc};
 use clap::ValueEnum;
@@ -2993,12 +2993,16 @@ fn subagent_hold(text: &str, cause: &str) -> String {
 /// alone can act on them. Empty when no such line is left.
 fn subagent_alerts(text: &str) -> String {
     let overlap = |line: &str| {
-        [EDIT_OVERLAP_ACTION, LEASE_OVERLAP_ACTION]
-            .iter()
-            .any(|action| {
-                line.strip_suffix(action)
-                    .is_some_and(|l| l.ends_with(" -> "))
-            })
+        [
+            EDIT_OVERLAP_ACTION,
+            LEASE_OVERLAP_ACTION,
+            MERGE_RISK_OVERLAP_ACTION,
+        ]
+        .iter()
+        .any(|action| {
+            line.strip_suffix(action)
+                .is_some_and(|l| l.ends_with(" -> "))
+        })
     };
     let mut useful = false;
     let lines: Vec<&str> = text
@@ -6813,10 +6817,18 @@ mod tests {
             subagent_alerts(held),
             "<board>\nhold: factory paused -> stop\n</board>"
         );
+        let merge_risk = format!(
+            "<board>\n! t3:a91c edited src/lib.rs (branch task/foo) 2m ago; you edited it 5m ago -> {MERGE_RISK_OVERLAP_ACTION}\n</board>"
+        );
+        assert_eq!(subagent_alerts(&merge_risk), merge_risk);
         // An alert that only quotes an overlap's action is not one.
         let quoted = "<board>\n! t3:a91c changed your task factory-9 (title \"x -> re-read \
                       before editing\") -> task_show factory-9\n</board>";
         assert_eq!(subagent_alerts(quoted), "");
+        let quoted_merge = format!(
+            "<board>\n! t3:a91c changed your task factory-9 (title \"x -> {MERGE_RISK_OVERLAP_ACTION}\") -> task_show factory-9\n</board>"
+        );
+        assert_eq!(subagent_alerts(&quoted_merge), "");
         assert_eq!(subagent_alerts(""), "");
         // With nothing left of the server's text, the subagent's own hold line stands alone.
         let line = subagent_hold("", &hold_cause(&held_snapshot(&["factory"], &[])));
@@ -8942,6 +8954,16 @@ mod tests {
         assert_eq!(
             parse_lease_overlap_globs(&quoted),
             Some(("my dir/*.md".to_owned(), "my dir/search*".to_owned()))
+        );
+        let with_branch = format!(
+            "! t3:e00e leased research/**/search* for guwen-33 (branch task/guwen-33) 5m ago (earlier than your lease research/texts/*.md; earlier lease holds — stop or narrow your globs) -> {LEASE_OVERLAP_ACTION}"
+        );
+        assert_eq!(
+            parse_lease_overlap_globs(&with_branch),
+            Some((
+                "research/**/search*".to_owned(),
+                "research/texts/*.md".to_owned()
+            ))
         );
         let edited = format!(
             "! t3:a91c leased \"src/**\" 1m ago; you edited \"src/lib.rs\" 5m ago -> {LEASE_OVERLAP_ACTION}"
