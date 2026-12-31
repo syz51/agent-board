@@ -234,12 +234,12 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
         "stdio board mcp must expose only canonical host_* tools, not legacy t3_* aliases"
     );
     for tool in tools {
-        // task_claim also states the doing limit, the resume path, the pending-proposal
-        // accept route (DESIGN.md) and who may take a task.
+        // task_claim also states the doing limit, the resume path, the review-blocker
+        // exception, the pending-proposal accept route (DESIGN.md) and who may take a task.
         // task_update also states the open->doing/review task_claim rule and what to file
         // before a release to open.
         let cap = match tool["name"].as_str() {
-            Some("task_claim") => 800,
+            Some("task_claim") => 960,
             Some("task_update") => 420,
             _ => 300,
         };

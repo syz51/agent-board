@@ -399,14 +399,20 @@ const TOOLS: &[ToolSpec] = &[
                     s("Device to wait for online.", SLUG_MAX),
                     false,
                 ),
-                ("claim", b("Start in doing owned by you."), false),
+                (
+                    "claim",
+                    b(
+                        "Start in doing owned by you (refused while a blocker is not done, except a blocker in review that is the task's ancestor or yours).",
+                    ),
+                    false,
+                ),
             ]
         },
     },
     ToolSpec {
         name: "task_claim",
         description: ToolDescription::Static(
-            "Claim a task into doing owned by you (result counts notes to read). Hold no more than your doing limit (snapshot you: line, usually 1): finish or park (review, blocked) current work first, and claim one at a time, never in a parallel batch. Resumes your own or unowned review/blocked task, clearing a blocked_reason you set, unless an open ask or another's holds it. Refused if another live agent owns it. Pending proposals (snapshot \"proposals to review\") cannot be claimed directly: a non-proposer may pass accept=true with verdict (one accept only; never for two-judge proposals), or write a verdict: note + task_update auto=true. take=true takes from a stale owner, ended owner (if you created it), or idle/ended owner (if you delegated it). Release via task_update status=open.",
+            "Claim a task into doing owned by you (result counts notes to read). Hold no more than your doing limit (snapshot you: line, usually 1): finish or park (review, blocked) current work first, and claim one at a time, never in a parallel batch. Resumes your own or unowned review/blocked task, clearing a blocked_reason you set, unless an open ask or another's holds it. Refused if another live agent owns it. A blocker in review that is the task's ancestor or yours does not hold it, so a task done in that blocker's PR can be claimed, set to review and noted with the PR. Pending proposals (snapshot \"proposals to review\") cannot be claimed directly: a non-proposer may pass accept=true with verdict (one accept only; never for two-judge proposals), or write a verdict: note + task_update auto=true. take=true takes from a stale owner, ended owner (if you created it), or idle/ended owner (if you delegated it). Release via task_update status=open.",
         ),
         params: || {
             vec![
@@ -2402,11 +2408,11 @@ mod tests {
         );
         for tool in &tools {
             let description = tool.description.as_deref().unwrap();
-            // task_claim also states the doing limit, the resume path, the pending-proposal
-            // accept route (DESIGN.md) and who may take a task.
+            // task_claim also states the doing limit, the resume path, the review-blocker
+            // exception, the pending-proposal accept route (DESIGN.md) and who may take a task.
             // task_update also says what to file before a release to open.
             let cap = match tool.name.as_ref() {
-                "task_claim" => 800,
+                "task_claim" => 960,
                 "task_update" => 420,
                 _ => 300,
             };
@@ -2506,7 +2512,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 26_500, "tool list: {schemas}");
+        assert!(schemas < 26_850, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -3232,6 +3238,32 @@ mod tests {
         assert_eq!(
             parsed.verdict.as_deref(),
             Some("reproduced on main, size S")
+        );
+    }
+
+    #[test]
+    fn task_claim_and_task_add_claim_name_review_blocker_exception() {
+        let tools = tools();
+        let claim = tools.iter().find(|t| t.name == "task_claim").unwrap();
+        let claim_desc = claim.description.as_deref().unwrap().to_lowercase();
+        assert!(
+            claim_desc.contains("blocker in review")
+                && claim_desc.contains("ancestor")
+                && claim_desc.contains("yours")
+                && claim_desc.contains("pr"),
+            "task_claim description must name the review-blocker exception: {claim_desc}"
+        );
+
+        let add = tools.iter().find(|t| t.name == "task_add").unwrap();
+        let add_claim_desc = add.input_schema["properties"]["claim"]["description"]
+            .as_str()
+            .unwrap()
+            .to_lowercase();
+        assert!(
+            add_claim_desc.contains("blocker in review")
+                && add_claim_desc.contains("ancestor")
+                && add_claim_desc.contains("yours"),
+            "task_add.claim description must name the review-blocker exception: {add_claim_desc}"
         );
     }
 }
