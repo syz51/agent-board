@@ -312,13 +312,14 @@ impl Output {
     }
 }
 
-/// A `not_before` argument: absent leaves it alone (`None`); `none` clears it
-/// (`Some(None)`); otherwise a date (`YYYY-MM-DD`, midnight UTC) or an RFC 3339 time.
+/// A `not_before` argument: absent leaves it alone (`None`); `none`, `null`, or empty clears
+/// it (`Some(None)`); otherwise a date (`YYYY-MM-DD`, midnight UTC) or an RFC 3339 time.
 pub fn parse_not_before(value: Option<&str>) -> Result<Option<Option<Timestamp>>> {
     let Some(value) = value.map(str::trim) else {
         return Ok(None);
     };
-    if value.eq_ignore_ascii_case("none") {
+    if value.is_empty() || value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("null")
+    {
         return Ok(Some(None));
     }
     if let Ok(at) = chrono::DateTime::parse_from_rfc3339(value) {
@@ -4822,7 +4823,16 @@ mod tests {
         ] {
             assert_eq!(parse_since(since, now).unwrap(), at(want), "{since}");
         }
-        for bad in ["", "d", "14w", "-3d", "none", "yesterday", "100000000d"] {
+        for bad in [
+            "",
+            "d",
+            "14w",
+            "-3d",
+            "none",
+            "null",
+            "yesterday",
+            "100000000d",
+        ] {
             assert!(parse_since(bad, now).is_err(), "{bad}");
         }
     }
@@ -4865,6 +4875,7 @@ mod tests {
             "0h",
             "-2h",
             "none",
+            "null",
             "2026-11-08T12:00:00Z",
             "2026-11-08T11:59:00Z",
             "2026-11-08",
@@ -5362,6 +5373,37 @@ mod tests {
             )),
             "mcp-http · runner · token-only"
         );
+    }
+
+    #[test]
+    fn parse_not_before_handles_none_null_empty_valid_and_invalid() {
+        assert_eq!(parse_not_before(None).unwrap(), None);
+        for clear in [
+            "none", "NONE", " none ", "null", "NULL", " Null ", "", "   ",
+        ] {
+            assert_eq!(
+                parse_not_before(Some(clear)).unwrap(),
+                Some(None),
+                "{clear:?}"
+            );
+        }
+        assert_eq!(
+            parse_not_before(Some("2099-11-21")).unwrap(),
+            Some(Some("2099-11-21T00:00:00Z".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_not_before(Some("2099-11-21T09:30:00+08:00")).unwrap(),
+            Some(Some("2099-11-21T01:30:00Z".parse().unwrap()))
+        );
+        for bad in ["next week", "2099-99-99", "nullish"] {
+            let err = parse_not_before(Some(bad)).unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "neither a date (YYYY-MM-DD) nor an RFC 3339 time; send one, or none to clear it"
+                ),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     #[test]
