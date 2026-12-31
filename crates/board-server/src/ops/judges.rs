@@ -290,6 +290,16 @@ pub(crate) fn end_agent(cx: &mut Ctx<'_>, agent: &AgentId) -> Result<()> {
     Ok(())
 }
 
+/// Ends every active judge registration created by `registrant` (for example when the
+/// registering device is revoked before a pre-registered judge thread registers itself).
+pub(crate) fn end_registered_by(cx: &mut Ctx<'_>, registrant: &AgentId) -> Result<()> {
+    cx.db.execute(
+        "UPDATE judges SET ended_at = ?2 WHERE registered_by = ?1 AND ended_at IS NULL",
+        params![registrant.as_str(), cx.now_ms()],
+    )?;
+    Ok(())
+}
+
 /// Ends a judge registration of `req_agent` on `board`, revoking its coordinator rights
 /// immediately (for example when a daemon pre-registers an ACP judge before spawn and the
 /// spawn fails before the agent ever registers itself).

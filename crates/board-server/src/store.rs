@@ -23,13 +23,18 @@ pub(crate) struct Seen {
     pub last_seen: i64,
 }
 
-/// Whether `agent` is live: seen within the stale period, paused/ended while waiting for
-/// a usage-limit reset still ahead, or linked to an active live managed run whose renewable
+/// Whether `agent` is live: its device is not revoked (nor recreated after the agent
+/// ended), and it was seen within the stale period, paused/ended while waiting for a
+/// usage-limit reset still ahead, or linked to an active live managed run whose renewable
 /// lease has not expired.
 pub(crate) fn seen(cx: &Ctx<'_>, agent: &str) -> Result<Option<Seen>> {
     let sql = format!(
         "SELECT a.last_seen, a.state, a.paused_until, \
-                EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND {}) \
+                EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND {}), \
+                EXISTS (SELECT 1 FROM devices d WHERE d.name = a.device \
+                        AND (d.revoked_at IS NOT NULL \
+                             OR (a.state = 'ended' AND a.paused_until IS NULL \
+                                 AND a.last_seen < d.created_at))) \
          FROM agents a WHERE a.id = :id",
         crate::ops::runs::LIVE_MANAGED_RUN
     );
@@ -43,15 +48,16 @@ pub(crate) fn seen(cx: &Ctx<'_>, agent: &str) -> Result<Option<Seen>> {
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<i64>>(2)?,
                 r.get::<_, bool>(3)?,
+                r.get::<_, bool>(4)?,
             ))
         })
         .optional()?;
-    Ok(
-        row.map(|(last_seen, state, paused_until, has_live_run)| Seen {
-            live: live(cx, last_seen, &state, paused_until) || has_live_run,
+    Ok(row.map(
+        |(last_seen, state, paused_until, has_live_run, device_revoked)| Seen {
+            live: !device_revoked && (live(cx, last_seen, &state, paused_until) || has_live_run),
             last_seen,
-        }),
-    )
+        },
+    ))
 }
 
 /// Whether an agent with these columns is live (see [`seen`]).
@@ -479,7 +485,11 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
     let mut live_owners: HashSet<String> = HashSet::new();
     let owners_sql = format!(
         "SELECT a.id, a.last_seen, a.state, a.paused_until, \
-                EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND {}) \
+                EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND {}), \
+                EXISTS (SELECT 1 FROM devices d WHERE d.name = a.device \
+                        AND (d.revoked_at IS NOT NULL \
+                             OR (a.state = 'ended' AND a.paused_until IS NULL \
+                                 AND a.last_seen < d.created_at))) \
          FROM agents a \
          WHERE a.id IN (SELECT value FROM json_each(:owners))",
         crate::ops::runs::LIVE_MANAGED_RUN
@@ -490,7 +500,10 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
         let has_live_run: bool = r.get(4)?;
-        if live(cx, r.get(1)?, &r.get::<_, String>(2)?, r.get(3)?) || has_live_run {
+        let device_revoked: bool = r.get(5)?;
+        if !device_revoked
+            && (live(cx, r.get(1)?, &r.get::<_, String>(2)?, r.get(3)?) || has_live_run)
+        {
             live_owners.insert(id);
         }
     }

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use board_proto::{
-    AdminUpdateDevice, AgentId, ApprovedDeviceDrain, ApprovedDeviceUpdate, BoardSlug,
+    AdminUpdateDevice, AgentId, AgentState, ApprovedDeviceDrain, ApprovedDeviceUpdate, BoardSlug,
     DeviceCapacity, DeviceEntry, DeviceHeartbeat, DeviceMemorySnapshot, DeviceName, DeviceRole,
     DeviceStatus, DeviceStatusSource, DeviceToken, EventType, HarnessListHold, T3ListHold, Taint,
     TaintEffect, TaskId, TaskStatus,
@@ -1248,10 +1248,11 @@ pub(crate) fn approved_drain(
     Ok(entry)
 }
 
-pub(crate) fn revoke(cx: &mut Ctx<'_>, name: &DeviceName) -> Result<()> {
+pub(crate) fn revoke(cx: &mut Ctx<'_>, actor: &str, name: &DeviceName) -> Result<()> {
+    let now = cx.now_ms();
     let updated = cx.db.execute(
         "UPDATE devices SET revoked_at = ?2 WHERE name = ?1 AND revoked_at IS NULL",
-        params![name.as_str(), cx.now_ms()],
+        params![name.as_str(), now],
     )?;
     if updated == 0 {
         return Err(not_found(
@@ -1262,6 +1263,125 @@ pub(crate) fn revoke(cx: &mut Ctx<'_>, name: &DeviceName) -> Result<()> {
     cx.db.execute(
         "DELETE FROM telegram_harness_holds WHERE device = ?1",
         [name.as_str()],
+    )?;
+
+    // 1. Release any board coordinator leases held by this device or any of its agents.
+    struct CoordRow {
+        slug: BoardSlug,
+        coordinator_device: Option<String>,
+        coordinator_expires_at: Option<i64>,
+    }
+    let coord_boards: Vec<CoordRow> = cx
+        .db
+        .prepare_cached(
+            "SELECT slug, coordinator_device, coordinator_expires_at FROM boards \
+             WHERE coordinator_device = ?1 \
+                OR coordinator IN (SELECT id FROM agents WHERE device = ?1) \
+             ORDER BY slug",
+        )?
+        .query_map([name.as_str()], |r| {
+            Ok(CoordRow {
+                slug: parse_id(&r.get::<_, String>(0)?)?,
+                coordinator_device: r.get(1)?,
+                coordinator_expires_at: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut released_coordinators: Vec<BoardSlug> = Vec::new();
+    for row in coord_boards {
+        let held = row.coordinator_expires_at.is_some_and(|e| e > now);
+        cx.db.execute(
+            "UPDATE boards SET coordinator = NULL, coordinator_device = NULL, \
+             coordinator_expires_at = NULL, \
+             updated_at = CASE WHEN ?2 THEN ?3 ELSE updated_at END \
+             WHERE slug = ?1",
+            params![row.slug.as_str(), held, now],
+        )?;
+        if held {
+            cx.emit(
+                Some(&row.slug),
+                actor,
+                EventType::BoardUpdated,
+                None,
+                serde_json::json!({
+                    "fields": ["coordinator"],
+                    "coordinator": null,
+                    "device": row.coordinator_device,
+                    "cause": "device_revoked",
+                }),
+            )?;
+            released_coordinators.push(row.slug);
+        }
+    }
+
+    // 2. Orphan active managed/interactive runs and expire pending sticky wakes on this device.
+    let orphaned_runs = crate::ops::runs::orphan_for_revoked_device(cx, name)?;
+
+    // 3. End every agent registered on this device, releasing its file leases and ending its
+    //    judge registrations (as well as any judges registered by it or by `dispatch:<name>`).
+    let agents: Vec<(AgentId, AgentState, Option<i64>)> = cx
+        .db
+        .prepare_cached("SELECT id, state, paused_until FROM agents WHERE device = ?1 ORDER BY id")?
+        .query_map([name.as_str()], |r| {
+            Ok((
+                parse_id(&r.get::<_, String>(0)?)?,
+                parse_enum(&r.get::<_, String>(1)?)?,
+                r.get(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut ended_agents = 0usize;
+    let mut released_leases = 0usize;
+    for (agent_id, prev_state, prev_paused_until) in &agents {
+        let lease_count: i64 = cx.db.query_row(
+            "SELECT COUNT(*) FROM leases WHERE agent = ?1",
+            [agent_id.as_str()],
+            |r| r.get(0),
+        )?;
+        released_leases += usize::try_from(lease_count).unwrap_or(0);
+        crate::ops::agents::release_leases(cx, agent_id)?;
+        crate::ops::judges::end_agent(cx, agent_id)?;
+        crate::ops::judges::end_registered_by(cx, agent_id)?;
+        if *prev_state != AgentState::Ended || prev_paused_until.is_some() {
+            cx.db.execute(
+                "UPDATE agents SET state = 'ended', paused_until = NULL WHERE id = ?1",
+                [agent_id.as_str()],
+            )?;
+        }
+        if *prev_state != AgentState::Ended || prev_paused_until.is_some_and(|p| p > now) {
+            cx.emit(
+                None,
+                agent_id.as_str(),
+                EventType::AgentStateChanged,
+                None,
+                serde_json::json!({
+                    "from": prev_state,
+                    "to": AgentState::Ended,
+                    "paused_until": null,
+                    "cause": "device_revoked",
+                    "device": name,
+                }),
+            )?;
+            ended_agents += 1;
+        }
+    }
+    crate::ops::judges::end_registered_by(cx, &AgentId::dispatch(name))?;
+
+    // 4. Trail Rule audit event for the revocation itself.
+    cx.emit(
+        None,
+        actor,
+        EventType::DeviceUpdated,
+        None,
+        serde_json::json!({
+            "device": name,
+            "fields": ["revoked_at"],
+            "revoked_at": ts(now),
+            "ended_agents": ended_agents,
+            "released_leases": released_leases,
+            "released_coordinators": released_coordinators,
+            "orphaned_runs": orphaned_runs,
+        }),
     )?;
     Ok(())
 }

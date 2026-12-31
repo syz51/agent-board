@@ -635,7 +635,8 @@ pub(crate) fn ts(ms: i64) -> Timestamp {
     DateTime::from_timestamp_millis(ms).unwrap_or_default()
 }
 
-/// SQL that is true when the agent in column `col` is live: seen within the stale period,
+/// SQL that is true when the agent in column `col` is live: its device is not revoked
+/// (nor recreated after the agent ended), and it was seen within the stale period,
 /// paused/ended while waiting for a usage-limit reset still ahead, or linked to an active
 /// live managed run whose renewable lease has not expired. Expects the named parameters
 /// `:now` and `:cutoff`.
@@ -643,6 +644,10 @@ pub(crate) fn live_sql(col: &str) -> String {
     let live_run = crate::ops::runs::LIVE_MANAGED_RUN.replace("r.", "lr.");
     format!(
         "EXISTS (SELECT 1 FROM agents la WHERE la.id = {col} \
+         AND NOT EXISTS (SELECT 1 FROM devices ld WHERE ld.name = la.device \
+                         AND (ld.revoked_at IS NOT NULL \
+                              OR (la.state = 'ended' AND la.paused_until IS NULL \
+                                  AND la.last_seen < ld.created_at))) \
          AND (la.last_seen > :cutoff \
               OR (la.state IN ('paused', 'ended') AND la.paused_until > :now) \
               OR EXISTS (SELECT 1 FROM runs lr WHERE lr.agent_id = la.id AND {live_run})))"
