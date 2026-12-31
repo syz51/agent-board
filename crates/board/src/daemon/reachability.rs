@@ -500,6 +500,7 @@ pub(crate) mod test_capture {
     #[derive(Debug, Clone)]
     pub struct CapturedEvent {
         pub level: Level,
+        pub target: String,
         pub message: String,
     }
 
@@ -565,6 +566,13 @@ pub(crate) mod test_capture {
 
     impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
         fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            // Ignore tracing events emitted by third-party dependencies (e.g. hyper_util/reqwest
+            // connection/pool DEBUG logs) so tests counting board crate events do not race on
+            // HTTP client internals.
+            let target = event.metadata().target();
+            if target != "board" && !target.starts_with("board::") {
+                return;
+            }
             let mut visitor = MessageVisitor {
                 message: String::new(),
             };
@@ -574,6 +582,7 @@ pub(crate) mod test_capture {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(CapturedEvent {
                     level: *event.metadata().level(),
+                    target: target.to_owned(),
                     message: visitor.message,
                 });
         }
@@ -789,5 +798,31 @@ mod tests {
             capture.messages_at(Level::WARN),
             vec!["reachability log_capture concurrent callsite registration probe".to_owned()]
         );
+    }
+
+    #[test]
+    fn log_capture_ignores_external_crate_targets_and_keeps_board_events() {
+        let (capture, subscriber) = test_capture::LogCapture::new();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(
+                target: "hyper_util::client::legacy::pool",
+                "pooling idle connection for http://127.0.0.1:1234"
+            );
+            tracing::warn!(
+                target: "reqwest::connect",
+                "unrelated external client warning"
+            );
+            tracing::debug!(
+                target: "board_other::noise",
+                "prefix mismatch must also be ignored"
+            );
+            tracing::debug!("board reachability debug event");
+        });
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1, "expected only board event: {events:?}");
+        assert_eq!(events[0].level, Level::DEBUG);
+        assert_eq!(events[0].target, "board::daemon::reachability::tests");
+        assert_eq!(events[0].message, "board reachability debug event");
     }
 }

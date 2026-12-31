@@ -4315,8 +4315,18 @@ wait
             )
         });
 
+        let suppressed_debugs = || {
+            capture
+                .messages_at(Level::DEBUG)
+                .into_iter()
+                .filter(|m| {
+                    m.contains(ReachabilityLoop::HostReport.context())
+                        && m.contains("unreachable warning suppressed #")
+                })
+                .count()
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while capture.count_level(Level::DEBUG) < 2 {
+        while capture.count_level(Level::WARN) < 1 || suppressed_debugs() < 2 {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for suppressed host_report unreachable failures: {:?}",
@@ -4478,8 +4488,18 @@ wait
             )
         });
 
+        let suppressed_debugs = || {
+            capture
+                .messages_at(Level::DEBUG)
+                .into_iter()
+                .filter(|m| {
+                    m.contains(ReachabilityLoop::HostReport.context())
+                        && m.contains("unreachable warning suppressed #")
+                })
+                .count()
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while capture.count_level(Level::DEBUG) < 2 {
+        while capture.count_level(Level::WARN) < 1 || suppressed_debugs() < 2 {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for suppressed host_report 502/503/504 failures: {:?}",
@@ -4492,6 +4512,11 @@ wait
             1,
             "502/503/504 burst must emit only 1 initial WARN: {:?}",
             capture.messages_at(Level::WARN)
+        );
+        assert!(
+            seq.load(Ordering::SeqCst) >= 3,
+            "expected all three 502/503/504 responses before recovery, got {}",
+            seq.load(Ordering::SeqCst)
         );
         assert!(reach.is_unreachable());
 
