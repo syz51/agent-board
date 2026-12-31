@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { api } from "@/api/client.ts";
-import { createQueryClient, invalidateTags } from "./query.ts";
+import { createQueryClient, invalidateAll, invalidateTags } from "./query.ts";
 import { browserTimers, TagBatcher, tagsForEvent } from "./refresh.ts";
 import { type ConnectionState, EventStream, openEventSource } from "./stream.ts";
 
@@ -26,7 +26,7 @@ export const stream = new EventStream(
     },
     onState: setConnection,
     // Events may have been missed: refetch everything shown, mark the rest stale.
-    onResync: () => void queryClient.invalidateQueries(),
+    onResync: () => void invalidateAll(queryClient),
   },
 );
 

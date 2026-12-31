@@ -84,7 +84,7 @@ export class EventStream {
     this.connectEpoch += 1;
     this.clearRetry();
     this.closeSource();
-    // Coming back is a reconnect: resync what was shown.
+    // Coming back is a reconnect rather than the initial connection.
     this.attempt = Math.max(this.attempt, 1);
     this.setState({ kind: "offline" });
   }
@@ -123,13 +123,16 @@ export class EventStream {
     }
 
     this.closeSource();
+    let opened = false;
     const source = this.deps.openSource(`/v1/events?since=${this.lastSeq}`, {
       open: () => {
-        if (this.source !== source) return;
-        const reconnected = this.attempt > 0;
+        if (this.source !== source || opened) return;
+        opened = true;
         this.attempt = 0;
         this.setState({ kind: "live" });
-        if (reconnected) this.handlers.onResync();
+        // Always resync on open: the first connection closes the gap between initial
+        // screen queries and `initialSeq()`, and reconnects catch missed events.
+        this.handlers.onResync();
       },
       message: (data) => {
         if (this.source === source) this.receive(data);
@@ -155,8 +158,14 @@ export class EventStream {
     }
     // Replays after a reconnect can repeat events already seen.
     if (this.lastSeq !== null && event.seq <= this.lastSeq) return;
+    try {
+      this.handlers.onEvent(event);
+    } catch (error) {
+      console.error("Event handler failed for /v1/events", error);
+      this.handlers.onResync();
+      return;
+    }
     this.lastSeq = event.seq;
-    this.handlers.onEvent(event);
   }
 
   private scheduleRetry(): void {

@@ -35,15 +35,12 @@ export function createQueryClient(): QueryClient {
 /** First loads that already fetch again once they settle, so a burst of events asks once. */
 const awaitingFirstLoad = new WeakSet<Query>();
 
-/**
- * Refetch the shown queries carrying any of these tags; mark the rest stale. A refetch
- * cancels one in flight, so the last event wins; a first load is not cancelled, so it is
- * invalidated again once it settles.
- */
-export function invalidateTags(client: QueryClient, eventTags: Iterable<string>): Promise<void> {
-  const wanted = new Set(eventTags);
-  const predicate = (query: Query) => (query.meta?.tags ?? []).some((tag) => wanted.has(tag));
-  for (const query of client.getQueryCache().findAll({ predicate, fetchStatus: "fetching" })) {
+function invalidateMatching(
+  client: QueryClient,
+  predicate?: (query: Query) => boolean,
+): Promise<void> {
+  const filters = predicate ? { predicate } : undefined;
+  for (const query of client.getQueryCache().findAll({ ...filters, fetchStatus: "fetching" })) {
     if (query.state.data !== undefined || awaitingFirstLoad.has(query)) continue;
     awaitingFirstLoad.add(query);
     const again = () => {
@@ -52,7 +49,24 @@ export function invalidateTags(client: QueryClient, eventTags: Iterable<string>)
     };
     query.promise?.then(again, again);
   }
-  return client.invalidateQueries({ predicate });
+  return client.invalidateQueries(filters);
+}
+
+/**
+ * Refetch the shown queries carrying any of these tags; mark the rest stale. A refetch
+ * cancels one in flight, so the last event wins; a first load is not cancelled, so it is
+ * invalidated again once it settles.
+ */
+export function invalidateTags(client: QueryClient, eventTags: Iterable<string>): Promise<void> {
+  const wanted = new Set(eventTags);
+  return invalidateMatching(client, (query) =>
+    (query.meta?.tags ?? []).some((tag) => wanted.has(tag)),
+  );
+}
+
+/** Refetch every shown query and mark the rest stale, including first loads still in flight. */
+export function invalidateAll(client: QueryClient): Promise<void> {
+  return invalidateMatching(client);
 }
 
 /** Every failure as an `ApiFailure`; anything else is a bug in this view, surfaced as one. */

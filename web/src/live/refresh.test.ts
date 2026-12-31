@@ -3,7 +3,7 @@ import { ApiFailure } from "../api/client.ts";
 import type { BoardEvent } from "../api/schema.ts";
 import type { QueryClient } from "@tanstack/react-query";
 import { QueryObserver } from "@tanstack/react-query";
-import { createQueryClient, fetching, invalidateTags, queries } from "./query.ts";
+import { createQueryClient, fetching, invalidateAll, invalidateTags, queries } from "./query.ts";
 import { TagBatcher, tags, tagsForEvent } from "./refresh.ts";
 import { manualTimers } from "./testing.ts";
 
@@ -397,7 +397,26 @@ describe("query tags", () => {
     show(client, "a", ["x"], async () => ++counts.a);
     show(client, "b", ["y"], async () => ++counts.b);
     await flush();
-    await client.invalidateQueries();
+    await invalidateAll(client);
     expect(counts).toEqual({ a: 2, b: 2 });
+  });
+
+  test("invalidateAll during a first load refetches once it settles", async () => {
+    const client = createQueryClient();
+    const answers = [deferred<string>(), deferred<string>()];
+    let call = 0;
+    const shown = show(client, "boards", [tags.boards], () => answers[call++]!.promise);
+    await flush();
+    void invalidateAll(client);
+    await flush();
+    expect(call).toBe(1);
+
+    answers[0]!.resolve("before initialSeq");
+    await flush();
+    expect(call).toBe(2);
+    answers[1]!.resolve("after first open resync");
+    await flush();
+    expect(shown.read().data).toBe("after first open resync");
+    shown.unsubscribe();
   });
 });
