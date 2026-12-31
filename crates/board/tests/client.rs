@@ -58,6 +58,7 @@ fn snapshot_query() -> SnapshotQuery {
         kind: SnapshotKind::Delta,
         since: None,
         format: SnapshotFormat::Lines,
+        board: None,
     }
 }
 
