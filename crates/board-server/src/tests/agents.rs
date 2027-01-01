@@ -1990,3 +1990,72 @@ async fn list_agents_has_paused_until_filters_and_uses_partial_index() {
         "must not full-scan agents table, got:\n{plan_text}"
     );
 }
+
+#[tokio::test]
+async fn script_runtime_is_accepted_and_isolated_from_llm_usage_buckets() {
+    let t = T::new();
+    let script = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some("script:config-sync"),
+            Some(json!({
+                "id": "script:config-sync",
+                "runtime": "script",
+                "device": "mac",
+            })),
+        )
+        .await;
+    assert_eq!(script["runtime"], "script");
+
+    let dispatch = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some("dispatch:mac"),
+            Some(json!({
+                "id": "dispatch:mac",
+                "runtime": "script",
+                "device": "mac",
+                "role": "coordinator",
+            })),
+        )
+        .await;
+    assert_eq!(dispatch["runtime"], "script");
+
+    // Populate both anthropic/default and antigravity/default buckets and verify Runtime::Script
+    // does not map to either provider.
+    for provider in ["anthropic", "antigravity"] {
+        t.ok(
+            "PUT",
+            &format!("/v1/usage/{provider}/default"),
+            None,
+            Some(json!({
+                "five_hour": { "percent": 99.0, "resets_at": "2026-11-06T17:00:00Z" },
+                "seven_day": { "percent": 95.0, "resets_at": "2026-11-12T00:00:00Z" },
+                "read_at": "2026-11-06T12:00:00Z",
+                "device": "mac",
+            })),
+        )
+        .await;
+    }
+
+    let script_usage = t
+        .state
+        .read(|cx| crate::ops::usage::latest_for_runtime(cx, board_proto::Runtime::Script))
+        .await
+        .unwrap();
+    assert!(
+        script_usage.is_none(),
+        "Runtime::Script must not read any LLM usage bucket: {script_usage:?}"
+    );
+    let claude_usage = t
+        .state
+        .read(|cx| crate::ops::usage::latest_for_runtime(cx, board_proto::Runtime::Claude))
+        .await
+        .unwrap();
+    assert!(
+        claude_usage.is_some(),
+        "Runtime::Claude must continue reading anthropic/default"
+    );
+}

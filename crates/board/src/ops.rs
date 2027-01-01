@@ -333,12 +333,10 @@ pub(crate) fn resolve_registration_runtime(config: &Config, agent: &AgentId) -> 
                 }
             })
             .unwrap_or(Runtime::Claude),
-        // Non-LLM agents (`dispatch:<device>`, `script:<name>`) run no model;
-        // `Claude` uses `Runtime::Claude`. Unrecognized future sources fall back here too.
-        AgentSource::Claude
-        | AgentSource::Dispatch
-        | AgentSource::Script
-        | AgentSource::Unknown => Runtime::Claude,
+        AgentSource::Claude => Runtime::Claude,
+        // Non-LLM agents (`dispatch:<device>`, `script:<name>`) run no model, and unrecognized
+        // future sources stay neutral rather than attributing to Claude or Antigravity.
+        AgentSource::Dispatch | AgentSource::Script | AgentSource::Unknown => Runtime::Script,
     }
 }
 
@@ -5916,12 +5914,20 @@ mod tests {
             ("opencode:sess-1", Runtime::Opencode),
             ("antigravity:conv-1", Runtime::Antigravity),
             ("claude:sess-1", Runtime::Claude),
-            ("dispatch:mac", Runtime::Claude),
-            ("script:ci", Runtime::Claude),
+            ("dispatch:mac", Runtime::Script),
+            ("script:ci", Runtime::Script),
         ] {
             let id: AgentId = agent.parse().unwrap();
             assert_eq!(resolve_registration_runtime(&cfg, &id), want, "{agent}");
         }
+
+        let unknown_source: AgentId =
+            serde_json::from_value(serde_json::json!("future:sess-1")).unwrap();
+        assert_eq!(unknown_source.source(), AgentSource::Unknown);
+        assert_eq!(
+            resolve_registration_runtime(&cfg, &unknown_source),
+            Runtime::Script
+        );
 
         let missing_cfg = config_with_t3_db(dir.path().join("missing.sqlite"));
         let id: AgentId = "t3:mcp:50748338-3de9-4a54-833c-90e10b43fb9b"
@@ -5986,6 +5992,8 @@ mod tests {
             ("t3:thr-claude", t3_db.clone(), Runtime::Claude),
             ("t3:thr-missing-row", t3_db.clone(), Runtime::Claude),
             ("t3:thr-no-db", missing_t3_db.clone(), Runtime::Claude),
+            ("script:ci", t3_db.clone(), Runtime::Script),
+            ("dispatch:test-mac", t3_db.clone(), Runtime::Script),
         ] {
             let ctx = make_ctx(agent, db_path);
             assert!(

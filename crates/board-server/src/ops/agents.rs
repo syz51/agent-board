@@ -30,7 +30,7 @@ pub(crate) fn validate_register(req: RegisterAgent) -> Result<Registration> {
     if req.runtime == Runtime::Unknown {
         return Err(invalid(
             "unknown runtime",
-            "send a supported runtime (claude, codex, opencode, antigravity, acp, pi, herder)",
+            "send a supported runtime (claude, codex, opencode, antigravity, acp, pi, herder, script)",
         ));
     }
     if let Some(title) = &req.title {

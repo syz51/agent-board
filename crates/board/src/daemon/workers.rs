@@ -731,7 +731,8 @@ impl Daemon {
 
     /// Maps configured provider/runner settings (`[thread_model]`, `[judge_model]`,
     /// `[judge_models]`, and `[acp_runner]`, aligned with [`Config::usage_provider`] and
-    /// [`Config::quota_bucket`]) to the [`Runtime`] reported by `dispatch:<device>`.
+    /// [`Config::quota_bucket`]) to the [`Runtime`] reported by `dispatch:<device>`, falling
+    /// back to neutral non-LLM [`Runtime::Script`] when no LLM provider is configured.
     pub(super) fn runtime_for_config(cfg: &crate::config::Config) -> Runtime {
         if let Some(p) = cfg.usage_provider() {
             let lower = p.to_ascii_lowercase();
@@ -767,7 +768,7 @@ impl Daemon {
             }
             return Runtime::Antigravity;
         }
-        Runtime::Claude
+        Runtime::Script
     }
 
     pub(super) async fn register_dispatch(&self, agent: &AgentId) -> Result<()> {
