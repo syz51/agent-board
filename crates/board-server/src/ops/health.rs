@@ -55,6 +55,18 @@ const SCHEDULE_FEEDBACK_ERROR_LINES_MAX: usize = 15;
 const SCHEDULE_FEEDBACK_ERROR_BYTES_MAX: usize = 1_024;
 /// Maximum characters for an external alert's optional `state` token.
 const ALERT_STATE_CHARS_MAX: usize = 32;
+/// Minimum lag behind an actively reporting host before a silent `(host, source)` schedule
+/// inventory becomes eligible for automatic pruning (6 hours).
+const STALE_SCHEDULE_SOURCE_AFTER_MS: i64 = 6 * HOUR_MS;
+/// Continuous active-host observation grace window before pruning a lagging `(host, source)`
+/// (15 minutes). Prevents sleep-wake races where one source arrives seconds before another
+/// after a host wakes from a long sleep.
+const STALE_SCHEDULE_SOURCE_OBSERVE_GRACE_MS: i64 = 15 * 60_000;
+/// Fallback freshness window for schedule-only hosts with no primary `"host"` health
+/// snapshot or device heartbeat (10 minutes).
+const SCHEDULE_FALLBACK_FRESH_MS: i64 = 600_000;
+/// Maximum pruned `job_keys` included in a single `schedules_updated` audit event payload.
+const PRUNED_EVENT_JOB_KEYS_MAX: usize = 50;
 
 /// Summary of one [`sweep_health_feedback`] execution (used for logging and tests).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -503,6 +515,250 @@ pub(crate) fn prune_samples(cx: &Ctx<'_>) -> Result<usize> {
         "DELETE FROM host_health_samples WHERE recorded_at < ?1",
         [cutoff],
     )?)
+}
+
+/// Automatically prunes stale `(host, source)` rows from `scheduled_jobs` when:
+/// 1. The owning device has been revoked (`devices.revoked_at IS NOT NULL`), or
+/// 2. The host is actively online/reporting (via another schedule source, its primary `"host"`
+///    health collector, or a fresh device heartbeat) while this `(host, source)` has lagged
+///    behind for at least [`STALE_SCHEDULE_SOURCE_AFTER_MS`] (6 hours) and remained absent
+///    across [`STALE_SCHEDULE_SOURCE_OBSERVE_GRACE_MS`] (15 minutes) of continuous active-host
+///    observation.
+///
+/// Offline and sleeping hosts never have their schedules pruned, and going offline resets
+/// `stale_since` so sleep-wake cycles never lose live sources or their run history. Every
+/// pruned `(host, source)` records a durable `schedules_updated` event with cause and counts.
+pub(crate) fn prune_stale_schedules(cx: &mut Ctx<'_>) -> Result<usize> {
+    struct SourceGroup {
+        host: String,
+        source: String,
+        source_reported_ms: i64,
+        min_stale_since: Option<i64>,
+        stale_marked_rows: i64,
+    }
+
+    let groups: Vec<SourceGroup> = cx
+        .db
+        .prepare_cached(
+            "SELECT host, source, MAX(reported_at), MIN(stale_since), \
+                    SUM(CASE WHEN stale_since IS NOT NULL THEN 1 ELSE 0 END) \
+             FROM scheduled_jobs \
+             GROUP BY host, source \
+             ORDER BY host, source",
+        )?
+        .query_map([], |r| {
+            Ok(SourceGroup {
+                host: r.get(0)?,
+                source: r.get(1)?,
+                source_reported_ms: r.get(2)?,
+                min_stale_since: r.get(3)?,
+                stale_marked_rows: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if groups.is_empty() {
+        return Ok(0);
+    }
+
+    let now_ms = cx.now_ms();
+    let device_stale_ms = cx.s.device_stale_ms();
+
+    let revoked_devices: HashSet<String> = cx
+        .db
+        .prepare_cached("SELECT name FROM devices WHERE revoked_at IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let device_heartbeats: HashMap<String, i64> = cx
+        .db
+        .prepare_cached(
+            "SELECT name, heartbeat_at FROM devices \
+             WHERE revoked_at IS NULL AND heartbeat_at IS NOT NULL",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let host_health_primary: HashMap<String, (i64, i64)> = cx
+        .db
+        .prepare_cached(
+            "SELECT host, reported_at, ttl_secs \
+             FROM host_health_snapshots \
+             WHERE collector = 'host'",
+        )?
+        .query_map([], |r| {
+            let reported_at: i64 = r.get(1)?;
+            let ttl_secs: i64 = r.get(2)?;
+            let expiry = reported_at.saturating_add(ttl_secs.saturating_mul(1_000));
+            Ok((r.get(0)?, (reported_at, expiry)))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut schedules_by_host: HashMap<&str, Vec<(&str, i64)>> = HashMap::new();
+    for g in &groups {
+        schedules_by_host
+            .entry(g.host.as_str())
+            .or_default()
+            .push((g.source.as_str(), g.source_reported_ms));
+    }
+
+    let mut total_pruned: usize = 0;
+
+    for g in &groups {
+        if revoked_devices.contains(&g.host) {
+            let job_keys: Vec<String> = cx
+                .db
+                .prepare_cached(
+                    "SELECT job_key FROM scheduled_jobs \
+                     WHERE host = ?1 AND source = ?2 ORDER BY job_key ASC",
+                )?
+                .query_map(params![&g.host, &g.source], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let pruned = cx.db.execute(
+                "DELETE FROM scheduled_jobs WHERE host = ?1 AND source = ?2",
+                params![&g.host, &g.source],
+            )?;
+            if pruned > 0 {
+                let sample_keys: Vec<&str> = job_keys
+                    .iter()
+                    .take(PRUNED_EVENT_JOB_KEYS_MAX)
+                    .map(String::as_str)
+                    .collect();
+                cx.emit(
+                    None,
+                    "server",
+                    EventType::SchedulesUpdated,
+                    None,
+                    serde_json::json!({
+                        "host": &g.host,
+                        "source": &g.source,
+                        "upserted": 0,
+                        "pruned": pruned,
+                        "history_recorded": 0,
+                        "reason": "device_revoked",
+                        "last_reported_at": ts(g.source_reported_ms),
+                        "job_keys": sample_keys,
+                        "job_keys_truncated": job_keys.len() > PRUNED_EVENT_JOB_KEYS_MAX,
+                    }),
+                )?;
+                total_pruned += pruned;
+            }
+            continue;
+        }
+
+        let other_schedule_reported_ms = schedules_by_host
+            .get(g.host.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|&&(src, _)| src != g.source.as_str())
+            .map(|&(_, rep)| rep)
+            .max();
+        let host_health = host_health_primary.get(&g.host).copied();
+        let heartbeat_ms = device_heartbeats.get(&g.host).copied();
+
+        let heartbeat_stale =
+            heartbeat_ms.is_some_and(|hb| now_ms.saturating_sub(hb) > device_stale_ms);
+        let health_fresh = host_health.is_some_and(|(_, exp)| now_ms <= exp);
+        let other_schedule_fresh = other_schedule_reported_ms
+            .is_some_and(|rep| now_ms <= rep.saturating_add(SCHEDULE_FALLBACK_FRESH_MS));
+        let heartbeat_fresh =
+            heartbeat_ms.is_some_and(|hb| now_ms.saturating_sub(hb) <= device_stale_ms);
+
+        let host_online =
+            !heartbeat_stale && (health_fresh || other_schedule_fresh || heartbeat_fresh);
+
+        let mut host_active_ms: Option<i64> = None;
+        if health_fresh && let Some((rep, _)) = host_health {
+            host_active_ms = Some(host_active_ms.map_or(rep, |prev| prev.max(rep)));
+        }
+        if other_schedule_fresh && let Some(rep) = other_schedule_reported_ms {
+            host_active_ms = Some(host_active_ms.map_or(rep, |prev| prev.max(rep)));
+        }
+        if heartbeat_fresh && let Some(hb) = heartbeat_ms {
+            host_active_ms = Some(host_active_ms.map_or(hb, |prev| prev.max(hb)));
+        }
+
+        let lagging = host_online
+            && host_active_ms.is_some_and(|active_ms| {
+                active_ms.saturating_sub(g.source_reported_ms) >= STALE_SCHEDULE_SOURCE_AFTER_MS
+                    && now_ms.saturating_sub(g.source_reported_ms) >= STALE_SCHEDULE_SOURCE_AFTER_MS
+            });
+
+        if !lagging {
+            if g.stale_marked_rows > 0 {
+                cx.db.execute(
+                    "UPDATE scheduled_jobs SET stale_since = NULL \
+                     WHERE host = ?1 AND source = ?2",
+                    params![&g.host, &g.source],
+                )?;
+            }
+            continue;
+        }
+
+        match g.min_stale_since {
+            None => {
+                cx.db.execute(
+                    "UPDATE scheduled_jobs SET stale_since = ?3 \
+                     WHERE host = ?1 AND source = ?2",
+                    params![&g.host, &g.source, now_ms],
+                )?;
+            }
+            Some(since) if now_ms < since => {
+                cx.db.execute(
+                    "UPDATE scheduled_jobs SET stale_since = ?3 \
+                     WHERE host = ?1 AND source = ?2",
+                    params![&g.host, &g.source, now_ms],
+                )?;
+            }
+            Some(since)
+                if now_ms.saturating_sub(since) >= STALE_SCHEDULE_SOURCE_OBSERVE_GRACE_MS =>
+            {
+                let job_keys: Vec<String> = cx
+                    .db
+                    .prepare_cached(
+                        "SELECT job_key FROM scheduled_jobs \
+                         WHERE host = ?1 AND source = ?2 ORDER BY job_key ASC",
+                    )?
+                    .query_map(params![&g.host, &g.source], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let pruned = cx.db.execute(
+                    "DELETE FROM scheduled_jobs WHERE host = ?1 AND source = ?2",
+                    params![&g.host, &g.source],
+                )?;
+                if pruned > 0 {
+                    let stale_secs = now_ms.saturating_sub(g.source_reported_ms).max(0) / 1_000;
+                    let observed_missing_secs = now_ms.saturating_sub(since).max(0) / 1_000;
+                    let sample_keys: Vec<&str> = job_keys
+                        .iter()
+                        .take(PRUNED_EVENT_JOB_KEYS_MAX)
+                        .map(String::as_str)
+                        .collect();
+                    cx.emit(
+                        None,
+                        "server",
+                        EventType::SchedulesUpdated,
+                        None,
+                        serde_json::json!({
+                            "host": &g.host,
+                            "source": &g.source,
+                            "upserted": 0,
+                            "pruned": pruned,
+                            "history_recorded": 0,
+                            "reason": "stale_source",
+                            "stale_secs": stale_secs,
+                            "observed_missing_secs": observed_missing_secs,
+                            "last_reported_at": ts(g.source_reported_ms),
+                            "job_keys": sample_keys,
+                            "job_keys_truncated": job_keys.len() > PRUNED_EVENT_JOB_KEYS_MAX,
+                        }),
+                    )?;
+                    total_pruned += pruned;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    Ok(total_pruned)
 }
 
 struct PrevScheduledJob {
@@ -1350,7 +1606,8 @@ pub(crate) fn upsert_host_schedules(
                  failure_filed_streak = excluded.failure_filed_streak, \
                  overdue_filed_at = excluded.overdue_filed_at, \
                  unhealthy_reports = excluded.unhealthy_reports, \
-                 unhealthy_since = excluded.unhealthy_since",
+                 unhealthy_since = excluded.unhealthy_since, \
+                 stale_since = NULL",
             params![
                 &job_key,
                 host.as_str(),
