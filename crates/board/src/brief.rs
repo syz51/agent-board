@@ -2135,6 +2135,40 @@ mod tests {
     }
 
     #[test]
+    fn worker_and_review_briefs_require_before_after_scenario_proof_within_budget() {
+        let worker_raw = worker_brief(&board(), &task(1000), WORKER_CLOSER);
+        let worker_chars = worker_raw.chars().count();
+        assert!(
+            worker_chars < WORKER_BRIEF_CHARS_MAX,
+            "worker brief has {worker_chars} chars (limit {WORKER_BRIEF_CHARS_MAX})"
+        );
+        let worker = flat(&worker_raw);
+        for rule in [
+            "For bugfix or UI PRs, include a compact `Before -> After` proof block in the PR body",
+            "failing repro or before-capture -> passing repro or after-capture",
+            "skip for pure refactors/docs",
+        ] {
+            assert!(worker.contains(rule), "worker missing {rule:?}: {worker}");
+        }
+
+        let review_raw = judge_brief(JudgeKind::Review, &board(), &[task(1000)]);
+        let review_chars = review_raw.chars().count();
+        assert!(
+            review_chars < JUDGE_BRIEF_CHARS_MAX,
+            "review brief has {review_chars} chars (limit {JUDGE_BRIEF_CHARS_MAX})"
+        );
+        let review = flat(&review_raw);
+        for rule in [
+            "For bugfix or UI PRs, verify the PR body includes concrete `Before -> After` proof",
+            "failing repro or before-capture -> passing repro or after-capture",
+            "skip pure refactors/docs",
+            "fail if missing",
+        ] {
+            assert!(review.contains(rule), "review missing {rule:?}: {review}");
+        }
+    }
+
+    #[test]
     fn goal_verdict_and_review_briefs_enforce_non_goals_within_char_caps() {
         let goal_raw = judge_brief(JudgeKind::Goal, &board(), &[task(7)]);
         let goal = flat(&goal_raw);
