@@ -3654,6 +3654,15 @@ impl DeterministicRunner {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use board_proto::{
+        AddNote, AgentRole, AgentStateUpdate, CreateAsk, CreateBoard, CreateRun, CreateTask,
+        DeviceName, Priority, RegisterAgent, Runtime, UpdateRun, UpdateTask,
+    };
+    use board_server::{AppState, Clock as _, Db, ManualClock, ServerConfig};
+
     use super::*;
 
     fn note(id: i64, agent: &str, kind: NoteKind, text: &str, at: &str) -> Note {
@@ -3714,8 +3723,502 @@ mod tests {
         }
     }
 
+    fn test_pr(
+        url: &str,
+        state: PrState,
+        head_oid: &str,
+        merge_commit: Option<&str>,
+    ) -> PullRequest {
+        PullRequest {
+            url: url.to_owned(),
+            state,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: "feat/test".to_owned(),
+            head_oid: head_oid.to_owned(),
+            cross_repository: false,
+            merge_commit: merge_commit.map(str::to_owned),
+            merge_state: crate::gh::MergeState::Clean,
+            draft_mergeable: false,
+            review_decision: crate::gh::ReviewDecision::Approved,
+            checks: Checks::Passed,
+            passed_checks: vec!["rust".to_owned()],
+            billing_refused_checks: Vec::new(),
+        }
+    }
+
+    type ViewFn = Box<dyn Fn(&str) -> Result<PullRequest> + Send + Sync>;
+
+    /// Reusable scriptable `Gh` test double shared across deterministic runner tests.
+    struct StubGh {
+        view_fn: ViewFn,
+        commit_checks: Mutex<BTreeMap<String, Checks>>,
+        default_commit_check: Mutex<Checks>,
+        successful_shas: Mutex<Vec<String>>,
+    }
+
+    impl StubGh {
+        fn merged(head_oid: &str, merge_commit: &str) -> Self {
+            let head = head_oid.to_owned();
+            let mc = merge_commit.to_owned();
+            Self {
+                view_fn: Box::new(move |url| Ok(test_pr(url, PrState::Merged, &head, Some(&mc)))),
+                commit_checks: Mutex::new(BTreeMap::new()),
+                default_commit_check: Mutex::new(Checks::Passed),
+                successful_shas: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn pending_open(head_oid: &str) -> Self {
+            let head = head_oid.to_owned();
+            Self {
+                view_fn: Box::new(move |url| {
+                    let mut pr = test_pr(url, PrState::Open, &head, None);
+                    pr.checks = Checks::Pending;
+                    pr.passed_checks.clear();
+                    Ok(pr)
+                }),
+                commit_checks: Mutex::new(BTreeMap::new()),
+                default_commit_check: Mutex::new(Checks::Pending),
+                successful_shas: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn for_deploy_checks(
+            checks: BTreeMap<String, Checks>,
+            successful_shas: Vec<String>,
+            view_fn: impl Fn(&str) -> Result<PullRequest> + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                view_fn: Box::new(view_fn),
+                commit_checks: Mutex::new(checks),
+                default_commit_check: Mutex::new(Checks::Pending),
+                successful_shas: Mutex::new(successful_shas),
+            }
+        }
+
+        fn set_default_check(&self, check: Checks) {
+            *self.default_commit_check.lock().unwrap() = check;
+        }
+    }
+
+    impl Gh for StubGh {
+        fn view<'a>(&'a self, _: &'a Path, url: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
+            let res = (self.view_fn)(url);
+            Box::pin(async move { res })
+        }
+        fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn update_branch<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+            Box::pin(async { Ok(crate::gh::Updated::Done) })
+        }
+        fn merge<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+            Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
+        }
+        fn commit_check_status<'a>(
+            &'a self,
+            _: &'a Path,
+            _: Option<&'a str>,
+            sha: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Checks>> {
+            let res = self
+                .commit_checks
+                .lock()
+                .unwrap()
+                .get(sha)
+                .cloned()
+                .unwrap_or_else(|| self.default_commit_check.lock().unwrap().clone());
+            Box::pin(async move { Ok(res) })
+        }
+        fn recent_successful_workflow_shas<'a>(
+            &'a self,
+            _: &'a Path,
+            _: Option<&'a str>,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<String>>> {
+            let shas = self.successful_shas.lock().unwrap().clone();
+            Box::pin(async move { Ok(shas) })
+        }
+    }
+
+    struct StubDeployer {
+        output: Mutex<UpgradeRunOutput>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl StubDeployer {
+        fn new(exit_code: i32, output_tail: impl Into<String>) -> Self {
+            Self {
+                output: Mutex::new(UpgradeRunOutput {
+                    exit_code,
+                    output_tail: output_tail.into(),
+                }),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl UpgradeDeployer for StubDeployer {
+        fn run_upgrade<'a>(
+            &'a self,
+            _: &'a Path,
+            sha: &'a str,
+        ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
+            self.calls.lock().unwrap().push(sha.to_owned());
+            let out = self.output.lock().unwrap().clone();
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    fn run_git(cwd: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_origin_clone_repo(root: &Path) -> PathBuf {
+        let bare = root.join("origin.git");
+        let work = root.join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--bare", "--initial-branch=main"])
+                .arg(&bare)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["clone"])
+                .arg(&bare)
+                .arg(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        work
+    }
+
+    /// Reusable in-process `board-server` + registered agents/board for `DeterministicRunner` tests.
+    struct TestEnv {
+        dir: tempfile::TempDir,
+        state: AppState,
+        clock: Arc<ManualClock>,
+        server_handle: tokio::task::JoinHandle<()>,
+        base_url: String,
+        token: String,
+        dev: DeviceName,
+        repo: String,
+        board: Board,
+        dispatch_id: AgentId,
+        worker_id: AgentId,
+        review_id: AgentId,
+        dispatch: Client,
+        worker: Client,
+        review: Client,
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            self.state.shutdown();
+            self.server_handle.abort();
+        }
+    }
+
+    impl TestEnv {
+        async fn start(dev_name: &str, board_slug: &str, repo: &str, now_iso: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("board.db");
+            let db = Db::open(&db_path).unwrap();
+            let now: Timestamp = now_iso.parse().unwrap();
+            let clock = Arc::new(ManualClock::new(now));
+            let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
+            let dev: DeviceName = dev_name.parse().unwrap();
+            let token = state.create_device(&dev, true).unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv_state = state.clone();
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, board_server::app(srv_state)).await;
+            });
+
+            let base_url = format!("http://{addr}");
+            let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
+            let worker_id: AgentId = "t3:worker-1".parse().unwrap();
+            let review_id: AgentId = "antigravity:rev-1".parse().unwrap();
+            let dispatch =
+                Client::new(&base_url, token.clone(), Some(dispatch_id.clone()), None).unwrap();
+            let worker =
+                Client::new(&base_url, token.clone(), Some(worker_id.clone()), None).unwrap();
+            let review =
+                Client::new(&base_url, token.clone(), Some(review_id.clone()), None).unwrap();
+
+            for (c, id, role) in [
+                (&dispatch, &dispatch_id, AgentRole::Coordinator),
+                (&worker, &worker_id, AgentRole::Worker),
+                (&review, &review_id, AgentRole::Worker),
+            ] {
+                c.register(&RegisterAgent {
+                    id: id.clone(),
+                    runtime: Runtime::Antigravity,
+                    device: dev.clone(),
+                    role,
+                    title: None,
+                    repo: Some(repo.to_owned()),
+                    branch: Some("main".into()),
+                    cwd: None,
+                    native_ids: BTreeMap::new(),
+                    forked_from: None,
+                    parent_agent: None,
+                    wakeable: None,
+                })
+                .await
+                .unwrap();
+            }
+            let board = dispatch
+                .create_board(&CreateBoard {
+                    slug: board_slug.parse().unwrap(),
+                    title: board_slug.to_owned(),
+                    goal: "Ship".into(),
+                    autopilot: true,
+                    temporary: false,
+                    repos: vec![repo.to_owned()],
+                    home_devices: vec![dev.clone()],
+                })
+                .await
+                .unwrap();
+
+            Self {
+                dir,
+                state,
+                clock,
+                server_handle,
+                base_url,
+                token,
+                dev,
+                repo: repo.to_owned(),
+                board,
+                dispatch_id,
+                worker_id,
+                review_id,
+                dispatch,
+                worker,
+                review,
+            }
+        }
+
+        fn client_for(&self, id: &AgentId) -> Client {
+            Client::new(&self.base_url, self.token.clone(), Some(id.clone()), None).unwrap()
+        }
+
+        async fn register_agent(&self, id: &AgentId, role: AgentRole) -> Client {
+            let c = self.client_for(id);
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                runtime: Runtime::Antigravity,
+                device: self.dev.clone(),
+                role,
+                title: None,
+                repo: Some(self.repo.clone()),
+                branch: Some("main".into()),
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+                parent_agent: None,
+                wakeable: None,
+            })
+            .await
+            .unwrap();
+            c
+        }
+
+        async fn create_doing_task(
+            &self,
+            owner: &Client,
+            owner_id: &AgentId,
+            title: &str,
+            acceptance: &str,
+        ) -> Task {
+            owner
+                .create_task(&CreateTask {
+                    board: self.board.slug.clone(),
+                    title: title.to_owned(),
+                    body: "Ship change".into(),
+                    acceptance: acceptance.to_owned(),
+                    priority: Priority::P2,
+                    parent: None,
+                    blockers: vec![],
+                    auto: Some(true),
+                    not_before: None,
+                    rank: None,
+                    rank_top: false,
+                    claim: true,
+                    agent: owner_id.clone(),
+                    repo: Some(self.repo.clone()),
+                    weight: None,
+                    resource_units: None,
+                    requires: vec![],
+                    tolerations: vec![],
+                    conflict_keys: vec![],
+                    affinity: None,
+                    preferred_runner: None,
+                    origin: None,
+                    size: None,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                    wait_for_device: None,
+                    proposal: None,
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn create_in_review(&self, title: &str, acceptance: &str) -> TaskId {
+            let task = self
+                .create_doing_task(&self.worker, &self.worker_id, title, acceptance)
+                .await;
+            self.worker
+                .update_task(
+                    &task.id,
+                    &UpdateTask {
+                        agent: Some(self.worker_id.clone().into()),
+                        version: task.version,
+                        status: Some(TaskStatus::Review),
+                        ..UpdateTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+            task.id
+        }
+
+        async fn add_review_pass(&self, task_id: &TaskId, pass_text: &str) -> (Run, Note) {
+            let rev_run = self
+                .dispatch
+                .create_run(&CreateRun {
+                    task_id: Some(task_id.clone()),
+                    board: Some(self.board.slug.clone()),
+                    kind: RunKind::Review,
+                    origin: RunOrigin::Managed,
+                    device: self.dev.clone(),
+                    runner: "acp".into(),
+                    agent_id: Some(self.review_id.clone()),
+                    state: Some(RunState::Running),
+                    lease_ttl_secs: Some(180),
+                    lease_expires_at: None,
+                    worktree_branch: None,
+                    cwd: None,
+                    title: Some("review".into()),
+                    attach_hint: None,
+                    cost_units: 2,
+                    policy_version: None,
+                    conflict_keys: vec![],
+                })
+                .await
+                .unwrap();
+            let pass_note = self
+                .review
+                .add_note(
+                    task_id,
+                    &AddNote {
+                        agent: self.review_id.clone(),
+                        kind: NoteKind::Decision,
+                        text: pass_text.to_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+            self.dispatch
+                .update_run(
+                    &rev_run.id,
+                    &UpdateRun {
+                        state: Some(RunState::Succeeded),
+                        outcome: Some(Some(json!({"status": "review_pass"}))),
+                        ..UpdateRun::default()
+                    },
+                )
+                .await
+                .unwrap();
+            (rev_run, pass_note)
+        }
+
+        async fn setup_merged_after_merge_task(
+            &self,
+            title: &str,
+            pr_url: &str,
+            merge_sha: &str,
+            legacy_ready: bool,
+        ) -> TaskId {
+            let task_id = self
+                .create_in_review(title, "deploy/upgrade.sh --yes")
+                .await;
+            let (_, pass) = self
+                .add_review_pass(
+                    &task_id,
+                    &format!(
+                        "review: pass. Clean diff.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: {pr_url}"
+                    ),
+                )
+                .await;
+            let ready_text = if legacy_ready {
+                format!(
+                    "{AFTER_MERGE_READY_NOTE} review pass #{}. pr: {pr_url}; merge_commit: {merge_sha}.\nafter merge: deploy/upgrade.sh --yes",
+                    pass.id
+                )
+            } else {
+                format!(
+                    "{AFTER_MERGE_READY_NOTE} (pass #{}):\npr: {pr_url}\ncommit: {merge_sha}\nbase: main\nleft: deploy/upgrade.sh --yes",
+                    pass.id
+                )
+            };
+            self.dispatch
+                .add_note(
+                    &task_id,
+                    &AddNote {
+                        agent: self.dispatch_id.clone(),
+                        kind: NoteKind::Note,
+                        text: ready_text,
+                    },
+                )
+                .await
+                .unwrap();
+            task_id
+        }
+    }
+
     #[test]
-    fn standing_review_accepts_cross_device_managed_review_run_and_rejects_unverified_notes() {
+    fn standing_review_enforces_provenance_and_dispatcher_only_void() {
         let pass = note(
             2,
             "antigravity:rev-1",
@@ -3752,7 +4255,7 @@ mod tests {
             &format!("{JUDGE_NOTE} thread j (agent antigravity:rev-1)"),
             "2026-11-08T11:30:00Z",
         );
-        let d_legacy = detail(vec![legacy_start, pass.clone()], parked_before);
+        let d_legacy = detail(vec![legacy_start, pass.clone()], parked_before.clone());
         assert!(matches!(
             standing_review(&d_legacy, &[]),
             StandingReview::Passed(n) if n.id == 2
@@ -3770,16 +4273,50 @@ mod tests {
         let d_self = detail(vec![self_pass], json!([]));
         assert_eq!(standing_review(&d_self, &[self_run]), StandingReview::Waits);
 
-        // A later review: void marks it Withdrawn.
-        let void = note(
-            4,
-            "dispatch:mac-air",
-            NoteKind::Decision,
-            "review: void. Conflict.",
-            "2026-11-08T12:30:00Z",
-        );
-        let d_void = detail(vec![pass, void], json!([]));
-        assert_eq!(standing_review(&d_void, &[run]), StandingReview::Withdrawn);
+        // Non-dispatcher `review: void` notes never withdraw or void a standing pass.
+        for spoof_agent in ["t3:worker", "antigravity:rev-1", "t3:unrelated"] {
+            let spoof_void = note(
+                3,
+                spoof_agent,
+                NoteKind::Decision,
+                "review: void. Unauthorized.",
+                "2026-11-08T12:30:00Z",
+            );
+            let d_no_pass = detail(vec![spoof_void.clone()], parked_before.clone());
+            assert_eq!(
+                standing_review(&d_no_pass, std::slice::from_ref(&run)),
+                StandingReview::Waits,
+                "non-dispatcher ({spoof_agent}) review: void without prior pass must stay Waits"
+            );
+            let d_with_pass = detail(vec![pass.clone(), spoof_void], parked_before.clone());
+            assert!(
+                matches!(
+                    standing_review(&d_with_pass, std::slice::from_ref(&run)),
+                    StandingReview::Passed(n) if n.id == 2
+                ),
+                "non-dispatcher ({spoof_agent}) review: void must not withdraw standing pass"
+            );
+        }
+
+        // Dispatcher's `review: void` withdraws the pass (with or without `decision:` prefix).
+        for (dispatch_agent, text) in [
+            ("dispatch:mac-air", "review: void. Conflict."),
+            ("dispatch:mac-pro", "decision: review: void. Conflict."),
+        ] {
+            let disp_void = note(
+                4,
+                dispatch_agent,
+                NoteKind::Decision,
+                text,
+                "2026-11-08T12:45:00Z",
+            );
+            let d_void = detail(vec![pass.clone(), disp_void], parked_before.clone());
+            assert_eq!(
+                standing_review(&d_void, std::slice::from_ref(&run)),
+                StandingReview::Withdrawn,
+                "dispatcher ({dispatch_agent}) review: void must withdraw"
+            );
+        }
     }
 
     #[test]
@@ -3810,327 +4347,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deterministic_after_merge_deploy_waits_for_image_deploys_and_falls_back_on_error() {
-        use std::sync::{Arc, Mutex};
-
-        use board_proto::{
-            AddNote, AgentRole, CreateBoard, CreateRun, CreateTask, DeviceName, Priority,
-            RegisterAgent, Runtime, UpdateRun,
-        };
-        use board_server::{AppState, Db, ManualClock, ServerConfig};
-
-        struct FakeGh {
-            image_check: Mutex<Checks>,
-        }
-
-        impl Gh for FakeGh {
-            fn view<'a>(
-                &'a self,
-                _project: &'a Path,
-                url: &'a str,
-            ) -> BoxFuture<'a, Result<PullRequest>> {
-                let url = url.to_owned();
-                Box::pin(async move {
-                    Ok(PullRequest {
-                        url,
-                        state: crate::gh::PrState::Merged,
-                        draft: false,
-                        base_ref: "main".to_owned(),
-                        head_ref: "feat/deploy-test".to_owned(),
-                        head_oid: "1111111111111111111111111111111111111111".to_owned(),
-                        cross_repository: false,
-                        merge_commit: Some("abcdef0123456789abcdef0123456789abcdef01".to_owned()),
-                        merge_state: crate::gh::MergeState::Clean,
-                        draft_mergeable: false,
-                        review_decision: crate::gh::ReviewDecision::Approved,
-                        checks: Checks::Passed,
-                        passed_checks: vec!["rust".to_owned()],
-                        billing_refused_checks: Vec::new(),
-                    })
-                })
-            }
-
-            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
-            }
-
-            fn update_branch<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
-                Box::pin(async { Ok(crate::gh::Updated::Done) })
-            }
-
-            fn merge<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr: &'a str,
-                _head: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
-                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
-            }
-
-            fn commit_check_status<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr_url: Option<&'a str>,
-                _sha: &'a str,
-                _check_name: &'a str,
-            ) -> BoxFuture<'a, Result<Checks>> {
-                let state = self.image_check.lock().unwrap().clone();
-                Box::pin(async move { Ok(state) })
-            }
-        }
-
-        struct FakeDeployer {
-            result: Mutex<UpgradeRunOutput>,
-            calls: Mutex<Vec<String>>,
-        }
-
-        impl UpgradeDeployer for FakeDeployer {
-            fn run_upgrade<'a>(
-                &'a self,
-                _project: &'a Path,
-                sha: &'a str,
-            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
-                self.calls.lock().unwrap().push(sha.to_owned());
-                let out = self.result.lock().unwrap().clone();
-                Box::pin(async move { Ok(out) })
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("board.db");
-        let db = Db::open(&db_path).unwrap();
-        let now: Timestamp = "2026-11-25T12:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(now));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
-        let dev: DeviceName = "mac-air".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
-
-        let base_url = format!("http://{addr}");
-        let client_as =
-            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
-        let worker_id: AgentId = "t3:worker-1".parse().unwrap();
-        let review_id: AgentId = "antigravity:rev-1".parse().unwrap();
-        let dispatch_id: AgentId = "dispatch:mac-air".parse().unwrap();
-        let client = client_as(Some(dispatch_id.clone()));
-        let worker_client = client_as(Some(worker_id.clone()));
-        let review_client = client_as(Some(review_id.clone()));
-        for (c, id, role) in [
-            (&worker_client, &worker_id, AgentRole::Worker),
-            (&review_client, &review_id, AgentRole::Worker),
-            (&client, &dispatch_id, AgentRole::Coordinator),
-        ] {
-            c.register(&RegisterAgent {
-                id: id.clone(),
-                runtime: Runtime::Antigravity,
-                device: dev.clone(),
-                role,
-                title: None,
-                repo: Some("github.com/o/r".into()),
-                branch: None,
-                cwd: None,
-                native_ids: BTreeMap::new(),
-                forked_from: None,
-
-                parent_agent: None,
-                wakeable: None,
-            })
-            .await
-            .unwrap();
-        }
-        let board = client
-            .create_board(&CreateBoard {
-                slug: "factory".parse().unwrap(),
-                title: "Factory".into(),
-                goal: "Ship".into(),
-                autopilot: true,
-                temporary: false,
-                repos: vec!["github.com/o/r".into()],
-                home_devices: vec![dev.clone()],
-            })
-            .await
-            .unwrap();
-
+    async fn deterministic_after_merge_deploy_matrix() {
+        let env = TestEnv::start(
+            "mac-air",
+            "factory",
+            "github.com/o/r",
+            "2026-11-25T12:00:00Z",
+        )
+        .await;
         let sha = "abcdef0123456789abcdef0123456789abcdef01";
-        let setup_task = |title: &str| {
-            let client = client.clone();
-            let worker_client = worker_client.clone();
-            let review_client = review_client.clone();
-            let worker_id = worker_id.clone();
-            let review_id = review_id.clone();
-            let dispatch_id = dispatch_id.clone();
-            let dev = dev.clone();
-            let title = title.to_owned();
-            async move {
-                let created = worker_client
-                    .create_task(&CreateTask {
-                        board: "factory".parse().unwrap(),
-                        title,
-                        body: "Ship change".into(),
-                        acceptance: "deploy/upgrade.sh --yes".into(),
-                        priority: Priority::P2,
-                        parent: None,
-                        blockers: vec![],
-                        auto: Some(true),
-                        not_before: None,
-                        rank: None,
-                        rank_top: false,
-                        claim: true,
-                        agent: worker_id.clone(),
-                        repo: Some("github.com/o/r".into()),
-                        weight: None,
-                        resource_units: None,
-                        requires: vec![],
-                        tolerations: vec![],
-                        conflict_keys: vec![],
-                        affinity: None,
-                        preferred_runner: None,
-                        origin: None,
-                        size: None,
-                        before: None,
-                        after: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                    })
-                    .await
-                    .unwrap();
-                let _ = worker_client
-                    .update_task(
-                        &created.id,
-                        &UpdateTask {
-                            agent: Some(worker_id.clone().into()),
-                            version: created.version,
-                            status: Some(TaskStatus::Review),
-                            title: None,
-                            body: None,
-                            acceptance: None,
-                            priority: None,
-                            blockers: None,
-                            blocked_reason: None,
-                            auto: None,
-                            not_before: None,
-                            rank: None,
-                            owner: None,
-                            reason: None,
-                            repo: None,
-                            weight: None,
-                            resource_units: None,
-                            requires: None,
-                            tolerations: None,
-                            conflict_keys: None,
-                            affinity: None,
-                            preferred_runner: None,
-                            size: None,
-                            cooled: None,
-                            before: None,
-                            after: None,
-                            expedited: None,
-                            wait_for_device: None,
-                            proposal: None,
-                            parent: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                // Register a completed review run so standing_review verifies the pass note.
-                let rev_run = client
-                    .create_run(&CreateRun {
-                        task_id: Some(created.id.clone()),
-                        board: Some("factory".parse().unwrap()),
-                        kind: RunKind::Review,
-                        origin: RunOrigin::Managed,
-                        device: dev,
-                        runner: "acp".into(),
-                        agent_id: Some(review_id.clone()),
-                        state: Some(RunState::Running),
-                        lease_ttl_secs: Some(300),
-                        lease_expires_at: None,
-                        worktree_branch: None,
-                        cwd: None,
-                        title: Some("review".into()),
-                        attach_hint: None,
-                        cost_units: 2,
-                        policy_version: None,
-                        conflict_keys: vec![],
-                    })
-                    .await
-                    .unwrap();
-                let pass_note = review_client
-                    .add_note(
-                        &created.id,
-                        &AddNote {
-                            agent: review_id.clone(),
-                            kind: NoteKind::Decision,
-                            text: "review: pass. Clean diff.\npr: https://github.com/o/r/pull/42\nafter merge: deploy/upgrade.sh --yes".into(),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let _ = client
-                    .update_run(
-                        &rev_run.id,
-                        &UpdateRun {
-                            state: Some(RunState::Succeeded),
-                            outcome: Some(Some(json!({"status": "review_pass"}))),
-                            ..UpdateRun::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let ready_text = format!(
-                    "{AFTER_MERGE_READY_NOTE} review pass #{}. pr: https://github.com/o/r/pull/42; merge_commit: {sha}.\n\
-                     after merge: deploy/upgrade.sh --yes",
-                    pass_note.id
-                );
-                let _ = client
-                    .add_note(
-                        &created.id,
-                        &AddNote {
-                            agent: dispatch_id.clone(),
-                            kind: NoteKind::Note,
-                            text: ready_text,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                created.id
-            }
-        };
+        let pr_url = "https://github.com/o/r/pull/42";
+        let head_oid = "1111111111111111111111111111111111111111";
+        let gh = StubGh::merged(head_oid, sha);
+        gh.set_default_check(Checks::Pending);
 
         let runner = DeterministicRunner::new();
         let mut merges = BTreeMap::new();
-        let project_for = |_: &Task| dir.path().to_path_buf();
+        let project_for = |_: &Task| env.dir.path().to_path_buf();
+        let now = env.clock.now();
 
         // Scenario A: `main` CI `image` check is Pending -> Deferred (deployer not invoked).
-        let task_a = setup_task("Deploy happy path").await;
-        let gh_pending = FakeGh {
-            image_check: Mutex::new(Checks::Pending),
-        };
-        let dep_ok = FakeDeployer {
-            result: Mutex::new(UpgradeRunOutput {
-                exit_code: 0,
-                output_tail: "upgraded ok".into(),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
+        let task_a = env
+            .setup_merged_after_merge_task("Deploy happy path", pr_url, sha, true)
+            .await;
+        let dep_ok = StubDeployer::new(0, "upgraded ok");
         let out_pending = runner
             .execute_merge_with_deployer(
-                &board,
+                &env.board,
                 &task_a,
-                &dispatch_id,
-                &client,
-                &gh_pending,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
                 &dep_ok,
                 project_for,
                 &mut merges,
@@ -4142,17 +4389,17 @@ mod tests {
             matches!(out_pending, MergeOutcome::Deferred { ref reason, .. } if reason.contains("image")),
             "expected Deferred while image check is pending, got {out_pending:?}"
         );
-        assert!(dep_ok.calls.lock().unwrap().is_empty());
+        assert!(dep_ok.calls().is_empty());
 
         // Scenario B: `main` CI `image` check Passed + exit 0 -> review: pass + task Done!
-        *gh_pending.image_check.lock().unwrap() = Checks::Passed;
+        gh.set_default_check(Checks::Passed);
         let out_done = runner
             .execute_merge_with_deployer(
-                &board,
+                &env.board,
                 &task_a,
-                &dispatch_id,
-                &client,
-                &gh_pending,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
                 &dep_ok,
                 project_for,
                 &mut merges,
@@ -4164,43 +4411,33 @@ mod tests {
             matches!(out_done, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == sha),
             "expected MergedAndDone, got {out_done:?}"
         );
-        assert_eq!(dep_ok.calls.lock().unwrap().as_slice(), &[sha.to_owned()]);
-        let detail_a = client.task(&task_a).await.unwrap();
+        assert_eq!(dep_ok.calls(), vec![sha.to_owned()]);
+        let detail_a = env.dispatch.task(&task_a).await.unwrap();
         assert_eq!(detail_a.task.status, TaskStatus::Done);
         assert!(
             detail_a
                 .notes
                 .iter()
-                .any(|n| n.kind == NoteKind::Decision && n.text.starts_with("review: pass.")),
-            "expected review: pass decision note: {:?}",
-            detail_a.notes
+                .any(|n| n.kind == NoteKind::Decision && n.text.starts_with("review: pass."))
         );
-        assert!(
-            detail_a.evidence.iter().any(|e| {
-                e.kind == EvidenceKind::Check
-                    && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
-                    && e.exit_code == Some(0)
-            }),
-            "expected deploy/upgrade.sh check evidence: {:?}",
-            detail_a.evidence
-        );
+        assert!(detail_a.evidence.iter().any(|e| {
+            e.kind == EvidenceKind::Check
+                && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
+                && e.exit_code == Some(0)
+        }));
 
         // Scenario C: `deploy/upgrade.sh` exits non-zero -> Trail Rule fallback finding note -> FallbackToAfterMergeJudge!
-        let task_c = setup_task("Deploy failure fallback").await;
-        let dep_fail = FakeDeployer {
-            result: Mutex::new(UpgradeRunOutput {
-                exit_code: 1,
-                output_tail: "ssh connection refused".into(),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
+        let task_c = env
+            .setup_merged_after_merge_task("Deploy failure fallback", pr_url, sha, true)
+            .await;
+        let dep_fail = StubDeployer::new(1, "ssh connection refused");
         let out_fail = runner
             .execute_merge_with_deployer(
-                &board,
+                &env.board,
                 &task_c,
-                &dispatch_id,
-                &client,
-                &gh_pending,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
                 &dep_fail,
                 project_for,
                 &mut merges,
@@ -4212,36 +4449,30 @@ mod tests {
             matches!(out_fail, MergeOutcome::FallbackToAfterMergeJudge { ref reason } if reason.contains("exited 1")),
             "expected FallbackToAfterMergeJudge on exit 1, got {out_fail:?}"
         );
-        let detail_c = client.task(&task_c).await.unwrap();
+        let detail_c = env.dispatch.task(&task_c).await.unwrap();
         assert_eq!(detail_c.task.status, TaskStatus::Review);
-        assert!(
-            detail_c.notes.iter().any(|n| {
-                n.kind == NoteKind::Finding
-                    && n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)
-                    && n.text.contains("ssh connection refused")
-            }),
-            "expected Trail Rule fallback finding note: {:?}",
-            detail_c.notes
-        );
+        assert!(detail_c.notes.iter().any(|n| {
+            n.kind == NoteKind::Finding
+                && n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)
+                && n.text.contains("ssh connection refused")
+        }));
 
         // Scenario D: Deploy Train batches multiple merged tasks into ONE `deploy/upgrade.sh --yes <tip>`
         // invocation and closes EVERY covered task with that single deploy check evidence!
-        let train_t1 = setup_task("Deploy train member 1").await;
-        let train_t2 = setup_task("Deploy train member 2").await;
-        let dep_train = FakeDeployer {
-            result: Mutex::new(UpgradeRunOutput {
-                exit_code: 0,
-                output_tail: "upgrade: train ok".into(),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
+        let train_t1 = env
+            .setup_merged_after_merge_task("Deploy train member 1", pr_url, sha, true)
+            .await;
+        let train_t2 = env
+            .setup_merged_after_merge_task("Deploy train member 2", pr_url, sha, true)
+            .await;
+        let dep_train = StubDeployer::new(0, "upgrade: train ok");
         let out_train = runner
             .execute_deploy_train_with_deployer(
-                &board,
+                &env.board,
                 &[train_t1.clone(), train_t2.clone()],
-                &dispatch_id,
-                &client,
-                &gh_pending,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
                 &dep_train,
                 project_for,
                 &mut merges,
@@ -4250,53 +4481,41 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(out_train, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == sha),
-            "expected MergedAndDone for deploy train, got {out_train:?}"
+            matches!(out_train, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == sha)
         );
-        assert_eq!(
-            dep_train.calls.lock().unwrap().len(),
-            1,
-            "deploy train must invoke upgrade.sh exactly ONCE for both tasks"
-        );
+        assert_eq!(dep_train.calls().len(), 1);
         for tid in [&train_t1, &train_t2] {
-            let d = client.task(tid).await.unwrap();
-            assert_eq!(d.task.status, TaskStatus::Done, "{tid} must be done");
-            assert!(
-                d.evidence.iter().any(|e| {
-                    e.kind == EvidenceKind::Check
-                        && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
-                        && e.exit_code == Some(0)
-                }),
-                "{tid} must carry shared deploy train check evidence: {:?}",
-                d.evidence
-            );
+            let d = env.dispatch.task(tid).await.unwrap();
+            assert_eq!(d.task.status, TaskStatus::Done);
+            assert!(d.evidence.iter().any(|e| {
+                e.kind == EvidenceKind::Check
+                    && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
+                    && e.exit_code == Some(0)
+            }));
         }
 
-        // Scenario E: Single-task exit 3 (non-server SSH device unreachable) -> upgrades
-        // reachable hosts, records Trail Rule skip note BEFORE closing, posts `review: pass`
-        // naming skipped host(s) and catch-up command, and closes task with exit 3 check.
-        let task_e = setup_task("Deploy with sleeping device").await;
+        // Scenario E: Single-task exit 3 (non-server SSH device unreachable) -> Trail Rule skip note BEFORE closing.
+        let task_e = env
+            .setup_merged_after_merge_task("Deploy with sleeping device", pr_url, sha, true)
+            .await;
         let catch_up_e =
             format!("/repo/deploy/upgrade.sh --config /etc/agent-board/upgrade.conf --yes {sha}");
-        let dep_skip = FakeDeployer {
-            result: Mutex::new(UpgradeRunOutput {
-                exit_code: 3,
-                output_tail: format!(
-                    "done: the server runs abcdef012345; device revisions:\n\
-                       local: abcdef012345 (was 111111111111)\n\
-                       laptop-sleep: left out (ssh could not connect)\n\
-                     left out because ssh could not connect: laptop-sleep. Once they answer, run: {catch_up_e}"
-                ),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
+        let dep_skip = StubDeployer::new(
+            3,
+            format!(
+                "done: the server runs abcdef012345; device revisions:\n\
+                   local: abcdef012345 (was 111111111111)\n\
+                   laptop-sleep: left out (ssh could not connect)\n\
+                 left out because ssh could not connect: laptop-sleep. Once they answer, run: {catch_up_e}"
+            ),
+        );
         let out_skip = runner
             .execute_merge_with_deployer(
-                &board,
+                &env.board,
                 &task_e,
-                &dispatch_id,
-                &client,
-                &gh_pending,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
                 &dep_skip,
                 project_for,
                 &mut merges,
@@ -4307,21 +4526,18 @@ mod tests {
         assert_eq!(
             out_skip,
             MergeOutcome::MergedAndDone {
-                pr_url: Some("https://github.com/o/r/pull/42".to_owned()),
-                pr_head_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+                pr_url: Some(pr_url.to_owned()),
+                pr_head_sha: Some(head_oid.to_owned()),
                 merge_commit: Some(sha.to_owned()),
                 skipped_hosts: vec!["laptop-sleep".to_owned()],
                 catch_up_command: Some(catch_up_e.clone()),
             }
         );
         let out_skip_json = out_skip.to_outcome_json();
-        assert_eq!(
-            out_skip_json["pr_head_sha"],
-            json!("1111111111111111111111111111111111111111")
-        );
+        assert_eq!(out_skip_json["pr_head_sha"], json!(head_oid));
         assert_eq!(out_skip_json["skipped_hosts"], json!(["laptop-sleep"]));
         assert_eq!(out_skip_json["catch_up_command"], json!(catch_up_e));
-        let detail_e = client.task(&task_e).await.unwrap();
+        let detail_e = env.dispatch.task(&task_e).await.unwrap();
         assert_eq!(detail_e.task.status, TaskStatus::Done);
         let trail_note_e = detail_e
             .notes
@@ -4334,9 +4550,7 @@ mod tests {
             trail_note_e.text.contains("laptop-sleep")
                 && trail_note_e.text.contains(&catch_up_e)
                 && trail_note_e.text.contains(&now.to_rfc3339())
-                && trail_note_e.text.contains(dispatch_id.as_str()),
-            "Trail Rule note must name skipped host, catch-up cmd, timestamp, and actor: {}",
-            trail_note_e.text
+                && trail_note_e.text.contains(env.dispatch_id.as_str())
         );
         let pass_note_e = detail_e
             .notes
@@ -4344,7 +4558,7 @@ mod tests {
             .rev()
             .find(|n| {
                 n.kind == NoteKind::Decision
-                    && n.agent == dispatch_id
+                    && n.agent == env.dispatch_id
                     && n.text.starts_with("review: pass.")
             })
             .expect("expected dispatcher review: pass note on task_e");
@@ -4353,52 +4567,41 @@ mod tests {
                 && pass_note_e.text.contains(&catch_up_e)
                 && pass_note_e.text.contains(&format!(
                     "check: deploy/upgrade.sh --yes --skip-unreachable {sha} => 3"
-                )),
-            "review: pass note must record skipped host, catch-up cmd, and exit 3 check: {}",
-            pass_note_e.text
+                ))
         );
-        assert!(
-            trail_note_e.id < pass_note_e.id,
-            "Trail Rule note must be written before closing/review: pass"
-        );
+        assert!(trail_note_e.id < pass_note_e.id);
         assert!(
             !detail_e
                 .notes
                 .iter()
-                .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)),
-            "exit 3 must not post fallback finding note"
+                .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX))
         );
-        assert!(
-            detail_e.evidence.iter().any(|e| {
-                e.kind == EvidenceKind::Check
-                    && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
-                    && e.exit_code == Some(3)
-            }),
-            "expected exit 3 check evidence on task_e: {:?}",
-            detail_e.evidence
-        );
+        assert!(detail_e.evidence.iter().any(|e| {
+            e.kind == EvidenceKind::Check
+                && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
+                && e.exit_code == Some(3)
+        }));
 
-        // Scenario F: Deploy train exit 3 with multiple sleeping hosts upgrades reachable hosts
-        // once and records Trail Rule skip note + review: pass + exit 3 check on EVERY member.
-        let train_skip_1 = setup_task("Deploy train skip 1").await;
-        let train_skip_2 = setup_task("Deploy train skip 2").await;
-        let dep_train_skip = FakeDeployer {
-            result: Mutex::new(UpgradeRunOutput {
-                exit_code: 3,
-                output_tail: format!(
-                    "left out because ssh could not connect: laptop-a laptop-b.ts.net. \
-                     Once they answer, run: {catch_up_e}"
-                ),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
+        // Scenario F: Deploy train exit 3 with multiple sleeping hosts upgrades reachable hosts once.
+        let train_skip_1 = env
+            .setup_merged_after_merge_task("Deploy train skip 1", pr_url, sha, true)
+            .await;
+        let train_skip_2 = env
+            .setup_merged_after_merge_task("Deploy train skip 2", pr_url, sha, true)
+            .await;
+        let dep_train_skip = StubDeployer::new(
+            3,
+            format!(
+                "left out because ssh could not connect: laptop-a laptop-b.ts.net. Once they answer, run: {catch_up_e}"
+            ),
+        );
         let out_train_skip = runner
             .execute_deploy_train_with_deployer(
-                &board,
+                &env.board,
                 &[train_skip_1.clone(), train_skip_2.clone()],
-                &dispatch_id,
-                &client,
-                &gh_pending,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
                 &dep_train_skip,
                 project_for,
                 &mut merges,
@@ -4406,68 +4609,51 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(dep_train_skip.calls.lock().unwrap().len(), 1);
+        assert_eq!(dep_train_skip.calls().len(), 1);
         assert!(matches!(
             out_train_skip,
-            MergeOutcome::MergedAndDone {
-                ref skipped_hosts,
-                catch_up_command: Some(ref cmd),
-                ..
-            } if skipped_hosts == &["laptop-a", "laptop-b.ts.net"] && cmd == &catch_up_e
+            MergeOutcome::MergedAndDone { ref skipped_hosts, catch_up_command: Some(ref cmd), .. }
+                if skipped_hosts == &["laptop-a", "laptop-b.ts.net"] && cmd == &catch_up_e
         ));
         for tid in [&train_skip_1, &train_skip_2] {
-            let d = client.task(tid).await.unwrap();
-            assert_eq!(d.task.status, TaskStatus::Done, "{tid} must be done");
-            assert!(
-                d.notes.iter().any(|n| {
-                    n.kind == NoteKind::Note
-                        && n.text.starts_with(DET_AFTER_MERGE_SKIPPED_PREFIX)
-                        && n.text.contains("laptop-a, laptop-b.ts.net")
-                        && n.text.contains(&catch_up_e)
-                }),
-                "{tid} must carry Trail Rule skip note: {:?}",
-                d.notes
-            );
-            assert!(
-                d.notes.iter().any(|n| {
-                    n.kind == NoteKind::Decision
-                        && n.agent == dispatch_id
-                        && n.text.starts_with("review: pass.")
-                        && n.text.contains("laptop-a, laptop-b.ts.net")
-                        && n.text.contains("=> 3")
-                }),
-                "{tid} must carry review: pass note naming skipped hosts: {:?}",
-                d.notes
-            );
-            assert!(
-                d.evidence.iter().any(|e| {
-                    e.kind == EvidenceKind::Check
-                        && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
-                        && e.exit_code == Some(3)
-                }),
-                "{tid} must carry exit 3 check evidence: {:?}",
-                d.evidence
-            );
+            let d = env.dispatch.task(tid).await.unwrap();
+            assert_eq!(d.task.status, TaskStatus::Done);
+            assert!(d.notes.iter().any(|n| {
+                n.kind == NoteKind::Note
+                    && n.text.starts_with(DET_AFTER_MERGE_SKIPPED_PREFIX)
+                    && n.text.contains("laptop-a, laptop-b.ts.net")
+                    && n.text.contains(&catch_up_e)
+            }));
+            assert!(d.notes.iter().any(|n| {
+                n.kind == NoteKind::Decision
+                    && n.agent == env.dispatch_id
+                    && n.text.starts_with("review: pass.")
+                    && n.text.contains("laptop-a, laptop-b.ts.net")
+                    && n.text.contains("=> 3")
+            }));
+            assert!(d.evidence.iter().any(|e| {
+                e.kind == EvidenceKind::Check
+                    && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
+                    && e.exit_code == Some(3)
+            }));
         }
 
-        // Scenario G: Deploy train exit 1 (server or non-SSH device failure) still fails
-        // deterministic deploy and falls back to LLM judge on every covered task.
-        let train_fail_1 = setup_task("Deploy train fail 1").await;
-        let train_fail_2 = setup_task("Deploy train fail 2").await;
-        let dep_train_fail = FakeDeployer {
-            result: Mutex::new(UpgradeRunOutput {
-                exit_code: 1,
-                output_tail: "upgrade: the server upgrade stopped (see above)".into(),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
+        // Scenario G: Deploy train exit 1 falls back to LLM judge on every covered task.
+        let train_fail_1 = env
+            .setup_merged_after_merge_task("Deploy train fail 1", pr_url, sha, true)
+            .await;
+        let train_fail_2 = env
+            .setup_merged_after_merge_task("Deploy train fail 2", pr_url, sha, true)
+            .await;
+        let dep_train_fail =
+            StubDeployer::new(1, "upgrade: the server upgrade stopped (see above)");
         let out_train_fail = runner
             .execute_deploy_train_with_deployer(
-                &board,
+                &env.board,
                 &[train_fail_1.clone(), train_fail_2.clone()],
-                &dispatch_id,
-                &client,
-                &gh_pending,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
                 &dep_train_fail,
                 project_for,
                 &mut merges,
@@ -4475,55 +4661,38 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            matches!(
-                out_train_fail,
-                MergeOutcome::FallbackToAfterMergeJudge { ref reason }
-                    if reason.contains("exited 1")
-            ),
-            "expected FallbackToAfterMergeJudge on train exit 1, got {out_train_fail:?}"
-        );
+        assert!(matches!(
+            out_train_fail,
+            MergeOutcome::FallbackToAfterMergeJudge { ref reason } if reason.contains("exited 1")
+        ));
         for tid in [&train_fail_1, &train_fail_2] {
-            let d = client.task(tid).await.unwrap();
-            assert_eq!(
-                d.task.status,
-                TaskStatus::Review,
-                "{tid} must remain in review"
-            );
-            assert!(
-                d.notes.iter().any(|n| {
-                    n.kind == NoteKind::Finding
-                        && n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)
-                }),
-                "{tid} must carry fallback finding note: {:?}",
-                d.notes
-            );
+            let d = env.dispatch.task(tid).await.unwrap();
+            assert_eq!(d.task.status, TaskStatus::Review);
+            assert!(d.notes.iter().any(|n| n.kind == NoteKind::Finding
+                && n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)));
         }
 
-        // Scenario H: Hosts already run a newer `main` descendant commit (`--at-least`) ->
-        // succeeds without downgrading or falling back to LLM, recording deployed SHA + ancestry
-        // check in evidence.
+        // Scenario H: Hosts already run a newer `main` descendant commit (`--at-least`).
         let newer_sha = "22562017fd247b52f65709a6bc817f85578eea9f";
-        let task_h = setup_task("Already newer descendant single").await;
-        let dep_newer = FakeDeployer {
-            result: Mutex::new(UpgradeRunOutput {
-                exit_code: 0,
-                output_tail: format!(
-                    "upgrade to {} ({sha})\n\
-                     already satisfied (--at-least): every host runs {newer_sha} on main (descendant of {} via git merge-base --is-ancestor)",
-                    &sha[..12],
-                    &sha[..12]
-                ),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
+        let task_h = env
+            .setup_merged_after_merge_task("Already newer descendant single", pr_url, sha, true)
+            .await;
+        let dep_newer = StubDeployer::new(
+            0,
+            format!(
+                "upgrade to {} ({sha})\n\
+                 already satisfied (--at-least): every host runs {newer_sha} on main (descendant of {} via git merge-base --is-ancestor)",
+                &sha[..12],
+                &sha[..12]
+            ),
+        );
         let out_newer = runner
             .execute_merge_with_deployer(
-                &board,
+                &env.board,
                 &task_h,
-                &dispatch_id,
-                &client,
-                &gh_pending,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
                 &dep_newer,
                 project_for,
                 &mut merges,
@@ -4532,64 +4701,51 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(out_newer, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == sha),
-            "expected MergedAndDone when hosts already run newer main descendant, got {out_newer:?}"
+            matches!(out_newer, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == sha)
         );
-        let detail_h = client.task(&task_h).await.unwrap();
+        let detail_h = env.dispatch.task(&task_h).await.unwrap();
         assert_eq!(detail_h.task.status, TaskStatus::Done);
-        assert!(
-            detail_h.evidence.iter().any(|e| {
-                e.kind == EvidenceKind::Check
-                    && e.value == format!("deploy/upgrade.sh --yes --at-least {sha}")
-                    && e.exit_code == Some(0)
-            }),
-            "expected --at-least upgrade check evidence: {:?}",
-            detail_h.evidence
-        );
-        assert!(
-            detail_h.evidence.iter().any(|e| {
-                e.kind == EvidenceKind::Check
-                    && e.value == format!("git merge-base --is-ancestor {sha} {newer_sha}")
-                    && e.exit_code == Some(0)
-            }),
-            "expected ancestry check evidence naming deployed SHA: {:?}",
-            detail_h.evidence
-        );
-        assert!(
-            detail_h.notes.iter().any(|n| {
-                n.kind == NoteKind::Decision
-                    && n.text.starts_with("review: pass.")
-                    && n.text.contains(newer_sha)
-                    && n.text.contains("git merge-base --is-ancestor")
-            }),
-            "expected review: pass note naming newer deployed SHA and ancestry check: {:?}",
-            detail_h.notes
-        );
+        assert!(detail_h.evidence.iter().any(|e| {
+            e.kind == EvidenceKind::Check
+                && e.value == format!("deploy/upgrade.sh --yes --at-least {sha}")
+                && e.exit_code == Some(0)
+        }));
+        assert!(detail_h.evidence.iter().any(|e| {
+            e.kind == EvidenceKind::Check
+                && e.value == format!("git merge-base --is-ancestor {sha} {newer_sha}")
+                && e.exit_code == Some(0)
+        }));
+        assert!(detail_h.notes.iter().any(|n| {
+            n.kind == NoteKind::Decision
+                && n.text.starts_with("review: pass.")
+                && n.text.contains(newer_sha)
+                && n.text.contains("git merge-base --is-ancestor")
+        }));
 
-        // Scenario I: Deploy train where hosts run mixed `main` commits at or ahead of `sha`
-        // closes every covered task with `--at-least` and host-summary ancestry evidence.
-        let train_newer_1 = setup_task("Already newer train member 1").await;
-        let train_newer_2 = setup_task("Already newer train member 2").await;
-        let dep_train_newer = FakeDeployer {
-            result: Mutex::new(UpgradeRunOutput {
-                exit_code: 0,
-                output_tail: format!(
-                    "already satisfied (--at-least): every host runs a main commit at or ahead of {} (git merge-base --is-ancestor; server={} local={} laptop={})",
-                    &sha[..12],
-                    &newer_sha[..12],
-                    &newer_sha[..12],
-                    &sha[..12]
-                ),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
+        // Scenario I: Deploy train where hosts run mixed `main` commits at or ahead of `sha`.
+        let train_newer_1 = env
+            .setup_merged_after_merge_task("Already newer train 1", pr_url, sha, true)
+            .await;
+        let train_newer_2 = env
+            .setup_merged_after_merge_task("Already newer train 2", pr_url, sha, true)
+            .await;
+        let dep_train_newer = StubDeployer::new(
+            0,
+            format!(
+                "already satisfied (--at-least): every host runs a main commit at or ahead of {} (git merge-base --is-ancestor; server={} local={} laptop={})",
+                &sha[..12],
+                &newer_sha[..12],
+                &newer_sha[..12],
+                &sha[..12]
+            ),
+        );
         let out_train_newer = runner
             .execute_deploy_train_with_deployer(
-                &board,
+                &env.board,
                 &[train_newer_1.clone(), train_newer_2.clone()],
-                &dispatch_id,
-                &client,
-                &gh_pending,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
                 &dep_train_newer,
                 project_for,
                 &mut merges,
@@ -4598,36 +4754,136 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(out_train_newer, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == sha),
-            "expected MergedAndDone for already-newer deploy train, got {out_train_newer:?}"
+            matches!(out_train_newer, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == sha)
         );
         for tid in [&train_newer_1, &train_newer_2] {
-            let d = client.task(tid).await.unwrap();
+            let d = env.dispatch.task(tid).await.unwrap();
             assert_eq!(d.task.status, TaskStatus::Done);
-            assert!(
-                d.evidence.iter().any(|e| {
-                    e.kind == EvidenceKind::Check
-                        && e.value == format!("deploy/upgrade.sh --yes --at-least {sha}")
-                        && e.exit_code == Some(0)
-                }),
-                "{tid} missing --at-least check evidence: {:?}",
-                d.evidence
-            );
-            assert!(
-                d.evidence.iter().any(|e| {
-                    e.kind == EvidenceKind::Check
-                        && e.value
-                            .starts_with(&format!("git merge-base --is-ancestor {sha}"))
-                        && e.value.contains(&format!("server={}", &newer_sha[..12]))
-                        && e.exit_code == Some(0)
-                }),
-                "{tid} missing mixed-host ancestry check evidence: {:?}",
-                d.evidence
-            );
+            assert!(d.evidence.iter().any(|e| {
+                e.kind == EvidenceKind::Check
+                    && e.value == format!("deploy/upgrade.sh --yes --at-least {sha}")
+                    && e.exit_code == Some(0)
+            }));
+            assert!(d.evidence.iter().any(|e| {
+                e.kind == EvidenceKind::Check
+                    && e.value
+                        .starts_with(&format!("git merge-base --is-ancestor {sha}"))
+                    && e.value.contains(&format!("server={}", &newer_sha[..12]))
+                    && e.exit_code == Some(0)
+            }));
         }
 
-        state.shutdown();
-        server_handle.abort();
+        // Scenario J: Server upgrade lock contention defers within PR_HOLD_WAIT without LLM fallback;
+        // post-failure unlock errors are not misclassified as lock contention.
+        const SHA_OLD: &str = "1111111111111111111111111111111111111111";
+        const SHA_TIP: &str = "2222222222222222222222222222222222222222";
+        const PR_OLD: &str = "https://github.com/o/r/pull/901";
+        const PR_TIP: &str = "https://github.com/o/r/pull/902";
+        let t_lock = env
+            .setup_merged_after_merge_task("Lock contention task", PR_OLD, SHA_OLD, false)
+            .await;
+        let gh_map = StubGh::for_deploy_checks(
+            BTreeMap::from([
+                (SHA_OLD.to_owned(), Checks::Passed),
+                (SHA_TIP.to_owned(), Checks::Passed),
+            ]),
+            Vec::new(),
+            |url| {
+                let s = if url.ends_with("/901") {
+                    SHA_OLD
+                } else {
+                    SHA_TIP
+                };
+                Ok(test_pr(url, PrState::Merged, s, Some(s)))
+            },
+        );
+        let busy_deployer = StubDeployer::new(
+            1,
+            "upgrade: upgrade 20261222T111518Z-64368 holds /opt/agent-board/.git/agent-board-upgrade.lock\n\
+             upgrade: could not take the upgrade lock on board-host",
+        );
+        let out_lock = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_lock,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_map,
+                &busy_deployer,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_lock, MergeOutcome::Deferred { ref reason, .. } if reason.contains("upgrade lock is busy"))
+        );
+        assert!(
+            !env.dispatch
+                .task(&t_lock)
+                .await
+                .unwrap()
+                .notes
+                .iter()
+                .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX))
+        );
+        assert!(!is_upgrade_lock_contention(
+            "upgrade: could not release the lock: remove /opt/agent-board/.git/agent-board-upgrade.lock on board-host"
+        ));
+
+        // Scenario K: Deploy train with older member (>DEPLOY_IMAGE_WAIT) + fresh tip (<DEPLOY_IMAGE_WAIT, pending)
+        // deploys newest green commit SHA_OLD instead of timing out fresh tip.
+        let t_old = env
+            .setup_merged_after_merge_task("Old train member", PR_OLD, SHA_OLD, false)
+            .await;
+        env.clock
+            .advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(5));
+        let t_new = env
+            .setup_merged_after_merge_task("Fresh train tip", PR_TIP, SHA_TIP, false)
+            .await;
+        let gh_partial = StubGh::for_deploy_checks(
+            BTreeMap::from([
+                (SHA_OLD.to_owned(), Checks::Passed),
+                (SHA_TIP.to_owned(), Checks::Pending),
+            ]),
+            Vec::new(),
+            |url| {
+                let s = if url.ends_with("/901") {
+                    SHA_OLD
+                } else {
+                    SHA_TIP
+                };
+                Ok(test_pr(url, PrState::Merged, s, Some(s)))
+            },
+        );
+        let rec_deployer = StubDeployer::new(0, "ok");
+        let out_partial = runner
+            .execute_deploy_train_with_deployer(
+                &env.board,
+                &[t_old.clone(), t_new.clone()],
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_partial,
+                &rec_deployer,
+                project_for,
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_partial, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == SHA_OLD)
+        );
+        assert_eq!(rec_deployer.calls(), vec![SHA_OLD.to_owned()]);
+        assert_eq!(
+            env.dispatch.task(&t_old).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+        assert_eq!(
+            env.dispatch.task(&t_new).await.unwrap().task.status,
+            TaskStatus::Review
+        );
     }
 
     #[test]
@@ -4663,53 +4919,26 @@ mod tests {
     async fn select_deploy_train_tip_picks_newest_descendant_and_preserves_tie_order() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
-        let run_git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(repo)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .output()
-                .expect("git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-
-        run_git(&["init", "-b", "main"]);
+        run_git(repo, &["init", "-b", "main"]);
         std::fs::write(repo.join("f.txt"), "1\n").unwrap();
-        run_git(&["add", "f.txt"]);
-        run_git(&["commit", "-m", "c1"]);
-        let c1 = run_git(&["rev-parse", "HEAD"]);
+        run_git(repo, &["add", "f.txt"]);
+        run_git(repo, &["commit", "-m", "c1"]);
+        let c1 = run_git(repo, &["rev-parse", "HEAD"]);
 
         std::fs::write(repo.join("f.txt"), "2\n").unwrap();
-        run_git(&["commit", "-am", "c2"]);
-        let c2 = run_git(&["rev-parse", "HEAD"]);
+        run_git(repo, &["commit", "-am", "c2"]);
+        let c2 = run_git(repo, &["rev-parse", "HEAD"]);
 
         std::fs::write(repo.join("f.txt"), "3\n").unwrap();
-        run_git(&["commit", "-am", "c3"]);
-        let c3 = run_git(&["rev-parse", "HEAD"]);
+        run_git(repo, &["commit", "-am", "c3"]);
+        let c3 = run_git(repo, &["rev-parse", "HEAD"]);
 
-        // Duplicate tip SHA: must keep the newest (last) index rather than demoting to 0.
         assert_eq!(select_deploy_train_tip(repo, &[&c3, &c3]).await, 1);
-
-        // Out-of-order ready_at where an earlier slot holds the newest descendant commit.
         assert_eq!(select_deploy_train_tip(repo, &[&c3, &c2, &c1]).await, 0);
-
-        // Multiple strict descendants of the last slot: picks the newest descendant, and on
-        // duplicate descendants picks the later (newest ready_at) slot.
         assert_eq!(
             select_deploy_train_tip(repo, &[&c2, &c3, &c3, &c1]).await,
             2
         );
-
-        // Already sorted ascending: stays on the last index.
         assert_eq!(select_deploy_train_tip(repo, &[&c1, &c2, &c3]).await, 2);
     }
 
@@ -4803,17 +5032,14 @@ mod tests {
             )
         );
 
-        // On exit 0 with `--at-least` satisfaction, heavy stderr noise must NOT truncate
-        // stdout's `already satisfied (--at-least): ...` summary line.
+        // Heavy stderr noise must not truncate stdout `--at-least` or exit 3 summary lines.
         let noisy_stderr = "Warning: Permanently added host key\n".repeat(40);
         let newer = "22562017fd247b52f65709a6bc817f85578eea9f";
         crate::test_script::write_script(
             &script,
             &format!(
-                "#!/bin/sh\n\
-                 printf '%s' '{noisy_stderr}' >&2\n\
-                 echo 'already satisfied (--at-least): every host runs {newer} on main (descendant of abcdef012345 via git merge-base --is-ancestor)'\n\
-                 exit 0\n"
+                "#!/bin/sh\nprintf '%s' '{noisy_stderr}' >&2\n\
+                 echo 'already satisfied (--at-least): every host runs {newer} on main (descendant of abcdef012345 via git merge-base --is-ancestor)'\nexit 0\n"
             ),
         );
         let out_at_least = RealUpgradeDeployer
@@ -4821,12 +5047,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out_at_least.exit_code, 0);
-        let parsed_sat = parse_already_satisfied_deploy(&out_at_least.output_tail)
-            .expect("must preserve already-satisfied line despite noisy stderr");
-        assert_eq!(parsed_sat.deployed_sha.as_deref(), Some(newer));
+        assert_eq!(
+            parse_already_satisfied_deploy(&out_at_least.output_tail)
+                .expect("must preserve already-satisfied line despite noisy stderr")
+                .deployed_sha
+                .as_deref(),
+            Some(newer)
+        );
 
-        // On exit 3, heavy stderr (such as `cargo install` progress output) must NOT
-        // truncate stdout's `left out because ssh could not connect: ...` summary line.
         let noisy_stderr = "Compiling board v0.1.0\n".repeat(40);
         let catch_up = format!(
             "{} --config /etc/agent-board/upgrade.conf --yes {sha}",
@@ -4835,13 +5063,11 @@ mod tests {
         crate::test_script::write_script(
             &script,
             &format!(
-                "#!/bin/sh\n\
-                 printf '%s' '{noisy_stderr}' >&2\n\
+                "#!/bin/sh\nprintf '%s' '{noisy_stderr}' >&2\n\
                  echo 'done: the server runs abcdef012345; device revisions:'\n\
                  echo '  local: abcdef012345 (was 111111111111)'\n\
                  echo '  asleep-mac: left out (ssh could not connect)'\n\
-                 echo 'left out because ssh could not connect: asleep-mac. Once they answer, run: {catch_up}'\n\
-                 exit 3\n"
+                 echo 'left out because ssh could not connect: asleep-mac. Once they answer, run: {catch_up}'\nexit 3\n"
             ),
         );
         let out3 = RealUpgradeDeployer
@@ -4876,9 +5102,6 @@ mod tests {
                 ready.display(),
             ),
         );
-        // Wait for the script to install its traps and spawn its child process before triggering
-        // timeout, so parallel workspace CPU contention cannot deliver SIGTERM before `/bin/sh`
-        // finishes trap setup.
         let ready_for_trigger = ready.clone();
         let err = RealUpgradeDeployer::run_script_with_timeout_trigger(
             &script,
@@ -4907,7 +5130,6 @@ mod tests {
             "released"
         );
 
-        // Also exercise the Duration-based `run_script_with_timeout` wrapper directly.
         let sleep_script = dir.path().join("sleep-only.sh");
         crate::test_script::write_script(&sleep_script, "#!/bin/sh\nexec sleep 30\n");
         let dur_err = RealUpgradeDeployer::run_script_with_timeout(
@@ -4922,427 +5144,8 @@ mod tests {
         assert!(dur_err.to_string().contains("timed out"), "{dur_err:#}");
     }
 
-    #[tokio::test]
-    async fn deterministic_deploy_defers_on_lock_contention_and_handles_fresh_tip_ci() {
-        use std::sync::{Arc, Mutex};
-
-        use board_proto::{
-            AddNote, AgentRole, BoardSlug, CreateBoard, CreateRun, CreateTask, DeviceName,
-            Priority, RegisterAgent, Runtime, UpdateRun,
-        };
-        use board_server::{AppState, Clock as _, Db, ManualClock, ServerConfig};
-
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("board.db");
-        let db = Db::open(&db_path).unwrap();
-        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(now));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
-        let dev: DeviceName = "mac-deploy".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
-
-        let base = format!("http://{addr}");
-        let dispatch_id: AgentId = "dispatch:mac-deploy".parse().unwrap();
-        let worker_id: AgentId = "t3:worker-deploy-fix".parse().unwrap();
-        let reviewer_id: AgentId = "t3:reviewer-deploy-fix".parse().unwrap();
-        let board_slug: BoardSlug = "agent-board".parse().unwrap();
-        let repo = "github.com/example/agent-board";
-
-        let client = Client::new(&base, token.clone(), Some(dispatch_id.clone()), None).unwrap();
-        let worker_client =
-            Client::new(&base, token.clone(), Some(worker_id.clone()), None).unwrap();
-        let reviewer_client = Client::new(&base, token, Some(reviewer_id.clone()), None).unwrap();
-
-        for (c, aid, role) in [
-            (&client, &dispatch_id, AgentRole::Coordinator),
-            (&worker_client, &worker_id, AgentRole::Worker),
-            (&reviewer_client, &reviewer_id, AgentRole::Worker),
-        ] {
-            c.register(&RegisterAgent {
-                id: aid.clone(),
-                runtime: Runtime::Antigravity,
-                device: dev.clone(),
-                role,
-                title: None,
-                repo: Some(repo.into()),
-                branch: Some("main".into()),
-                cwd: None,
-                native_ids: BTreeMap::new(),
-                forked_from: None,
-
-                parent_agent: None,
-                wakeable: None,
-            })
-            .await
-            .unwrap();
-        }
-        let board = client
-            .create_board(&CreateBoard {
-                slug: board_slug.clone(),
-                title: "agent-board".into(),
-                goal: "Ship".into(),
-                repos: vec![repo.into()],
-                autopilot: true,
-                temporary: false,
-                home_devices: vec![dev.clone()],
-            })
-            .await
-            .unwrap();
-
-        const SHA_OLD: &str = "1111111111111111111111111111111111111111";
-        const SHA_TIP: &str = "2222222222222222222222222222222222222222";
-        const PR_OLD: &str = "https://github.com/example/agent-board/pull/901";
-        const PR_TIP: &str = "https://github.com/example/agent-board/pull/902";
-
-        let setup_merged_task = |title: &str, pr_url: &str, merge_sha: &str| {
-            let worker_client = worker_client.clone();
-            let reviewer_client = reviewer_client.clone();
-            let client = client.clone();
-            let board_slug = board_slug.clone();
-            let worker_id = worker_id.clone();
-            let reviewer_id = reviewer_id.clone();
-            let dispatch_id = dispatch_id.clone();
-            let dev = dev.clone();
-            let title = title.to_owned();
-            let pr_url = pr_url.to_owned();
-            let merge_sha = merge_sha.to_owned();
-            async move {
-                let task = worker_client
-                    .create_task(&CreateTask {
-                        board: board_slug.clone(),
-                        title,
-                        body: "Deploy".into(),
-                        acceptance: "deploy/upgrade.sh --yes".into(),
-                        priority: Priority::P2,
-                        parent: None,
-                        blockers: vec![],
-                        auto: Some(true),
-                        not_before: None,
-                        rank: None,
-                        rank_top: false,
-                        claim: true,
-                        agent: worker_id.clone(),
-                        repo: Some(repo.into()),
-                        weight: None,
-                        resource_units: None,
-                        requires: vec![],
-                        tolerations: vec![],
-                        conflict_keys: vec![],
-                        affinity: None,
-                        preferred_runner: None,
-                        origin: None,
-                        size: None,
-                        before: None,
-                        after: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                    })
-                    .await
-                    .unwrap();
-                worker_client
-                    .update_task(
-                        &task.id,
-                        &UpdateTask {
-                            agent: Some(worker_id.clone().into()),
-                            version: task.version,
-                            status: Some(TaskStatus::Review),
-                            title: None,
-                            body: None,
-                            acceptance: None,
-                            priority: None,
-                            blockers: None,
-                            blocked_reason: None,
-                            auto: None,
-                            not_before: None,
-                            rank: None,
-                            owner: None,
-                            reason: None,
-                            repo: None,
-                            weight: None,
-                            resource_units: None,
-                            requires: None,
-                            tolerations: None,
-                            conflict_keys: None,
-                            affinity: None,
-                            preferred_runner: None,
-                            size: None,
-                            cooled: None,
-                            before: None,
-                            after: None,
-                            expedited: None,
-                            wait_for_device: None,
-                            proposal: None,
-                            parent: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let run = client
-                    .create_run(&CreateRun {
-                        task_id: Some(task.id.clone()),
-                        board: Some(board_slug.clone()),
-                        kind: RunKind::Review,
-                        origin: RunOrigin::Managed,
-                        device: dev,
-                        runner: "acp".into(),
-                        agent_id: Some(reviewer_id.clone()),
-                        state: Some(RunState::Running),
-                        lease_ttl_secs: Some(180),
-                        lease_expires_at: None,
-                        worktree_branch: None,
-                        cwd: None,
-                        title: Some("review".into()),
-                        attach_hint: None,
-                        cost_units: 2,
-                        policy_version: None,
-                        conflict_keys: vec![],
-                    })
-                    .await
-                    .unwrap();
-                let pass = reviewer_client
-                    .add_note(
-                        &task.id,
-                        &AddNote {
-                            agent: reviewer_id.clone(),
-                            kind: NoteKind::Decision,
-                            text: format!(
-                                "review: pass. Verified.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\nhead: {merge_sha}\npr: {pr_url}"
-                            ),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                client
-                    .update_run(
-                        &run.id,
-                        &UpdateRun {
-                            state: Some(RunState::Succeeded),
-                            ..UpdateRun::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let ready = format!(
-                    "{AFTER_MERGE_READY_NOTE} (pass #{}):\npr: {pr_url}\ncommit: {merge_sha}\nbase: main\nleft: deploy/upgrade.sh --yes",
-                    pass.id
-                );
-                client
-                    .add_note(
-                        &task.id,
-                        &AddNote {
-                            agent: dispatch_id,
-                            kind: NoteKind::Note,
-                            text: ready,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                task.id
-            }
-        };
-
-        // 1. Server upgrade lock contention defers within PR_HOLD_WAIT instead of LLM fallback.
-        let t_lock = setup_merged_task("Lock contention task", PR_OLD, SHA_OLD).await;
-        struct MapGh {
-            checks: BTreeMap<String, Checks>,
-        }
-        impl Gh for MapGh {
-            fn view<'a>(&'a self, _: &'a Path, url: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
-                let url = url.to_owned();
-                let sha = if url.ends_with("/901") {
-                    SHA_OLD
-                } else {
-                    SHA_TIP
-                };
-                Box::pin(async move {
-                    Ok(PullRequest {
-                        url,
-                        state: PrState::Merged,
-                        draft: false,
-                        base_ref: "main".into(),
-                        head_ref: "branch".into(),
-                        head_oid: sha.into(),
-                        cross_repository: false,
-                        merge_commit: Some(sha.into()),
-                        merge_state: crate::gh::MergeState::Clean,
-                        draft_mergeable: false,
-                        review_decision: crate::gh::ReviewDecision::Approved,
-                        checks: Checks::Passed,
-                        passed_checks: vec!["rust".into()],
-                        billing_refused_checks: Vec::new(),
-                    })
-                })
-            }
-            fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn merge<'a>(
-                &'a self,
-                _: &'a Path,
-                _: &'a str,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
-                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
-            }
-            fn update_branch<'a>(
-                &'a self,
-                _: &'a Path,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
-                Box::pin(async { Ok(crate::gh::Updated::Done) })
-            }
-            fn commit_check_status<'a>(
-                &'a self,
-                _: &'a Path,
-                _: Option<&'a str>,
-                sha: &'a str,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<Checks>> {
-                let status = self.checks.get(sha).cloned().unwrap_or(Checks::Passed);
-                Box::pin(async move { Ok(status) })
-            }
-        }
-        struct LockBusyDeployer {
-            calls: Mutex<Vec<String>>,
-        }
-        impl UpgradeDeployer for LockBusyDeployer {
-            fn run_upgrade<'a>(
-                &'a self,
-                _: &'a Path,
-                sha: &'a str,
-            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
-                self.calls.lock().unwrap().push(sha.to_owned());
-                Box::pin(async {
-                    Ok(UpgradeRunOutput {
-                        exit_code: 1,
-                        output_tail: "upgrade: upgrade 20261222T111518Z-64368 holds /opt/agent-board/.git/agent-board-upgrade.lock\nupgrade: could not take the upgrade lock on board-host".into(),
-                    })
-                })
-            }
-        }
-        let gh_all_pass = MapGh {
-            checks: BTreeMap::from([
-                (SHA_OLD.to_owned(), Checks::Passed),
-                (SHA_TIP.to_owned(), Checks::Passed),
-            ]),
-        };
-        let busy_deployer = LockBusyDeployer {
-            calls: Mutex::new(Vec::new()),
-        };
-        let runner = DeterministicRunner::new();
-        let mut merges = BTreeMap::new();
-        let proj = dir.path().to_path_buf();
-        let out_lock = runner
-            .execute_merge_with_deployer(
-                &board,
-                &t_lock,
-                &dispatch_id,
-                &client,
-                &gh_all_pass,
-                &busy_deployer,
-                |_| proj.clone(),
-                &mut merges,
-                now,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_lock, MergeOutcome::Deferred { ref reason, .. } if reason.contains("upgrade lock is busy")),
-            "lock contention within PR_HOLD_WAIT must defer without LLM fallback: {out_lock:?}"
-        );
-        let d_lock = client.task(&t_lock).await.unwrap();
-        assert!(
-            !d_lock
-                .notes
-                .iter()
-                .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)),
-            "deferred lock contention must not post fallback finding note"
-        );
-        assert!(
-            !is_upgrade_lock_contention(
-                "upgrade: could not release the lock: remove /opt/agent-board/.git/agent-board-upgrade.lock on board-host"
-            ),
-            "post-failure unlock errors must NOT be misclassified as lock contention"
-        );
-
-        // 2. Deploy train with an older member (>DEPLOY_IMAGE_WAIT) and a freshly merged tip
-        //    (<DEPLOY_IMAGE_WAIT, CI pending): must NOT falsely report tip_sha CI timed out;
-        //    deploys the newest green commit instead.
-        let t_old = setup_merged_task("Old train member", PR_OLD, SHA_OLD).await;
-        clock.advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(5));
-        let t_new = setup_merged_task("Fresh train tip", PR_TIP, SHA_TIP).await;
-        let now_after = clock.now();
-
-        let gh_old_green_tip_pending = MapGh {
-            checks: BTreeMap::from([
-                (SHA_OLD.to_owned(), Checks::Passed),
-                (SHA_TIP.to_owned(), Checks::Pending),
-            ]),
-        };
-        struct RecordingOkDeployer {
-            calls: Mutex<Vec<String>>,
-        }
-        impl UpgradeDeployer for RecordingOkDeployer {
-            fn run_upgrade<'a>(
-                &'a self,
-                _: &'a Path,
-                sha: &'a str,
-            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
-                self.calls.lock().unwrap().push(sha.to_owned());
-                Box::pin(async {
-                    Ok(UpgradeRunOutput {
-                        exit_code: 0,
-                        output_tail: "ok".into(),
-                    })
-                })
-            }
-        }
-        let ok_deployer = RecordingOkDeployer {
-            calls: Mutex::new(Vec::new()),
-        };
-        let out_train = runner
-            .execute_deploy_train_with_deployer(
-                &board,
-                &[t_old.clone(), t_new.clone()],
-                &dispatch_id,
-                &client,
-                &gh_old_green_tip_pending,
-                &ok_deployer,
-                |_| proj.clone(),
-                &mut merges,
-                now_after,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_train, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == SHA_OLD),
-            "train must deploy newest green commit SHA_OLD instead of timing out fresh tip: {out_train:?}"
-        );
-        assert_eq!(*ok_deployer.calls.lock().unwrap(), vec![SHA_OLD.to_owned()]);
-        assert_eq!(
-            client.task(&t_old).await.unwrap().task.status,
-            TaskStatus::Done
-        );
-        assert_eq!(
-            client.task(&t_new).await.unwrap().task.status,
-            TaskStatus::Review,
-            "newer pending task must remain in review for the next deploy train"
-        );
-
-        state.shutdown();
-        server_handle.abort();
-    }
-
     #[test]
-    fn merge_outcome_poll_preserves_branch_updated_across_pending_and_clears_on_failure() {
+    fn merge_outcome_poll_tracks_branch_updated_unknown_polls_and_pr_head_sha() {
         let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-22T15:00:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
@@ -5351,9 +5154,8 @@ mod tests {
         let t2 = t1 + chrono::TimeDelta::seconds(60);
         let t3 = t2 + chrono::TimeDelta::seconds(60);
 
-        // Even if the PR already parked on `aaa111` for 30 minutes, calling `update-branch`
-        // (which still reports pre-update `head_oid` `aaa111`) resets `first_deferred_at` and
-        // `poll_count` to 1 so the 25m active-head serialization window starts fresh.
+        // 1. `update-branch` resets `first_deferred_at`/`poll_count`, preserves `branch_updated`
+        //    across pending polls on the new head, and clears it on failure.
         let o0 = MergeOutcome::Deferred {
             reason: "checks still pending".to_owned(),
             pr_head_sha: Some("aaa111".to_owned()),
@@ -5368,8 +5170,6 @@ mod tests {
         assert_eq!(o1["poll_count"], json!(1));
         assert_eq!(o1["first_deferred_at"], json!(t_later.to_rfc3339()));
 
-        // GitHub advances PR head to the new merge commit; checks are still pending ->
-        // `branch_updated` stays true so the server keeps serializing sibling PRs.
         let o2 = MergeOutcome::Deferred {
             reason: "checks still pending".to_owned(),
             pr_head_sha: Some("bbb222".to_owned()),
@@ -5387,1836 +5187,66 @@ mod tests {
         assert_eq!(o3["branch_updated"], json!(true));
         assert_eq!(o3["poll_count"], json!(2));
 
-        // Once checks fail, `branch_updated` is cleared so sibling PRs can advance immediately.
         let o4 = MergeOutcome::Deferred {
             reason: "checks failed on bbb222: rust".to_owned(),
             pr_head_sha: Some("bbb222".to_owned()),
         }
         .to_outcome_json_with_poll(Some(&o3), t3);
-        assert!(
-            o4.get("branch_updated").is_none(),
-            "checks failed must clear branch_updated: {o4}"
-        );
-    }
+        assert!(o4.get("branch_updated").is_none());
 
-    #[test]
-    fn merge_outcome_poll_does_not_escalate_poll_count_on_computing_mergeability() {
-        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-25T05:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let t1 = t0 + chrono::TimeDelta::seconds(30);
-        let t2 = t1 + chrono::TimeDelta::seconds(30);
-
-        // First poll hitting Unknown records poll_count=1, unknown_polls=1.
-        let first = MergeOutcome::Deferred {
+        // 2. Computing mergeability tracks `unknown_polls` without escalating `poll_count`,
+        //    and preserves `branch_updated` across both Unknown and MergeAlreadyInProgress.
+        let u1 = MergeOutcome::Deferred {
             reason: MERGE_REASON_COMPUTING_MERGEABILITY.to_owned(),
             pr_head_sha: Some("aaa111".to_owned()),
         }
         .to_outcome_json_with_poll(None, t0);
-        assert_eq!(first["poll_count"], json!(1));
-        assert_eq!(first["unknown_polls"], json!(1));
-        assert_eq!(first["reason"], json!(MERGE_REASON_COMPUTING_MERGEABILITY));
-
-        // Subsequent Unknown poll does NOT escalate poll_count (stays 1) while tracking
-        // consecutive unknown_polls (2) so server-side cooldown can back off if UNKNOWN persists.
-        let repeat = MergeOutcome::Deferred {
+        assert_eq!(
+            (&u1["poll_count"], &u1["unknown_polls"]),
+            (&json!(1), &json!(1))
+        );
+        let u2 = MergeOutcome::Deferred {
             reason: MERGE_REASON_COMPUTING_MERGEABILITY.to_owned(),
             pr_head_sha: Some("aaa111".to_owned()),
         }
-        .to_outcome_json_with_poll(Some(&first), t1);
-        assert_eq!(repeat["poll_count"], json!(1));
-        assert_eq!(repeat["unknown_polls"], json!(2));
+        .to_outcome_json_with_poll(Some(&u1), t1);
+        assert_eq!(
+            (&u2["poll_count"], &u2["unknown_polls"]),
+            (&json!(1), &json!(2))
+        );
 
-        // Active branch_updated head hitting Unknown preserves branch_updated=true, keeps
-        // its existing poll_count unchanged, and starts unknown_polls at 1.
-        let updated = MergeOutcome::Deferred {
+        let upd = MergeOutcome::Deferred {
             reason: "updated PR branch from base; waiting for checks".to_owned(),
             pr_head_sha: Some("aaa111".to_owned()),
         }
         .to_outcome_json_with_poll(None, t0);
-        let pending = MergeOutcome::Deferred {
+        let pend = MergeOutcome::Deferred {
             reason: "checks still pending".to_owned(),
             pr_head_sha: Some("aaa111".to_owned()),
         }
-        .to_outcome_json_with_poll(Some(&updated), t1);
-        assert_eq!(pending["poll_count"], json!(2));
-        let unknown_after_update = MergeOutcome::Deferred {
+        .to_outcome_json_with_poll(Some(&upd), t1);
+        let unk = MergeOutcome::Deferred {
             reason: MERGE_REASON_COMPUTING_MERGEABILITY.to_owned(),
             pr_head_sha: Some("aaa111".to_owned()),
         }
-        .to_outcome_json_with_poll(Some(&pending), t2);
-        assert_eq!(unknown_after_update["branch_updated"], json!(true));
-        assert_eq!(unknown_after_update["poll_count"], json!(2));
-        assert_eq!(unknown_after_update["unknown_polls"], json!(1));
-
-        // Active branch_updated head hitting Merge already in progress preserves
-        // branch_updated=true so it keeps its active-head slot until GitHub finishes merging.
-        let in_progress_after_update = MergeOutcome::Deferred {
+        .to_outcome_json_with_poll(Some(&pend), t2);
+        assert_eq!(
+            (
+                &unk["branch_updated"],
+                &unk["poll_count"],
+                &unk["unknown_polls"]
+            ),
+            (&json!(true), &json!(2), &json!(1))
+        );
+        let in_prog = MergeOutcome::Deferred {
             reason: MERGE_REASON_ALREADY_IN_PROGRESS.to_owned(),
             pr_head_sha: Some("aaa111".to_owned()),
         }
-        .to_outcome_json_with_poll(Some(&unknown_after_update), t2);
-        assert_eq!(in_progress_after_update["branch_updated"], json!(true));
-    }
-
-    #[tokio::test]
-    async fn deterministic_deploy_resolves_green_main_descendant_and_tolerates_cancelled_and_90m_wait()
-     {
-        use std::process::Command;
-        use std::sync::{Arc, Mutex};
-
-        use board_proto::{
-            AddNote, AgentRole, BoardSlug, CreateBoard, CreateRun, CreateTask, DeviceName,
-            Priority, RegisterAgent, Runtime, UpdateRun,
-        };
-        use board_server::{AppState, Clock as _, Db, ManualClock, ServerConfig};
-
-        // Build a real local git repository with `origin/main` having C1 -> C2 -> C3 so
-        // `git merge-base --is-ancestor` and `git rev-parse origin/main` run for real.
-        let tmp = tempfile::tempdir().unwrap();
-        let bare = tmp.path().join("origin.git");
-        let work = tmp.path().join("repo");
-        assert!(
-            Command::new("git")
-                .args(["init", "--bare", "--initial-branch=main"])
-                .arg(&bare)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("git")
-                .args(["clone"])
-                .arg(&bare)
-                .arg(&work)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let git = |args: &[&str]| -> String {
-            let out = Command::new("git")
-                .current_dir(&work)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        let commit_file = |name: &str, body: &str| -> String {
-            std::fs::write(work.join(name), body).unwrap();
-            git(&["add", name]);
-            git(&["commit", "-m", name]);
-            git(&["push", "origin", "HEAD:main"]);
-            git(&["rev-parse", "HEAD"])
-        };
-        let sha1 = commit_file("c1.txt", "one\n");
-        let sha2 = commit_file("c2.txt", "two\n");
-        let sha3 = commit_file("c3.txt", "three\n");
-
-        let db_path = tmp.path().join("board.db");
-        let db = Db::open(&db_path).unwrap();
-        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(now));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
-        let dev: DeviceName = "mac-pro".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
-
-        let base = format!("http://{addr}");
-        let dispatch_id: AgentId = "dispatch:mac-pro".parse().unwrap();
-        let worker_id: AgentId = "t3:desc-worker".parse().unwrap();
-        let reviewer_id: AgentId = "t3:desc-reviewer".parse().unwrap();
-        let board_slug: BoardSlug = "schedci".parse().unwrap();
-        let repo = "github.com/o/r";
-
-        let client = Client::new(&base, token.clone(), Some(dispatch_id.clone()), None).unwrap();
-        let worker_client =
-            Client::new(&base, token.clone(), Some(worker_id.clone()), None).unwrap();
-        let reviewer_client = Client::new(&base, token, Some(reviewer_id.clone()), None).unwrap();
-
-        for (c, aid, role) in [
-            (&client, &dispatch_id, AgentRole::Coordinator),
-            (&worker_client, &worker_id, AgentRole::Worker),
-            (&reviewer_client, &reviewer_id, AgentRole::Worker),
-        ] {
-            c.register(&RegisterAgent {
-                id: aid.clone(),
-                runtime: Runtime::Antigravity,
-                device: dev.clone(),
-                role,
-                title: None,
-                repo: Some(repo.into()),
-                branch: Some("main".into()),
-                cwd: None,
-                native_ids: BTreeMap::new(),
-                forked_from: None,
-
-                parent_agent: None,
-                wakeable: None,
-            })
-            .await
-            .unwrap();
-        }
-        let board = client
-            .create_board(&CreateBoard {
-                slug: board_slug.clone(),
-                title: "Scheduled CI Deploy".into(),
-                goal: "Ship".into(),
-                repos: vec![repo.into()],
-                autopilot: true,
-                temporary: false,
-                home_devices: vec![dev.clone()],
-            })
-            .await
-            .unwrap();
-
-        let setup_merged_task = |title: &str, pr_url: &str, sha: &str| {
-            let worker_client = worker_client.clone();
-            let reviewer_client = reviewer_client.clone();
-            let client = client.clone();
-            let board_slug = board_slug.clone();
-            let worker_id = worker_id.clone();
-            let reviewer_id = reviewer_id.clone();
-            let dispatch_id = dispatch_id.clone();
-            let dev = dev.clone();
-            let title = title.to_owned();
-            let pr_url = pr_url.to_owned();
-            let sha = sha.to_owned();
-            async move {
-                let task = worker_client
-                    .create_task(&CreateTask {
-                        board: board_slug.clone(),
-                        title,
-                        body: "Deploy".into(),
-                        acceptance: "deploy/upgrade.sh --yes".into(),
-                        priority: Priority::P2,
-                        parent: None,
-                        blockers: vec![],
-                        auto: Some(true),
-                        not_before: None,
-                        rank: None,
-                        rank_top: false,
-                        claim: true,
-                        agent: worker_id.clone(),
-                        repo: Some(repo.into()),
-                        weight: None,
-                        resource_units: None,
-                        requires: vec![],
-                        tolerations: vec![],
-                        conflict_keys: vec![],
-                        affinity: None,
-                        preferred_runner: None,
-                        origin: None,
-                        size: None,
-                        before: None,
-                        after: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                    })
-                    .await
-                    .unwrap();
-                worker_client
-                    .update_task(
-                        &task.id,
-                        &UpdateTask {
-                            agent: Some(worker_id.clone().into()),
-                            version: task.version,
-                            status: Some(TaskStatus::Review),
-                            title: None,
-                            body: None,
-                            acceptance: None,
-                            priority: None,
-                            blockers: None,
-                            blocked_reason: None,
-                            auto: None,
-                            not_before: None,
-                            rank: None,
-                            owner: None,
-                            reason: None,
-                            repo: None,
-                            weight: None,
-                            resource_units: None,
-                            requires: None,
-                            tolerations: None,
-                            conflict_keys: None,
-                            affinity: None,
-                            preferred_runner: None,
-                            size: None,
-                            cooled: None,
-                            before: None,
-                            after: None,
-                            expedited: None,
-                            wait_for_device: None,
-                            proposal: None,
-                            parent: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let run = client
-                    .create_run(&CreateRun {
-                        task_id: Some(task.id.clone()),
-                        board: Some(board_slug.clone()),
-                        kind: RunKind::Review,
-                        origin: RunOrigin::Managed,
-                        device: dev,
-                        runner: "acp".into(),
-                        agent_id: Some(reviewer_id.clone()),
-                        state: Some(RunState::Running),
-                        lease_ttl_secs: Some(180),
-                        lease_expires_at: None,
-                        worktree_branch: None,
-                        cwd: None,
-                        title: Some("review".into()),
-                        attach_hint: None,
-                        cost_units: 2,
-                        policy_version: None,
-                        conflict_keys: vec![],
-                    })
-                    .await
-                    .unwrap();
-                let pass = reviewer_client
-                    .add_note(
-                        &task.id,
-                        &AddNote {
-                            agent: reviewer_id.clone(),
-                            kind: NoteKind::Decision,
-                            text: format!(
-                                "review: pass. Clean.\npr: {pr_url}\nafter merge: deploy/upgrade.sh --yes"
-                            ),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                client
-                    .update_run(
-                        &run.id,
-                        &UpdateRun {
-                            state: Some(RunState::Succeeded),
-                            ..UpdateRun::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                client
-                    .add_note(
-                        &task.id,
-                        &AddNote {
-                            agent: dispatch_id,
-                            kind: NoteKind::Note,
-                            text: format!(
-                                "{AFTER_MERGE_READY_NOTE} (pass #{}):\npr: {pr_url}\ncommit: {sha}\nbase: main\nleft: deploy/upgrade.sh --yes",
-                                pass.id
-                            ),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                task.id
-            }
-        };
-
-        struct DescGh {
-            checks: BTreeMap<String, Checks>,
-            successful_shas: Vec<String>,
-        }
-        impl Gh for DescGh {
-            fn view<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
-                Box::pin(async { bail!("unexpected view") })
-            }
-            fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn update_branch<'a>(
-                &'a self,
-                _: &'a Path,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
-                Box::pin(async { Ok(crate::gh::Updated::Done) })
-            }
-            fn merge<'a>(
-                &'a self,
-                _: &'a Path,
-                _: &'a str,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
-                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
-            }
-            fn commit_check_status<'a>(
-                &'a self,
-                _: &'a Path,
-                _: Option<&'a str>,
-                sha: &'a str,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<Checks>> {
-                let res = self.checks.get(sha).cloned().unwrap_or(Checks::Pending);
-                Box::pin(async move { Ok(res) })
-            }
-            fn recent_successful_workflow_shas<'a>(
-                &'a self,
-                _: &'a Path,
-                _: Option<&'a str>,
-                _: &'a str,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<Vec<String>>> {
-                let shas = self.successful_shas.clone();
-                Box::pin(async move { Ok(shas) })
-            }
-        }
-        struct RecordingDeployer {
-            calls: Mutex<Vec<String>>,
-        }
-        impl UpgradeDeployer for RecordingDeployer {
-            fn run_upgrade<'a>(
-                &'a self,
-                _: &'a Path,
-                sha: &'a str,
-            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
-                self.calls.lock().unwrap().push(sha.to_owned());
-                Box::pin(async {
-                    Ok(UpgradeRunOutput {
-                        exit_code: 0,
-                        output_tail: "ok".into(),
-                    })
-                })
-            }
-        }
-
-        let runner = DeterministicRunner::new();
-        let mut merges = BTreeMap::new();
-
-        // 1. Single-task deploy: C1 has no image (scheduled CI didn't run on intermediate commit),
-        //    but strict descendant C3 on origin/main has a green `image` -> deploys C3 & closes!
-        let t_single = setup_merged_task(
-            "Single intermediate",
-            "https://github.com/o/r/pull/1",
-            &sha1,
-        )
-        .await;
-        let gh_c3_green = DescGh {
-            checks: BTreeMap::from([
-                (sha1.clone(), Checks::Pending),
-                (sha3.clone(), Checks::Passed),
-            ]),
-            successful_shas: vec![sha3.clone()],
-        };
-        let dep1 = RecordingDeployer {
-            calls: Mutex::new(Vec::new()),
-        };
-        let out1 = runner
-            .execute_deploy_train_with_deployer(
-                &board,
-                std::slice::from_ref(&t_single),
-                &dispatch_id,
-                &client,
-                &gh_c3_green,
-                &dep1,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out1, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3),
-            "single intermediate task must deploy green descendant C3: {out1:?}"
-        );
-        assert_eq!(*dep1.calls.lock().unwrap(), vec![sha3.clone()]);
-        assert_eq!(
-            client.task(&t_single).await.unwrap().task.status,
-            TaskStatus::Done
-        );
-
-        // 2. Multi-task train [C1, C2]: C2 was superseded & cancelled behind origin/main (C3),
-        //    and C3 is still Pending. Even at +45m (> old 30m PR_HOLD_WAIT, < 90m DEPLOY_IMAGE_WAIT),
-        //    must defer cleanly instead of falsely falling back to LLM judge!
-        let t_a = setup_merged_task("Train A", "https://github.com/o/r/pull/2", &sha1).await;
-        let t_b = setup_merged_task("Train B", "https://github.com/o/r/pull/3", &sha2).await;
-        clock.advance(chrono::TimeDelta::minutes(45));
-        let gh_superseded = DescGh {
-            checks: BTreeMap::from([
-                (sha1.clone(), Checks::Pending),
-                (
-                    sha2.clone(),
-                    Checks::Failed(vec!["rust (cancelled)".to_owned()]),
-                ),
-                (sha3.clone(), Checks::Pending),
-            ]),
-            successful_shas: Vec::new(),
-        };
-        let dep2 = RecordingDeployer {
-            calls: Mutex::new(Vec::new()),
-        };
-        let out2 = runner
-            .execute_deploy_train_with_deployer(
-                &board,
-                &[t_a.clone(), t_b.clone()],
-                &dispatch_id,
-                &client,
-                &gh_superseded,
-                &dep2,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out2, MergeOutcome::Deferred { .. }),
-            "superseded cancelled tip behind pending origin/main must defer within 90m wait: {out2:?}"
-        );
-        assert!(dep2.calls.lock().unwrap().is_empty());
-
-        // 3. Once C3 turns green on scheduled CI, the same train [C1, C2] deploys C3 ONCE and
-        //    closes BOTH tasks!
-        let out3 = runner
-            .execute_deploy_train_with_deployer(
-                &board,
-                &[t_a.clone(), t_b.clone()],
-                &dispatch_id,
-                &client,
-                &gh_c3_green,
-                &dep2,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out3, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3),
-            "train [C1, C2] must deploy green descendant C3: {out3:?}"
-        );
-        assert_eq!(*dep2.calls.lock().unwrap(), vec![sha3.clone()]);
-        assert_eq!(
-            client.task(&t_a).await.unwrap().task.status,
-            TaskStatus::Done
-        );
-        assert_eq!(
-            client.task(&t_b).await.unwrap().task.status,
-            TaskStatus::Done
-        );
-
-        // 4. A real failure (non-cancelled) with no green descendant still falls back immediately.
-        let t_fail = setup_merged_task("Real fail", "https://github.com/o/r/pull/4", &sha3).await;
-        let gh_real_fail = DescGh {
-            checks: BTreeMap::from([(
-                sha3.clone(),
-                Checks::Failed(vec!["image (failure)".to_owned()]),
-            )]),
-            successful_shas: Vec::new(),
-        };
-        let out4 = runner
-            .execute_deploy_train_with_deployer(
-                &board,
-                std::slice::from_ref(&t_fail),
-                &dispatch_id,
-                &client,
-                &gh_real_fail,
-                &dep2,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out4, MergeOutcome::FallbackToAfterMergeJudge { .. }),
-            "real image failure with no green descendant must fall back to LLM judge: {out4:?}"
-        );
-
-        state.shutdown();
-        server_handle.abort();
-    }
-
-    #[test]
-    fn classify_workflow_main_ci_mode_handles_yaml_variants_and_repo_ci_yml() {
-        assert_eq!(
-            classify_workflow_main_ci_mode(include_str!("../../../.github/workflows/ci.yml")),
-            MainCiTriggerMode::ManualOnly,
-            "this repository's .github/workflows/ci.yml must classify as ManualOnly"
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode(
-                "name: CI\non:\n  pull_request:\n  workflow_dispatch:\njobs:\n  rust: {}\n"
-            ),
-            MainCiTriggerMode::ManualOnly
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode(
-                "name: CI\n\"on\":\n  # schedule:\n  #   - cron: '*/30 * * * *'\n  pull_request:\n  workflow_dispatch:\n    inputs:\n      ref:\n        description: target\n"
-            ),
-            MainCiTriggerMode::ManualOnly
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode("on: [pull_request, workflow_dispatch]\njobs: {}\n"),
-            MainCiTriggerMode::ManualOnly
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode("on: workflow_dispatch\n"),
-            MainCiTriggerMode::ManualOnly
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode("on: { pull_request: {}, workflow_dispatch: {} }\n"),
-            MainCiTriggerMode::ManualOnly
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode(
-                "on: {\n  pull_request: { branches: [main] },\n  workflow_dispatch: {}\n}\n"
-            ),
-            MainCiTriggerMode::ManualOnly
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode("on:\n- pull_request\n- workflow_dispatch\njobs: {}\n"),
-            MainCiTriggerMode::ManualOnly
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode(
-                "name: CI\non:\n  schedule:\n    - cron: \"*/30 * * * *\"\n  pull_request:\n  workflow_dispatch:\n"
-            ),
-            MainCiTriggerMode::Automatic
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode(
-                "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n"
-            ),
-            MainCiTriggerMode::Automatic
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode("on: [push, pull_request, workflow_dispatch]\n"),
-            MainCiTriggerMode::Automatic
-        );
-        assert_eq!(
-            classify_workflow_main_ci_mode("name: empty\njobs: {}\n"),
-            MainCiTriggerMode::Automatic
-        );
-    }
-
-    #[tokio::test]
-    async fn deterministic_deploy_waits_passively_without_llm_fallback_when_main_ci_is_manual_only()
-    {
-        use std::process::Command;
-        use std::sync::{Arc, Mutex};
-
-        use board_proto::{
-            AddNote, AgentRole, BoardSlug, CreateBoard, CreateRun, CreateTask, DeviceName,
-            Priority, RegisterAgent, Runtime, UpdateRun,
-        };
-        use board_server::{AppState, Clock as _, Db, ManualClock, ServerConfig};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let bare = tmp.path().join("origin.git");
-        let work = tmp.path().join("repo");
-        assert!(
-            Command::new("git")
-                .args(["init", "--bare", "--initial-branch=main"])
-                .arg(&bare)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("git")
-                .args(["clone"])
-                .arg(&bare)
-                .arg(&work)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let git = |args: &[&str]| -> String {
-            let out = Command::new("git")
-                .current_dir(&work)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        let commit_ci = |ci_yaml: &str, marker: &str| -> String {
-            let wf_dir = work.join(".github/workflows");
-            std::fs::create_dir_all(&wf_dir).unwrap();
-            std::fs::write(wf_dir.join("ci.yml"), ci_yaml).unwrap();
-            std::fs::write(work.join(marker), format!("{marker}\n")).unwrap();
-            git(&["add", "."]);
-            git(&["commit", "-m", marker]);
-            git(&["push", "origin", "HEAD:main"]);
-            git(&["rev-parse", "HEAD"])
-        };
-
-        let scheduled_ci = "name: CI\non:\n  schedule:\n    - cron: '*/30 * * * *'\n  pull_request:\n  workflow_dispatch:\n";
-        let manual_ci = "name: CI\non:\n  pull_request:\n  workflow_dispatch:\n";
-
-        let sha1 = commit_ci(scheduled_ci, "c1.txt");
-        let sha2 = commit_ci(manual_ci, "c2.txt");
-        let sha3 = commit_ci(manual_ci, "c3.txt");
-        // Check out the older `sha1` locally (which still had `schedule:`) so this test also
-        // verifies `detect_main_ci_trigger_mode` reads `origin/main:.github/workflows/ci.yml`
-        // rather than a stale local checkout.
-        git(&["checkout", "--quiet", &sha1]);
-
-        let db_path = tmp.path().join("board.db");
-        let db = Db::open(&db_path).unwrap();
-        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(now));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
-        let dev: DeviceName = "mac-pro".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
-
-        let base = format!("http://{addr}");
-        let dispatch_id: AgentId = "dispatch:mac-pro".parse().unwrap();
-        let worker_id: AgentId = "t3:manual-worker".parse().unwrap();
-        let reviewer_id: AgentId = "t3:manual-reviewer".parse().unwrap();
-        let board_slug: BoardSlug = "manualci".parse().unwrap();
-        let repo = "github.com/o/r";
-
-        let client = Client::new(&base, token.clone(), Some(dispatch_id.clone()), None).unwrap();
-        let worker_client =
-            Client::new(&base, token.clone(), Some(worker_id.clone()), None).unwrap();
-        let reviewer_client = Client::new(&base, token, Some(reviewer_id.clone()), None).unwrap();
-
-        for (c, aid, role) in [
-            (&client, &dispatch_id, AgentRole::Coordinator),
-            (&worker_client, &worker_id, AgentRole::Worker),
-            (&reviewer_client, &reviewer_id, AgentRole::Worker),
-        ] {
-            c.register(&RegisterAgent {
-                id: aid.clone(),
-                runtime: Runtime::Antigravity,
-                device: dev.clone(),
-                role,
-                title: None,
-                repo: Some(repo.into()),
-                branch: Some("main".into()),
-                cwd: None,
-                native_ids: BTreeMap::new(),
-                forked_from: None,
-
-                parent_agent: None,
-                wakeable: None,
-            })
-            .await
-            .unwrap();
-        }
-        let board = client
-            .create_board(&CreateBoard {
-                slug: board_slug.clone(),
-                title: "Manual CI Deploy".into(),
-                goal: "Ship".into(),
-                repos: vec![repo.into()],
-                autopilot: true,
-                temporary: false,
-                home_devices: vec![dev.clone()],
-            })
-            .await
-            .unwrap();
-
-        let setup_merged_task = |title: &str, pr_url: &str, sha: &str| {
-            let worker_client = worker_client.clone();
-            let reviewer_client = reviewer_client.clone();
-            let client = client.clone();
-            let board_slug = board_slug.clone();
-            let worker_id = worker_id.clone();
-            let reviewer_id = reviewer_id.clone();
-            let dispatch_id = dispatch_id.clone();
-            let dev = dev.clone();
-            let title = title.to_owned();
-            let pr_url = pr_url.to_owned();
-            let sha = sha.to_owned();
-            async move {
-                let task = worker_client
-                    .create_task(&CreateTask {
-                        board: board_slug.clone(),
-                        title,
-                        body: "Deploy".into(),
-                        acceptance: "deploy/upgrade.sh --yes".into(),
-                        priority: Priority::P2,
-                        parent: None,
-                        blockers: vec![],
-                        auto: Some(true),
-                        not_before: None,
-                        rank: None,
-                        rank_top: false,
-                        claim: true,
-                        agent: worker_id.clone(),
-                        repo: Some(repo.into()),
-                        weight: None,
-                        resource_units: None,
-                        requires: vec![],
-                        tolerations: vec![],
-                        conflict_keys: vec![],
-                        affinity: None,
-                        preferred_runner: None,
-                        origin: None,
-                        size: None,
-                        before: None,
-                        after: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                    })
-                    .await
-                    .unwrap();
-                worker_client
-                    .update_task(
-                        &task.id,
-                        &UpdateTask {
-                            agent: Some(worker_id.clone().into()),
-                            version: task.version,
-                            status: Some(TaskStatus::Review),
-                            title: None,
-                            body: None,
-                            acceptance: None,
-                            priority: None,
-                            blockers: None,
-                            blocked_reason: None,
-                            auto: None,
-                            not_before: None,
-                            rank: None,
-                            owner: None,
-                            reason: None,
-                            repo: None,
-                            weight: None,
-                            resource_units: None,
-                            requires: None,
-                            tolerations: None,
-                            conflict_keys: None,
-                            affinity: None,
-                            preferred_runner: None,
-                            size: None,
-                            cooled: None,
-                            before: None,
-                            after: None,
-                            expedited: None,
-                            wait_for_device: None,
-                            proposal: None,
-                            parent: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let run = client
-                    .create_run(&CreateRun {
-                        task_id: Some(task.id.clone()),
-                        board: Some(board_slug.clone()),
-                        kind: RunKind::Review,
-                        origin: RunOrigin::Managed,
-                        device: dev,
-                        runner: "acp".into(),
-                        agent_id: Some(reviewer_id.clone()),
-                        state: Some(RunState::Running),
-                        lease_ttl_secs: Some(180),
-                        lease_expires_at: None,
-                        worktree_branch: None,
-                        cwd: None,
-                        title: Some("review".into()),
-                        attach_hint: None,
-                        cost_units: 2,
-                        policy_version: None,
-                        conflict_keys: vec![],
-                    })
-                    .await
-                    .unwrap();
-                let pass = reviewer_client
-                    .add_note(
-                        &task.id,
-                        &AddNote {
-                            agent: reviewer_id.clone(),
-                            kind: NoteKind::Decision,
-                            text: format!(
-                                "review: pass. Clean.\npr: {pr_url}\nafter merge: deploy/upgrade.sh --yes"
-                            ),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                client
-                    .update_run(
-                        &run.id,
-                        &UpdateRun {
-                            state: Some(RunState::Succeeded),
-                            ..UpdateRun::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                client
-                    .add_note(
-                        &task.id,
-                        &AddNote {
-                            agent: dispatch_id,
-                            kind: NoteKind::Note,
-                            text: format!(
-                                "{AFTER_MERGE_READY_NOTE} (pass #{}):\npr: {pr_url}\ncommit: {sha}\nbase: main\nleft: deploy/upgrade.sh --yes",
-                                pass.id
-                            ),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                task.id
-            }
-        };
-
-        struct ManualCiGh {
-            checks: BTreeMap<String, Checks>,
-            successful_shas: Vec<String>,
-        }
-        impl Gh for ManualCiGh {
-            fn view<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
-                Box::pin(async { bail!("unexpected view") })
-            }
-            fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn update_branch<'a>(
-                &'a self,
-                _: &'a Path,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
-                Box::pin(async { Ok(crate::gh::Updated::Done) })
-            }
-            fn merge<'a>(
-                &'a self,
-                _: &'a Path,
-                _: &'a str,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
-                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
-            }
-            fn commit_check_status<'a>(
-                &'a self,
-                _: &'a Path,
-                _: Option<&'a str>,
-                sha: &'a str,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<Checks>> {
-                let res = self.checks.get(sha).cloned().unwrap_or(Checks::Pending);
-                Box::pin(async move { Ok(res) })
-            }
-            fn recent_successful_workflow_shas<'a>(
-                &'a self,
-                _: &'a Path,
-                _: Option<&'a str>,
-                _: &'a str,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<Vec<String>>> {
-                let shas = self.successful_shas.clone();
-                Box::pin(async move { Ok(shas) })
-            }
-        }
-        struct ScriptedDeployer {
-            output: Mutex<UpgradeRunOutput>,
-            calls: Mutex<Vec<String>>,
-        }
-        impl UpgradeDeployer for ScriptedDeployer {
-            fn run_upgrade<'a>(
-                &'a self,
-                _: &'a Path,
-                sha: &'a str,
-            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
-                self.calls.lock().unwrap().push(sha.to_owned());
-                let out = self.output.lock().unwrap().clone();
-                Box::pin(async move { Ok(out) })
-            }
-        }
-
-        let runner = DeterministicRunner::new();
-        let mut merges = BTreeMap::new();
-        let gh_pending = ManualCiGh {
-            checks: BTreeMap::new(),
-            successful_shas: Vec::new(),
-        };
-        let deployer = ScriptedDeployer {
-            output: Mutex::new(UpgradeRunOutput {
-                exit_code: 0,
-                output_tail: format!(
-                    "already satisfied (--at-least): every host runs {sha3} on main (descendant of {} via git merge-base --is-ancestor)",
-                    &sha3[..12]
-                ),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
-
-        // 1. Single task in manual-only repo: past 90m DEPLOY_IMAGE_WAIT, must defer passively
-        //    with ONE deduplicated Trail Rule note and zero LLM fallback notes.
-        let t_single =
-            setup_merged_task("Manual single", "https://github.com/o/r/pull/101", &sha2).await;
-        clock.advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(30));
-        let out_wait_1 = runner
-            .execute_merge_with_deployer(
-                &board,
-                &t_single,
-                &dispatch_id,
-                &client,
-                &gh_pending,
-                &deployer,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_wait_1, MergeOutcome::Deferred { ref reason, .. } if reason.contains("waiting passively")),
-            "manual-only repo must defer passively past 90m instead of LLM fallback: {out_wait_1:?}"
-        );
-        assert!(deployer.calls.lock().unwrap().is_empty());
-
-        clock.advance(chrono::TimeDelta::minutes(60));
-        let out_wait_2 = runner
-            .execute_merge_with_deployer(
-                &board,
-                &t_single,
-                &dispatch_id,
-                &client,
-                &gh_pending,
-                &deployer,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_wait_2, MergeOutcome::Deferred { .. }),
-            "repeat poll at +180m must keep deferring passively: {out_wait_2:?}"
-        );
-        let d_single = client.task(&t_single).await.unwrap();
-        let passive_notes = d_single
-            .notes
-            .iter()
-            .filter(|n| n.text.starts_with(DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX))
-            .count();
-        assert_eq!(
-            passive_notes, 1,
-            "passive wait Trail Rule note must be written exactly once per pass"
-        );
-        assert!(
-            !d_single
-                .notes
-                .iter()
-                .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)),
-            "manual-only passive wait must not post LLM fallback finding note"
-        );
-
-        // 2. Hours later (+6h), manual batch deploy builds `sha3` and holds the server upgrade
-        //    lock while rolling out: lock contention must defer cleanly with ONE lock-wait note
-        //    instead of falsely falling back because `now - ready_at > 90m`.
-        clock.advance(chrono::TimeDelta::hours(4));
-        let gh_c3_green = ManualCiGh {
-            checks: BTreeMap::from([(sha3.clone(), Checks::Passed)]),
-            successful_shas: vec![sha3.clone()],
-        };
-        let lock_deployer = ScriptedDeployer {
-            output: Mutex::new(UpgradeRunOutput {
-                exit_code: 1,
-                output_tail: "upgrade: upgrade 20261222T180000Z-1 holds /opt/agent-board/.git/agent-board-upgrade.lock\nupgrade: could not take the upgrade lock on board-host".into(),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
-        let out_lock = runner
-            .execute_merge_with_deployer(
-                &board,
-                &t_single,
-                &dispatch_id,
-                &client,
-                &gh_c3_green,
-                &lock_deployer,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_lock, MergeOutcome::Deferred { ref reason, .. } if reason.contains("upgrade lock is busy")),
-            "lock contention after long passive wait must defer cleanly: {out_lock:?}"
-        );
-        assert_eq!(
-            client
-                .task(&t_single)
-                .await
-                .unwrap()
-                .notes
-                .iter()
-                .filter(|n| n.text.starts_with(DET_AFTER_MERGE_LOCK_WAIT_PREFIX))
-                .count(),
-            1,
-            "first lock contention must write one Trail Rule lock-wait note"
-        );
-
-        // Once the manual batch deploy finishes, `--at-least` reports already satisfied and
-        // closes the task at 0 LLM tokens.
-        clock.advance(chrono::TimeDelta::minutes(5));
-        let out_closed = runner
-            .execute_merge_with_deployer(
-                &board,
-                &t_single,
-                &dispatch_id,
-                &client,
-                &gh_c3_green,
-                &deployer,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_closed, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3),
-            "manual batch deploy green descendant must close passively waiting task: {out_closed:?}"
-        );
-        assert_eq!(
-            client.task(&t_single).await.unwrap().task.status,
-            TaskStatus::Done
-        );
-
-        // 3. Persistent lock contention past DEPLOY_LOCK_WAIT (30m) STILL falls back to LLM judge.
-        let t_stuck_lock =
-            setup_merged_task("Stuck lock", "https://github.com/o/r/pull/102", &sha3).await;
-        let out_lock_1 = runner
-            .execute_merge_with_deployer(
-                &board,
-                &t_stuck_lock,
-                &dispatch_id,
-                &client,
-                &gh_c3_green,
-                &lock_deployer,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(out_lock_1, MergeOutcome::Deferred { .. }));
-        clock.advance(DEPLOY_LOCK_WAIT + chrono::TimeDelta::minutes(5));
-        let out_lock_2 = runner
-            .execute_merge_with_deployer(
-                &board,
-                &t_stuck_lock,
-                &dispatch_id,
-                &client,
-                &gh_c3_green,
-                &lock_deployer,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_lock_2, MergeOutcome::FallbackToAfterMergeJudge { .. }),
-            "persistent lock contention past DEPLOY_LOCK_WAIT must fall back: {out_lock_2:?}"
-        );
-
-        // 4. Multi-task deploy train in manual-only repo: past 180m (DEPLOY_IMAGE_WAIT * 2),
-        //    must defer passively with ONE passive-wait note per task and zero LLM fallback.
-        let t_a =
-            setup_merged_task("Train manual A", "https://github.com/o/r/pull/103", &sha1).await;
-        let t_b =
-            setup_merged_task("Train manual B", "https://github.com/o/r/pull/104", &sha2).await;
-        clock.advance(DEPLOY_IMAGE_WAIT * 2 + chrono::TimeDelta::minutes(60));
-        let out_train_wait = runner
-            .execute_deploy_train_with_deployer(
-                &board,
-                &[t_a.clone(), t_b.clone()],
-                &dispatch_id,
-                &client,
-                &gh_pending,
-                &deployer,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_train_wait, MergeOutcome::Deferred { ref reason, .. } if reason.contains("waiting passively")),
-            "manual-only deploy train must defer passively past 180m: {out_train_wait:?}"
-        );
-        for tid in [&t_a, &t_b] {
-            let d = client.task(tid).await.unwrap();
-            assert_eq!(
-                d.notes
-                    .iter()
-                    .filter(|n| n.text.starts_with(DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX))
-                    .count(),
-                1
-            );
-            assert!(
-                !d.notes
-                    .iter()
-                    .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX))
-            );
-        }
-
-        // 5. Partial green train in manual-only repo: if `sha1` already got a green image while
-        //    `sha2` is still pending, deploy/close `t_a` immediately and keep `t_b` waiting.
-        let gh_c1_green = ManualCiGh {
-            checks: BTreeMap::from([(sha1.clone(), Checks::Passed)]),
-            successful_shas: vec![sha1.clone()],
-        };
-        let partial_deployer = ScriptedDeployer {
-            output: Mutex::new(UpgradeRunOutput {
-                exit_code: 0,
-                output_tail: "ok".into(),
-            }),
-            calls: Mutex::new(Vec::new()),
-        };
-        let out_partial = runner
-            .execute_deploy_train_with_deployer(
-                &board,
-                &[t_a.clone(), t_b.clone()],
-                &dispatch_id,
-                &client,
-                &gh_c1_green,
-                &partial_deployer,
-                |_| work.clone(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_partial, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha1),
-            "manual-only train must deploy earlier green commit immediately: {out_partial:?}"
-        );
-        assert_eq!(
-            client.task(&t_a).await.unwrap().task.status,
-            TaskStatus::Done
-        );
-        assert_eq!(
-            client.task(&t_b).await.unwrap().task.status,
-            TaskStatus::Review
-        );
-
-        // 6. Automatic `ci.yml` repo (with `schedule:`): past 90m single / 180m train STILL
-        //    falls back to LLM AfterMerge judge as before.
-        let auto_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(auto_dir.path().join(".github/workflows")).unwrap();
-        std::fs::write(
-            auto_dir.path().join(".github/workflows/ci.yml"),
-            scheduled_ci,
-        )
-        .unwrap();
-        let t_auto =
-            setup_merged_task("Auto CI timeout", "https://github.com/o/r/pull/105", &sha3).await;
-        clock.advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(5));
-        let out_auto_timeout = runner
-            .execute_merge_with_deployer(
-                &board,
-                &t_auto,
-                &dispatch_id,
-                &client,
-                &gh_pending,
-                &deployer,
-                |_| auto_dir.path().to_path_buf(),
-                &mut merges,
-                clock.now(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_auto_timeout, MergeOutcome::FallbackToAfterMergeJudge { ref reason } if reason.contains("stayed pending past 90m")),
-            "automatic-CI repo must still fall back after 90m DEPLOY_IMAGE_WAIT: {out_auto_timeout:?}"
-        );
-
-        state.shutdown();
-        server_handle.abort();
-    }
-
-    #[test]
-    fn standing_review_ignores_non_dispatcher_void_and_accepts_dispatcher_void() {
-        let pass = note(
-            2,
-            "antigravity:rev-1",
-            NoteKind::Decision,
-            "review: pass. Clean diff.\npr: none",
-            "2026-11-08T12:00:00Z",
-        );
-        let parked_before = json!([{
-            "seq": 9, "at": "2026-11-08T11:00:00Z", "board": "factory", "actor": "t3:worker",
-            "type": "task_updated", "task": "factory-7",
-            "payload": {"from": "doing", "to": "review"},
-        }]);
-        let run = review_run("antigravity:rev-1", RunState::Succeeded);
-
-        for spoof_agent in ["t3:worker", "antigravity:rev-1", "t3:unrelated"] {
-            let spoof_void = note(
-                3,
-                spoof_agent,
-                NoteKind::Decision,
-                "review: void. Unauthorized.",
-                "2026-11-08T12:30:00Z",
-            );
-            // Without a prior pass: stays Waits (must NOT withdraw).
-            let d_no_pass = detail(vec![spoof_void.clone()], parked_before.clone());
-            assert_eq!(
-                standing_review(&d_no_pass, std::slice::from_ref(&run)),
-                StandingReview::Waits,
-                "non-dispatcher ({spoof_agent}) review: void without prior pass must stay Waits"
-            );
-
-            // With a prior standing pass: pass still stands.
-            let d_with_pass = detail(vec![pass.clone(), spoof_void], parked_before.clone());
-            assert!(
-                matches!(
-                    standing_review(&d_with_pass, std::slice::from_ref(&run)),
-                    StandingReview::Passed(n) if n.id == 2
-                ),
-                "non-dispatcher ({spoof_agent}) review: void must not withdraw standing pass"
-            );
-        }
-
-        // Dispatcher's review: void withdraws the pass.
-        for dispatch_agent in ["dispatch:mac-air", "dispatch:mac-pro"] {
-            let disp_void = note(
-                4,
-                dispatch_agent,
-                NoteKind::Decision,
-                "decision: review: void. Conflict.",
-                "2026-11-08T12:45:00Z",
-            );
-            let d_void = detail(vec![pass.clone(), disp_void], parked_before.clone());
-            assert_eq!(
-                standing_review(&d_void, std::slice::from_ref(&run)),
-                StandingReview::Withdrawn,
-                "dispatcher ({dispatch_agent}) review: void must withdraw"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn execute_merge_reopens_only_on_dispatcher_void_not_other_agents() {
-        use board_proto::{
-            AddNote, AgentRole, CreateBoard, CreateRun, CreateTask, DeviceName, Priority,
-            RegisterAgent, Runtime, UpdateRun, UpdateTask,
-        };
-        use board_server::{AppState, Db, ManualClock, ServerConfig};
-        use std::collections::BTreeMap;
-        use std::sync::Arc;
-
-        struct PendingPrGh;
-
-        impl Gh for PendingPrGh {
-            fn view<'a>(
-                &'a self,
-                _project: &'a Path,
-                pr: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::PullRequest>> {
-                let url = pr.to_owned();
-                Box::pin(async move {
-                    Ok(crate::gh::PullRequest {
-                        url,
-                        state: crate::gh::PrState::Open,
-                        draft: false,
-                        base_ref: "main".to_owned(),
-                        head_ref: "feat/void-test".to_owned(),
-                        head_oid: "2222222222222222222222222222222222222222".to_owned(),
-                        cross_repository: false,
-                        merge_commit: None,
-                        merge_state: crate::gh::MergeState::Clean,
-                        draft_mergeable: false,
-                        review_decision: crate::gh::ReviewDecision::Approved,
-                        checks: Checks::Pending,
-                        passed_checks: Vec::new(),
-                        billing_refused_checks: Vec::new(),
-                    })
-                })
-            }
-
-            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
-            }
-
-            fn update_branch<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
-                Box::pin(async { Ok(crate::gh::Updated::Done) })
-            }
-
-            fn merge<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr: &'a str,
-                _head: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
-                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
-            }
-
-            fn commit_check_status<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr_url: Option<&'a str>,
-                _sha: &'a str,
-                _check_name: &'a str,
-            ) -> BoxFuture<'a, Result<Checks>> {
-                Box::pin(async { Ok(Checks::Pending) })
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("board.db");
-        let db = Db::open(&db_path).unwrap();
-        let now: Timestamp = "2026-11-25T12:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(now));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
-        let dev: DeviceName = "mac-air".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
-
-        let base_url = format!("http://{addr}");
-        let client_as =
-            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
-        let worker_id: AgentId = "t3:worker-1".parse().unwrap();
-        let review_id: AgentId = "antigravity:rev-1".parse().unwrap();
-        let outsider_id: AgentId = "t3:outsider-1".parse().unwrap();
-        let dispatch_id: AgentId = "dispatch:mac-air".parse().unwrap();
-        let dispatch_client = client_as(Some(dispatch_id.clone()));
-        let worker_client = client_as(Some(worker_id.clone()));
-        let review_client = client_as(Some(review_id.clone()));
-        let outsider_client = client_as(Some(outsider_id.clone()));
-
-        for (c, id, role) in [
-            (&worker_client, &worker_id, AgentRole::Worker),
-            (&review_client, &review_id, AgentRole::Worker),
-            (&outsider_client, &outsider_id, AgentRole::Worker),
-            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
-        ] {
-            c.register(&RegisterAgent {
-                id: id.clone(),
-                runtime: Runtime::Antigravity,
-                device: dev.clone(),
-                role,
-                title: None,
-                repo: Some("github.com/o/r".into()),
-                branch: None,
-                cwd: None,
-                native_ids: BTreeMap::new(),
-                forked_from: None,
-
-                parent_agent: None,
-                wakeable: None,
-            })
-            .await
-            .unwrap();
-        }
-        let board = dispatch_client
-            .create_board(&CreateBoard {
-                slug: "factory".parse().unwrap(),
-                title: "Factory".into(),
-                goal: "Ship".into(),
-                autopilot: true,
-                temporary: false,
-                repos: vec!["github.com/o/r".into()],
-                home_devices: vec![dev.clone()],
-            })
-            .await
-            .unwrap();
-
-        let create_in_review = |title: &str| {
-            let worker_client = worker_client.clone();
-            let worker_id = worker_id.clone();
-            let title = title.to_owned();
-            async move {
-                let created = worker_client
-                    .create_task(&CreateTask {
-                        board: "factory".parse().unwrap(),
-                        title,
-                        body: "Ship change".into(),
-                        acceptance: "cargo test".into(),
-                        priority: Priority::P2,
-                        parent: None,
-                        blockers: vec![],
-                        auto: Some(true),
-                        not_before: None,
-                        rank: None,
-                        rank_top: false,
-                        claim: true,
-                        agent: worker_id.clone(),
-                        repo: Some("github.com/o/r".into()),
-                        weight: None,
-                        resource_units: None,
-                        requires: vec![],
-                        tolerations: vec![],
-                        conflict_keys: vec![],
-                        affinity: None,
-                        preferred_runner: None,
-                        origin: None,
-                        size: None,
-                        before: None,
-                        after: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                    })
-                    .await
-                    .unwrap();
-                let _ = worker_client
-                    .update_task(
-                        &created.id,
-                        &UpdateTask {
-                            agent: Some(worker_id.clone().into()),
-                            version: created.version,
-                            status: Some(TaskStatus::Review),
-                            title: None,
-                            body: None,
-                            acceptance: None,
-                            priority: None,
-                            blockers: None,
-                            blocked_reason: None,
-                            auto: None,
-                            not_before: None,
-                            rank: None,
-                            owner: None,
-                            reason: None,
-                            repo: None,
-                            weight: None,
-                            resource_units: None,
-                            requires: None,
-                            tolerations: None,
-                            conflict_keys: None,
-                            affinity: None,
-                            preferred_runner: None,
-                            size: None,
-                            cooled: None,
-                            before: None,
-                            after: None,
-                            expedited: None,
-                            wait_for_device: None,
-                            proposal: None,
-                            parent: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                created.id
-            }
-        };
-
-        let runner = DeterministicRunner::new();
-        let mut merges = BTreeMap::new();
-        let project_for = |_: &Task| dir.path().to_path_buf();
-
-        // 1. Task in review with NO prior pass: owner, judge, and unrelated agent each post
-        //    `review: void` -> runner MUST NOT withdraw/reopen it (stays Review).
-        let unpassed = create_in_review("Unpassed review task").await;
-        for (c, id) in [
-            (&worker_client, &worker_id),
-            (&review_client, &review_id),
-            (&outsider_client, &outsider_id),
-        ] {
-            c.add_note(
-                &unpassed,
-                &AddNote {
-                    agent: id.clone(),
-                    kind: NoteKind::Decision,
-                    text: format!("review: void. Spoofed by {id}."),
-                },
-            )
-            .await
-            .unwrap();
-        }
-        let out_unpassed = runner
-            .execute_merge(
-                &board,
-                &unpassed,
-                &dispatch_id,
-                &dispatch_client,
-                &PendingPrGh,
-                project_for,
-                &mut merges,
-                now,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_unpassed, MergeOutcome::Noop { .. }),
-            "non-dispatcher review: void on unpassed task must Noop, got {out_unpassed:?}"
-        );
-        assert_eq!(
-            dispatch_client.task(&unpassed).await.unwrap().task.status,
-            TaskStatus::Review,
-            "non-dispatcher review: void must not reopen task"
-        );
-
-        // 2. Task in review WITH a standing pass: non-dispatcher review: void notes from owner,
-        //    judge, and unrelated agent must NOT withdraw or reopen it; checks remain Deferred.
-        let passed = create_in_review("Passed review task").await;
-        let rev_run = dispatch_client
-            .create_run(&CreateRun {
-                task_id: Some(passed.clone()),
-                board: Some("factory".parse().unwrap()),
-                kind: RunKind::Review,
-                origin: RunOrigin::Managed,
-                device: dev.clone(),
-                runner: "acp".into(),
-                agent_id: Some(review_id.clone()),
-                state: Some(RunState::Running),
-                lease_ttl_secs: Some(300),
-                lease_expires_at: None,
-                worktree_branch: None,
-                cwd: None,
-                title: Some("review".into()),
-                attach_hint: None,
-                cost_units: 2,
-                policy_version: None,
-                conflict_keys: vec![],
-            })
-            .await
-            .unwrap();
-        review_client
-            .add_note(
-                &passed,
-                &AddNote {
-                    agent: review_id.clone(),
-                    kind: NoteKind::Decision,
-                    text: "review: pass. LGTM.\npr: https://github.com/o/r/pull/42".into(),
-                },
-            )
-            .await
-            .unwrap();
-        dispatch_client
-            .update_run(
-                &rev_run.id,
-                &UpdateRun {
-                    state: Some(RunState::Succeeded),
-                    outcome: Some(Some(json!({"status": "review_pass"}))),
-                    ..UpdateRun::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        for (c, id) in [
-            (&worker_client, &worker_id),
-            (&review_client, &review_id),
-            (&outsider_client, &outsider_id),
-        ] {
-            c.add_note(
-                &passed,
-                &AddNote {
-                    agent: id.clone(),
-                    kind: NoteKind::Decision,
-                    text: format!("review: void. Spoofed by {id}."),
-                },
-            )
-            .await
-            .unwrap();
-        }
-        let out_passed = runner
-            .execute_merge(
-                &board,
-                &passed,
-                &dispatch_id,
-                &dispatch_client,
-                &PendingPrGh,
-                project_for,
-                &mut merges,
-                now,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_passed, MergeOutcome::Deferred { .. }),
-            "standing pass must survive non-dispatcher review: void and defer on pending checks, got {out_passed:?}"
-        );
-        assert_eq!(
-            dispatch_client.task(&passed).await.unwrap().task.status,
-            TaskStatus::Review
-        );
-
-        // 3. Dispatcher's own `review: void` DOES withdraw the pass and set the task `open`.
-        dispatch_client
-            .add_note(
-                &passed,
-                &AddNote {
-                    agent: dispatch_id.clone(),
-                    kind: NoteKind::Decision,
-                    text: "decision: review: void. Reopened by dispatcher.".into(),
-                },
-            )
-            .await
-            .unwrap();
-        let out_reopened = runner
-            .execute_merge(
-                &board,
-                &passed,
-                &dispatch_id,
-                &dispatch_client,
-                &PendingPrGh,
-                project_for,
-                &mut merges,
-                now,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_reopened, MergeOutcome::Reopened { .. }),
-            "dispatcher review: void must reopen task, got {out_reopened:?}"
-        );
-        assert_eq!(
-            dispatch_client.task(&passed).await.unwrap().task.status,
-            TaskStatus::Open,
-            "dispatcher review: void must set task open"
-        );
-
-        // 4. Dispatcher in-place `decision: review: void (re-review).` yields
-        //    `StandingReview::Waits` (NOT `Withdrawn`) so `execute_merge` returns `Noop`
-        //    and keeps the task in `Review` instead of releasing it to `Open`, while
-        //    non-dispatcher spoofed `review: void (re-review)` is ignored.
-        let rereview_task = create_in_review("In-place re-review void task").await;
-        let rev_run2 = dispatch_client
-            .create_run(&CreateRun {
-                task_id: Some(rereview_task.clone()),
-                board: Some(board.slug.clone()),
-                kind: RunKind::Review,
-                origin: RunOrigin::Managed,
-                device: dev.clone(),
-                runner: "acp".into(),
-                agent_id: Some(review_id.clone()),
-                state: Some(RunState::Running),
-                lease_ttl_secs: Some(180),
-                lease_expires_at: None,
-                worktree_branch: None,
-                cwd: None,
-                title: None,
-                attach_hint: None,
-                cost_units: 2,
-                policy_version: None,
-                conflict_keys: Vec::new(),
-            })
-            .await
-            .unwrap();
-        review_client
-            .add_note(
-                &rereview_task,
-                &AddNote {
-                    agent: review_id.clone(),
-                    kind: NoteKind::Decision,
-                    text: "review: pass. LGTM\npr: https://github.com/o/r/pull/99".into(),
-                },
-            )
-            .await
-            .unwrap();
-        worker_client
-            .add_note(
-                &rereview_task,
-                &AddNote {
-                    agent: worker_id.clone(),
-                    kind: NoteKind::Decision,
-                    text: "decision: review: void (re-review). Spoofed.".into(),
-                },
-            )
-            .await
-            .unwrap();
-        let after_spoof = dispatch_client.task(&rereview_task).await.unwrap();
-        assert!(
-            matches!(
-                standing_review(&after_spoof, std::slice::from_ref(&rev_run2)),
-                StandingReview::Passed(_)
-            ),
-            "spoofed non-dispatcher re-review void must not withdraw standing pass"
-        );
-        dispatch_client
-            .add_note(
-                &rereview_task,
-                &AddNote {
-                    agent: dispatch_id.clone(),
-                    kind: NoteKind::Decision,
-                    text: "decision: review: void (re-review). Shared PR advanced.".into(),
-                },
-            )
-            .await
-            .unwrap();
-        let after_void = dispatch_client.task(&rereview_task).await.unwrap();
-        assert_eq!(
-            standing_review(&after_void, &[rev_run2]),
-            StandingReview::Waits,
-            "dispatcher in-place re-review void must yield StandingReview::Waits"
-        );
-        let out_rereview = runner
-            .execute_merge(
-                &board,
-                &rereview_task,
-                &dispatch_id,
-                &dispatch_client,
-                &PendingPrGh,
-                project_for,
-                &mut merges,
-                now,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out_rereview, MergeOutcome::Noop { .. }),
-            "execute_merge after in-place re-review void must Noop without reopening: {out_rereview:?}"
-        );
-        assert_eq!(
-            dispatch_client
-                .task(&rereview_task)
-                .await
-                .unwrap()
-                .task
-                .status,
-            TaskStatus::Review,
-            "in-place re-review void must keep task in Review"
-        );
-
-        state.shutdown();
-        server_handle.abort();
-    }
-
-    #[test]
-    fn merge_outcome_emits_pr_head_sha_and_preserves_prev_head_across_polls() {
-        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-28T05:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let t1 = t0 + chrono::TimeDelta::seconds(60);
-        let t2 = t1 + chrono::TimeDelta::seconds(60);
-        let t3 = t2 + chrono::TimeDelta::seconds(60);
-
+        .to_outcome_json_with_poll(Some(&unk), t2);
+        assert_eq!(in_prog["branch_updated"], json!(true));
+
+        // 3. `pr_head_sha` emitted for PR merges / awaiting after-merge, omitted for `pr: none`,
+        //    and `prev_pr_head_sha` preserved across PR polls but never polluted by after-merge CI wait.
         let merged_json = MergeOutcome::MergedAndDone {
             pr_url: Some("https://github.com/o/r/pull/7".to_owned()),
             pr_head_sha: Some("aaaa111122223333444455556666777788889999".to_owned()),
@@ -7249,12 +5279,8 @@ mod tests {
             catch_up_command: None,
         }
         .to_outcome_json();
-        assert!(
-            pr_none_json.get("pr_head_sha").is_none(),
-            "pr: none outcome must omit pr_head_sha: {pr_none_json}"
-        );
+        assert!(pr_none_json.get("pr_head_sha").is_none());
 
-        // Coalesced PR poll sequence: H1 -> H2 -> H2 -> MergedAndDone(H2) keeps prev_pr_head_sha=H1.
         let p0 = MergeOutcome::Deferred {
             reason: "updated PR branch from base; waiting for checks".to_owned(),
             pr_head_sha: Some("111111111111".to_owned()),
@@ -7279,10 +5305,11 @@ mod tests {
             catch_up_command: None,
         }
         .to_outcome_json_with_poll(Some(&p2), t3);
-        assert_eq!(done["pr_head_sha"], json!("222222222222"));
-        assert_eq!(done["prev_pr_head_sha"], json!("111111111111"));
+        assert_eq!(
+            (&done["pr_head_sha"], &done["prev_pr_head_sha"]),
+            (&json!("222222222222"), &json!("111111111111"))
+        );
 
-        // After-merge main CI wait must NOT carry the main merge commit into prev_pr_head_sha.
         let am_wait = MergeOutcome::Deferred {
             reason: image_wait_deferred_reason(MainCiTriggerMode::Automatic, "999999999999", false),
             pr_head_sha: Some("999999999999".to_owned()),
@@ -7297,145 +5324,743 @@ mod tests {
         }
         .to_outcome_json_with_poll(Some(&am_wait), t1);
         assert_eq!(am_done["pr_head_sha"], json!("222222222222"));
-        assert!(
-            am_done.get("prev_pr_head_sha").is_none(),
-            "after-merge deploy deferral must not copy main commit into prev_pr_head_sha: {am_done}"
+        assert!(am_done.get("prev_pr_head_sha").is_none());
+    }
+
+    #[test]
+    fn classify_workflow_main_ci_mode_handles_yaml_variants_and_repo_ci_yml() {
+        assert_eq!(
+            classify_workflow_main_ci_mode(include_str!("../../../.github/workflows/ci.yml")),
+            MainCiTriggerMode::ManualOnly,
+            "this repository's .github/workflows/ci.yml must classify as ManualOnly"
         );
+        for manual in [
+            "name: CI\non:\n  pull_request:\n  workflow_dispatch:\njobs:\n  rust: {}\n",
+            "name: CI\n\"on\":\n  # schedule:\n  #   - cron: '*/30 * * * *'\n  pull_request:\n  workflow_dispatch:\n    inputs:\n      ref:\n        description: target\n",
+            "on: [pull_request, workflow_dispatch]\njobs: {}\n",
+            "on: workflow_dispatch\n",
+            "on: { pull_request: {}, workflow_dispatch: {} }\n",
+            "on: {\n  pull_request: { branches: [main] },\n  workflow_dispatch: {}\n}\n",
+            "on:\n- pull_request\n- workflow_dispatch\njobs: {}\n",
+        ] {
+            assert_eq!(
+                classify_workflow_main_ci_mode(manual),
+                MainCiTriggerMode::ManualOnly,
+                "{manual}"
+            );
+        }
+        for auto in [
+            "name: CI\non:\n  schedule:\n    - cron: \"*/30 * * * *\"\n  pull_request:\n  workflow_dispatch:\n",
+            "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n",
+            "on: [push, pull_request, workflow_dispatch]\n",
+            "name: empty\njobs: {}\n",
+        ] {
+            assert_eq!(
+                classify_workflow_main_ci_mode(auto),
+                MainCiTriggerMode::Automatic,
+                "{auto}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn execute_merge_records_pr_head_sha_for_pr_merges_and_omits_for_pr_none() {
-        use board_proto::{
-            AddNote, AgentRole, AgentStateUpdate, CreateBoard, CreateRun, CreateTask, DeviceName,
-            Priority, RegisterAgent, Runtime, UpdateRun, UpdateTask,
+    async fn deterministic_after_merge_deploy_git_descendant_and_manual_ci() {
+        let env = TestEnv::start(
+            "mac-pro",
+            "schedci",
+            "github.com/o/r",
+            "2026-12-22T12:00:00Z",
+        )
+        .await;
+        let work = init_origin_clone_repo(env.dir.path());
+        let scheduled_ci = "name: CI\non:\n  schedule:\n    - cron: '*/30 * * * *'\n  pull_request:\n  workflow_dispatch:\n";
+        let manual_ci = "name: CI\non:\n  pull_request:\n  workflow_dispatch:\n";
+
+        let commit_ci = |ci_yaml: &str, marker: &str| -> String {
+            let wf_dir = work.join(".github/workflows");
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join("ci.yml"), ci_yaml).unwrap();
+            std::fs::write(work.join(marker), format!("{marker}\n")).unwrap();
+            run_git(&work, &["add", "."]);
+            run_git(&work, &["commit", "-m", marker]);
+            run_git(&work, &["push", "origin", "HEAD:main"]);
+            run_git(&work, &["rev-parse", "HEAD"])
         };
-        use board_server::{AppState, Db, ManualClock, ServerConfig};
-        use std::sync::Arc;
+        let sha1 = commit_ci(scheduled_ci, "c1.txt");
+        let sha2 = commit_ci(scheduled_ci, "c2.txt");
+        let sha3 = commit_ci(scheduled_ci, "c3.txt");
 
-        struct MergedPrGh {
-            head_oid: String,
-            merge_commit: String,
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+        let unexpected_view = |_: &str| bail!("unexpected view");
+
+        // 1. Single-task deploy: C1 pending, strict descendant C3 green -> deploys C3 & closes!
+        let t_single = env
+            .setup_merged_after_merge_task(
+                "Single intermediate",
+                "https://github.com/o/r/pull/1",
+                &sha1,
+                false,
+            )
+            .await;
+        let gh_c3_green = StubGh::for_deploy_checks(
+            BTreeMap::from([
+                (sha1.clone(), Checks::Pending),
+                (sha3.clone(), Checks::Passed),
+            ]),
+            vec![sha3.clone()],
+            unexpected_view,
+        );
+        let dep1 = StubDeployer::new(0, "ok");
+        let out1 = runner
+            .execute_deploy_train_with_deployer(
+                &env.board,
+                std::slice::from_ref(&t_single),
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_c3_green,
+                &dep1,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out1, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3)
+        );
+        assert_eq!(dep1.calls(), vec![sha3.clone()]);
+        assert_eq!(
+            env.dispatch.task(&t_single).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+
+        // 2. Multi-task train [C1, C2]: C2 cancelled behind pending C3 -> defers at +45m (< 90m),
+        //    then deploys C3 once when C3 turns green and closes both.
+        let t_a = env
+            .setup_merged_after_merge_task("Train A", "https://github.com/o/r/pull/2", &sha1, false)
+            .await;
+        let t_b = env
+            .setup_merged_after_merge_task("Train B", "https://github.com/o/r/pull/3", &sha2, false)
+            .await;
+        env.clock.advance(chrono::TimeDelta::minutes(45));
+        let gh_superseded = StubGh::for_deploy_checks(
+            BTreeMap::from([
+                (sha1.clone(), Checks::Pending),
+                (
+                    sha2.clone(),
+                    Checks::Failed(vec!["rust (cancelled)".to_owned()]),
+                ),
+                (sha3.clone(), Checks::Pending),
+            ]),
+            Vec::new(),
+            unexpected_view,
+        );
+        let dep2 = StubDeployer::new(0, "ok");
+        let out2 = runner
+            .execute_deploy_train_with_deployer(
+                &env.board,
+                &[t_a.clone(), t_b.clone()],
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_superseded,
+                &dep2,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out2, MergeOutcome::Deferred { ref reason, .. } if !reason.contains("waiting passively")),
+            "Step 2 must exercise Automatic-mode <90m deferral, not ManualOnly passive wait: {out2:?}"
+        );
+        assert!(dep2.calls().is_empty());
+
+        let out3 = runner
+            .execute_deploy_train_with_deployer(
+                &env.board,
+                &[t_a.clone(), t_b.clone()],
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_c3_green,
+                &dep2,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out3, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3)
+        );
+        assert_eq!(dep2.calls(), vec![sha3.clone()]);
+        assert_eq!(
+            env.dispatch.task(&t_a).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+        assert_eq!(
+            env.dispatch.task(&t_b).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+
+        // 3. Real failure (non-cancelled) with no green descendant falls back immediately.
+        let t_fail = env
+            .setup_merged_after_merge_task(
+                "Real fail",
+                "https://github.com/o/r/pull/4",
+                &sha3,
+                false,
+            )
+            .await;
+        let gh_real_fail = StubGh::for_deploy_checks(
+            BTreeMap::from([(
+                sha3.clone(),
+                Checks::Failed(vec!["image (failure)".to_owned()]),
+            )]),
+            Vec::new(),
+            unexpected_view,
+        );
+        let out4 = runner
+            .execute_deploy_train_with_deployer(
+                &env.board,
+                std::slice::from_ref(&t_fail),
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_real_fail,
+                &dep2,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out4,
+            MergeOutcome::FallbackToAfterMergeJudge { .. }
+        ));
+
+        // 4. Manual-only repo: push `manual_ci` to `origin/main` while keeping local HEAD on
+        //    older `sha1` (which still had `schedule:`) so this also verifies
+        //    `detect_main_ci_trigger_mode` reads `origin/main:.github/workflows/ci.yml`.
+        //    Past 90m DEPLOY_IMAGE_WAIT defers passively with ONE Trail Rule note and zero LLM
+        //    fallback; lock contention +6h later defers cleanly and closes when satisfied.
+        let _sha4 = commit_ci(manual_ci, "c4.txt");
+        run_git(&work, &["checkout", "--quiet", &sha1]);
+        let gh_pending = StubGh::for_deploy_checks(BTreeMap::new(), Vec::new(), unexpected_view);
+        let dep_sat = StubDeployer::new(
+            0,
+            format!(
+                "already satisfied (--at-least): every host runs {sha3} on main (descendant of {} via git merge-base --is-ancestor)",
+                &sha3[..12]
+            ),
+        );
+        let lock_deployer = StubDeployer::new(
+            1,
+            "upgrade: upgrade 20261222T180000Z-1 holds /opt/agent-board/.git/agent-board-upgrade.lock\n\
+             upgrade: could not take the upgrade lock on board-host",
+        );
+
+        let t_manual = env
+            .setup_merged_after_merge_task(
+                "Manual single",
+                "https://github.com/o/r/pull/101",
+                &sha2,
+                false,
+            )
+            .await;
+        env.clock
+            .advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(30));
+        let out_wait_1 = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_manual,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_pending,
+                &dep_sat,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_wait_1, MergeOutcome::Deferred { ref reason, .. } if reason.contains("waiting passively"))
+        );
+        assert!(dep_sat.calls().is_empty());
+
+        env.clock.advance(chrono::TimeDelta::minutes(60));
+        let out_wait_2 = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_manual,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_pending,
+                &dep_sat,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out_wait_2, MergeOutcome::Deferred { .. }));
+        let d_manual = env.dispatch.task(&t_manual).await.unwrap();
+        assert_eq!(
+            d_manual
+                .notes
+                .iter()
+                .filter(|n| n.text.starts_with(DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX))
+                .count(),
+            1
+        );
+        assert!(
+            !d_manual
+                .notes
+                .iter()
+                .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX))
+        );
+
+        env.clock.advance(chrono::TimeDelta::hours(4));
+        let out_lock = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_manual,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_c3_green,
+                &lock_deployer,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_lock, MergeOutcome::Deferred { ref reason, .. } if reason.contains("upgrade lock is busy"))
+        );
+        assert_eq!(
+            env.dispatch
+                .task(&t_manual)
+                .await
+                .unwrap()
+                .notes
+                .iter()
+                .filter(|n| n.text.starts_with(DET_AFTER_MERGE_LOCK_WAIT_PREFIX))
+                .count(),
+            1
+        );
+
+        env.clock.advance(chrono::TimeDelta::minutes(5));
+        let out_closed = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_manual,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_c3_green,
+                &dep_sat,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_closed, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3)
+        );
+        assert_eq!(
+            env.dispatch.task(&t_manual).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+
+        // 5. Persistent lock contention past DEPLOY_LOCK_WAIT (30m) STILL falls back to LLM judge.
+        let t_stuck = env
+            .setup_merged_after_merge_task(
+                "Stuck lock",
+                "https://github.com/o/r/pull/102",
+                &sha3,
+                false,
+            )
+            .await;
+        let out_l1 = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_stuck,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_c3_green,
+                &lock_deployer,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out_l1, MergeOutcome::Deferred { .. }));
+        env.clock
+            .advance(DEPLOY_LOCK_WAIT + chrono::TimeDelta::minutes(5));
+        let out_l2 = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_stuck,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_c3_green,
+                &lock_deployer,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_l2,
+            MergeOutcome::FallbackToAfterMergeJudge { .. }
+        ));
+
+        // 6. Multi-task train in manual-only repo defers passively past 180m, then deploys earlier
+        //    green commit `sha1` immediately while leaving `sha2` waiting.
+        let tm_a = env
+            .setup_merged_after_merge_task(
+                "Train manual A",
+                "https://github.com/o/r/pull/103",
+                &sha1,
+                false,
+            )
+            .await;
+        let tm_b = env
+            .setup_merged_after_merge_task(
+                "Train manual B",
+                "https://github.com/o/r/pull/104",
+                &sha2,
+                false,
+            )
+            .await;
+        env.clock
+            .advance(DEPLOY_IMAGE_WAIT * 2 + chrono::TimeDelta::minutes(60));
+        let out_tw = runner
+            .execute_deploy_train_with_deployer(
+                &env.board,
+                &[tm_a.clone(), tm_b.clone()],
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_pending,
+                &dep_sat,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_tw, MergeOutcome::Deferred { ref reason, .. } if reason.contains("waiting passively"))
+        );
+        for tid in [&tm_a, &tm_b] {
+            let d = env.dispatch.task(tid).await.unwrap();
+            assert_eq!(
+                d.notes
+                    .iter()
+                    .filter(|n| n.text.starts_with(DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX))
+                    .count(),
+                1
+            );
+            assert!(
+                !d.notes
+                    .iter()
+                    .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX))
+            );
         }
-        impl Gh for MergedPrGh {
-            fn view<'a>(
-                &'a self,
-                _project: &'a Path,
-                url: &'a str,
-            ) -> BoxFuture<'a, Result<PullRequest>> {
-                let url = url.to_owned();
-                let head_oid = self.head_oid.clone();
-                let merge_commit = self.merge_commit.clone();
-                Box::pin(async move {
-                    Ok(PullRequest {
-                        url,
-                        state: PrState::Merged,
-                        draft: false,
-                        base_ref: "main".into(),
-                        head_ref: "task/test".into(),
-                        head_oid,
-                        cross_repository: false,
-                        merge_commit: Some(merge_commit),
-                        merge_state: crate::gh::MergeState::Clean,
-                        draft_mergeable: false,
-                        review_decision: crate::gh::ReviewDecision::None,
-                        checks: Checks::Passed,
-                        passed_checks: vec!["rust".into()],
-                        billing_refused_checks: Vec::new(),
-                    })
-                })
-            }
-            fn ready<'a>(&'a self, _project: &'a Path, _url: &'a str) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn update_branch<'a>(
-                &'a self,
-                _project: &'a Path,
-                _url: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
-                Box::pin(async { Ok(crate::gh::Updated::Done) })
-            }
-            fn merge<'a>(
-                &'a self,
-                _project: &'a Path,
-                _url: &'a str,
-                _head: &'a str,
-            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
-                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
-            }
-            fn commit_check_status<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr_url: Option<&'a str>,
-                _sha: &'a str,
-                _check_name: &'a str,
-            ) -> BoxFuture<'a, Result<Checks>> {
-                Box::pin(async { Ok(Checks::Passed) })
-            }
-        }
 
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("board.db");
-        let db = Db::open(&db_path).unwrap();
-        let now: Timestamp = "2026-12-28T05:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(now));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
-        let dev: DeviceName = "mac-pro".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
+        let gh_c1_green = StubGh::for_deploy_checks(
+            BTreeMap::from([(sha1.clone(), Checks::Passed)]),
+            vec![sha1.clone()],
+            unexpected_view,
+        );
+        let dep_partial = StubDeployer::new(0, "ok");
+        let out_part = runner
+            .execute_deploy_train_with_deployer(
+                &env.board,
+                &[tm_a.clone(), tm_b.clone()],
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_c1_green,
+                &dep_partial,
+                |_| work.clone(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_part, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha1)
+        );
+        assert_eq!(
+            env.dispatch.task(&tm_a).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+        assert_eq!(
+            env.dispatch.task(&tm_b).await.unwrap().task.status,
+            TaskStatus::Review
+        );
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
+        // 7. Automatic `ci.yml` repo (`schedule:`): defers at +45m (< 90m DEPLOY_IMAGE_WAIT) and
+        //    past 90m STILL falls back to LLM judge.
+        let auto_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(auto_dir.path().join(".github/workflows")).unwrap();
+        std::fs::write(
+            auto_dir.path().join(".github/workflows/ci.yml"),
+            scheduled_ci,
+        )
+        .unwrap();
+        let t_auto = env
+            .setup_merged_after_merge_task(
+                "Auto CI timeout",
+                "https://github.com/o/r/pull/105",
+                &sha3,
+                false,
+            )
+            .await;
+        env.clock.advance(chrono::TimeDelta::minutes(45));
+        let out_auto_wait = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_auto,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_pending,
+                &dep_sat,
+                |_| auto_dir.path().to_path_buf(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_auto_wait, MergeOutcome::Deferred { ref reason, .. } if !reason.contains("waiting passively")),
+            "expected Automatic-mode <90m deferral, got {out_auto_wait:?}"
+        );
+        env.clock
+            .advance(DEPLOY_IMAGE_WAIT - chrono::TimeDelta::minutes(40));
+        let out_auto = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_auto,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_pending,
+                &dep_sat,
+                |_| auto_dir.path().to_path_buf(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_auto,
+            MergeOutcome::FallbackToAfterMergeJudge { ref reason } if reason.contains("stayed pending past 90m")
+        ));
+    }
 
-        let base_url = format!("http://{addr}");
-        let client_as =
-            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
-        let dispatch_id: AgentId = "dispatch:mac-pro".parse().unwrap();
-        let worker_id: AgentId = "t3:worker-1".parse().unwrap();
-        let review_id: AgentId = "antigravity:review-1".parse().unwrap();
-        let dispatch_client = client_as(Some(dispatch_id.clone()));
-        let worker_client = client_as(Some(worker_id.clone()));
-        let review_client = client_as(Some(review_id.clone()));
+    #[tokio::test]
+    async fn execute_merge_dispatcher_void_and_pr_head_sha() {
+        let env = TestEnv::start(
+            "mac-air",
+            "factory",
+            "github.com/o/r",
+            "2026-11-25T12:00:00Z",
+        )
+        .await;
+        let outsider_id: AgentId = "t3:outsider-1".parse().unwrap();
+        let outsider = env.register_agent(&outsider_id, AgentRole::Worker).await;
+        let pending_gh = StubGh::pending_open("2222222222222222222222222222222222222222");
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+        let project_for = |_: &Task| env.dir.path().to_path_buf();
+        let now = env.clock.now();
 
-        for (c, id, role) in [
-            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
-            (&worker_client, &worker_id, AgentRole::Worker),
-            (&review_client, &review_id, AgentRole::Worker),
+        // 1. Unpassed review task: spoofed `review: void` from non-dispatchers keeps it in Review.
+        let unpassed = env
+            .create_in_review("Unpassed review task", "cargo test")
+            .await;
+        for (c, id) in [
+            (&env.worker, &env.worker_id),
+            (&env.review, &env.review_id),
+            (&outsider, &outsider_id),
         ] {
-            c.register(&RegisterAgent {
-                id: id.clone(),
-                runtime: Runtime::Antigravity,
-                device: dev.clone(),
-                role,
-                title: None,
-                repo: Some("github.com/o/r".into()),
-                branch: None,
-                cwd: None,
-                native_ids: BTreeMap::new(),
-                forked_from: None,
-                parent_agent: None,
-                wakeable: None,
-            })
+            c.add_note(
+                &unpassed,
+                &AddNote {
+                    agent: id.clone(),
+                    kind: NoteKind::Decision,
+                    text: format!("review: void. Spoofed by {id}."),
+                },
+            )
             .await
             .unwrap();
         }
-        let board = dispatch_client
-            .create_board(&CreateBoard {
-                slug: "prhead".parse().unwrap(),
-                title: "PR head SHA test".into(),
-                goal: "Ship".into(),
-                autopilot: true,
-                temporary: false,
-                repos: vec!["github.com/o/r".into()],
-                home_devices: vec![dev.clone()],
-            })
+        let out_unpassed = runner
+            .execute_merge(
+                &env.board,
+                &unpassed,
+                &env.dispatch_id,
+                &env.dispatch,
+                &pending_gh,
+                project_for,
+                &mut merges,
+                now,
+            )
             .await
             .unwrap();
-        worker_client
+        assert!(matches!(out_unpassed, MergeOutcome::Noop { .. }));
+        assert_eq!(
+            env.dispatch.task(&unpassed).await.unwrap().task.status,
+            TaskStatus::Review
+        );
+
+        // 2. Passed review task: spoofed voids are ignored (stays Deferred on pending checks),
+        //    whereas dispatcher's own `review: void` withdraws and reopens to Open.
+        let passed = env
+            .create_in_review("Passed review task", "cargo test")
+            .await;
+        env.add_review_pass(
+            &passed,
+            "review: pass. LGTM.\npr: https://github.com/o/r/pull/42",
+        )
+        .await;
+        for (c, id) in [
+            (&env.worker, &env.worker_id),
+            (&env.review, &env.review_id),
+            (&outsider, &outsider_id),
+        ] {
+            c.add_note(
+                &passed,
+                &AddNote {
+                    agent: id.clone(),
+                    kind: NoteKind::Decision,
+                    text: format!("review: void. Spoofed by {id}."),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let out_passed = runner
+            .execute_merge(
+                &env.board,
+                &passed,
+                &env.dispatch_id,
+                &env.dispatch,
+                &pending_gh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out_passed, MergeOutcome::Deferred { .. }));
+        assert_eq!(
+            env.dispatch.task(&passed).await.unwrap().task.status,
+            TaskStatus::Review
+        );
+
+        env.dispatch
+            .add_note(
+                &passed,
+                &AddNote {
+                    agent: env.dispatch_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "decision: review: void. Reopened by dispatcher.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let out_reopened = runner
+            .execute_merge(
+                &env.board,
+                &passed,
+                &env.dispatch_id,
+                &env.dispatch,
+                &pending_gh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out_reopened, MergeOutcome::Reopened { .. }));
+        assert_eq!(
+            env.dispatch.task(&passed).await.unwrap().task.status,
+            TaskStatus::Open
+        );
+
+        // 3. Dispatcher in-place `decision: review: void (re-review).` yields `Waits` (keeps Review),
+        //    while non-dispatcher spoofed re-review void is ignored.
+        let rereview = env
+            .create_in_review("In-place re-review void task", "cargo test")
+            .await;
+        let (rev_run2, _) = env
+            .add_review_pass(
+                &rereview,
+                "review: pass. LGTM\npr: https://github.com/o/r/pull/99",
+            )
+            .await;
+        env.worker
+            .add_note(
+                &rereview,
+                &AddNote {
+                    agent: env.worker_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "decision: review: void (re-review). Spoofed.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            standing_review(
+                &env.dispatch.task(&rereview).await.unwrap(),
+                std::slice::from_ref(&rev_run2)
+            ),
+            StandingReview::Passed(_)
+        ));
+        env.dispatch
+            .add_note(
+                &rereview,
+                &AddNote {
+                    agent: env.dispatch_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "decision: review: void (re-review). Shared PR advanced.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            standing_review(&env.dispatch.task(&rereview).await.unwrap(), &[rev_run2]),
+            StandingReview::Waits
+        );
+        let out_rr = runner
+            .execute_merge(
+                &env.board,
+                &rereview,
+                &env.dispatch_id,
+                &env.dispatch,
+                &pending_gh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out_rr, MergeOutcome::Noop { .. }));
+        assert_eq!(
+            env.dispatch.task(&rereview).await.unwrap().task.status,
+            TaskStatus::Review
+        );
+
+        // 4. PR-backed merges emit `pr_head_sha` for MergedAndDone & AwaitingAfterMerge; `pr: none` omits it.
+        env.worker
             .set_state(
-                &worker_id,
+                &env.worker_id,
                 &AgentStateUpdate {
                     state: AgentState::Idle,
                     paused_until: None,
@@ -7446,159 +6071,21 @@ mod tests {
             )
             .await
             .unwrap();
-
-        let create_passed = |title: &'static str, note_text: String| {
-            let dispatch_client = dispatch_client.clone();
-            let worker_client = worker_client.clone();
-            let review_client = review_client.clone();
-            let board_slug = board.slug.clone();
-            let dev = dev.clone();
-            let worker_id = worker_id.clone();
-            let review_id = review_id.clone();
-            async move {
-                let task = worker_client
-                    .create_task(&CreateTask {
-                        board: board_slug.clone(),
-                        title: title.into(),
-                        body: "Ship change".into(),
-                        acceptance: "cargo test".into(),
-                        priority: Priority::P2,
-                        parent: None,
-                        blockers: vec![],
-                        auto: Some(true),
-                        not_before: None,
-                        rank: None,
-                        rank_top: false,
-                        claim: true,
-                        agent: worker_id.clone(),
-                        repo: Some("github.com/o/r".into()),
-                        weight: None,
-                        resource_units: None,
-                        requires: vec![],
-                        tolerations: vec![],
-                        conflict_keys: vec![],
-                        affinity: None,
-                        preferred_runner: None,
-                        origin: None,
-                        size: None,
-                        before: None,
-                        after: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                    })
-                    .await
-                    .unwrap();
-                let _ = worker_client
-                    .update_task(
-                        &task.id,
-                        &UpdateTask {
-                            agent: Some(worker_id.into()),
-                            version: task.version,
-                            status: Some(TaskStatus::Review),
-                            title: None,
-                            body: None,
-                            acceptance: None,
-                            priority: None,
-                            blockers: None,
-                            blocked_reason: None,
-                            auto: None,
-                            not_before: None,
-                            rank: None,
-                            owner: None,
-                            reason: None,
-                            repo: None,
-                            weight: None,
-                            resource_units: None,
-                            requires: None,
-                            tolerations: None,
-                            conflict_keys: None,
-                            affinity: None,
-                            preferred_runner: None,
-                            size: None,
-                            cooled: None,
-                            before: None,
-                            after: None,
-                            expedited: None,
-                            wait_for_device: None,
-                            proposal: None,
-                            parent: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let rev_run = dispatch_client
-                    .create_run(&CreateRun {
-                        task_id: Some(task.id.clone()),
-                        board: Some(board_slug),
-                        kind: RunKind::Review,
-                        origin: RunOrigin::Managed,
-                        device: dev,
-                        runner: "acp".into(),
-                        agent_id: Some(review_id.clone()),
-                        state: Some(RunState::Running),
-                        lease_ttl_secs: Some(180),
-                        lease_expires_at: None,
-                        worktree_branch: None,
-                        cwd: None,
-                        title: None,
-                        attach_hint: None,
-                        cost_units: 2,
-                        policy_version: None,
-                        conflict_keys: Vec::new(),
-                    })
-                    .await
-                    .unwrap();
-                review_client
-                    .add_note(
-                        &task.id,
-                        &AddNote {
-                            agent: review_id,
-                            kind: NoteKind::Decision,
-                            text: note_text,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                dispatch_client
-                    .update_run(
-                        &rev_run.id,
-                        &UpdateRun {
-                            state: Some(RunState::Succeeded),
-                            ..UpdateRun::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                task.id
-            }
-        };
-
         let head_sha = "1234567890abcdef1234567890abcdef12345678";
         let merge_sha = "abcdef1234567890abcdef1234567890abcdef12";
-        let gh = MergedPrGh {
-            head_oid: head_sha.to_owned(),
-            merge_commit: merge_sha.to_owned(),
-        };
-        let runner = DeterministicRunner::new();
-        let mut merges = BTreeMap::new();
-        let project_for = |_: &Task| dir.path().to_path_buf();
+        let merged_gh = StubGh::merged(head_sha, merge_sha);
 
-        // 1. PR-backed MergedAndDone includes pr_head_sha.
-        let t_done = create_passed(
-            "PR merged and done",
-            format!(
-                "review: pass. LGTM.\ncheck: cargo test => 0\nhead: {head_sha}\npr: https://github.com/o/r/pull/701"
-            ),
-        )
-        .await;
+        let t_done = env
+            .create_in_review("PR merged and done", "cargo test")
+            .await;
+        env.add_review_pass(&t_done, &format!("review: pass. LGTM.\ncheck: cargo test => 0\nhead: {head_sha}\npr: https://github.com/o/r/pull/701")).await;
         let out_done = runner
             .execute_merge(
-                &board,
+                &env.board,
                 &t_done,
-                &dispatch_id,
-                &dispatch_client,
-                &gh,
+                &env.dispatch_id,
+                &env.dispatch,
+                &merged_gh,
                 project_for,
                 &mut merges,
                 now,
@@ -7617,21 +6104,17 @@ mod tests {
         );
         assert_eq!(out_done.to_outcome_json()["pr_head_sha"], json!(head_sha));
 
-        // 2. PR-backed AwaitingAfterMerge includes pr_head_sha.
-        let t_am = create_passed(
-            "PR awaiting after merge",
-            format!(
-                "review: pass. LGTM.\ncheck: cargo test => 0\nhead: {head_sha}\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/o/r/pull/702"
-            ),
-        )
-        .await;
+        let t_am = env
+            .create_in_review("PR awaiting after merge", "cargo test")
+            .await;
+        env.add_review_pass(&t_am, &format!("review: pass. LGTM.\ncheck: cargo test => 0\nhead: {head_sha}\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/o/r/pull/702")).await;
         let out_am = runner
             .execute_merge(
-                &board,
+                &env.board,
                 &t_am,
-                &dispatch_id,
-                &dispatch_client,
-                &gh,
+                &env.dispatch_id,
+                &env.dispatch,
+                &merged_gh,
                 project_for,
                 &mut merges,
                 now,
@@ -7648,19 +6131,19 @@ mod tests {
         );
         assert_eq!(out_am.to_outcome_json()["pr_head_sha"], json!(head_sha));
 
-        // 3. `pr: none` MergedAndDone omits pr_head_sha.
-        let t_none = create_passed(
-            "No-PR merge",
-            "review: pass. Verified locally.\ncheck: cargo test => 0\npr: none".to_owned(),
+        let t_none = env.create_in_review("No-PR merge", "cargo test").await;
+        env.add_review_pass(
+            &t_none,
+            "review: pass. Verified locally.\ncheck: cargo test => 0\npr: none",
         )
         .await;
         let out_none = runner
             .execute_merge(
-                &board,
+                &env.board,
                 &t_none,
-                &dispatch_id,
-                &dispatch_client,
-                &gh,
+                &env.dispatch_id,
+                &env.dispatch,
+                &merged_gh,
                 project_for,
                 &mut merges,
                 now,
@@ -7678,124 +6161,26 @@ mod tests {
             }
         );
         assert!(out_none.to_outcome_json().get("pr_head_sha").is_none());
-
-        state.shutdown();
-        server_handle.abort();
     }
 
     #[tokio::test]
     async fn execute_housekeeping_release_away_owner_reopens_without_ask_and_blocks_with_open_ask()
     {
-        use board_proto::{
-            AgentRole, AgentState, AgentStateUpdate, CreateAsk, CreateBoard, CreateTask,
-            DeviceName, Priority, RegisterAgent, Runtime,
-        };
-        use board_server::{AppState, Db, ManualClock, ServerConfig};
-        use std::sync::Arc;
-
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("board.db");
-        let db = Db::open(&db_path).unwrap();
-        let now: Timestamp = "2026-12-30T09:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(now));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
-        let dev: DeviceName = "mac-pro".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
-
-        let base_url = format!("http://{addr}");
-        let client_as =
-            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
-        let dispatch_id: AgentId = "dispatch:mac-pro".parse().unwrap();
+        let env =
+            TestEnv::start("mac-pro", "hkrel", "github.com/o/r", "2026-12-30T09:00:00Z").await;
         let worker_a: AgentId = "antigravity:run-a".parse().unwrap();
         let worker_b: AgentId = "antigravity:run-b".parse().unwrap();
-        let dispatch_client = client_as(Some(dispatch_id.clone()));
-        let client_a = client_as(Some(worker_a.clone()));
-        let client_b = client_as(Some(worker_b.clone()));
-
-        for (c, id, role) in [
-            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
-            (&client_a, &worker_a, AgentRole::Worker),
-            (&client_b, &worker_b, AgentRole::Worker),
-        ] {
-            c.register(&RegisterAgent {
-                id: id.clone(),
-                runtime: Runtime::Antigravity,
-                device: dev.clone(),
-                role,
-                title: None,
-                repo: Some("github.com/o/r".into()),
-                branch: Some("task/demo".into()),
-                cwd: None,
-                native_ids: BTreeMap::new(),
-                forked_from: None,
-                parent_agent: None,
-                wakeable: None,
-            })
-            .await
-            .unwrap();
-        }
-        let board = dispatch_client
-            .create_board(&CreateBoard {
-                slug: "hkrel".parse().unwrap(),
-                title: "Housekeeping release test".into(),
-                goal: "Ship".into(),
-                autopilot: true,
-                temporary: false,
-                repos: vec!["github.com/o/r".into()],
-                home_devices: vec![dev.clone()],
-            })
-            .await
-            .unwrap();
-
-        let make_doing = |c: Client, owner_id: AgentId, title: &'static str| {
-            let board_slug = board.slug.clone();
-            async move {
-                let task = c
-                    .create_task(&CreateTask {
-                        board: board_slug,
-                        title: title.into(),
-                        body: "Work".into(),
-                        acceptance: "Pass".into(),
-                        priority: Priority::P2,
-                        parent: None,
-                        blockers: vec![],
-                        auto: Some(true),
-                        not_before: None,
-                        rank: None,
-                        rank_top: false,
-                        claim: true,
-                        agent: owner_id,
-                        size: None,
-                        repo: None,
-                        weight: None,
-                        resource_units: None,
-                        requires: vec![],
-                        tolerations: vec![],
-                        conflict_keys: vec![],
-                        affinity: None,
-                        preferred_runner: None,
-                        before: None,
-                        after: None,
-                        origin: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                    })
-                    .await
-                    .unwrap();
-                task.id
-            }
-        };
+        let client_a = env.register_agent(&worker_a, AgentRole::Worker).await;
+        let client_b = env.register_agent(&worker_b, AgentRole::Worker).await;
+        let now = env.clock.now();
+        let runner = DeterministicRunner::new();
+        let workers = BTreeMap::new();
 
         // 1. No open ask -> Trail Rule note + released to `open`.
-        let t_open = make_doing(client_a.clone(), worker_a.clone(), "Preempted without ask").await;
+        let t_open = env
+            .create_doing_task(&client_a, &worker_a, "Preempted without ask", "Pass")
+            .await
+            .id;
         client_a
             .set_state(
                 &worker_a,
@@ -7809,17 +6194,15 @@ mod tests {
             )
             .await
             .unwrap();
-        let runner = DeterministicRunner::new();
-        let workers = BTreeMap::new();
         let out_open = runner
             .execute_housekeeping(
                 &HousekeepingAction::ReleaseAwayOwner {
                     task_id: t_open.clone(),
-                    owner: worker_a.clone(),
+                    owner: worker_a,
                     away_since: Some(now),
                 },
-                &dispatch_id,
-                &dispatch_client,
+                &env.dispatch_id,
+                &env.dispatch,
                 &workers,
             )
             .await
@@ -7828,32 +6211,28 @@ mod tests {
             out_open,
             HousekeepingOutcome::Opened {
                 task_id: t_open.clone(),
-                action: "release_away_owner",
+                action: "release_away_owner"
             }
         );
-        let detail_open = dispatch_client.task(&t_open).await.unwrap();
+        let detail_open = env.dispatch.task(&t_open).await.unwrap();
         assert_eq!(detail_open.task.status, TaskStatus::Open);
         assert!(detail_open.task.owner.is_none());
         assert!(
             detail_open
                 .notes
                 .iter()
-                .any(|n| n.text.contains("set it open for a new worker")),
-            "expected Trail Rule note on reopened task: {:?}",
-            detail_open.notes
+                .any(|n| n.text.contains("set it open for a new worker"))
         );
 
         // 2. Open ask present -> Trail Rule note + parked `blocked` (never released to `open`).
-        let t_ask = make_doing(
-            client_b.clone(),
-            worker_b.clone(),
-            "Preempted with open ask",
-        )
-        .await;
+        let t_ask = env
+            .create_doing_task(&client_b, &worker_b, "Preempted with open ask", "Pass")
+            .await
+            .id;
         let ask = client_b
             .create_ask(&CreateAsk {
                 agent: worker_b.clone(),
-                board: board.slug.clone(),
+                board: env.board.slug.clone(),
                 task: Some(t_ask.clone()),
                 kind: board_proto::AskKind::Decision,
                 question: "Pick A or B? Reason: design".into(),
@@ -7880,11 +6259,11 @@ mod tests {
             .execute_housekeeping(
                 &HousekeepingAction::ReleaseAwayOwner {
                     task_id: t_ask.clone(),
-                    owner: worker_b.clone(),
+                    owner: worker_b,
                     away_since: Some(now),
                 },
-                &dispatch_id,
-                &dispatch_client,
+                &env.dispatch_id,
+                &env.dispatch,
                 &workers,
             )
             .await
@@ -7893,39 +6272,26 @@ mod tests {
             out_blocked,
             HousekeepingOutcome::Blocked {
                 task_id: t_ask.clone(),
-                action: "release_away_owner",
+                action: "release_away_owner"
             }
         );
         assert_eq!(out_blocked.to_outcome_json()["status"], json!("blocked"));
-        let detail_blocked = dispatch_client.task(&t_ask).await.unwrap();
+        let detail_blocked = env.dispatch.task(&t_ask).await.unwrap();
         assert_eq!(detail_blocked.task.status, TaskStatus::Blocked);
-        assert!(
-            detail_blocked.task.owner.is_none(),
-            "parking blocked on open ask must clear away owner so AnswerGoneAsker can reopen regardless of asker: {:?}",
-            detail_blocked.task.owner
-        );
+        assert!(detail_blocked.task.owner.is_none());
         assert!(
             detail_blocked
                 .task
                 .blocked_reason
                 .as_deref()
-                .is_some_and(|r| r.contains(&format!("ask #{}:", ask.ask.id))),
-            "expected blocked_reason citing `ask #{}:` marker: {:?}",
-            ask.ask.id,
-            detail_blocked.task.blocked_reason
+                .is_some_and(|r| r.contains(&format!("ask #{}:", ask.ask.id)))
         );
         assert!(
             detail_blocked
                 .notes
                 .iter()
                 .any(|n| n.text.contains(&format!("ask #{}", ask.ask.id))
-                    && n.text.contains("parked this task as blocked")),
-            "expected Trail Rule note citing ask #{}: {:?}",
-            ask.ask.id,
-            detail_blocked.notes
+                    && n.text.contains("parked this task as blocked"))
         );
-
-        state.shutdown();
-        server_handle.abort();
     }
 }

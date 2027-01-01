@@ -8485,41 +8485,280 @@ mod tests {
         assert!(noted_pr_candidates(&d_verdict, &repos).is_empty());
     }
 
-    #[tokio::test]
-    async fn advance_pr_defers_unknown_mergeability_without_charging_hold_or_voiding() {
-        struct PanicGh;
+    struct PanicGh;
 
-        impl Gh for PanicGh {
-            fn view<'a>(
-                &'a self,
-                _project: &'a Path,
-                _url: &'a str,
-            ) -> BoxFuture<'a, Result<PullRequest>> {
-                panic!("unexpected gh.view call")
+    impl Gh for PanicGh {
+        fn view<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
+            panic!("unexpected gh.view call")
+        }
+        fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            panic!("unexpected gh.ready call")
+        }
+        fn update_branch<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<Updated>> {
+            panic!("unexpected gh.update_branch call")
+        }
+        fn merge<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<MergeSubmit>> {
+            panic!("unexpected gh.merge call")
+        }
+    }
+
+    fn test_pr(url: &str, head_ref: &str, head_oid: &str) -> PullRequest {
+        PullRequest {
+            url: url.to_owned(),
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: head_ref.to_owned(),
+            head_oid: head_oid.to_owned(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Clean,
+            draft_mergeable: false,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Passed,
+            passed_checks: vec!["rust".to_owned()],
+            billing_refused_checks: Vec::new(),
+        }
+    }
+
+    struct JudgeServerEnv {
+        dir: tempfile::TempDir,
+        state: board_server::AppState,
+        server_handle: tokio::task::JoinHandle<()>,
+        dev: DeviceName,
+        board: Board,
+        dispatch_id: AgentId,
+        worker_id: AgentId,
+        judge_id: AgentId,
+        dispatch: Client,
+        worker: Client,
+        judge: Client,
+    }
+
+    impl Drop for JudgeServerEnv {
+        fn drop(&mut self) {
+            self.state.shutdown();
+            self.server_handle.abort();
+        }
+    }
+
+    impl JudgeServerEnv {
+        async fn start(dev_name: &str, board_slug: &str, now_iso: &str) -> Self {
+            use board_proto::{AgentRole, CreateBoard, RegisterAgent, Runtime};
+            use board_server::{AppState, Db, ManualClock, ServerConfig};
+            use tokio::net::TcpListener;
+
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("server.db");
+            let db = Db::open(&db_path).unwrap();
+            let t0: Timestamp = now_iso.parse().unwrap();
+            let clock = Arc::new(ManualClock::new(t0));
+            let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+            let dev: DeviceName = dev_name.parse().unwrap();
+            let token = state.create_device(&dev, true).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base_url = format!("http://{addr}");
+            let srv_state = state.clone();
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, board_server::app(srv_state)).await;
+            });
+
+            let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
+            let worker_id: AgentId = "antigravity:worker-j".parse().unwrap();
+            let judge_id: AgentId = "antigravity:judge-j".parse().unwrap();
+            let dispatch =
+                Client::new(&base_url, token.clone(), Some(dispatch_id.clone()), None).unwrap();
+            let worker =
+                Client::new(&base_url, token.clone(), Some(worker_id.clone()), None).unwrap();
+            let judge = Client::new(&base_url, token, Some(judge_id.clone()), None).unwrap();
+            for (c, id, role) in [
+                (&dispatch, &dispatch_id, AgentRole::Coordinator),
+                (&worker, &worker_id, AgentRole::Worker),
+                (&judge, &judge_id, AgentRole::Worker),
+            ] {
+                c.register(&RegisterAgent {
+                    id: id.clone(),
+                    device: dev.clone(),
+                    runtime: Runtime::Antigravity,
+                    role,
+                    repo: Some("github.com/o/r".into()),
+                    branch: None,
+                    cwd: None,
+                    title: None,
+                    forked_from: None,
+                    native_ids: BTreeMap::new(),
+                    parent_agent: None,
+                    wakeable: None,
+                })
+                .await
+                .unwrap();
             }
-
-            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
-                panic!("unexpected gh.ready call")
-            }
-
-            fn update_branch<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr: &'a str,
-            ) -> BoxFuture<'a, Result<Updated>> {
-                panic!("unexpected gh.update_branch call")
-            }
-
-            fn merge<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr: &'a str,
-                _head: &'a str,
-            ) -> BoxFuture<'a, Result<MergeSubmit>> {
-                panic!("unexpected gh.merge call")
+            worker
+                .set_state(
+                    &worker_id,
+                    &board_proto::AgentStateUpdate {
+                        state: AgentState::Idle,
+                        paused_until: None,
+                        said: None,
+                        token_usage: None,
+                        stop: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let board = dispatch
+                .create_board(&CreateBoard {
+                    slug: board_slug.parse().unwrap(),
+                    title: board_slug.to_owned(),
+                    goal: String::new(),
+                    repos: vec!["github.com/o/r".into()],
+                    autopilot: true,
+                    home_devices: vec![dev.clone()],
+                    temporary: false,
+                })
+                .await
+                .unwrap();
+            Self {
+                dir,
+                state,
+                server_handle,
+                dev,
+                board,
+                dispatch_id,
+                worker_id,
+                judge_id,
+                dispatch,
+                worker,
+                judge,
             }
         }
 
+        async fn create_task(&self, title: &str, blockers: Vec<TaskId>, claim: bool) -> Task {
+            self.worker
+                .create_task(&board_proto::CreateTask {
+                    agent: self.worker_id.clone(),
+                    board: self.board.slug.clone(),
+                    title: title.to_owned(),
+                    body: String::new(),
+                    acceptance: String::new(),
+                    priority: board_proto::Priority::P2,
+                    parent: None,
+                    blockers,
+                    auto: Some(true),
+                    claim,
+                    not_before: None,
+                    rank: None,
+                    rank_top: false,
+                    repo: Some("github.com/o/r".into()),
+                    weight: None,
+                    resource_units: None,
+                    requires: vec![],
+                    tolerations: vec![],
+                    conflict_keys: vec![],
+                    affinity: None,
+                    preferred_runner: None,
+                    origin: None,
+                    size: None,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                    wait_for_device: None,
+                    proposal: None,
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn set_status(
+            &self,
+            task_id: &TaskId,
+            version: i64,
+            status: TaskStatus,
+            blockers: Option<Vec<TaskId>>,
+        ) {
+            self.worker
+                .update_task(
+                    task_id,
+                    &UpdateTask {
+                        agent: Some(self.worker_id.clone().into()),
+                        version,
+                        status: Some(status),
+                        blockers,
+                        ..UpdateTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn create_passed_task(
+            &self,
+            title: &str,
+            pr_url: &str,
+            head: &str,
+        ) -> (TaskId, Note) {
+            let task = self.create_task(title, vec![], true).await;
+            self.set_status(&task.id, task.version, TaskStatus::Review, None)
+                .await;
+            let run = self
+                .dispatch
+                .create_run(&board_proto::CreateRun {
+                    task_id: Some(task.id.clone()),
+                    board: Some(self.board.slug.clone()),
+                    kind: RunKind::Review,
+                    origin: RunOrigin::Managed,
+                    device: self.dev.clone(),
+                    runner: "acp".into(),
+                    agent_id: Some(self.judge_id.clone()),
+                    state: Some(RunState::Running),
+                    lease_ttl_secs: Some(300),
+                    lease_expires_at: None,
+                    worktree_branch: None,
+                    cwd: None,
+                    title: Some("review".into()),
+                    attach_hint: None,
+                    cost_units: 2,
+                    policy_version: None,
+                    conflict_keys: vec![],
+                })
+                .await
+                .unwrap();
+            let pass = self
+                .judge
+                .add_note(
+                    &task.id,
+                    &AddNote {
+                        agent: self.judge_id.clone(),
+                        kind: NoteKind::Decision,
+                        text: format!(
+                            "decision: review: pass. OK.\npr: {pr_url}\nheadRefOid: {head}"
+                        ),
+                    },
+                )
+                .await
+                .unwrap();
+            self.dispatch
+                .update_run(
+                    &run.id,
+                    &UpdateRun {
+                        state: Some(RunState::Succeeded),
+                        ..UpdateRun::default()
+                    },
+                )
+                .await
+                .unwrap();
+            (task.id, pass)
+        }
+    }
+
+    #[tokio::test]
+    async fn advance_pr_defers_unknown_mergeability_without_charging_hold_or_voiding() {
         let agent: AgentId = "dispatch:test".parse().unwrap();
         let client = Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
         let url = "https://github.com/o/r/pull/284";
@@ -8532,20 +8771,10 @@ mod tests {
         let mut merge = Merge::new(t0);
 
         let make_unknown_pr = |checks: Checks| PullRequest {
-            url: url.to_owned(),
-            state: PrState::Open,
-            draft: false,
-            base_ref: "main".to_owned(),
-            head_ref: "task/acme-101".to_owned(),
-            head_oid: head.to_owned(),
-            cross_repository: false,
-            merge_commit: None,
             merge_state: MergeState::Unknown,
-            draft_mergeable: false,
-            review_decision: ReviewDecision::None,
             checks,
             passed_checks: Vec::new(),
-            billing_refused_checks: Vec::new(),
+            ..test_pr(url, "task/acme-101", head)
         };
 
         // 1. Transient Unknown + Checks::Passed defers cleanly under UnknownMergeable
@@ -10165,167 +10394,13 @@ mod tests {
 
     #[tokio::test]
     async fn advance_pr_defers_billing_refusal_past_hold_cap_without_voiding_pass() {
-        use board_proto::{AgentRole, CreateBoard, CreateTask, Priority, RegisterAgent, Runtime};
-        use board_server::{AppState, Db, ManualClock, ServerConfig};
-        use tokio::net::TcpListener;
-
-        struct PanicGh;
-        impl Gh for PanicGh {
-            fn view<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr: &'a str,
-            ) -> BoxFuture<'a, Result<PullRequest>> {
-                panic!("view should not be called")
-            }
-            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
-                panic!("ready should not be called")
-            }
-            fn update_branch<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr: &'a str,
-            ) -> BoxFuture<'a, Result<Updated>> {
-                panic!("update_branch should not be called")
-            }
-            fn merge<'a>(
-                &'a self,
-                _project: &'a Path,
-                _pr: &'a str,
-                _head: &'a str,
-            ) -> BoxFuture<'a, Result<MergeSubmit>> {
-                panic!("merge should not be called")
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("server.db");
-        let db = Db::open(&db_path).unwrap();
         let t0: Timestamp = "2026-12-25T12:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(t0));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
-        let dev: DeviceName = "mac-billing".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://{addr}");
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
-
-        let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
-        let worker_id: AgentId = "claude:worker-b".parse().unwrap();
-        let dispatch_client =
-            Client::new(&base_url, token.clone(), Some(dispatch_id.clone()), None).unwrap();
-        let worker_client =
-            Client::new(&base_url, token.clone(), Some(worker_id.clone()), None).unwrap();
-        for (c, id, role) in [
-            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
-            (&worker_client, &worker_id, AgentRole::Worker),
-        ] {
-            c.register(&RegisterAgent {
-                id: id.clone(),
-                device: dev.clone(),
-                runtime: Runtime::Antigravity,
-                role,
-                repo: Some("github.com/o/r".into()),
-                branch: None,
-                cwd: None,
-                title: None,
-                forked_from: None,
-                native_ids: BTreeMap::new(),
-
-                parent_agent: None,
-                wakeable: None,
-            })
-            .await
-            .unwrap();
-        }
-        dispatch_client
-            .create_board(&CreateBoard {
-                slug: "vps".parse().unwrap(),
-                title: "VPS".into(),
-                goal: String::new(),
-                repos: vec!["github.com/o/r".into()],
-                autopilot: true,
-                home_devices: vec![dev.clone()],
-                temporary: false,
-            })
-            .await
-            .unwrap();
-
-        let created = worker_client
-            .create_task(&CreateTask {
-                agent: worker_id.clone(),
-                board: "vps".parse().unwrap(),
-                title: "Passed PR hit by billing refusal".into(),
-                body: String::new(),
-                acceptance: String::new(),
-                priority: Priority::P2,
-                parent: None,
-                blockers: vec![],
-                auto: Some(true),
-                claim: true,
-                not_before: None,
-                rank: None,
-                rank_top: false,
-                repo: Some("github.com/o/r".into()),
-                weight: None,
-                resource_units: None,
-                requires: vec![],
-                tolerations: vec![],
-                conflict_keys: vec![],
-                affinity: None,
-                preferred_runner: None,
-                origin: None,
-                size: None,
-                before: None,
-                after: None,
-                expedited: None,
-                wait_for_device: None,
-                proposal: None,
-            })
-            .await
-            .unwrap();
-        worker_client
-            .update_task(
-                &created.id,
-                &UpdateTask {
-                    agent: Some(worker_id.clone().into()),
-                    version: created.version,
-                    status: Some(TaskStatus::Review),
-                    reason: None,
-                    title: None,
-                    body: None,
-                    acceptance: None,
-                    priority: None,
-                    blockers: None,
-                    blocked_reason: None,
-                    auto: None,
-                    not_before: None,
-                    rank: None,
-                    owner: None,
-                    repo: None,
-                    weight: None,
-                    resource_units: None,
-                    requires: None,
-                    tolerations: None,
-                    conflict_keys: None,
-                    affinity: None,
-                    preferred_runner: None,
-                    size: None,
-                    cooled: None,
-                    before: None,
-                    after: None,
-                    expedited: None,
-                    wait_for_device: None,
-                    proposal: None,
-                    parent: None,
-                },
-            )
-            .await
-            .unwrap();
+        let env = JudgeServerEnv::start("mac-billing", "vps", "2026-12-25T12:00:00Z").await;
+        let created = env
+            .create_task("Passed PR hit by billing refusal", vec![], true)
+            .await;
+        env.set_status(&created.id, created.version, TaskStatus::Review, None)
+            .await;
 
         let url = "https://github.com/o/r/pull/484";
         let head = "111122223333444455556666777788889999aaaa";
@@ -10333,28 +10408,19 @@ mod tests {
         let mut merge = Merge::new(t0);
 
         let billing_failed_pr = || PullRequest {
-            url: url.to_owned(),
-            state: PrState::Open,
-            draft: false,
-            base_ref: "main".to_owned(),
-            head_ref: "task/vps-1".to_owned(),
-            head_oid: head.to_owned(),
-            cross_repository: false,
-            merge_commit: None,
             merge_state: MergeState::Waits,
-            draft_mergeable: false,
-            review_decision: ReviewDecision::None,
             checks: Checks::Failed(vec!["validate".into()]),
             passed_checks: Vec::new(),
             billing_refused_checks: vec!["validate".into()],
+            ..test_pr(url, "task/vps-1", head)
         };
 
         // 1. Pure billing-refused Checks::Failed across 0m, 30m, 60m -> NEVER voids!
         for dt in [TimeDelta::zero(), PR_HOLD_WAIT, PR_HOLD_WAIT * 2] {
-            let d = dispatch_client.task(&created.id).await.unwrap();
+            let d = env.dispatch.task(&created.id).await.unwrap();
             let outcome = advance_pr(
-                &dispatch_id,
-                &dispatch_client,
+                &env.dispatch_id,
+                &env.dispatch,
                 &PanicGh,
                 Path::new("."),
                 &d,
@@ -10376,27 +10442,24 @@ mod tests {
             );
             assert!(merge.hold.is_none(), "billing refusal must not charge hold");
         }
-        let d_after_failed = dispatch_client.task(&created.id).await.unwrap();
+        let d_after_failed = env.dispatch.task(&created.id).await.unwrap();
         assert_eq!(d_after_failed.task.status, TaskStatus::Review);
         assert!(
             !d_after_failed
                 .notes
                 .iter()
-                .any(|n| decision_review_verdict(n) == Some(ReviewVerdict::Void)),
-            "billing refusal must never void review: pass"
+                .any(|n| decision_review_verdict(n) == Some(ReviewVerdict::Void))
         );
         let hold_notes: Vec<_> = d_after_failed
             .notes
             .iter()
             .filter(|n| n.text.starts_with(BILLING_REFUSAL_HOLD_NOTE_PREFIX))
             .collect();
-        assert_eq!(
-            hold_notes.len(),
-            1,
-            "Trail Rule billing-refusal hold note must be deduplicated: {hold_notes:?}"
+        assert_eq!(hold_notes.len(), 1);
+        assert!(
+            hold_notes[0].text.contains("[checks_refused]")
+                && hold_notes[0].text.contains("validate")
         );
-        assert!(hold_notes[0].text.contains("[checks_refused]"));
-        assert!(hold_notes[0].text.contains("validate"));
 
         // 2. Fallback CI passed, but GitHub still holds MergeState::Waits due to required
         //    billing-refused Actions check -> also defers cleanly past PR_HOLD_WAIT!
@@ -10406,10 +10469,10 @@ mod tests {
             ..billing_failed_pr()
         };
         for dt in [PR_HOLD_WAIT * 3, PR_HOLD_WAIT * 4] {
-            let d = dispatch_client.task(&created.id).await.unwrap();
+            let d = env.dispatch.task(&created.id).await.unwrap();
             let outcome = advance_pr(
-                &dispatch_id,
-                &dispatch_client,
+                &env.dispatch_id,
+                &env.dispatch,
                 &PanicGh,
                 Path::new("."),
                 &d,
@@ -10421,17 +10484,14 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(
-                matches!(
-                    outcome,
-                    AdvanceOutcome::Deferred { ref reason, .. }
-                        if reason.contains("billing-refused") && reason.contains("validate")
-                ),
-                "expected billing MergeWaits Deferred, got {outcome:?}"
-            );
+            assert!(matches!(
+                outcome,
+                AdvanceOutcome::Deferred { ref reason, .. }
+                    if reason.contains("billing-refused") && reason.contains("validate")
+            ));
             assert!(merge.hold.is_none());
         }
-        let d_after_waits = dispatch_client.task(&created.id).await.unwrap();
+        let d_after_waits = env.dispatch.task(&created.id).await.unwrap();
         assert_eq!(d_after_waits.task.status, TaskStatus::Review);
         assert_eq!(
             d_after_waits
@@ -10445,47 +10505,50 @@ mod tests {
             1
         );
 
-        // 3. Real non-billing failure (`billing_refused_checks` empty) STILL voids after
-        //    PR_HOLD_WAIT.
+        // 3. Real non-billing failure (`billing_refused_checks` empty) STILL voids after PR_HOLD_WAIT.
         let real_failed_pr = || PullRequest {
             checks: Checks::Failed(vec!["rust-test".into()]),
             billing_refused_checks: Vec::new(),
             ..billing_failed_pr()
         };
         let t_real = t0 + PR_HOLD_WAIT * 5;
-        let d = dispatch_client.task(&created.id).await.unwrap();
-        let o1 = advance_pr(
-            &dispatch_id,
-            &dispatch_client,
-            &PanicGh,
-            Path::new("."),
-            &d,
-            url,
-            real_failed_pr(),
-            &mut merges,
-            &mut merge,
-            t_real,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(o1, AdvanceOutcome::Deferred { .. }));
-        let d = dispatch_client.task(&created.id).await.unwrap();
-        let o2 = advance_pr(
-            &dispatch_id,
-            &dispatch_client,
-            &PanicGh,
-            Path::new("."),
-            &d,
-            url,
-            real_failed_pr(),
-            &mut merges,
-            &mut merge,
-            t_real + PR_HOLD_WAIT,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(o2, AdvanceOutcome::Reopened(_)));
-        let d_reopened = dispatch_client.task(&created.id).await.unwrap();
+        let d = env.dispatch.task(&created.id).await.unwrap();
+        assert!(matches!(
+            advance_pr(
+                &env.dispatch_id,
+                &env.dispatch,
+                &PanicGh,
+                Path::new("."),
+                &d,
+                url,
+                real_failed_pr(),
+                &mut merges,
+                &mut merge,
+                t_real
+            )
+            .await
+            .unwrap(),
+            AdvanceOutcome::Deferred { .. }
+        ));
+        let d = env.dispatch.task(&created.id).await.unwrap();
+        assert!(matches!(
+            advance_pr(
+                &env.dispatch_id,
+                &env.dispatch,
+                &PanicGh,
+                Path::new("."),
+                &d,
+                url,
+                real_failed_pr(),
+                &mut merges,
+                &mut merge,
+                t_real + PR_HOLD_WAIT
+            )
+            .await
+            .unwrap(),
+            AdvanceOutcome::Reopened(_)
+        ));
+        let d_reopened = env.dispatch.task(&created.id).await.unwrap();
         assert_eq!(d_reopened.task.status, TaskStatus::Open);
         assert!(
             d_reopened
@@ -10493,24 +10556,14 @@ mod tests {
                 .iter()
                 .any(|n| decision_review_verdict(n) == Some(ReviewVerdict::Void))
         );
-
-        state.shutdown();
-        server_handle.abort();
     }
 
     #[tokio::test]
-    async fn check_shared_pr_merge_gate_accepts_clean_base_merge_patch_id_and_holds_on_code_change()
-    {
-        use board_proto::{
-            AgentRole, CreateBoard, CreateRun, CreateTask, Priority, RegisterAgent, Runtime,
-        };
-        use board_server::{AppState, Db, ManualClock, ServerConfig};
-        use tokio::net::TcpListener;
+    async fn check_shared_pr_merge_gate_patch_id_and_blocked_yield_notes() {
+        let env = JudgeServerEnv::start("mac-shared", "factory", "2026-12-25T13:00:00Z").await;
+        let (work, run_git) = init_patch_id_test_repo(env.dir.path());
 
-        let dir = tempfile::tempdir().unwrap();
-        let (work, run_git) = init_patch_id_test_repo(dir.path());
-
-        // PR branch with H1 -> clean origin/main merge H2 -> code-edit commit H3.
+        // Part 1: Patch-id clean base merge vs code edit on shared PR #90.
         run_git(&work, &["checkout", "-b", "task/shared", "main"]);
         let orig = std::fs::read_to_string(work.join("src/lib.rs")).unwrap();
         std::fs::write(
@@ -10540,699 +10593,202 @@ mod tests {
         run_git(&work, &["commit", "-m", "feat: extra code"]);
         let h3 = run_git(&work, &["rev-parse", "HEAD"]);
 
-        let db_path = dir.path().join("server.db");
-        let db = Db::open(&db_path).unwrap();
-        let t0: Timestamp = "2026-12-25T13:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(t0));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
-        let dev: DeviceName = "mac-shared".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://{addr}");
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
+        let pr90_url = "https://github.com/o/r/pull/90";
+        let (t1, pass1) = env.create_passed_task("Task A on H1", pr90_url, &h1).await;
+        let (_t2, _pass2) = env.create_passed_task("Task B on H2", pr90_url, &h2).await;
 
-        let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
-        let worker_id: AgentId = "claude:worker-s".parse().unwrap();
-        let judge_id: AgentId = "antigravity:judge-s".parse().unwrap();
-        let dispatch_client =
-            Client::new(&base_url, token.clone(), Some(dispatch_id.clone()), None).unwrap();
-        let worker_client =
-            Client::new(&base_url, token.clone(), Some(worker_id.clone()), None).unwrap();
-        let judge_client =
-            Client::new(&base_url, token.clone(), Some(judge_id.clone()), None).unwrap();
-
-        for (c, id, role) in [
-            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
-            (&worker_client, &worker_id, AgentRole::Worker),
-            (&judge_client, &judge_id, AgentRole::Worker),
-        ] {
-            c.register(&RegisterAgent {
-                id: id.clone(),
-                device: dev.clone(),
-                runtime: Runtime::Antigravity,
-                role,
-                repo: Some("github.com/o/r".into()),
-                branch: None,
-                cwd: None,
-                title: None,
-                forked_from: None,
-                native_ids: BTreeMap::new(),
-
-                parent_agent: None,
-                wakeable: None,
-            })
-            .await
-            .unwrap();
-        }
-        worker_client
-            .set_state(
-                &worker_id,
-                &board_proto::AgentStateUpdate {
-                    state: AgentState::Idle,
-                    paused_until: None,
-                    said: None,
-                    token_usage: None,
-                    stop: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        let board = dispatch_client
-            .create_board(&CreateBoard {
-                slug: "factory".parse().unwrap(),
-                title: "Factory".into(),
-                goal: String::new(),
-                repos: vec!["github.com/o/r".into()],
-                autopilot: true,
-                home_devices: vec![dev.clone()],
-                temporary: false,
-            })
-            .await
-            .unwrap();
-
-        let pr_url = "https://github.com/o/r/pull/90";
-        let make_passed_task = |title: &str, head: &str| {
-            let worker_client = worker_client.clone();
-            let dispatch_client = dispatch_client.clone();
-            let judge_client = judge_client.clone();
-            let worker_id = worker_id.clone();
-            let judge_id = judge_id.clone();
-            let dev = dev.clone();
-            let title = title.to_owned();
-            let head = head.to_owned();
-            async move {
-                let created = worker_client
-                    .create_task(&CreateTask {
-                        agent: worker_id.clone(),
-                        board: "factory".parse().unwrap(),
-                        title,
-                        body: String::new(),
-                        acceptance: String::new(),
-                        priority: Priority::P2,
-                        parent: None,
-                        blockers: vec![],
-                        auto: Some(true),
-                        claim: true,
-                        not_before: None,
-                        rank: None,
-                        rank_top: false,
-                        repo: Some("github.com/o/r".into()),
-                        weight: None,
-                        resource_units: None,
-                        requires: vec![],
-                        tolerations: vec![],
-                        conflict_keys: vec![],
-                        affinity: None,
-                        preferred_runner: None,
-                        origin: None,
-                        size: None,
-                        before: None,
-                        after: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                    })
-                    .await
-                    .unwrap();
-                worker_client
-                    .update_task(
-                        &created.id,
-                        &UpdateTask {
-                            agent: Some(worker_id.clone().into()),
-                            version: created.version,
-                            status: Some(TaskStatus::Review),
-                            reason: None,
-                            title: None,
-                            body: None,
-                            acceptance: None,
-                            priority: None,
-                            blockers: None,
-                            blocked_reason: None,
-                            auto: None,
-                            not_before: None,
-                            rank: None,
-                            owner: None,
-                            repo: None,
-                            weight: None,
-                            resource_units: None,
-                            requires: None,
-                            tolerations: None,
-                            conflict_keys: None,
-                            affinity: None,
-                            preferred_runner: None,
-                            size: None,
-                            cooled: None,
-                            before: None,
-                            after: None,
-                            expedited: None,
-                            wait_for_device: None,
-                            proposal: None,
-                            parent: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let run = dispatch_client
-                    .create_run(&CreateRun {
-                        task_id: Some(created.id.clone()),
-                        board: Some("factory".parse().unwrap()),
-                        kind: RunKind::Review,
-                        origin: RunOrigin::Managed,
-                        device: dev,
-                        runner: "acp".into(),
-                        agent_id: Some(judge_id.clone()),
-                        state: Some(RunState::Running),
-                        lease_ttl_secs: Some(300),
-                        lease_expires_at: None,
-                        worktree_branch: None,
-                        cwd: None,
-                        title: Some("review".into()),
-                        attach_hint: None,
-                        cost_units: 2,
-                        policy_version: None,
-                        conflict_keys: vec![],
-                    })
-                    .await
-                    .unwrap();
-                let pass = judge_client
-                    .add_note(
-                        &created.id,
-                        &AddNote {
-                            agent: judge_id,
-                            kind: NoteKind::Decision,
-                            text: format!(
-                                "decision: review: pass. OK.\npr: {pr_url}\nheadRefOid: {head}"
-                            ),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                dispatch_client
-                    .update_run(
-                        &run.id,
-                        &UpdateRun {
-                            state: Some(RunState::Succeeded),
-                            ..UpdateRun::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                (created.id, pass)
-            }
-        };
-
-        let (t1, pass1) = make_passed_task("Task A on H1", &h1).await;
-        let (_t2, _pass2) = make_passed_task("Task B on H2", &h2).await;
-
-        let d1 = dispatch_client.task(&t1).await.unwrap();
-        let pr_h2 = PullRequest {
-            url: pr_url.to_owned(),
-            state: PrState::Open,
-            draft: false,
-            base_ref: "main".to_owned(),
-            head_ref: "task/shared".to_owned(),
-            head_oid: h2.clone(),
-            cross_repository: false,
-            merge_commit: None,
-            merge_state: MergeState::Clean,
-            draft_mergeable: false,
-            review_decision: ReviewDecision::None,
-            checks: Checks::Passed,
-            passed_checks: vec!["rust".into()],
-            billing_refused_checks: Vec::new(),
-        };
-
-        // Task A passed on H1, Task B passed on H2 (clean origin/main merge) -> NO HOLD!
+        let d1 = env.dispatch.task(&t1).await.unwrap();
+        let pr_h2 = test_pr(pr90_url, "task/shared", &h2);
         let hold = check_shared_pr_merge_gate(
-            &board,
-            &dispatch_id,
-            &dispatch_client,
+            &env.board,
+            &env.dispatch_id,
+            &env.dispatch,
             &d1,
             &pass1,
-            pr_url,
+            pr90_url,
             &pr_h2,
             Some(&work),
             &BTreeSet::new(),
         )
         .await
         .unwrap();
-        assert_eq!(
-            hold,
-            SharedPrGateOutcome::Clear,
-            "shared PR merge gate must allow clean base merge with identical patch-id"
-        );
+        assert_eq!(hold, SharedPrGateOutcome::Clear);
 
-        // Task C passed on H3 (extra non-merge commit) -> MUST NOT merge; since all
-        // sharing tasks are in review and t1/t2 have stale passes relative to H3, the gate
-        // voids t1 and t2 in place for re-review on H3!
-        let (t3, _pass3) = make_passed_task("Task C on H3", &h3).await;
+        let (t3, _pass3) = env.create_passed_task("Task C on H3", pr90_url, &h3).await;
         let pr_h3 = PullRequest {
             head_oid: h3.clone(),
             ..pr_h2
         };
-        let d1_refreshed = dispatch_client.task(&t1).await.unwrap();
+        let d1_refreshed = env.dispatch.task(&t1).await.unwrap();
         let hold_changed = check_shared_pr_merge_gate(
-            &board,
-            &dispatch_id,
-            &dispatch_client,
+            &env.board,
+            &env.dispatch_id,
+            &env.dispatch,
             &d1_refreshed,
             &pass1,
-            pr_url,
+            pr90_url,
             &pr_h3,
             Some(&work),
             &BTreeSet::new(),
         )
         .await
         .unwrap();
-        assert!(
-            matches!(hold_changed, SharedPrGateOutcome::SelfReReviewRequested(_)),
-            "shared PR merge gate must void stale pass on H1 for re-review when PR advanced to H3: {hold_changed:?}"
-        );
-        let d1_after = dispatch_client.task(&t1).await.unwrap();
+        assert!(matches!(
+            hold_changed,
+            SharedPrGateOutcome::SelfReReviewRequested(_)
+        ));
+        let d1_after = env.dispatch.task(&t1).await.unwrap();
         assert_eq!(d1_after.task.status, TaskStatus::Review);
+        assert!(d1_after.notes.iter().any(is_rereview_void_note));
         assert!(
-            d1_after.notes.iter().any(is_rereview_void_note),
-            "stale task t1 must receive in-place re-review void note: {:?}",
-            d1_after.notes
-        );
-        let d3_after = dispatch_client.task(&t3).await.unwrap();
-        assert!(
-            !d3_after.notes.iter().any(is_rereview_void_note),
-            "current-head task t3 must keep its standing review: pass: {:?}",
-            d3_after.notes
+            !env.dispatch
+                .task(&t3)
+                .await
+                .unwrap()
+                .notes
+                .iter()
+                .any(is_rereview_void_note)
         );
 
-        state.shutdown();
-        server_handle.abort();
-    }
-
-    #[tokio::test]
-    async fn check_shared_pr_merge_gate_ignores_direct_and_transitive_blocked_yield_notes() {
-        use board_proto::{
-            AgentRole, CreateBoard, CreateRun, CreateTask, Priority, RegisterAgent, Runtime,
-        };
-        use board_server::{AppState, Db, ManualClock, ServerConfig};
-        use tokio::net::TcpListener;
-
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("server.db");
-        let db = Db::open(&db_path).unwrap();
-        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
-        let clock = Arc::new(ManualClock::new(t0));
-        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
-        let dev: DeviceName = "mac-gate".parse().unwrap();
-        let token = state.create_device(&dev, true).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://{addr}");
-        let srv_state = state.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, board_server::app(srv_state)).await;
-        });
-
-        let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
-        let worker_id: AgentId = "antigravity:worker-g".parse().unwrap();
-        let judge_id: AgentId = "antigravity:judge-g".parse().unwrap();
-        let dispatch_client =
-            Client::new(&base_url, token.clone(), Some(dispatch_id.clone()), None).unwrap();
-        let worker_client =
-            Client::new(&base_url, token.clone(), Some(worker_id.clone()), None).unwrap();
-        let judge_client =
-            Client::new(&base_url, token.clone(), Some(judge_id.clone()), None).unwrap();
-
-        for (c, id, role) in [
-            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
-            (&worker_client, &worker_id, AgentRole::Worker),
-            (&judge_client, &judge_id, AgentRole::Worker),
-        ] {
-            c.register(&RegisterAgent {
-                id: id.clone(),
-                device: dev.clone(),
-                runtime: Runtime::Antigravity,
-                role,
-                repo: Some("github.com/o/r".into()),
-                branch: None,
-                cwd: None,
-                title: None,
-                forked_from: None,
-                native_ids: BTreeMap::new(),
-                parent_agent: None,
-                wakeable: None,
-            })
-            .await
-            .unwrap();
-        }
-        worker_client
-            .set_state(
-                &worker_id,
-                &board_proto::AgentStateUpdate {
-                    state: AgentState::Idle,
-                    paused_until: None,
-                    said: None,
-                    token_usage: None,
-                    stop: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        let board = dispatch_client
-            .create_board(&CreateBoard {
-                slug: "factory".parse().unwrap(),
-                title: "Factory".into(),
-                goal: String::new(),
-                repos: vec!["github.com/o/r".into()],
-                autopilot: true,
-                home_devices: vec![dev.clone()],
-                temporary: false,
-            })
-            .await
-            .unwrap();
-
-        let pr_url = "https://github.com/o/r/pull/321";
+        // Part 2: Direct/transitive blocked & no-commit yield notes on PR #321 do NOT hold merge,
+        // while an alongside review task sharing PR #321 DOES hold merge.
+        let pr321_url = "https://github.com/o/r/pull/321";
         let head = "0e2ceedadc31888e2e839a699987eddaf6385dd6";
+        let (task_a_id, pass_a) = env
+            .create_passed_task("Merging task A", pr321_url, head)
+            .await;
 
-        let make_task = |title: &str, blockers: Vec<TaskId>, claim: bool| {
-            let worker_client = worker_client.clone();
-            let worker_id = worker_id.clone();
-            let title = title.to_owned();
-            async move {
-                worker_client
-                    .create_task(&CreateTask {
-                        agent: worker_id,
-                        board: "factory".parse().unwrap(),
-                        title,
-                        body: String::new(),
-                        acceptance: String::new(),
-                        priority: Priority::P2,
-                        parent: None,
-                        blockers,
-                        auto: Some(true),
-                        claim,
-                        not_before: None,
-                        rank: None,
-                        rank_top: false,
-                        repo: Some("github.com/o/r".into()),
-                        weight: None,
-                        resource_units: None,
-                        requires: vec![],
-                        tolerations: vec![],
-                        conflict_keys: vec![],
-                        affinity: None,
-                        preferred_runner: None,
-                        origin: None,
-                        size: None,
-                        before: None,
-                        after: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                    })
-                    .await
-                    .unwrap()
-            }
-        };
-
-        let update_blank = |version: i64| UpdateTask {
-            agent: Some(worker_id.clone().into()),
-            version,
-            status: None,
-            reason: None,
-            title: None,
-            body: None,
-            acceptance: None,
-            priority: None,
-            blockers: None,
-            blocked_reason: None,
-            auto: None,
-            not_before: None,
-            rank: None,
-            owner: None,
-            repo: None,
-            weight: None,
-            resource_units: None,
-            requires: None,
-            tolerations: None,
-            conflict_keys: None,
-            affinity: None,
-            preferred_runner: None,
-            size: None,
-            cooled: None,
-            before: None,
-            after: None,
-            expedited: None,
-            wait_for_device: None,
-            proposal: None,
-            parent: None,
-        };
-
-        // Merging task A: in review with standing `review: pass` on PR #321.
-        let task_a = make_task("Merging task A", vec![], true).await;
-        worker_client
-            .update_task(
-                &task_a.id,
-                &UpdateTask {
-                    status: Some(TaskStatus::Review),
-                    ..update_blank(task_a.version)
-                },
-            )
-            .await
-            .unwrap();
-        let rev_run = dispatch_client
-            .create_run(&CreateRun {
-                task_id: Some(task_a.id.clone()),
-                board: Some("factory".parse().unwrap()),
-                kind: RunKind::Review,
-                origin: RunOrigin::Managed,
-                device: dev.clone(),
-                runner: "acp".into(),
-                agent_id: Some(judge_id.clone()),
-                state: Some(RunState::Running),
-                lease_ttl_secs: Some(300),
-                lease_expires_at: None,
-                worktree_branch: None,
-                cwd: None,
-                title: Some("review A".into()),
-                attach_hint: None,
-                cost_units: 2,
-                policy_version: None,
-                conflict_keys: vec![],
-            })
-            .await
-            .unwrap();
-        let pass_a = judge_client
-            .add_note(
-                &task_a.id,
-                &AddNote {
-                    agent: judge_id.clone(),
-                    kind: NoteKind::Decision,
-                    text: format!("decision: review: pass. OK.\npr: {pr_url}\nheadRefOid: {head}"),
-                },
-            )
-            .await
-            .unwrap();
-        dispatch_client
-            .update_run(
-                &rev_run.id,
-                &UpdateRun {
-                    state: Some(RunState::Succeeded),
-                    ..UpdateRun::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        // Task B: directly blocked on A, returned to open with yield note citing PR #321 + SHA.
-        let task_b = make_task("Blocked yield task B", vec![], true).await;
-        worker_client
+        let task_b = env.create_task("Blocked yield task B", vec![], true).await;
+        env.worker
             .add_note(
                 &task_b.id,
                 &AddNote {
-                    agent: worker_id.clone(),
+                    agent: env.worker_id.clone(),
                     kind: NoteKind::Note,
-                    text: format!(
-                        "Yielding to {} (PR #321, {pr_url}, currently in review, head 0e2ceeda).",
-                        task_a.id
-                    ),
+                    text: format!("Yielding to {task_a_id} (PR #321, {pr321_url}, currently in review, head 0e2ceeda)."),
                 },
             )
             .await
             .unwrap();
-        worker_client
-            .update_task(
-                &task_b.id,
-                &UpdateTask {
-                    status: Some(TaskStatus::Open),
-                    blockers: Some(vec![task_a.id.clone()]),
-                    ..update_blank(task_b.version)
-                },
-            )
-            .await
-            .unwrap();
-        dispatch_client
-            .add_note(
-                &task_b.id,
-                &AddNote {
-                    agent: dispatch_id.clone(),
-                    kind: NoteKind::Note,
-                    text: format!(
-                        "removed empty worker worktree and deleted local branch task/{} (worker stopped without commits)",
-                        task_b.id
-                    ),
-                },
-            )
-            .await
-            .unwrap();
-
-        // Intermediate task M: blocked on A, never mentions PR #321 or head SHA (so it is
-        // absent from the candidate query results and exercises `is_blocked_on`'s fetch path).
-        let task_mid = make_task("Intermediate blocker M", vec![task_a.id.clone()], false).await;
-
-        // Task C: transitively blocked on A via M (`C -> M -> A`), even with an explicit `pr:`
-        // line in its note — still must NOT deadlock A's merge.
-        let task_c = make_task("Transitively blocked task C", vec![], true).await;
-        worker_client
-            .add_note(
-                &task_c.id,
-                &AddNote {
-                    agent: worker_id.clone(),
-                    kind: NoteKind::Note,
-                    text: format!("Waiting on {} -> {}.\npr: {pr_url}", task_mid.id, task_a.id),
-                },
-            )
-            .await
-            .unwrap();
-        worker_client
-            .update_task(
-                &task_c.id,
-                &UpdateTask {
-                    status: Some(TaskStatus::Open),
-                    blockers: Some(vec![task_mid.id.clone()]),
-                    ..update_blank(task_c.version)
-                },
-            )
-            .await
-            .unwrap();
-
-        // Task D: NOT blocked on A, returned to open without commits citing PR #321 + SHA
-        // (even before empty-worktree cleanup note is written).
-        let task_d = make_task("Unblocked lease-yield task D", vec![], true).await;
-        worker_client
-            .add_note(
-                &task_d.id,
-                &AddNote {
-                    agent: worker_id.clone(),
-                    kind: NoteKind::Note,
-                    text: format!(
-                        "Yielding to {} (PR #321, {pr_url}, head 0e2ceeda) on lease overlap.",
-                        task_a.id
-                    ),
-                },
-            )
-            .await
-            .unwrap();
-        worker_client
-            .update_task(
-                &task_d.id,
-                &UpdateTask {
-                    status: Some(TaskStatus::Open),
-                    ..update_blank(task_d.version)
-                },
-            )
-            .await
-            .unwrap();
-
-        let pr = PullRequest {
-            url: pr_url.to_owned(),
-            state: PrState::Open,
-            draft: false,
-            base_ref: "main".to_owned(),
-            head_ref: format!("task/{}", task_a.id),
-            head_oid: head.to_owned(),
-            cross_repository: false,
-            merge_commit: None,
-            merge_state: MergeState::Clean,
-            draft_mergeable: false,
-            review_decision: ReviewDecision::None,
-            checks: Checks::Passed,
-            passed_checks: vec!["rust".into()],
-            billing_refused_checks: Vec::new(),
-        };
-
-        let detail_a = dispatch_client.task(&task_a.id).await.unwrap();
-        let hold = check_shared_pr_merge_gate(
-            &board,
-            &dispatch_id,
-            &dispatch_client,
-            &detail_a,
-            &pass_a,
-            pr_url,
-            &pr,
-            None,
-            &BTreeSet::new(),
+        env.set_status(
+            &task_b.id,
+            task_b.version,
+            TaskStatus::Open,
+            Some(vec![task_a_id.clone()]),
         )
-        .await
-        .unwrap();
+        .await;
+        env.dispatch
+            .add_note(
+                &task_b.id,
+                &AddNote {
+                    agent: env.dispatch_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("removed empty worker worktree and deleted local branch task/{} (worker stopped without commits)", task_b.id),
+                },
+            )
+            .await
+            .unwrap();
+
+        let task_mid = env
+            .create_task("Intermediate blocker M", vec![task_a_id.clone()], false)
+            .await;
+
+        let task_c = env
+            .create_task("Transitively blocked task C", vec![], true)
+            .await;
+        env.worker
+            .add_note(
+                &task_c.id,
+                &AddNote {
+                    agent: env.worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!(
+                        "Waiting on {} -> {task_a_id}.\npr: {pr321_url}",
+                        task_mid.id
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+        env.set_status(
+            &task_c.id,
+            task_c.version,
+            TaskStatus::Open,
+            Some(vec![task_mid.id.clone()]),
+        )
+        .await;
+
+        let task_d = env
+            .create_task("Unblocked lease-yield task D", vec![], true)
+            .await;
+        env.worker
+            .add_note(
+                &task_d.id,
+                &AddNote {
+                    agent: env.worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("Yielding to {task_a_id} (PR #321, {pr321_url}, head 0e2ceeda) on lease overlap."),
+                },
+            )
+            .await
+            .unwrap();
+        env.set_status(&task_d.id, task_d.version, TaskStatus::Open, None)
+            .await;
+
+        let pr321 = test_pr(pr321_url, &format!("task/{task_a_id}"), head);
+        let detail_a = env.dispatch.task(&task_a_id).await.unwrap();
         assert_eq!(
-            hold,
-            SharedPrGateOutcome::Clear,
-            "blocked and no-commit yield tasks must NOT hold A's merge: {hold:?}"
+            check_shared_pr_merge_gate(
+                &env.board,
+                &env.dispatch_id,
+                &env.dispatch,
+                &detail_a,
+                &pass_a,
+                pr321_url,
+                &pr321,
+                None,
+                &BTreeSet::new()
+            )
+            .await
+            .unwrap(),
+            SharedPrGateOutcome::Clear
         );
 
-        // Positive control: a sibling task parked in Review alongside A (with blockers: [A]
-        // via ALONGSIDE_RULE) sharing PR #321 MUST still hold A's merge until it passes!
-        let task_e = make_task("Alongside review task E", vec![task_a.id.clone()], true).await;
-        worker_client
+        let task_e = env
+            .create_task("Alongside review task E", vec![task_a_id.clone()], true)
+            .await;
+        env.worker
             .add_note(
                 &task_e.id,
                 &AddNote {
-                    agent: worker_id.clone(),
+                    agent: env.worker_id.clone(),
                     kind: NoteKind::Note,
-                    text: format!("Covered by {pr_url} alongside {}.", task_a.id),
+                    text: format!("Covered by {pr321_url} alongside {task_a_id}."),
                 },
             )
             .await
             .unwrap();
-        worker_client
-            .update_task(
-                &task_e.id,
-                &UpdateTask {
-                    status: Some(TaskStatus::Review),
-                    ..update_blank(task_e.version)
-                },
-            )
-            .await
-            .unwrap();
+        env.set_status(&task_e.id, task_e.version, TaskStatus::Review, None)
+            .await;
 
-        let detail_a = dispatch_client.task(&task_a.id).await.unwrap();
+        let detail_a = env.dispatch.task(&task_a_id).await.unwrap();
         let hold_alongside = check_shared_pr_merge_gate(
-            &board,
-            &dispatch_id,
-            &dispatch_client,
+            &env.board,
+            &env.dispatch_id,
+            &env.dispatch,
             &detail_a,
             &pass_a,
-            pr_url,
-            &pr,
+            pr321_url,
+            &pr321,
             None,
             &BTreeSet::new(),
         )
         .await
         .unwrap();
-        assert!(
-            matches!(
-                hold_alongside,
-                SharedPrGateOutcome::Held(ref r) if r.contains(task_e.id.as_str())
-            ),
-            "sibling task parked in review alongside A must still hold A's merge: {hold_alongside:?}"
-        );
-
-        state.shutdown();
-        server_handle.abort();
+        assert!(matches!(
+            hold_alongside,
+            SharedPrGateOutcome::Held(ref r) if r.contains(task_e.id.as_str())
+        ));
     }
 
     #[tokio::test]

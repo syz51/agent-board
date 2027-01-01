@@ -11678,7 +11678,7 @@ async fn list_tasks_status_ready_matches_ready_true_and_rejects_conflicts() {
 }
 
 #[tokio::test]
-async fn claim_with_accept_atomically_accepts_for_non_proposer_and_refuses_proposer() {
+async fn claim_with_accept_enforces_proposal_guards_and_atomicity() {
     let t = T::new();
     let c = "t3:ccc";
     t.register(A, None, None).await;
@@ -11688,17 +11688,10 @@ async fn claim_with_accept_atomically_accepts_for_non_proposer_and_refuses_propo
     t.set_parallel_tasks("factory", 2).await;
 
     let prop = t
-        .task_with(
-            A,
-            json!({
-                "board": "factory",
-                "title": "Proposal: highlight unaccepted proposals",
-                "body": "Proposal: show a clear banner on unaccepted proposals."
-            }),
-        )
+        .task_with(A, json!({ "board": "factory", "title": "Proposal: highlight unaccepted proposals", "body": "Proposal: show a clear banner." }))
         .await;
 
-    // Ordinary claim (without accept) refuses and names --accept / accept=true and approved accept.
+    // 1. Ordinary claim refuses and names --accept / accept=true / approved accept.
     let (s, v) = t.claim(B, &prop).await;
     assert_eq!(
         (s.as_u16(), v["code"].as_str()),
@@ -11707,19 +11700,13 @@ async fn claim_with_accept_atomically_accepts_for_non_proposer_and_refuses_propo
     );
     let next = v["next"].as_str().unwrap();
     assert!(
-        next.contains(&format!("board claim {prop} --accept --verdict")),
-        "{v}"
-    );
-    assert!(
-        next.contains(&format!("task_claim {prop} accept=true")),
-        "{v}"
-    );
-    assert!(
-        next.contains(&format!("board approved accept {prop}")),
+        next.contains(&format!("board claim {prop} --accept --verdict"))
+            && next.contains(&format!("task_claim {prop} accept=true"))
+            && next.contains(&format!("board approved accept {prop}")),
         "{v}"
     );
 
-    // Passing verdict without accept=true is refused with 400 invalid.
+    // 2. Verdict without accept=true, missing/blank/non-accept verdict, and proposer self-accept are refused.
     let (s, v) = t
         .call(
             "POST",
@@ -11734,8 +11721,6 @@ async fn claim_with_accept_atomically_accepts_for_non_proposer_and_refuses_propo
         "{v}"
     );
 
-    // Proposer self-accept via accept=true is refused with 403 forbidden (even with valid verdict)
-    // and leaves auto=false with zero notes.
     for payload in [
         json!({ "agent": A, "accept": true, "verdict": "self-accepting" }),
         json!({ "agent": A, "accept": true }),
@@ -11753,20 +11738,14 @@ async fn claim_with_accept_atomically_accepts_for_non_proposer_and_refuses_propo
             (403, Some("forbidden")),
             "{v}"
         );
-        assert!(v["message"].as_str().unwrap().contains("proposer"), "{v}");
         let hint = v["next"].as_str().unwrap();
         assert!(
-            hint.contains(&format!("board approved accept {prop}")),
+            v["message"].as_str().unwrap().contains("proposer")
+                && hint.contains(&format!("board approved accept {prop}"))
+                && hint.contains("normal task"),
             "{v}"
         );
-        assert!(hint.contains("normal task"), "{v}");
     }
-    let detail = t.ok("GET", &format!("/v1/tasks/{prop}"), None, None).await;
-    assert_eq!(detail["task"]["auto"], json!(false));
-    assert_eq!(detail["task"]["status"], json!("open"));
-    assert_eq!(detail["notes"].as_array().unwrap().len(), 0);
-
-    // Non-proposer with missing, blank, or non-accept verdict is refused with 400 invalid.
     for payload in [
         json!({ "agent": B, "accept": true }),
         json!({ "agent": B, "accept": true, "verdict": "   " }),
@@ -11787,91 +11766,16 @@ async fn claim_with_accept_atomically_accepts_for_non_proposer_and_refuses_propo
         );
     }
     let detail = t.ok("GET", &format!("/v1/tasks/{prop}"), None, None).await;
-    assert_eq!(detail["task"]["auto"], json!(false));
-    assert_eq!(detail["notes"].as_array().unwrap().len(), 0);
-
-    // Non-proposer accept=true with plain verdict text atomically writes a `verdict: accept`
-    // decision note, sets auto=true, and claims into doing.
-    let (s, claimed) = t
-        .call(
-            "POST",
-            &format!("/v1/tasks/{prop}/claim"),
-            Some(B),
-            Some(json!({
-                "agent": B,
-                "accept": true,
-                "verdict": "reproduced live on main, size S"
-            })),
-        )
-        .await;
-    assert!(s.is_success(), "{claimed}");
     assert_eq!(
         (
-            &claimed["status"],
-            &claimed["owner"],
-            &claimed["auto"],
-            &claimed["proposal"],
+            &detail["task"]["auto"],
+            &detail["task"]["status"],
+            detail["notes"].as_array().unwrap().len()
         ),
-        (&json!("doing"), &json!(B), &json!(true), &json!(false))
+        (&json!(false), &json!("open"), 0)
     );
-    let detail = t.ok("GET", &format!("/v1/tasks/{prop}"), None, None).await;
-    let notes = detail["notes"].as_array().unwrap();
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0]["agent"], json!(B));
-    assert_eq!(notes[0]["kind"], json!("decision"));
-    assert_eq!(
-        notes[0]["text"],
-        json!("verdict: accept — reproduced live on main, size S")
-    );
-    let event_types: Vec<&str> = detail["history"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["type"].as_str())
-        .collect();
-    assert!(event_types.contains(&"note_added"), "{event_types:?}");
-    assert!(event_types.contains(&"task_updated"), "{event_types:?}");
-    assert!(event_types.contains(&"task_claimed"), "{event_types:?}");
 
-    // Existing `verdict: accept` prefix is preserved without doubling.
-    let prop2 = t
-        .task_with(
-            A,
-            json!({
-                "board": "factory",
-                "title": "Proposal: already prefixed verdict",
-                "body": "Proposal: test existing verdict prefix."
-            }),
-        )
-        .await;
-    let (s, claimed2) = t
-        .call(
-            "POST",
-            &format!("/v1/tasks/{prop2}/claim"),
-            Some(c),
-            Some(json!({
-                "agent": c,
-                "accept": true,
-                "verdict": "verdict: accept, size XS"
-            })),
-        )
-        .await;
-    assert!(s.is_success(), "{claimed2}");
-    let detail2 = t.ok("GET", &format!("/v1/tasks/{prop2}"), None, None).await;
-    assert_eq!(
-        detail2["notes"][0]["text"],
-        json!("verdict: accept, size XS")
-    );
-}
-
-#[tokio::test]
-async fn claim_with_accept_refuses_non_pending_tasks_and_rolls_back_on_claim_failure() {
-    let t = T::new();
-    t.register(A, None, None).await;
-    t.register(B, None, None).await;
-    t.board("factory", &[]).await;
-
-    // Ordinary (non-proposal) task refuses accept=true.
+    // 3. Non-pending tasks (ordinary, already-accepted, blocked proposal) refuse accept=true.
     let ordinary = t.task(A, "factory", "Ordinary task").await;
     let (s, v) = t
         .call(
@@ -11894,17 +11798,7 @@ async fn claim_with_accept_refuses_non_pending_tasks_and_rolls_back_on_claim_fai
         "{v}"
     );
 
-    // Already-accepted proposal refuses accept=true.
-    let accepted = t
-        .task_with(
-            A,
-            json!({
-                "board": "factory",
-                "title": "Proposal: already accepted",
-                "body": "Proposal: already accepted."
-            }),
-        )
-        .await;
+    let accepted = t.task_with(A, json!({ "board": "factory", "title": "Proposal: already accepted", "body": "Proposal: already accepted." })).await;
     t.ok(
         "POST",
         &format!("/v1/tasks/{accepted}/notes"),
@@ -11912,8 +11806,12 @@ async fn claim_with_accept_refuses_non_pending_tasks_and_rolls_back_on_claim_fai
         Some(json!({ "agent": B, "kind": "decision", "text": "verdict: accept" })),
     )
     .await;
-    let (s, v) = t.patch(B, &accepted, json!({ "auto": true })).await;
-    assert!(s.is_success(), "{v}");
+    assert!(
+        t.patch(B, &accepted, json!({ "auto": true }))
+            .await
+            .0
+            .is_success()
+    );
     let (s, v) = t
         .call(
             "POST",
@@ -11932,25 +11830,17 @@ async fn claim_with_accept_refuses_non_pending_tasks_and_rolls_back_on_claim_fai
         "{v}"
     );
 
-    // Blocked unaccepted proposal refuses accept=true until moved to open.
-    let blocked_prop = t
-        .task_with(
-            A,
-            json!({
-                "board": "factory",
-                "title": "Proposal: parked blocked",
-                "body": "Proposal: parked blocked."
-            }),
-        )
-        .await;
-    let (s, v) = t
-        .patch(
+    let blocked_prop = t.task_with(A, json!({ "board": "factory", "title": "Proposal: parked blocked", "body": "Proposal: parked blocked." })).await;
+    assert!(
+        t.patch(
             A,
             &blocked_prop,
-            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+            json!({ "status": "blocked", "blocked_reason": "waiting" })
         )
-        .await;
-    assert!(s.is_success(), "{v}");
+        .await
+        .0
+        .is_success()
+    );
     let (s, v) = t
         .call(
             "POST",
@@ -11966,20 +11856,9 @@ async fn claim_with_accept_refuses_non_pending_tasks_and_rolls_back_on_claim_fai
     );
     assert_eq!(t.get_task(&blocked_prop).await["auto"], json!(false));
 
-    // Atomicity: when the claim fails due to an unfinished blocker, doing limit, or open ask,
-    // no verdict note is written and auto stays false.
+    // 4. Atomicity rollback on unfinished blocker (no verdict note written, auto stays false).
     let blocker = t.task(A, "factory", "Blocker").await;
-    let gated = t
-        .task_with(
-            A,
-            json!({
-                "board": "factory",
-                "title": "Proposal: blocked by unfinished task",
-                "body": "Proposal: waits on blocker.",
-                "blockers": [blocker],
-            }),
-        )
-        .await;
+    let gated = t.task_with(A, json!({ "board": "factory", "title": "Proposal: blocked by task", "body": "Proposal: waits.", "blockers": [blocker] })).await;
     let (s, v) = t
         .call(
             "POST",
@@ -11993,24 +11872,78 @@ async fn claim_with_accept_refuses_non_pending_tasks_and_rolls_back_on_claim_fai
         (400, Some("invalid_transition")),
         "{v}"
     );
-    let detail = t.ok("GET", &format!("/v1/tasks/{gated}"), None, None).await;
-    assert_eq!(detail["task"]["auto"], json!(false));
-    assert_eq!(detail["task"]["status"], json!("open"));
-    assert_eq!(detail["notes"].as_array().unwrap().len(), 0);
+    let d_gated = t.ok("GET", &format!("/v1/tasks/{gated}"), None, None).await;
+    assert_eq!(
+        (
+            &d_gated["task"]["auto"],
+            &d_gated["task"]["status"],
+            d_gated["notes"].as_array().unwrap().len()
+        ),
+        (&json!(false), &json!("open"), 0)
+    );
 
-    // Doing limit reached -> claim refused, zero notes, auto stays false.
-    let (s, v) = t.claim(B, &ordinary).await;
-    assert!(s.is_success(), "{v}");
-    let prop_limit = t
-        .task_with(
-            A,
-            json!({
-                "board": "factory",
-                "title": "Proposal: doing limit check",
-                "body": "Proposal: check doing limit rollback."
-            }),
+    // 5. Non-proposer accept=true atomically writes decision note, sets auto=true, and claims;
+    //    existing `verdict: accept` prefix is not doubled; doing limit failure rolls back cleanly.
+    let (s, claimed) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{prop}/claim"),
+            Some(B),
+            Some(
+                json!({ "agent": B, "accept": true, "verdict": "reproduced live on main, size S" }),
+            ),
         )
         .await;
+    assert!(s.is_success(), "{claimed}");
+    assert_eq!(
+        (
+            &claimed["status"],
+            &claimed["owner"],
+            &claimed["auto"],
+            &claimed["proposal"]
+        ),
+        (&json!("doing"), &json!(B), &json!(true), &json!(false))
+    );
+    let detail = t.ok("GET", &format!("/v1/tasks/{prop}"), None, None).await;
+    let notes = detail["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        (&notes[0]["agent"], &notes[0]["kind"], &notes[0]["text"]),
+        (
+            &json!(B),
+            &json!("decision"),
+            &json!("verdict: accept — reproduced live on main, size S")
+        )
+    );
+    let evs: Vec<&str> = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    assert!(
+        evs.contains(&"note_added")
+            && evs.contains(&"task_updated")
+            && evs.contains(&"task_claimed")
+    );
+
+    let prop2 = t.task_with(A, json!({ "board": "factory", "title": "Proposal: prefixed", "body": "Proposal: test existing prefix." })).await;
+    let (s, claimed2) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{prop2}/claim"),
+            Some(c),
+            Some(json!({ "agent": c, "accept": true, "verdict": "verdict: accept, size XS" })),
+        )
+        .await;
+    assert!(s.is_success(), "{claimed2}");
+    assert_eq!(
+        t.ok("GET", &format!("/v1/tasks/{prop2}"), None, None).await["notes"][0]["text"],
+        json!("verdict: accept, size XS")
+    );
+
+    // Board parallel_tasks=2 is now full (prop + prop2) -> doing-limit refusal rolls back accept.
+    let prop_limit = t.task_with(A, json!({ "board": "factory", "title": "Proposal: doing limit check", "body": "Proposal: rollback check." })).await;
     let (s, v) = t
         .call(
             "POST",
@@ -12024,12 +11957,17 @@ async fn claim_with_accept_refuses_non_pending_tasks_and_rolls_back_on_claim_fai
         (409, Some("claim_refused")),
         "{v}"
     );
-    let detail = t
+    let d_lim = t
         .ok("GET", &format!("/v1/tasks/{prop_limit}"), None, None)
         .await;
-    assert_eq!(detail["task"]["auto"], json!(false));
-    assert_eq!(detail["task"]["status"], json!("open"));
-    assert_eq!(detail["notes"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        (
+            &d_lim["task"]["auto"],
+            &d_lim["task"]["status"],
+            d_lim["notes"].as_array().unwrap().len()
+        ),
+        (&json!(false), &json!("open"), 0)
+    );
 }
 
 #[tokio::test]
@@ -13160,15 +13098,10 @@ async fn doing_limit_excludes_ancestors_when_claiming_descendants() {
         (409, Some("claim_refused")),
         "{v}"
     );
-}
-
-#[tokio::test]
-async fn doing_limit_excludes_non_direct_grandparent_in_doing() {
-    let t = setup_with(|c| c.defaults.max_doing_per_agent = 1).await;
-    // Allow 2 leaf slots on the board so we isolate check_doing_limit from board_limit_hold
-    // when the intermediate parent is not in doing.
+    // 6. Non-direct grandparent in doing (intermediate parent still open) also excluded from
+    //    `check_doing_limit` when board has leaf capacity (`parallel_tasks = 2`), while unrelated refuses.
+    assert!(t.done(A, &parent, check(0)).await.0.is_success());
     t.set_parallel_tasks("factory", 2).await;
-    let grandparent = t.task(A, "factory", "Grandparent").await;
     let middle = t
         .task_with(
             A,
@@ -13181,10 +13114,6 @@ async fn doing_limit_excludes_non_direct_grandparent_in_doing() {
             json!({ "board": "factory", "title": "Grandchild", "parent": middle }),
         )
         .await;
-    let unrelated = t.task(A, "factory", "Unrelated").await;
-
-    assert!(t.claim(A, &grandparent).await.0.is_success());
-    // Middle stays open; grandchild still has grandparent as an ancestor.
     let (s, v) = t.claim(A, &grandchild).await;
     assert!(
         s.is_success(),
@@ -13194,9 +13123,8 @@ async fn doing_limit_excludes_non_direct_grandparent_in_doing() {
         (v["status"].as_str(), v["owner"].as_str()),
         (Some("doing"), Some(A))
     );
-
-    // An unrelated task is still refused.
-    let (s, v) = t.claim(A, &unrelated).await;
+    let unrelated2 = t.task(A, "factory", "Unrelated 2").await;
+    let (s, v) = t.claim(A, &unrelated2).await;
     assert_eq!(
         (s.as_u16(), v["code"].as_str()),
         (409, Some("claim_refused")),
@@ -15491,37 +15419,37 @@ async fn task_update_sets_clears_preserves_and_refuses_invalid_parent() {
 }
 
 #[tokio::test]
-async fn take_of_stale_review_task_with_undone_blocker_keeps_it_in_review_and_reports_why() {
+async fn take_of_stale_review_task_with_blockers_or_not_before_keeps_review_and_reports_why() {
     let t = setup().await;
     t.register(B, Some(REPO), Some("main")).await;
 
     let blocker = t.task(A, "factory", "Open blocker").await;
     let id = t.task(A, "factory", "Review task with blocker").await;
     assert!(t.claim(A, &id).await.0.is_success());
-    let (s, parked) = t
-        .patch(A, &id, json!({ "status": "review", "blockers": [blocker] }))
-        .await;
-    assert!(s.is_success(), "{parked}");
+    assert!(
+        t.patch(A, &id, json!({ "status": "review", "blockers": [blocker] }))
+            .await
+            .0
+            .is_success()
+    );
 
-    // Even when B already holds a task in `doing` (filling max_doing_per_agent and
-    // parallel_tasks=1), taking a waiting review task succeeds without entering `doing`.
+    // Even when B fills doing limit, taking a waiting review task succeeds without entering `doing`.
     let b_doing = t.task(B, "factory", "B's active doing task").await;
     assert!(t.claim(B, &b_doing).await.0.is_success());
 
-    // Advance past stale_after while keeping B live by touching B after advancing.
     t.advance(stale_after() + TimeDelta::minutes(1));
     assert_eq!(t.get_task(&id).await["owner_stale"], true);
-
     let (s, taken) = take(&t, B, &id).await;
     assert_eq!(
-        (s, taken["owner"].as_str(), taken["status"].as_str()),
-        (200, Some(B), Some("review")),
-        "{taken}"
+        (
+            s,
+            taken["owner"].as_str(),
+            taken["status"].as_str(),
+            taken["owner_stale"].as_bool()
+        ),
+        (200, Some(B), Some("review"), Some(false))
     );
-    assert_eq!(taken["owner_stale"], false);
-    let reason = taken["claim_held"]
-        .as_str()
-        .expect("take reply must explain why the review task stayed in review");
+    let reason = taken["claim_held"].as_str().expect("claim_held reason");
     assert!(
         reason.contains(&id)
             && reason.contains(&format!("{blocker} (open)"))
@@ -15529,24 +15457,29 @@ async fn take_of_stale_review_task_with_undone_blocker_keeps_it_in_review_and_re
         "{reason}"
     );
 
-    // Subsequent GET omits transient `claim_held`, keeps status=review under B, and preserves
-    // the Trail Rule record on the `task_taken` event.
     let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
-    assert_eq!(detail["task"]["status"], "review");
-    assert_eq!(detail["task"]["owner"], B);
-    assert!(detail["task"].get("claim_held").is_none(), "{detail}");
-    let taken_event = detail["history"]
+    assert_eq!(
+        (&detail["task"]["status"], &detail["task"]["owner"]),
+        (&json!("review"), &json!(B))
+    );
+    assert!(detail["task"].get("claim_held").is_none());
+    let ev = detail["history"]
         .as_array()
         .unwrap()
         .iter()
         .rfind(|e| e["type"] == "task_taken")
-        .expect("task_taken event must be recorded");
-    assert_eq!(taken_event["actor"], B);
-    assert_eq!(taken_event["payload"]["from"], A);
-    assert_eq!(taken_event["payload"]["status"], "review");
-    assert_eq!(taken_event["payload"]["claim_held"], reason);
+        .unwrap();
+    assert_eq!(
+        (
+            &ev["actor"],
+            &ev["payload"]["from"],
+            &ev["payload"]["status"],
+            &ev["payload"]["claim_held"]
+        ),
+        (&json!(B), &json!(A), &json!("review"), &json!(reason))
+    );
 
-    // Release B's doing task so B has a free slot.
+    // Release B's doing task; ALONGSIDE_RULE blocker in review owned by taker moves taken task to `doing`.
     t.ok(
         "POST",
         &format!("/v1/tasks/{b_doing}/release"),
@@ -15554,104 +15487,91 @@ async fn take_of_stale_review_task_with_undone_blocker_keeps_it_in_review_and_re
         Some(json!({ "agent": B })),
     )
     .await;
-
-    // ALONGSIDE_RULE: a blocker in `review` owned by the taker does not hold the task, so
-    // taking another stale review task blocked only on B's review blocker moves it to `doing`.
     assert!(t.claim(B, &blocker).await.0.is_success());
-    let (s, v) = t.patch(B, &blocker, json!({ "status": "review" })).await;
-    assert!(s.is_success(), "{v}");
+    assert!(
+        t.patch(B, &blocker, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
 
     let alongside_id = t
         .task(A, "factory", "Review task alongside B's blocker")
         .await;
     assert!(t.claim(A, &alongside_id).await.0.is_success());
-    let (s, v) = t
-        .patch(
+    assert!(
+        t.patch(
             A,
             &alongside_id,
-            json!({ "status": "review", "blockers": [blocker] }),
+            json!({ "status": "review", "blockers": [blocker] })
         )
-        .await;
-    assert!(s.is_success(), "{v}");
+        .await
+        .0
+        .is_success()
+    );
     t.advance(stale_after() + TimeDelta::minutes(1));
     let (s, moved) = take(&t, B, &alongside_id).await;
     assert_eq!(
         (s, moved["owner"].as_str(), moved["status"].as_str()),
-        (200, Some(B), Some("doing")),
-        "{moved}"
+        (200, Some(B), Some("doing"))
     );
-    assert!(moved.get("claim_held").is_none(), "{moved}");
-}
+    assert!(moved.get("claim_held").is_none());
+    assert!(t.done(B, &alongside_id, check(0)).await.0.is_success());
 
-#[tokio::test]
-async fn take_of_stale_review_task_with_future_not_before_keeps_it_in_review_and_reports_why() {
-    let t = setup().await;
+    // Future `not_before` alone and combined with an undone blocker both keep status=review and report waits.
     t.set_parallel_tasks("factory", 2).await;
-    t.register(B, Some(REPO), Some("main")).await;
-
     let not_before = t.state.now() + stale_after() + TimeDelta::hours(4);
     let formatted_nb = not_before.format("%Y-%m-%d %H:%MZ").to_string();
 
-    // 1. Future `not_before` alone keeps the taken review task in `review` and reports why.
-    let id = t.task(A, "factory", "Review task waiting on date").await;
-    assert!(t.claim(A, &id).await.0.is_success());
-    let (s, parked) = t
-        .patch(
+    let nb_id = t.task(A, "factory", "Review task waiting on date").await;
+    assert!(t.claim(A, &nb_id).await.0.is_success());
+    assert!(
+        t.patch(
             A,
-            &id,
-            json!({ "status": "review", "not_before": not_before.to_rfc3339() }),
+            &nb_id,
+            json!({ "status": "review", "not_before": not_before.to_rfc3339() })
         )
-        .await;
-    assert!(s.is_success(), "{parked}");
+        .await
+        .0
+        .is_success()
+    );
 
-    // 2. Both an undone blocker and a future `not_before` name both waits in `claim_held`.
-    let blocker = t.task(A, "factory", "Another open blocker").await;
+    let open_blocker = t.task(A, "factory", "Another open blocker").await;
     let both_id = t
         .task(A, "factory", "Review task with blocker and date")
         .await;
     assert!(t.claim(A, &both_id).await.0.is_success());
-    let (s, parked_both) = t
-        .patch(
-            A,
-            &both_id,
-            json!({
-                "status": "review",
-                "blockers": [blocker],
-                "not_before": not_before.to_rfc3339()
-            }),
-        )
-        .await;
-    assert!(s.is_success(), "{parked_both}");
+    assert!(t.patch(A, &both_id, json!({ "status": "review", "blockers": [open_blocker], "not_before": not_before.to_rfc3339() })).await.0.is_success());
 
     t.advance(stale_after() + TimeDelta::minutes(1));
-    assert_eq!(t.get_task(&id).await["owner_stale"], true);
-    assert_eq!(t.get_task(&both_id).await["owner_stale"], true);
-
-    let (s, taken) = take(&t, B, &id).await;
+    let (s, taken_nb) = take(&t, B, &nb_id).await;
     assert_eq!(
-        (s, taken["owner"].as_str(), taken["status"].as_str()),
-        (200, Some(B), Some("review")),
-        "{taken}"
+        (
+            s,
+            taken_nb["owner"].as_str(),
+            taken_nb["status"].as_str(),
+            taken_nb["owner_stale"].as_bool()
+        ),
+        (200, Some(B), Some("review"), Some(false))
     );
-    assert_eq!(taken["owner_stale"], false);
-    let reason = taken["claim_held"]
-        .as_str()
-        .expect("take reply must explain the not_before hold");
+    let nb_reason = taken_nb["claim_held"].as_str().unwrap();
     assert!(
-        reason.contains(&id)
-            && reason.contains(&format!("until {formatted_nb}"))
-            && reason.contains("stayed in review"),
-        "{reason}"
+        nb_reason.contains(&nb_id)
+            && nb_reason.contains(&format!("until {formatted_nb}"))
+            && nb_reason.contains("stayed in review"),
+        "{nb_reason}"
     );
-    let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
-    let taken_event = detail["history"]
+    let nb_ev = t.ok("GET", &format!("/v1/tasks/{nb_id}"), None, None).await["history"]
         .as_array()
         .unwrap()
         .iter()
         .rfind(|e| e["type"] == "task_taken")
-        .expect("task_taken event must be recorded");
-    assert_eq!(taken_event["payload"]["status"], "review");
-    assert_eq!(taken_event["payload"]["claim_held"], reason);
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&nb_ev["payload"]["status"], &nb_ev["payload"]["claim_held"]),
+        (&json!("review"), &json!(nb_reason))
+    );
 
     let (s, taken_both) = take(&t, B, &both_id).await;
     assert_eq!(
@@ -15660,27 +15580,22 @@ async fn take_of_stale_review_task_with_future_not_before_keeps_it_in_review_and
             taken_both["owner"].as_str(),
             taken_both["status"].as_str()
         ),
-        (200, Some(B), Some("review")),
-        "{taken_both}"
+        (200, Some(B), Some("review"))
     );
-    let both_reason = taken_both["claim_held"]
-        .as_str()
-        .expect("take reply must explain both waits");
+    let both_reason = taken_both["claim_held"].as_str().unwrap();
     assert!(
-        both_reason.contains(&format!("{blocker} (open)"))
+        both_reason.contains(&format!("{open_blocker} (open)"))
             && both_reason.contains(&format!("until {formatted_nb}"))
             && both_reason.contains("stayed in review"),
         "{both_reason}"
     );
 
-    // 3. Once `not_before` has passed, taking a stale review task moves it into `doing`.
+    // Once `not_before` passes, taking moves it into `doing`.
     t.advance(TimeDelta::hours(4) + stale_after() + TimeDelta::minutes(1));
-    assert_eq!(t.get_task(&id).await["owner_stale"], true);
-    let (s, resumed) = take(&t, A, &id).await;
+    let (s, resumed) = take(&t, A, &nb_id).await;
     assert_eq!(
         (s, resumed["owner"].as_str(), resumed["status"].as_str()),
-        (200, Some(A), Some("doing")),
-        "{resumed}"
+        (200, Some(A), Some("doing"))
     );
-    assert!(resumed.get("claim_held").is_none(), "{resumed}");
+    assert!(resumed.get("claim_held").is_none());
 }

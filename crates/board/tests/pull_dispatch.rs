@@ -333,40 +333,122 @@ impl TestServer {
             .unwrap();
         task.id
     }
+    async fn register_worker(
+        &self,
+        token: &str,
+        device: &str,
+        id: &AgentId,
+        runtime: Runtime,
+        branch: Option<&str>,
+        wakeable: Option<bool>,
+    ) -> Client {
+        let client = self.device_client(token, Some(id.clone()));
+        client
+            .register(&RegisterAgent {
+                id: id.clone(),
+                runtime,
+                device: device.parse().unwrap(),
+                role: AgentRole::Worker,
+                title: Some(id.as_str().to_owned()),
+                repo: Some(REPO.to_owned()),
+                branch: branch.map(str::to_owned),
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+                parent_agent: None,
+                wakeable,
+            })
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn add_note(
+        &self,
+        client: &Client,
+        task_id: &TaskId,
+        agent: &AgentId,
+        kind: NoteKind,
+        text: impl Into<String>,
+    ) {
+        client
+            .add_note(
+                task_id,
+                &AddNote {
+                    agent: agent.clone(),
+                    kind,
+                    text: text.into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn set_agent_state(
+        &self,
+        client: &Client,
+        agent: &AgentId,
+        state: AgentState,
+        paused_until: Option<Timestamp>,
+    ) {
+        client
+            .set_state(
+                agent,
+                &AgentStateUpdate {
+                    state,
+                    paused_until,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn park_review_task(
+        &self,
+        board: &BoardSlug,
+        worker: &Client,
+        agent: &AgentId,
+        title: &str,
+        note: &str,
+    ) -> TaskId {
+        let task_id = self.add_ready_task(board, title).await;
+        let claimed = worker.task_action(&task_id, "claim").await.unwrap();
+        self.add_note(worker, &task_id, agent, NoteKind::Note, note)
+            .await;
+        worker
+            .update_task(
+                &task_id,
+                &UpdateTask {
+                    status: Some(TaskStatus::Review),
+                    ..update_task_base(agent.clone(), claimed.version)
+                },
+            )
+            .await
+            .unwrap();
+        task_id
+    }
 }
 
 fn update_task_base(agent: AgentId, version: i64) -> UpdateTask {
     UpdateTask {
         agent: Some(agent.into()),
         version,
-        status: None,
-        title: None,
-        body: None,
-        acceptance: None,
-        priority: None,
-        blockers: None,
-        blocked_reason: None,
-        auto: None,
-        not_before: None,
-        rank: None,
-        owner: None,
+        ..UpdateTask::default()
+    }
+}
+
+fn idle_runner_status(workdir: Option<PathBuf>) -> RunnerStatus {
+    RunnerStatus {
+        state: RunnerState::Idle,
+        runnable: true,
+        busy: false,
+        runtime: workdir.as_ref().map(|_| Runtime::Antigravity),
+        workdir,
+        runs: Some(1),
         reason: None,
-        repo: None,
-        weight: None,
-        resource_units: None,
-        requires: None,
-        tolerations: None,
-        conflict_keys: None,
-        affinity: None,
-        preferred_runner: None,
-        size: None,
-        cooled: None,
-        before: None,
-        after: None,
-        expedited: None,
-        wait_for_device: None,
-        proposal: None,
-        parent: None,
     }
 }
 
@@ -1354,16 +1436,19 @@ async fn thirty_second_lease_renewal_keeps_long_run_alive_and_completes_cleanly(
 }
 
 #[tokio::test]
-async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() {
+async fn sticky_wake_timeout_verifies_delivery_or_marks_unconfirmed_expired_exhausted() {
     let server = TestServer::start().await;
-    let board = server.create_autopilot_board("factory", 1).await;
-    let task_id = server.add_ready_task(&board, "Task with slow wake").await;
+    let board1 = server.create_autopilot_board("factory-1", 1).await;
+    let board2 = server.create_autopilot_board("factory-2", 1).await;
 
     let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, None);
     mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
 
-    let managed = mac_pro
+    // 1. Send times out AFTER delivering message: unsure_wakes suppresses duplicate resend,
+    //    then verifies delivery after SEND_CHECK_AFTER (60s) and acks without resending.
+    let task1 = server.add_ready_task(&board1, "Task with slow wake").await;
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let managed1 = mac_pro
         .daemon
         .state
         .managed_runs
@@ -1371,32 +1456,24 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
         .next()
         .unwrap()
         .clone();
-    let agent_id = managed.agent_id.clone().unwrap();
-    let worker_client = server.device_client(&mac_pro.token, Some(agent_id.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: agent_id.clone(),
-            runtime: Runtime::Antigravity,
-            device: "mac-pro".parse().unwrap(),
-            role: AgentRole::Worker,
-            title: Some("worker".into()),
-            repo: Some(REPO.into()),
-            branch: None,
-            cwd: None,
-            native_ids: BTreeMap::new(),
-            forked_from: None,
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-    let ask = worker_client
+    let native1 = managed1.native_id.clone().unwrap();
+    let agent1 = managed1.agent_id.clone().unwrap();
+    let wc1 = server
+        .register_worker(
+            &mac_pro.token,
+            "mac-pro",
+            &agent1,
+            Runtime::Antigravity,
+            None,
+            None,
+        )
+        .await;
+    let c1 = wc1.task_action(&task1, "claim").await.unwrap();
+    let ask1 = wc1
         .create_ask(&CreateAsk {
-            agent: agent_id.clone(),
-            board: board.clone(),
-            task: Some(task_id.clone()),
+            agent: agent1.clone(),
+            board: board1.clone(),
+            task: Some(task1.clone()),
             kind: board_proto::AskKind::Decision,
             question: "Proceed with rollout?".to_owned(),
             options: vec!["Yes".into(), "No".into()],
@@ -1405,52 +1482,38 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
         })
         .await
         .unwrap();
-    worker_client
-        .update_task(
-            &task_id,
-            &UpdateTask {
-                status: Some(TaskStatus::Blocked),
-                blocked_reason: Some(format!("waiting on ask #{}", ask.ask.id)),
-                ..update_task_base(agent_id.clone(), claimed.version)
-            },
-        )
-        .await
-        .unwrap();
-    // Worker goes Idle while task is Blocked -> renew_runs transitions Run to WaitingExternal
-    // instead of completing it!
-    mac_pro.runner.set_status(
-        managed.native_id.as_deref().unwrap(),
-        RunnerStatus {
-            state: RunnerState::Idle,
-            runnable: true,
-            busy: false,
-            runtime: Some(Runtime::Antigravity),
-            workdir: Some(mac_pro.project.clone()),
-            runs: Some(1),
-            reason: None,
+    wc1.update_task(
+        &task1,
+        &UpdateTask {
+            status: Some(TaskStatus::Blocked),
+            blocked_reason: Some(format!("waiting on ask #{}", ask1.ask.id)),
+            ..update_task_base(agent1.clone(), c1.version)
         },
-    );
+    )
+    .await
+    .unwrap();
+    mac_pro
+        .runner
+        .set_status(&native1, idle_runner_status(Some(mac_pro.project.clone())));
     server.advance(TimeDelta::seconds(30));
     mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
     assert_eq!(
         server
             .user_client()
-            .get_run(&managed.run_id)
+            .get_run(&managed1.run_id)
             .await
             .unwrap()
             .state,
         RunState::WaitingExternal
     );
 
-    // User answers ask while send times out AFTER delivering the message to the runner.
     server
         .user_client()
-        .answer(ask.ask.id, "Yes, proceed")
+        .answer(ask1.ask.id, "Yes, proceed")
         .await
         .unwrap();
     mac_pro.runner.set_time_out_send(Some(true));
 
-    // Poll 1: send times out, wake stays unacked in unsure_sends.
     assert_eq!(
         mac_pro
             .daemon
@@ -1462,7 +1525,6 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
     assert_eq!(mac_pro.runner.sends().len(), 1);
     assert!(!mac_pro.daemon.state.unsure_wakes.is_empty());
 
-    // Poll 2 (3 seconds later): must NOT resend immediately while unsure!
     server.advance(TimeDelta::seconds(3));
     assert_eq!(
         mac_pro
@@ -1478,8 +1540,6 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
         "timed-out sticky wake must not be resent before unsure verification"
     );
 
-    // Poll 3 (after SEND_CHECK_AFTER = 60s): verifies message arrived in runner events,
-    // clears unsure_sends, and calls ack_wake without resending!
     server.advance(TimeDelta::seconds(65));
     assert_eq!(
         mac_pro
@@ -1491,61 +1551,48 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
     );
     assert_eq!(mac_pro.runner.sends().len(), 1);
     assert!(mac_pro.daemon.state.unsure_wakes.is_empty());
-    let remaining = server
-        .device_client(&mac_pro.token, None)
-        .list_device_wakes(&"mac-pro".parse().unwrap())
-        .await
-        .unwrap();
-    assert!(remaining.is_empty());
-}
+    assert!(
+        server
+            .device_client(&mac_pro.token, None)
+            .list_device_wakes(&"mac-pro".parse().unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
-#[tokio::test]
-async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
-    let server = TestServer::start().await;
-    let board = server.create_autopilot_board("factory", 1).await;
-    let task_id = server
-        .add_ready_task(&board, "Task with unconfirmed expired wake")
+    // 2. Unconfirmed timed-out wake while runner stays busy past WAKE_TTL: pruned from
+    //    unsure_wakes, logged to daemon-drops.jsonl (`unsure_wake_expired`), and never resent.
+    mac_pro.runner.set_time_out_send(None);
+    let task2 = server
+        .add_ready_task(&board2, "Task with unconfirmed expired wake")
         .await;
-
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, None);
-    mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
-
-    let managed = mac_pro
+    let managed2 = mac_pro
         .daemon
         .state
         .managed_runs
         .values()
-        .next()
+        .find(|r| r.run_id != managed1.run_id)
         .unwrap()
         .clone();
-    let native_id = managed.native_id.clone().unwrap();
-    let agent_id = managed.agent_id.clone().unwrap();
-    let worker_client = server.device_client(&mac_pro.token, Some(agent_id.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: agent_id.clone(),
-            runtime: Runtime::Antigravity,
-            device: "mac-pro".parse().unwrap(),
-            role: AgentRole::Worker,
-            title: Some("worker".into()),
-            repo: Some(REPO.into()),
-            branch: None,
-            cwd: None,
-            native_ids: BTreeMap::new(),
-            forked_from: None,
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-    let ask = worker_client
+    let native2 = managed2.native_id.clone().unwrap();
+    let agent2 = managed2.agent_id.clone().unwrap();
+    let wc2 = server
+        .register_worker(
+            &mac_pro.token,
+            "mac-pro",
+            &agent2,
+            Runtime::Antigravity,
+            None,
+            None,
+        )
+        .await;
+    let c2 = wc2.task_action(&task2, "claim").await.unwrap();
+    let ask2 = wc2
         .create_ask(&CreateAsk {
-            agent: agent_id.clone(),
-            board: board.clone(),
-            task: Some(task_id.clone()),
+            agent: agent2.clone(),
+            board: board2.clone(),
+            task: Some(task2.clone()),
             kind: board_proto::AskKind::Decision,
             question: "Proceed with rollout?".to_owned(),
             options: vec!["Yes".into(), "No".into()],
@@ -1554,51 +1601,39 @@ async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
         })
         .await
         .unwrap();
-    worker_client
-        .update_task(
-            &task_id,
-            &UpdateTask {
-                status: Some(TaskStatus::Blocked),
-                blocked_reason: Some(format!("waiting on ask #{}", ask.ask.id)),
-                ..update_task_base(agent_id.clone(), claimed.version)
-            },
-        )
-        .await
-        .unwrap();
-    mac_pro.runner.set_status(
-        &native_id,
-        RunnerStatus {
-            state: RunnerState::Idle,
-            runnable: true,
-            busy: false,
-            runtime: Some(Runtime::Antigravity),
-            workdir: Some(mac_pro.project.clone()),
-            runs: Some(1),
-            reason: None,
+    wc2.update_task(
+        &task2,
+        &UpdateTask {
+            status: Some(TaskStatus::Blocked),
+            blocked_reason: Some(format!("waiting on ask #{}", ask2.ask.id)),
+            ..update_task_base(agent2.clone(), c2.version)
         },
-    );
+    )
+    .await
+    .unwrap();
+    mac_pro
+        .runner
+        .set_status(&native2, idle_runner_status(Some(mac_pro.project.clone())));
     server.advance(TimeDelta::seconds(30));
     mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
     assert_eq!(
         server
             .user_client()
-            .get_run(&managed.run_id)
+            .get_run(&managed2.run_id)
             .await
             .unwrap()
             .state,
         RunState::WaitingExternal
     );
 
-    // User answers ask while send times out without recording delivery, and the runner
-    // reports busy so verification stays Waiting until WAKE_TTL elapses.
     server
         .user_client()
-        .answer(ask.ask.id, "Yes, proceed")
+        .answer(ask2.ask.id, "Yes, proceed")
         .await
         .unwrap();
     mac_pro.runner.set_time_out_send(Some(false));
     mac_pro.runner.set_status(
-        &native_id,
+        &native2,
         RunnerStatus {
             state: RunnerState::WaitingExternal,
             runnable: true,
@@ -1610,7 +1645,7 @@ async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
         },
     );
 
-    // Poll 1: send times out; sticky wake is recorded in unsure_wakes.
+    let sends_before = mac_pro.runner.sends().len();
     assert_eq!(
         mac_pro
             .daemon
@@ -1619,40 +1654,26 @@ async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
             .unwrap(),
         0
     );
-    assert_eq!(mac_pro.runner.sends().len(), 1);
+    assert_eq!(mac_pro.runner.sends().len(), sends_before + 1);
     assert!(!mac_pro.daemon.state.unsure_wakes.is_empty());
 
-    // After SEND_CHECK_AFTER (still < WAKE_TTL), runner is busy so wake remains unconfirmed.
     server.advance(TimeDelta::seconds(65));
     mac_pro.daemon.flush(server.now()).await;
-    assert_eq!(mac_pro.runner.sends().len(), 1);
+    assert_eq!(mac_pro.runner.sends().len(), sends_before + 1);
     assert!(!mac_pro.daemon.state.unsure_wakes.is_empty());
 
-    // Advance past WAKE_TTL: flush() must prune the expired sticky wake, record an
-    // unsure_wake_expired Trail Rule drop, and mark the wake exhausted.
     server.advance(board::daemon::WAKE_TTL);
     mac_pro.daemon.flush(server.now()).await;
     assert!(
         mac_pro.daemon.state.unsure_wakes.is_empty(),
         "expired sticky wake must be pruned from unsure_wakes"
     );
-    assert_eq!(mac_pro.runner.sends().len(), 1);
+    assert_eq!(mac_pro.runner.sends().len(), sends_before + 1);
 
-    // Even when the runner becomes idle and healthy while the server still lists the
-    // unacked sticky wake for the live run, subsequent flushes and polls must NOT re-send it.
     mac_pro.runner.set_time_out_send(None);
-    mac_pro.runner.set_status(
-        &native_id,
-        RunnerStatus {
-            state: RunnerState::Idle,
-            runnable: true,
-            busy: false,
-            runtime: Some(Runtime::Antigravity),
-            workdir: Some(mac_pro.project.clone()),
-            runs: Some(1),
-            reason: None,
-        },
-    );
+    mac_pro
+        .runner
+        .set_status(&native2, idle_runner_status(Some(mac_pro.project.clone())));
     let pending = server
         .device_client(&mac_pro.token, None)
         .list_device_wakes(&"mac-pro".parse().unwrap())
@@ -1676,7 +1697,7 @@ async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
     );
     assert_eq!(
         mac_pro.runner.sends().len(),
-        1,
+        sends_before + 1,
         "expired unconfirmed sticky wake must not be re-sent after pruning"
     );
 
@@ -2543,7 +2564,7 @@ async fn merge_hol_unclear_and_deferred_do_not_starve_other_merges() {
 }
 
 #[tokio::test]
-async fn pull_dispatch_runs_after_merge_review_judge_before_finishing_task() {
+async fn pull_dispatch_after_merge_review_handles_pr_pr_none_and_loop_bypass() {
     let server = TestServer::start().await;
     let board = server.create_autopilot_board("factory", 2).await;
 
@@ -2559,6 +2580,48 @@ async fn pull_dispatch_runs_after_merge_review_judge_before_finishing_task() {
     let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, Some(shared_gh.clone()));
     mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
 
+    async fn finish_active_review(server: &TestServer, token: &str, task: &TaskId, note: String) {
+        let active = server
+            .user_client()
+            .list_runs(&RunFilter {
+                task: Some(task.clone()),
+                kind: Some(RunKind::Review),
+                active: Some(true),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1, "{active:?}");
+        let run = &active[0];
+        let agent = run.agent_id.clone().expect("review run has agent_id");
+        let client = server
+            .register_worker(
+                token,
+                "mac-pro",
+                &agent,
+                Runtime::Antigravity,
+                Some("main"),
+                None,
+            )
+            .await;
+        server
+            .add_note(&client, task, &agent, NoteKind::Decision, note)
+            .await;
+        server
+            .user_client()
+            .update_run(
+                &run.id,
+                &UpdateRun {
+                    state: Some(RunState::Succeeded),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Standard PR with `after merge:` checks -> merges PR, writes handoff note, spawns
+    //    LLM AfterMerge review judge, then finishes with BOTH pre-merge and post-merge evidence.
     let task_id = make_reviewed_task(
         &server,
         &board,
@@ -2571,8 +2634,6 @@ async fn pull_dispatch_runs_after_merge_review_judge_before_finishing_task() {
     )
     .await;
 
-    // Tick 1: pull dispatch claims RunKind::Merge -> DeterministicRunner merges the PR,
-    // does NOT finish the task, writes the Trail Rule handoff note, and releases the lock.
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
     assert!(
         shared_gh
@@ -2583,151 +2644,54 @@ async fn pull_dispatch_runs_after_merge_review_judge_before_finishing_task() {
         shared_gh.calls()
     );
     let after_merge_detail = server.user_client().task(&task_id).await.unwrap();
-    assert_eq!(
-        after_merge_detail.task.status,
-        TaskStatus::Review,
-        "task must stay in review until after-merge checks pass"
-    );
-    assert!(
-        after_merge_detail.notes.iter().any(|n| {
-            n.text
-                .starts_with("note: merged; waiting for after-merge checks")
-        }),
-        "expected Trail Rule after-merge handoff note: {:?}",
-        after_merge_detail.notes
-    );
+    assert_eq!(after_merge_detail.task.status, TaskStatus::Review);
+    assert!(after_merge_detail.notes.iter().any(|n| {
+        n.text
+            .starts_with("note: merged; waiting for after-merge checks")
+    }));
 
-    // Tick 2 (or same reconcile loop): server now offers RunKind::Review ("after-merge ...")
-    // and daemon spawns an LLM review judge with the AfterMerge brief.
     if mac_pro.runner.spawns().is_empty() {
         server.advance(TimeDelta::minutes(1));
         mac_pro.daemon.reconcile(server.now()).await.unwrap();
     }
     let spawns = mac_pro.runner.spawns();
-    assert_eq!(
-        spawns.len(),
-        1,
-        "expected one after-merge review spawn: {spawns:?}"
-    );
-    assert!(
-        spawns[0].spec.title.starts_with("after-merge "),
-        "unexpected title: {}",
-        spawns[0].spec.title
-    );
+    assert_eq!(spawns.len(), 1, "{spawns:?}");
+    assert!(spawns[0].spec.title.starts_with("after-merge "));
     assert!(
         spawns[0].spec.prompt.contains("## After-merge review")
-            && spawns[0].spec.prompt.contains("deploy/upgrade.sh"),
-        "expected AfterMerge brief: {}",
-        spawns[0].spec.prompt
+            && spawns[0].spec.prompt.contains("deploy/upgrade.sh")
     );
 
-    // Identify the spawned after-merge review run's agent id and have it post a clean
-    // `review: pass` with post-merge check evidence (no `after merge:` lines).
-    let active_reviews = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
-            kind: Some(RunKind::Review),
-            active: Some(true),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(active_reviews.len(), 1, "{active_reviews:?}");
-    let after_run = &active_reviews[0];
-    let after_agent = after_run.agent_id.clone().expect("review run has agent_id");
-
-    let judge_client = Client::new(
-        &server.url,
-        mac_pro.token.clone(),
-        Some(after_agent.clone()),
-        None,
+    finish_active_review(
+        &server,
+        &mac_pro.token,
+        &task_id,
+        format!(
+            "review: pass. Deployed and verified /healthz.\ncheck: deploy/upgrade.sh --yes {MERGE_COMMIT} => 0\npr: {pr_url}"
+        ),
     )
-    .unwrap();
-    judge_client
-        .register(&RegisterAgent {
-            id: after_agent.clone(),
-            device: "mac-pro".parse().unwrap(),
-            runtime: Runtime::Antigravity,
-            role: AgentRole::Worker,
-            repo: Some(REPO.to_owned()),
-            branch: Some("main".to_owned()),
-            cwd: None,
-            title: None,
-            forked_from: None,
-            native_ids: BTreeMap::new(),
+    .await;
 
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-    judge_client
-        .add_note(
-            &task_id,
-            &AddNote {
-                agent: after_agent,
-                kind: NoteKind::Decision,
-                text: format!(
-                    "review: pass. Deployed and verified /healthz.\ncheck: deploy/upgrade.sh --yes {MERGE_COMMIT} => 0\npr: {pr_url}"
-                ),
-            },
-        )
-        .await
-        .unwrap();
-    server
-        .user_client()
-        .update_run(
-            &after_run.id,
-            &UpdateRun {
-                state: Some(RunState::Succeeded),
-                ..UpdateRun::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    // Tick 3: server offers RunKind::Merge again -> DeterministicRunner sees clean pass +
-    // merged PR and finishes the task with BOTH pre-merge and post-merge check evidence!
     server.advance(TimeDelta::minutes(1));
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
     let done_detail = server.user_client().task(&task_id).await.unwrap();
     assert_eq!(done_detail.task.status, TaskStatus::Done);
-    assert!(
-        done_detail.evidence.iter().any(|e| e.value == pr_url),
-        "expected PR evidence: {:?}",
-        done_detail.evidence
-    );
+    assert!(done_detail.evidence.iter().any(|e| e.value == pr_url));
     assert!(
         done_detail
             .evidence
             .iter()
-            .any(|e| e.value == "cargo test --workspace" && e.exit_code == Some(0)),
-        "expected preserved pre-merge check evidence: {:?}",
-        done_detail.evidence
+            .any(|e| e.value == "cargo test --workspace" && e.exit_code == Some(0))
     );
-    assert!(
-        done_detail.evidence.iter().any(|e| {
-            e.value == format!("deploy/upgrade.sh --yes {MERGE_COMMIT}") && e.exit_code == Some(0)
-        }),
-        "expected post-merge check evidence: {:?}",
-        done_detail.evidence
-    );
-}
+    assert!(done_detail.evidence.iter().any(|e| {
+        e.value == format!("deploy/upgrade.sh --yes {MERGE_COMMIT}") && e.exit_code == Some(0)
+    }));
 
-#[tokio::test]
-async fn pull_dispatch_after_merge_handles_pr_none_and_reopens_on_loop_bypass() {
-    let server = TestServer::start().await;
-    let board = server.create_autopilot_board("factory", 2).await;
-
-    let shared_gh = FakeGh::default();
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, Some(shared_gh.clone()));
+    // 2. `pr: none` task with `after merge:` checks -> writes handoff note (`pr: none`),
+    //    runs after-merge judge, then finishes with both pre- and post-merge checks even
+    //    when the after-merge pass omits the `pr:` line.
     mac_pro.daemon = mac_pro.daemon.with_upgrade_conf(true);
     mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
-
-    // 1. `pr: none` task with `after merge:` checks -> writes handoff note (`pr: none`),
-    //    runs after-merge judge, then finishes with both pre- and post-merge checks even
-    //    if the after-merge pass omits the `pr:` line.
     let no_pr_task = make_reviewed_task(
         &server,
         &board,
@@ -2741,78 +2705,23 @@ async fn pull_dispatch_after_merge_handles_pr_none_and_reopens_on_loop_bypass() 
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
     let mid = server.user_client().task(&no_pr_task).await.unwrap();
     assert_eq!(mid.task.status, TaskStatus::Review);
-    assert!(
-        mid.notes.iter().any(|n| {
-            n.text
-                .starts_with("note: merged; waiting for after-merge checks")
-                && n.text.contains("pr: none")
-        }),
-        "expected pr: none handoff note: {:?}",
-        mid.notes
-    );
-    if mac_pro.runner.spawns().is_empty() {
+    assert!(mid.notes.iter().any(|n| {
+        n.text
+            .starts_with("note: merged; waiting for after-merge checks")
+            && n.text.contains("pr: none")
+    }));
+    if mac_pro.runner.spawns().len() < 2 {
         server.advance(TimeDelta::minutes(1));
         mac_pro.daemon.reconcile(server.now()).await.unwrap();
     }
-    assert_eq!(mac_pro.runner.spawns().len(), 1);
-    let active = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(no_pr_task.clone()),
-            kind: Some(RunKind::Review),
-            active: Some(true),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    let run1 = &active[0];
-    let agent1 = run1.agent_id.clone().unwrap();
-    let c1 = Client::new(
-        &server.url,
-        mac_pro.token.clone(),
-        Some(agent1.clone()),
-        None,
-    )
-    .unwrap();
-    c1.register(&RegisterAgent {
-        id: agent1.clone(),
-        device: "mac-pro".parse().unwrap(),
-        runtime: Runtime::Antigravity,
-        role: AgentRole::Worker,
-        repo: Some(REPO.to_owned()),
-        branch: Some("main".to_owned()),
-        cwd: None,
-        title: None,
-        forked_from: None,
-        native_ids: BTreeMap::new(),
-
-        parent_agent: None,
-        wakeable: None,
-    })
-    .await
-    .unwrap();
-    c1.add_note(
+    assert_eq!(mac_pro.runner.spawns().len(), 2);
+    finish_active_review(
+        &server,
+        &mac_pro.token,
         &no_pr_task,
-        &AddNote {
-            agent: agent1,
-            kind: NoteKind::Decision,
-            text: "review: pass. Restarted board watch.\ncheck: launchctl kickstart => 0"
-                .to_owned(),
-        },
+        "review: pass. Restarted board watch.\ncheck: launchctl kickstart => 0".to_owned(),
     )
-    .await
-    .unwrap();
-    server
-        .user_client()
-        .update_run(
-            &run1.id,
-            &UpdateRun {
-                state: Some(RunState::Succeeded),
-                ..UpdateRun::default()
-            },
-        )
-        .await
-        .unwrap();
+    .await;
 
     server.advance(TimeDelta::minutes(1));
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
@@ -2825,12 +2734,12 @@ async fn pull_dispatch_after_merge_handles_pr_none_and_reopens_on_loop_bypass() 
             .any(|e| e.value == "launchctl kickstart")
     );
 
-    // 2. Loop guard in pull dispatch: after PR #206 merged, if the after-merge judge still
+    // 3. Loop guard in pull dispatch: after PR #206 merged, if the after-merge judge still
     //    writes `after merge:` AND switches to `pr: none`, DeterministicRunner voids the
     //    pass, adds a finding, reopens the task, and releases the merge lock.
-    let pr_url = format!("https://{REPO}/pull/206");
+    let pr206 = format!("https://{REPO}/pull/206");
     shared_gh.put(open_pr(
-        &pr_url,
+        &pr206,
         "head-loop1",
         MergeState::Clean,
         Checks::Passed,
@@ -2840,82 +2749,29 @@ async fn pull_dispatch_after_merge_handles_pr_none_and_reopens_on_loop_bypass() 
         &board,
         "Loop guard pull-dispatch check",
         &format!(
-            "review: pass. Code ok.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: {pr_url}"
+            "review: pass. Code ok.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: {pr206}"
         ),
         "mac-pro",
         &mac_pro.token,
     )
     .await;
 
-    // Reconcile until the merge completes, the background `after-merge-deploy` fallback note
-    // lands, and the fallback LLM `Review` judge is spawned (avoiding a race against `bg_merges`).
     for _ in 0..40 {
         server.advance(TimeDelta::minutes(1));
         mac_pro.daemon.reconcile(server.now()).await.unwrap();
-        if mac_pro.runner.spawns().len() >= 2 {
+        if mac_pro.runner.spawns().len() >= 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let active2 = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(loop_task.clone()),
-            kind: Some(RunKind::Review),
-            active: Some(true),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    let run2 = &active2[0];
-    let agent2 = run2.agent_id.clone().unwrap();
-    let c2 = Client::new(
-        &server.url,
-        mac_pro.token.clone(),
-        Some(agent2.clone()),
-        None,
-    )
-    .unwrap();
-    c2.register(&RegisterAgent {
-        id: agent2.clone(),
-        device: "mac-pro".parse().unwrap(),
-        runtime: Runtime::Antigravity,
-        role: AgentRole::Worker,
-        repo: Some(REPO.to_owned()),
-        branch: Some("main".to_owned()),
-        cwd: None,
-        title: None,
-        forked_from: None,
-        native_ids: BTreeMap::new(),
-
-        parent_agent: None,
-        wakeable: None,
-    })
-    .await
-    .unwrap();
-    c2.add_note(
+    finish_active_review(
+        &server,
+        &mac_pro.token,
         &loop_task,
-        &AddNote {
-            agent: agent2,
-            kind: NoteKind::Decision,
-            // Attempts to bypass by switching `pr:` to `none` while leaving `after merge:`.
-            text: "review: pass. Not deployed yet.\nafter merge: deploy/upgrade.sh --yes\npr: none"
-                .to_owned(),
-        },
+        "review: pass. Not deployed yet.\nafter merge: deploy/upgrade.sh --yes\npr: none"
+            .to_owned(),
     )
-    .await
-    .unwrap();
-    server
-        .user_client()
-        .update_run(
-            &run2.id,
-            &UpdateRun {
-                state: Some(RunState::Succeeded),
-                ..UpdateRun::default()
-            },
-        )
-        .await
-        .unwrap();
+    .await;
 
     server.advance(TimeDelta::minutes(1));
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
@@ -4874,8 +4730,7 @@ async fn pull_review_fast_spawn_failure_backs_off_across_ticks_clears_on_update_
 }
 
 #[tokio::test]
-async fn pending_ci_merge_polls_coalesce_into_single_waiting_external_run_and_merge_on_pass_or_sha_change()
- {
+async fn pending_and_failed_ci_merge_polls_coalesce_and_complete_or_reopen_after_hold() {
     let server = TestServer::start().await;
     let board = server.create_autopilot_board("coalesce", 2).await;
     let user = server.user_client();
@@ -4886,7 +4741,21 @@ async fn pending_ci_merge_polls_coalesce_into_single_waiting_external_run_and_me
     let mut mac_air = spawn_device_node(&server, "mac-air", 12, 1, Some(shared_gh.clone()));
     mac_air.daemon.send_heartbeat(server.now()).await.unwrap();
 
-    // 1. Task 1 PR starts with pending CI on sha-aaa.
+    let list_merges = |task: &TaskId| {
+        let user = user.clone();
+        let task = task.clone();
+        async move {
+            user.list_runs(&RunFilter {
+                task: Some(task),
+                kind: Some(RunKind::Merge),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Task 1 PR starts with pending CI on sha-aaa -> coalesced waiting_external run.
     let pr1 = format!("https://{REPO}/pull/77");
     shared_gh.put(open_pr(
         &pr1,
@@ -4904,56 +4773,39 @@ async fn pending_ci_merge_polls_coalesce_into_single_waiting_external_run_and_me
     )
     .await;
 
-    // Poll #1 on mac-pro -> creates ONE merge run and parks it in `waiting_external`.
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    let runs1 = user
-        .list_runs(&RunFilter {
-            task: Some(task1.clone()),
-            kind: Some(RunKind::Merge),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(runs1.len(), 1, "expected 1 merge run: {runs1:?}");
+    let runs1 = list_merges(&task1).await;
+    assert_eq!(runs1.len(), 1, "{runs1:?}");
     let run_id = runs1[0].id.clone();
     assert_eq!(runs1[0].state, RunState::WaitingExternal);
-    assert!(
-        runs1[0].conflict_locks.is_empty(),
-        "waiting_external merge must release repo:<repo>:merge lock: {:?}",
-        runs1[0]
-    );
+    assert!(runs1[0].conflict_locks.is_empty());
     let out1 = runs1[0].outcome.as_ref().expect("outcome recorded");
     assert_eq!(out1["status"], "deferred");
     assert_eq!(out1["reason"], "checks still pending");
     assert_eq!(out1["pr_head_sha"], "sha-aaa111111111");
     assert_eq!(out1["poll_count"], 1);
-    let first_deferred_at = out1["first_deferred_at"]
-        .as_str()
-        .expect("first_deferred_at")
-        .to_owned();
+    let first_deferred_at = out1["first_deferred_at"].as_str().unwrap().to_owned();
 
-    // Simulate a daemon restart leaving a stale `local_runs` row while the server run is
-    // legitimately parked in `waiting_external`: `reconcile_stale_local_runs` must clear the
-    // local row without failing the parked server run!
+    // Stale local_runs row on daemon restart does not fail parked waiting_external merge run.
     let _ = mac_pro.daemon.db().update_local_run_state(
         run_id.as_str(),
         board::local_db::LocalRunState::Running,
         None,
         server.now(),
     );
-    let reconciled = mac_pro
-        .daemon
-        .reconcile_stale_local_runs(server.now())
-        .await;
-    assert_eq!(reconciled, 1, "stale local_runs row should be reconciled");
-    let run_after_restart = user.get_run(&run_id).await.unwrap();
     assert_eq!(
-        run_after_restart.state,
-        RunState::WaitingExternal,
-        "reconcile_stale_local_runs must NOT fail a parked waiting_external merge run: {run_after_restart:?}"
+        mac_pro
+            .daemon
+            .reconcile_stale_local_runs(server.now())
+            .await,
+        1
+    );
+    assert_eq!(
+        user.get_run(&run_id).await.unwrap().state,
+        RunState::WaitingExternal
     );
 
-    // Sibling PR on the SAME repo merges immediately while task1 is parked waiting on CI!
+    // Sibling PR on same repo merges immediately while task1 is parked waiting on CI.
     let pr2 = format!("https://{REPO}/pull/78");
     shared_gh.put(open_pr(
         &pr2,
@@ -4973,70 +4825,48 @@ async fn pending_ci_merge_polls_coalesce_into_single_waiting_external_run_and_me
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
     assert_eq!(
         user.task(&task2).await.unwrap().task.status,
-        TaskStatus::Done,
-        "sibling PR on same repo must merge while task1 is waiting_external"
+        TaskStatus::Done
     );
 
-    // 2. Repeated pending polls (60s -> 180s -> 300s) across devices reuse the EXACT SAME run row!
+    // Repeated pending polls (60s -> 180s -> 300s) across devices reuse the SAME run row.
     server.advance(TimeDelta::seconds(59));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
-    let runs_59 = user
-        .list_runs(&RunFilter {
-            task: Some(task1.clone()),
-            kind: Some(RunKind::Merge),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(runs_59.len(), 1);
+    let runs_59 = list_merges(&task1).await;
     assert_eq!(
-        runs_59[0].outcome.as_ref().unwrap()["poll_count"],
-        1,
-        "unexpected re-poll before 60s: run={:?}",
-        runs_59[0]
+        (
+            runs_59.len(),
+            runs_59[0].outcome.as_ref().unwrap()["poll_count"].as_i64()
+        ),
+        (1, Some(1))
     );
 
-    // At +60s, mac-air re-claims the SAME run_id (cross-device!) -> poll_count=2.
     server.advance(TimeDelta::seconds(1));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
-    let runs_60 = user
-        .list_runs(&RunFilter {
-            task: Some(task1.clone()),
-            kind: Some(RunKind::Merge),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
+    let runs_60 = list_merges(&task1).await;
+    assert_eq!(runs_60.len(), 1);
     assert_eq!(
-        runs_60.len(),
-        1,
-        "must NOT create a 2nd run row: {runs_60:?}"
+        (&runs_60[0].id, runs_60[0].state, runs_60[0].device.as_str()),
+        (&run_id, RunState::WaitingExternal, "mac-air")
     );
-    assert_eq!(runs_60[0].id, run_id);
-    assert_eq!(runs_60[0].state, RunState::WaitingExternal);
-    assert_eq!(runs_60[0].device.as_str(), "mac-air");
     assert_eq!(runs_60[0].outcome.as_ref().unwrap()["poll_count"], 2);
     assert_eq!(
         runs_60[0].outcome.as_ref().unwrap()["first_deferred_at"],
         first_deferred_at
     );
 
-    // At +180s, mac-pro re-claims the SAME run_id -> poll_count=3 (300s backoff).
     server.advance(TimeDelta::seconds(180));
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    let runs_240 = user
-        .list_runs(&RunFilter {
-            task: Some(task1.clone()),
-            kind: Some(RunKind::Merge),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(runs_240.len(), 1);
-    assert_eq!(runs_240[0].id, run_id);
-    assert_eq!(runs_240[0].outcome.as_ref().unwrap()["poll_count"], 3);
+    let runs_240 = list_merges(&task1).await;
+    assert_eq!(
+        (
+            runs_240.len(),
+            &runs_240[0].id,
+            runs_240[0].outcome.as_ref().unwrap()["poll_count"].as_i64()
+        ),
+        (1, &run_id, Some(3))
+    );
 
-    // 3. New commit SHA pushed -> resets poll_count to 1 (fast 60s backoff) on the SAME run row!
+    // New commit SHA resets poll_count to 1 (60s backoff) on the SAME run row, then merges at +60s.
     shared_gh.put(open_pr(
         &pr1,
         "sha-bbb222222222",
@@ -5045,26 +4875,11 @@ async fn pending_ci_merge_polls_coalesce_into_single_waiting_external_run_and_me
     ));
     server.advance(TimeDelta::seconds(300));
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    let runs_new_sha = user
-        .list_runs(&RunFilter {
-            task: Some(task1.clone()),
-            kind: Some(RunKind::Merge),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(runs_new_sha.len(), 1);
-    assert_eq!(runs_new_sha[0].id, run_id);
-    let out_new = runs_new_sha[0].outcome.as_ref().unwrap();
+    let out_new = list_merges(&task1).await[0].outcome.clone().unwrap();
     assert_eq!(out_new["pr_head_sha"], "sha-bbb222222222");
     assert_eq!(out_new["prev_pr_head_sha"], "sha-aaa111111111");
-    assert_eq!(
-        out_new["poll_count"], 1,
-        "new head SHA must reset poll_count to 1 for fast 60s re-polling: {out_new}"
-    );
+    assert_eq!(out_new["poll_count"], 1);
 
-    // 4. Only 60s later (proving backoff reset from 300s to 60s!), checks pass -> merges promptly
-    //    and closes the single coalesced run as `succeeded`!
     shared_gh.put(open_pr(
         &pr1,
         "sha-bbb222222222",
@@ -5073,135 +4888,83 @@ async fn pending_ci_merge_polls_coalesce_into_single_waiting_external_run_and_me
     ));
     server.advance(TimeDelta::seconds(60));
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
-
     assert_eq!(
         user.task(&task1).await.unwrap().task.status,
-        TaskStatus::Done,
-        "task1 must merge promptly once checks pass on new SHA"
+        TaskStatus::Done
     );
-    let runs_done = user
-        .list_runs(&RunFilter {
-            task: Some(task1.clone()),
-            kind: Some(RunKind::Merge),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
+    let runs_done = list_merges(&task1).await;
     assert_eq!(
-        runs_done.len(),
-        1,
-        "entire pending-CI wait + merge must produce exactly ONE runs row: {runs_done:?}"
+        (runs_done.len(), &runs_done[0].id, runs_done[0].state),
+        (1, &run_id, RunState::Succeeded)
     );
-    assert_eq!(runs_done[0].id, run_id);
-    assert_eq!(runs_done[0].state, RunState::Succeeded);
     assert_eq!(
         runs_done[0].outcome.as_ref().unwrap()["status"],
         "merged_and_done"
     );
     assert_eq!(runs_done[0].outcome.as_ref().unwrap()["poll_count"], 2);
-}
 
-#[tokio::test]
-async fn coalesced_failed_ci_merge_still_records_finding_and_reopens_after_pr_hold_wait() {
-    let server = TestServer::start().await;
-    let board = server.create_autopilot_board("failhold", 2).await;
-    let user = server.user_client();
-
-    let shared_gh = FakeGh::default();
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, Some(shared_gh.clone()));
-    mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
-
-    let pr_url = format!("https://{REPO}/pull/88");
+    // 2. Failing CI stays coalesced on one run, deduplicates the Trail Rule finding note,
+    //    and voids + reopens after PR_HOLD_WAIT (30m).
+    let board_fail = server.create_autopilot_board("failhold", 2).await;
+    let pr88 = format!("https://{REPO}/pull/88");
     shared_gh.put(open_pr(
-        &pr_url,
+        &pr88,
         "sha-red888888888",
         MergeState::Waits,
         Checks::Failed(vec!["rust".into()]),
     ));
-    let task_id = make_reviewed_task(
+    let fail_task = make_reviewed_task(
         &server,
-        &board,
+        &board_fail,
         "Failing CI timeout test",
-        &format!("review: pass. LGTM.\npr: {pr_url}"),
+        &format!("review: pass. LGTM.\npr: {pr88}"),
         "mac-pro",
         &mac_pro.token,
     )
     .await;
 
-    // Poll #1 notes the Trail Rule finding once and parks in `waiting_external`.
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    let runs1 = user
-        .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
-            kind: Some(RunKind::Merge),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(runs1.len(), 1);
-    let run_id = runs1[0].id.clone();
-    assert_eq!(runs1[0].state, RunState::WaitingExternal);
+    let f1 = list_merges(&fail_task).await;
+    assert_eq!((f1.len(), f1[0].state), (1, RunState::WaitingExternal));
+    let fail_run_id = f1[0].id.clone();
 
-    // Poll #2 at +5m stays coalesced on the same run row without duplicating the finding note.
     server.advance(TimeDelta::minutes(5));
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    let runs2 = user
-        .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
-            kind: Some(RunKind::Merge),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(runs2.len(), 1);
-    assert_eq!(runs2[0].id, run_id);
-    assert_eq!(runs2[0].state, RunState::WaitingExternal);
-    assert_eq!(runs2[0].outcome.as_ref().unwrap()["poll_count"], 2);
+    let f2 = list_merges(&fail_task).await;
+    assert_eq!(
+        (
+            f2.len(),
+            &f2[0].id,
+            f2[0].state,
+            f2[0].outcome.as_ref().unwrap()["poll_count"].as_i64()
+        ),
+        (1, &fail_run_id, RunState::WaitingExternal, Some(2))
+    );
 
-    // Advance past PR_HOLD_WAIT (25m more = 30m total): pass is voided, task reopens, and the
-    // single coalesced run closes cleanly as `succeeded` (`status: "reopened"`).
     server.advance(TimeDelta::minutes(25));
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
-
-    let detail = user.task(&task_id).await.unwrap();
+    let detail = user.task(&fail_task).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Open);
     assert_eq!(
-        detail.task.status,
-        TaskStatus::Open,
-        "task must reopen after PR_HOLD_WAIT on failing checks: {detail:?}"
-    );
-    let findings: Vec<_> = detail
-        .notes
-        .iter()
-        .filter(|n| n.kind == NoteKind::Finding && n.text.contains("failed at commit"))
-        .collect();
-    assert_eq!(
-        findings.len(),
-        1,
-        "expected exactly one deduplicated Trail Rule finding note: {findings:?}"
+        detail
+            .notes
+            .iter()
+            .filter(|n| n.kind == NoteKind::Finding && n.text.contains("failed at commit"))
+            .count(),
+        1
     );
     assert!(
         detail
             .notes
             .iter()
-            .any(|n| n.kind == NoteKind::Decision && n.text.contains("review: void")),
-        "expected Trail Rule review: void decision note: {:?}",
-        detail.notes
+            .any(|n| n.kind == NoteKind::Decision && n.text.contains("review: void"))
     );
-    let runs_final = user
-        .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
-            kind: Some(RunKind::Merge),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(runs_final.len(), 1, "{runs_final:?}");
-    assert_eq!(runs_final[0].id, run_id);
-    assert_eq!(runs_final[0].state, RunState::Succeeded);
+    let f_final = list_merges(&fail_task).await;
     assert_eq!(
-        runs_final[0].outcome.as_ref().unwrap()["status"],
-        "reopened"
+        (f_final.len(), &f_final[0].id, f_final[0].state),
+        (1, &fail_run_id, RunState::Succeeded)
     );
+    assert_eq!(f_final[0].outcome.as_ref().unwrap()["status"], "reopened");
 }
 
 #[tokio::test]
@@ -5579,125 +5342,114 @@ async fn reconcile_pull_stops_claiming_when_reconcile_budget_nearly_exhausted() 
 }
 
 #[tokio::test]
-async fn pull_review_skips_acp_judge_on_conflicting_pr_and_bounces_to_conflict_rework() {
+async fn pull_and_legacy_review_conflict_bounce_and_non_conflict_passthrough() {
     let server = TestServer::start().await;
-    let board = server.create_autopilot_board("factory", 2).await;
+    let board_a = server.create_autopilot_board("factory-a", 4).await;
+    let board_b = server.create_autopilot_board("factory-b", 4).await;
 
-    let pr_url = format!("https://{REPO}/pull/8431");
-    let head_oid = "fcd5a5e01234567890abcdef1234567890abcdef";
-    let mut conflicting_pr = open_pr(&pr_url, head_oid, MergeState::Conflict, Checks::Passed);
+    let pr_conflict = format!("https://{REPO}/pull/8431");
+    let pr_unknown = format!("https://{REPO}/pull/8432");
+    let pr_clean = format!("https://{REPO}/pull/8433");
+    let pr_merged = format!("https://{REPO}/pull/8434");
+    let pr_missing = format!("https://{REPO}/pull/8435");
+    let pr_legacy = format!("https://{REPO}/pull/8439");
+
+    let shared_gh = FakeGh::default();
+    let mut conflicting_pr = open_pr(
+        &pr_conflict,
+        "fcd5a5e01234567890abcdef1234567890abcdef",
+        MergeState::Conflict,
+        Checks::Passed,
+    );
     conflicting_pr.draft = true;
     conflicting_pr.head_ref = "task/conflict-843".to_owned();
-    let shared_gh = FakeGh::default();
     shared_gh.put(conflicting_pr);
 
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 2, Some(shared_gh));
+    let mut unknown_pr = open_pr(
+        &pr_unknown,
+        "aaaa1111aaaa1111",
+        MergeState::Waits,
+        Checks::Passed,
+    );
+    unknown_pr.draft = true;
+    shared_gh.put(unknown_pr);
+    shared_gh.put(open_pr(
+        &pr_clean,
+        "bbbb2222bbbb2222",
+        MergeState::Clean,
+        Checks::Passed,
+    ));
+    let mut merged_pr = open_pr(
+        &pr_merged,
+        "cccc3333cccc3333",
+        MergeState::Conflict,
+        Checks::Passed,
+    );
+    merged_pr.state = PrState::Merged;
+    merged_pr.merge_commit = Some("dddd4444dddd4444".to_owned());
+    shared_gh.put(merged_pr);
+    // `pr_missing` omitted so `gh.view` errors.
+
+    let mut legacy_pr = open_pr(
+        &pr_legacy,
+        "9999aaaa9999aaaa9999aaaa9999aaaa9999aaaa",
+        MergeState::Conflict,
+        Checks::Passed,
+    );
+    legacy_pr.draft = true;
+    legacy_pr.head_ref = "task/legacy-conflict".to_owned();
+    shared_gh.put(legacy_pr);
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 20, 4, Some(shared_gh.clone()));
     assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
 
     let worker_agent: AgentId = "claude:worker-843".parse().unwrap();
-    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            device: "mac-pro".parse().unwrap(),
-            runtime: Runtime::Claude,
-            role: AgentRole::Worker,
-            repo: Some(REPO.to_owned()),
-            branch: Some("task/conflict-843".to_owned()),
-            cwd: None,
-            title: None,
-            forked_from: None,
-            native_ids: BTreeMap::new(),
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-
-    let task_id = server
-        .add_ready_task(&board, "Task with conflicting draft PR")
-        .await;
-    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-    worker_client
-        .add_note(
-            &task_id,
-            &AddNote {
-                agent: worker_agent.clone(),
-                kind: NoteKind::Note,
-                text: format!("Opened draft PR: {pr_url}"),
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .update_task(
-            &task_id,
-            &UpdateTask {
-                status: Some(TaskStatus::Review),
-                ..update_task_base(worker_agent.clone(), claimed.version)
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .set_state(
+    let worker_client = server
+        .register_worker(
+            &mac_pro.token,
+            "mac-pro",
             &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
+            Runtime::Claude,
+            Some("task/conflict-843"),
+            None,
         )
-        .await
-        .unwrap();
+        .await;
 
-    // Single reconcile tick: claims Review, sees explicit CONFLICTING/DIRTY via gh, skips
-    // spawning the ACP review judge, records a Trail Rule `decision: review: fail (conflict
-    // rework)` note, reopens the task, and routes straight to a Worker conflict-rework run.
+    // 1. Pull dispatch: explicit CONFLICTING/DIRTY bounces at $0 to open + immediate worker rework.
+    let t_conflict = server
+        .park_review_task(
+            &board_a,
+            &worker_client,
+            &worker_agent,
+            "Task with conflicting draft PR",
+            &format!("Opened draft PR: {pr_conflict}"),
+        )
+        .await;
+    server
+        .set_agent_state(&worker_client, &worker_agent, AgentState::Ended, None)
+        .await;
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
 
     let review_runs = server
         .user_client()
         .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
+            task: Some(t_conflict.clone()),
             kind: Some(RunKind::Review),
             ..RunFilter::default()
         })
         .await
         .unwrap();
-    assert_eq!(
-        review_runs.len(),
-        1,
-        "expected exactly one cancelled review run: {review_runs:?}"
-    );
+    assert_eq!(review_runs.len(), 1);
     assert_eq!(review_runs[0].state, RunState::Cancelled);
-    assert!(
-        review_runs[0].started_at.is_none(),
-        "bounced review run must never transition to running: {:?}",
-        review_runs[0]
-    );
-    let outcome = review_runs[0]
-        .outcome
-        .as_ref()
-        .expect("bounced review run must carry structured outcome");
+    assert!(review_runs[0].started_at.is_none());
+    let outcome = review_runs[0].outcome.as_ref().unwrap();
     assert_eq!(outcome["status"], "conflict_rework_bounced");
     assert_eq!(outcome["skipped_llm"], true);
-    assert_eq!(outcome["pr_url"], pr_url);
+    assert_eq!(outcome["pr_url"], pr_conflict);
 
-    let detail = server.user_client().task(&task_id).await.unwrap();
-    assert_eq!(
-        detail.task.status,
-        TaskStatus::Open,
-        "conflicting PR must reopen task for worker conflict rework: {:?}",
-        detail.task
-    );
-    assert!(
-        detail.task.owner.is_none(),
-        "reopened task must clear previous owner"
-    );
+    let detail = server.user_client().task(&t_conflict).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Open);
+    assert!(detail.task.owner.is_none());
     let fail_note = detail
         .notes
         .iter()
@@ -5707,197 +5459,70 @@ async fn pull_review_skips_acp_judge_on_conflicting_pr_and_bounces_to_conflict_r
                 && n.text
                     .starts_with("decision: review: fail (conflict rework)")
         })
-        .unwrap_or_else(|| {
-            panic!(
-                "expected Trail Rule review: fail decision note from dispatch:mac-pro: {:?}",
-                detail.notes
-            )
-        });
-    assert!(fail_note.text.contains(&pr_url));
-    assert!(fail_note.text.contains("fcd5a5e01234"));
-    assert!(fail_note.text.contains("CONFLICTING/DIRTY"));
-    assert!(fail_note.text.contains("`task/conflict-843`"));
-
-    // Verify ZERO review judge spawns occurred and the task immediately routed to a worker
-    // conflict-rework spawn carrying the conflict note in its pre-packed prompt.
-    let spawns = mac_pro.runner.spawns();
-    assert_eq!(
-        spawns.len(),
-        1,
-        "expected only the worker conflict-rework spawn (0 review judge spawns): {spawns:?}"
-    );
+        .unwrap();
     assert!(
-        !spawns[0].spec.title.starts_with("review "),
-        "must not spawn an ACP review judge for a CONFLICTING/DIRTY PR: {:?}",
-        spawns[0]
+        fail_note.text.contains(&pr_conflict)
+            && fail_note.text.contains("fcd5a5e01234")
+            && fail_note.text.contains("CONFLICTING/DIRTY")
+            && fail_note.text.contains("`task/conflict-843`")
     );
+    let spawns = mac_pro.runner.spawns();
+    assert_eq!(spawns.len(), 1);
+    assert!(!spawns[0].spec.title.starts_with("review "));
     assert!(
         spawns[0]
             .spec
             .prompt
-            .contains("review: fail (conflict rework)"),
-        "worker conflict-rework prompt must carry the Trail Rule conflict note: {}",
-        spawns[0].spec.prompt
+            .contains("review: fail (conflict rework)")
     );
-
     let worker_runs = server
         .user_client()
         .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
+            task: Some(t_conflict.clone()),
             kind: Some(RunKind::Worker),
             ..RunFilter::default()
         })
         .await
         .unwrap();
     assert_eq!(
-        worker_runs.len(),
-        1,
-        "expected conflict rework worker run to be claimed immediately: {worker_runs:?}"
+        (worker_runs.len(), worker_runs[0].state),
+        (1, RunState::Running)
     );
-    assert_eq!(worker_runs[0].state, RunState::Running);
-}
 
-#[tokio::test]
-async fn pull_review_does_not_bounce_clean_unknown_merged_or_gh_error_prs() {
-    let server = TestServer::start().await;
-    // Two boards because per-board judge concurrency caps at JUDGES_AT_ONCE (2).
-    let board_a = server.create_autopilot_board("factory-a", 4).await;
-    let board_b = server.create_autopilot_board("factory-b", 4).await;
-
-    let pr_unknown_url = format!("https://{REPO}/pull/8432");
-    let pr_clean_url = format!("https://{REPO}/pull/8433");
-    let pr_merged_url = format!("https://{REPO}/pull/8434");
-    let pr_missing_url = format!("https://{REPO}/pull/8435");
-
-    let shared_gh = FakeGh::default();
-    // 1. Draft PR (`MergeState::Waits`, checks passed): MUST NOT bounce.
-    let mut unknown_pr = open_pr(
-        &pr_unknown_url,
-        "aaaa1111aaaa1111",
-        MergeState::Waits,
-        Checks::Passed,
-    );
-    unknown_pr.draft = true;
-    shared_gh.put(unknown_pr);
-
-    // 2. Clean open PR (`MergeState::Clean`): MUST NOT bounce.
-    shared_gh.put(open_pr(
-        &pr_clean_url,
-        "bbbb2222bbbb2222",
-        MergeState::Clean,
-        Checks::Passed,
-    ));
-
-    // 3. Already-merged PR defensively carrying `MergeState::Conflict`: MUST NOT bounce.
-    let mut merged_pr = open_pr(
-        &pr_merged_url,
-        "cccc3333cccc3333",
-        MergeState::Conflict,
-        Checks::Passed,
-    );
-    merged_pr.state = PrState::Merged;
-    merged_pr.merge_commit = Some("dddd4444dddd4444".to_owned());
-    shared_gh.put(merged_pr);
-
-    // 4. `pr_missing_url` is omitted from FakeGh so `gh.view` errors: MUST NOT bounce.
-
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 20, 4, Some(shared_gh));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-
-    let worker_agent: AgentId = "claude:worker-843-fb".parse().unwrap();
-    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            device: "mac-pro".parse().unwrap(),
-            runtime: Runtime::Claude,
-            role: AgentRole::Worker,
-            repo: Some(REPO.to_owned()),
-            branch: Some("task/fallback-843".to_owned()),
-            cwd: None,
-            title: None,
-            forked_from: None,
-            native_ids: BTreeMap::new(),
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-
-    let mut tasks = Vec::new();
+    // 2. Pull dispatch non-conflict passthrough: draft/Waits, Clean, Merged+Conflict, gh error all spawn Review.
+    let mut passthrough = Vec::new();
     for (board, title, pr_url) in [
-        (&board_a, "Transient unknown PR", &pr_unknown_url),
-        (&board_a, "Clean open PR", &pr_clean_url),
-        (
-            &board_b,
-            "Merged PR with stale conflict state",
-            &pr_merged_url,
-        ),
-        (&board_b, "Unreadable PR (gh view error)", &pr_missing_url),
+        (&board_a, "Transient unknown PR", &pr_unknown),
+        (&board_a, "Clean open PR", &pr_clean),
+        (&board_b, "Merged PR with stale conflict state", &pr_merged),
+        (&board_b, "Unreadable PR (gh view error)", &pr_missing),
     ] {
-        let task_id = server.add_ready_task(board, title).await;
-        let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-        worker_client
-            .add_note(
-                &task_id,
-                &AddNote {
-                    agent: worker_agent.clone(),
-                    kind: NoteKind::Note,
-                    text: format!("pr: {pr_url}"),
-                },
-            )
-            .await
-            .unwrap();
-        worker_client
-            .update_task(
-                &task_id,
-                &UpdateTask {
-                    status: Some(TaskStatus::Review),
-                    ..update_task_base(worker_agent.clone(), claimed.version)
-                },
-            )
-            .await
-            .unwrap();
-        tasks.push(task_id);
+        passthrough.push(
+            server
+                .park_review_task(
+                    board,
+                    &worker_client,
+                    &worker_agent,
+                    title,
+                    &format!("pr: {pr_url}"),
+                )
+                .await,
+        );
     }
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
-
+    server
+        .set_agent_state(&worker_client, &worker_agent, AgentState::Ended, None)
+        .await;
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
-
     assert_eq!(
         mac_pro.runner.spawns().len(),
-        4,
-        "all four non-conflicting/unknown/merged/error PRs must spawn ACP review judges: {:?}",
+        5,
+        "{:?}",
         mac_pro.runner.spawns()
     );
-    for task_id in &tasks {
-        let detail = server.user_client().task(task_id).await.unwrap();
-        assert_eq!(
-            detail.task.status,
-            TaskStatus::Review,
-            "{task_id} must remain in review when PR is not explicitly open+CONFLICTING/DIRTY"
-        );
-        assert!(
-            !detail
-                .notes
-                .iter()
-                .any(|n| n.text.contains("conflict rework")),
-            "{task_id} must not receive a conflict-rework bounce note: {:?}",
-            detail.notes
-        );
+    for task_id in &passthrough {
+        let d = server.user_client().task(task_id).await.unwrap();
+        assert_eq!(d.task.status, TaskStatus::Review);
+        assert!(!d.notes.iter().any(|n| n.text.contains("conflict rework")));
         let runs = server
             .user_client()
             .list_runs(&RunFilter {
@@ -5907,178 +5532,96 @@ async fn pull_review_does_not_bounce_clean_unknown_merged_or_gh_error_prs() {
             })
             .await
             .unwrap();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].state, RunState::Running);
+        assert_eq!((runs.len(), runs[0].state), (1, RunState::Running));
     }
-}
 
-#[tokio::test]
-async fn legacy_review_skips_judge_on_conflicting_pr_and_reopens_for_rework() {
-    let server = TestServer::start().await;
-    let board = server.create_autopilot_board("legacy-rev", 2).await;
-    // Register mac-pro as a home device for legacy board-lease dispatch.
+    // 3. Legacy board-lease dispatch mode also skips judge and reopens conflicting PR for rework.
+    let legacy_board = server.create_autopilot_board("legacy-rev", 2).await;
     server
         .user_client()
         .update_board(
-            &board,
+            &legacy_board,
             &UpdateBoard {
-                title: None,
-                goal: None,
-                repos: None,
-                status: None,
                 autopilot: Some(true),
-                home_devices: Some(vec!["mac-pro".parse().unwrap()]),
-                parallel_tasks: None,
-                usage_stop_at: None,
-                reserve_exempt: None,
-                until: None,
-                temporary: None,
-                verdict_judges: None,
-                goal_review_every_secs: None,
-                kind: None,
-                curate_every_secs: None,
-                deploy_mode: None,
-                requires: None,
-                dispatch: None,
+                home_devices: Some(vec!["mac-legacy".parse().unwrap()]),
+                ..UpdateBoard::default()
             },
         )
         .await
         .unwrap();
-
-    let pr_url = format!("https://{REPO}/pull/8439");
-    let mut conflicting_pr = open_pr(
-        &pr_url,
-        "9999aaaa9999aaaa9999aaaa9999aaaa9999aaaa",
-        MergeState::Conflict,
-        Checks::Passed,
-    );
-    conflicting_pr.draft = true;
-    conflicting_pr.head_ref = "task/legacy-conflict".to_owned();
-    let shared_gh = FakeGh::default();
-    shared_gh.put(conflicting_pr);
-
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("repo");
-    std::fs::create_dir_all(&project).unwrap();
-    let home = Home::at(dir.path().join("home"));
-    let token = server.create_device("mac-pro");
-    let mut projects = BTreeMap::new();
-    projects.insert(REPO.to_owned(), project);
-    let config = Config {
-        server: Some(server.url.clone()),
-        device: Some("mac-pro".parse().unwrap()),
-        weight_units: Some(12),
-        reserve_runs: Some(2),
-        projects,
-        dispatch_mode: DispatchMode::Legacy,
-        ..Config::default()
-    };
-    let ctx = Ctx {
-        home: home.clone(),
-        device: "mac-pro".parse().unwrap(),
-        client: Client::new(&server.url, token.clone(), None, None).unwrap(),
-        config,
-        repo: RepoInfo::default(),
-        known: None,
-    };
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy_project = legacy_dir.path().join("repo");
+    std::fs::create_dir_all(&legacy_project).unwrap();
+    let legacy_home = Home::at(legacy_dir.path().join("home"));
+    let legacy_token = server.create_device("mac-legacy");
     let clock_ref = server.clock.clone();
     let daemon_clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
-    let runner = FakeRunner::new("acp")
-        .with_home(home)
+    let legacy_runner = FakeRunner::new("acp")
+        .with_home(legacy_home.clone())
         .with_clock(Arc::clone(&daemon_clock));
-    let mut daemon = Daemon::new(ctx, NoopT3)
-        .with_runner(runner.clone())
-        .with_gh(shared_gh)
-        .with_clock(daemon_clock);
+    let mut legacy_daemon = Daemon::new(
+        Ctx {
+            home: legacy_home,
+            device: "mac-legacy".parse().unwrap(),
+            client: Client::new(&server.url, legacy_token.clone(), None, None).unwrap(),
+            config: Config {
+                server: Some(server.url.clone()),
+                device: Some("mac-legacy".parse().unwrap()),
+                weight_units: Some(12),
+                reserve_runs: Some(2),
+                projects: BTreeMap::from([(REPO.to_owned(), legacy_project)]),
+                dispatch_mode: DispatchMode::Legacy,
+                ..Config::default()
+            },
+            repo: RepoInfo::default(),
+            known: None,
+        },
+        NoopT3,
+    )
+    .with_runner(legacy_runner.clone())
+    .with_gh(shared_gh)
+    .with_clock(daemon_clock);
 
-    let worker_agent: AgentId = "claude:worker-legacy-843".parse().unwrap();
-    let worker_client = server.device_client(&token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            device: "mac-pro".parse().unwrap(),
-            runtime: Runtime::Claude,
-            role: AgentRole::Worker,
-            repo: Some(REPO.to_owned()),
-            branch: Some("task/legacy-conflict".to_owned()),
-            cwd: None,
-            title: None,
-            forked_from: None,
-            native_ids: BTreeMap::new(),
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-
-    let task_id = server
-        .add_ready_task(&board, "Legacy conflicting review task")
+    let legacy_worker: AgentId = "claude:worker-legacy-843".parse().unwrap();
+    let legacy_wc = server
+        .register_worker(
+            &legacy_token,
+            "mac-legacy",
+            &legacy_worker,
+            Runtime::Claude,
+            Some("task/legacy-conflict"),
+            None,
+        )
         .await;
-    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-    worker_client
-        .add_note(
-            &task_id,
-            &AddNote {
-                agent: worker_agent.clone(),
-                kind: NoteKind::Note,
-                text: format!("pr: {pr_url}"),
-            },
+    let t_legacy = server
+        .park_review_task(
+            &legacy_board,
+            &legacy_wc,
+            &legacy_worker,
+            "Legacy conflicting review task",
+            &format!("pr: {pr_legacy}"),
         )
-        .await
-        .unwrap();
-    worker_client
-        .update_task(
-            &task_id,
-            &UpdateTask {
-                status: Some(TaskStatus::Review),
-                ..update_task_base(worker_agent.clone(), claimed.version)
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
+        .await;
+    server
+        .set_agent_state(&legacy_wc, &legacy_worker, AgentState::Ended, None)
+        .await;
+    legacy_daemon.reconcile(server.now()).await.unwrap();
 
-    daemon.reconcile(server.now()).await.unwrap();
-
-    let detail = server.user_client().task(&task_id).await.unwrap();
-    assert_eq!(
-        detail.task.status,
-        TaskStatus::Open,
-        "legacy review judge path must reopen conflicting PR task to open: {:?}",
-        detail.task
-    );
+    let d_legacy = server.user_client().task(&t_legacy).await.unwrap();
+    assert_eq!(d_legacy.task.status, TaskStatus::Open);
+    assert!(d_legacy.notes.iter().any(|n| {
+        n.kind == NoteKind::Decision
+            && n.agent.as_str() == "dispatch:mac-legacy"
+            && n.text
+                .starts_with("decision: review: fail (conflict rework)")
+            && n.text.contains(&pr_legacy)
+            && n.text.contains("9999aaaa9999")
+    }));
     assert!(
-        detail.notes.iter().any(|n| {
-            n.kind == NoteKind::Decision
-                && n.agent.as_str() == "dispatch:mac-pro"
-                && n.text
-                    .starts_with("decision: review: fail (conflict rework)")
-                && n.text.contains(&pr_url)
-                && n.text.contains("9999aaaa9999")
-        }),
-        "expected Trail Rule review: fail (conflict rework) note: {:?}",
-        detail.notes
-    );
-    assert!(
-        runner
+        legacy_runner
             .spawns()
             .iter()
-            .all(|s| !s.spec.title.starts_with("review ")),
-        "legacy path must not spawn a review judge for a CONFLICTING/DIRTY PR: {:?}",
-        runner.spawns()
+            .all(|s| !s.spec.title.starts_with("review "))
     );
 }
 
@@ -6660,16 +6203,19 @@ async fn t3_list_hold_alerts_telegram_once_across_daemon_and_server_restarts() {
 }
 
 #[tokio::test]
-async fn pull_review_bounces_failed_checks_at_zero_llm_cost_with_trail_rule_note() {
+async fn pull_review_bounces_failed_checks_including_behind_without_updating_branch() {
     let server = TestServer::start().await;
-    let board = server.create_autopilot_board("factory", 2).await;
+    let board = server.create_autopilot_board("factory", 4).await;
 
-    let pr_url = format!("https://{REPO}/pull/10361");
-    let head_oid = "deadbeef0123456789abcdef0123456789abcdef";
+    let pr_fail = format!("https://{REPO}/pull/10361");
+    let head_fail = "deadbeef0123456789abcdef0123456789abcdef";
+    let pr_behind_fail = format!("https://{REPO}/pull/10368");
+    let head_behind = "feedface0123456789abcdef0123456789abcdef";
+
     let shared_gh = FakeGh::default();
     let mut failed_pr = open_pr(
-        &pr_url,
-        head_oid,
+        &pr_fail,
+        head_fail,
         MergeState::Waits,
         Checks::Failed(vec!["rust".to_owned(), "CodeQL".to_owned()]),
     );
@@ -6677,783 +6223,9 @@ async fn pull_review_bounces_failed_checks_at_zero_llm_cost_with_trail_rule_note
     failed_pr.head_ref = "task/ci-fail-1036".to_owned();
     shared_gh.put(failed_pr);
 
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 0, Some(shared_gh));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-
-    let worker_agent: AgentId = "claude:worker-1036-fail".parse().unwrap();
-    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            device: "mac-pro".parse().unwrap(),
-            runtime: Runtime::Claude,
-            role: AgentRole::Worker,
-            repo: Some(REPO.to_owned()),
-            branch: Some("task/ci-fail-1036".to_owned()),
-            cwd: None,
-            title: None,
-            forked_from: None,
-            native_ids: BTreeMap::new(),
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-
-    let task_id = server
-        .add_ready_task(&board, "Task with failing CI on draft PR")
-        .await;
-    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-    worker_client
-        .add_note(
-            &task_id,
-            &AddNote {
-                agent: worker_agent.clone(),
-                kind: NoteKind::Note,
-                text: format!("Opened draft PR: {pr_url}"),
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .update_task(
-            &task_id,
-            &UpdateTask {
-                status: Some(TaskStatus::Review),
-                ..update_task_base(worker_agent.clone(), claimed.version)
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-
-    let review_runs = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
-            kind: Some(RunKind::Review),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(review_runs.len(), 1, "{review_runs:?}");
-    assert_eq!(review_runs[0].state, RunState::Cancelled);
-    assert!(
-        review_runs[0].started_at.is_none(),
-        "bounced review must never start an LLM session"
-    );
-    let outcome = review_runs[0].outcome.as_ref().unwrap();
-    assert_eq!(outcome["status"], "failed_checks_bounced");
-    assert_eq!(outcome["skipped_llm"], true);
-    assert_eq!(outcome["pr_url"], pr_url);
-    assert_eq!(outcome["head_oid"], head_oid);
-    assert_eq!(
-        outcome["failed_checks"],
-        serde_json::json!(["rust", "CodeQL"])
-    );
-
-    let detail = server.user_client().task(&task_id).await.unwrap();
-    assert_eq!(detail.task.status, TaskStatus::Open);
-    assert!(detail.task.owner.is_none());
-    let fail_note = detail
-        .notes
-        .iter()
-        .find(|n| {
-            n.kind == NoteKind::Decision
-                && n.agent.as_str() == "dispatch:mac-pro"
-                && n.text
-                    .starts_with("decision: review: fail (failed CI checks)")
-        })
-        .unwrap_or_else(|| panic!("expected Trail Rule failed CI note: {:?}", detail.notes));
-    assert!(fail_note.text.contains(&pr_url), "{}", fail_note.text);
-    assert!(fail_note.text.contains(head_oid), "{}", fail_note.text);
-    assert!(
-        fail_note.text.contains("rust, CodeQL"),
-        "{}",
-        fail_note.text
-    );
-
-    // Zero Review LLM spawns occurred; the reopened task routed straight to a Worker rework run.
-    let spawns = mac_pro.runner.spawns();
-    assert_eq!(spawns.len(), 1, "{spawns:?}");
-    assert!(
-        !spawns[0].spec.title.starts_with("review "),
-        "must not spawn LLM review on red CI: {:?}",
-        spawns[0]
-    );
-}
-
-#[tokio::test]
-async fn pull_review_defers_pending_ci_without_starving_siblings_and_respects_wait_cap() {
-    let server = TestServer::start().await;
-    let board = server.create_autopilot_board("factory", 4).await;
-
-    let pr_pending_url = format!("https://{REPO}/pull/10362");
-    let pr_green_url = format!("https://{REPO}/pull/10363");
-    let pr_stuck_url = format!("https://{REPO}/pull/10364");
-    let pending_oid = "1111222233334444555566667777888899990000";
-    let green_oid = "aaaa222233334444555566667777888899990000";
-    let stuck_oid = "bbbb222233334444555566667777888899990000";
-
-    let shared_gh = FakeGh::default();
-    let mut pr_pending = open_pr(
-        &pr_pending_url,
-        pending_oid,
-        MergeState::Waits,
-        Checks::Pending,
-    );
-    pr_pending.draft = true;
-    shared_gh.put(pr_pending);
-
-    let mut pr_green = open_pr(&pr_green_url, green_oid, MergeState::Clean, Checks::Passed);
-    pr_green.passed_checks = vec!["rust".to_owned(), "web".to_owned()];
-    shared_gh.put(pr_green);
-
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 16, 0, Some(shared_gh.clone()));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-
-    let worker_agent: AgentId = "claude:worker-1036-pend".parse().unwrap();
-    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            device: "mac-pro".parse().unwrap(),
-            runtime: Runtime::Claude,
-            role: AgentRole::Worker,
-            repo: Some(REPO.to_owned()),
-            branch: Some("task/ci-pending".to_owned()),
-            cwd: None,
-            title: None,
-            forked_from: None,
-            native_ids: BTreeMap::new(),
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-
-    let park_task = |title: &str, url: &str| {
-        let server_ref = &server;
-        let board_ref = &board;
-        let wc = worker_client.clone();
-        let wa = worker_agent.clone();
-        let title = title.to_owned();
-        let url = url.to_owned();
-        async move {
-            let tid = server_ref.add_ready_task(board_ref, &title).await;
-            let claimed = wc.task_action(&tid, "claim").await.unwrap();
-            wc.add_note(
-                &tid,
-                &AddNote {
-                    agent: wa.clone(),
-                    kind: NoteKind::Note,
-                    text: format!("pr: {url}"),
-                },
-            )
-            .await
-            .unwrap();
-            wc.update_task(
-                &tid,
-                &UpdateTask {
-                    status: Some(TaskStatus::Review),
-                    ..update_task_base(wa, claimed.version)
-                },
-            )
-            .await
-            .unwrap();
-            tid
-        }
-    };
-
-    let t_pending = park_task("Pending CI PR", &pr_pending_url).await;
-    let t_green = park_task("Green CI sibling PR", &pr_green_url).await;
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    // Tick 1 (t0): t_pending defers at $0 (`review_ci_pending`), while sibling t_green STILL
-    // spawns its LLM review in the same tick with `ci_verified_head` in pre-packed context!
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-
-    let pending_runs = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(t_pending.clone()),
-            kind: Some(RunKind::Review),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(pending_runs.len(), 1, "{pending_runs:?}");
-    assert_eq!(pending_runs[0].state, RunState::Cancelled);
-    assert_eq!(
-        pending_runs[0].outcome.as_ref().unwrap()["status"],
-        "review_ci_pending"
-    );
-
-    let spawns_t1 = mac_pro.runner.spawns();
-    assert_eq!(
-        spawns_t1.len(),
-        1,
-        "only green sibling should spawn Review: {spawns_t1:?}"
-    );
-    assert!(
-        spawns_t1[0].spec.title.contains(t_green.as_str()),
-        "{:?}",
-        spawns_t1[0]
-    );
-    assert!(
-        spawns_t1[0].spec.prompt.contains(&format!(
-            "ci_verified_head: {green_oid} | passed_checks: rust, web"
-        )),
-        "pre-packed review prompt must clearly surface green CI on exact headRefOid: {}",
-        spawns_t1[0].spec.prompt
-    );
-
-    // Tick 2 (t0 + 30s): inside 60s deferral cooldown -> server does NOT re-offer t_pending.
-    server.advance(TimeDelta::seconds(30));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    let pending_runs_t2 = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(t_pending.clone()),
-            kind: Some(RunKind::Review),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        pending_runs_t2.len(),
-        1,
-        "t_pending must stay in server deferral cooldown at +30s"
-    );
-
-    // Tick 3 (t0 + 65s): checks settle to Passed -> t_pending spawns Review with green CI!
-    let mut pr_settled = open_pr(
-        &pr_pending_url,
-        pending_oid,
-        MergeState::Clean,
-        Checks::Passed,
-    );
-    pr_settled.passed_checks = vec!["rust".to_owned(), "web".to_owned(), "docker".to_owned()];
-    shared_gh.put(pr_settled);
-    server.advance(TimeDelta::seconds(35));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-
-    let spawns_t3 = mac_pro.runner.spawns();
-    assert_eq!(
-        spawns_t3.len(),
-        2,
-        "t_pending should spawn once CI settles: {spawns_t3:?}"
-    );
-    assert!(
-        spawns_t3[1].spec.title.contains(t_pending.as_str()),
-        "{:?}",
-        spawns_t3[1]
-    );
-    assert!(
-        spawns_t3[1].spec.prompt.contains(&format!(
-            "ci_verified_head: {pending_oid} | passed_checks: rust, web, docker"
-        )),
-        "{}",
-        spawns_t3[1].spec.prompt
-    );
-
-    // Bounded cap expiry: a PR with permanently pending CI spawns Review once 15m cap expires.
-    let board_b = server.create_autopilot_board("factory-b", 2).await;
-    let mut pr_stuck = open_pr(&pr_stuck_url, stuck_oid, MergeState::Waits, Checks::Pending);
-    pr_stuck.draft = true;
-    shared_gh.put(pr_stuck);
-    let t_stuck = server.add_ready_task(&board_b, "Stuck CI PR").await;
-    let claimed_s = worker_client.task_action(&t_stuck, "claim").await.unwrap();
-    worker_client
-        .add_note(
-            &t_stuck,
-            &AddNote {
-                agent: worker_agent.clone(),
-                kind: NoteKind::Note,
-                text: format!("pr: {pr_stuck_url}"),
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .update_task(
-            &t_stuck,
-            &UpdateTask {
-                status: Some(TaskStatus::Review),
-                ..update_task_base(worker_agent.clone(), claimed_s.version)
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    // Immediately -> deferred at $0.
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    assert_eq!(mac_pro.runner.spawns().len(), 2);
-
-    // Advance past 15-minute wait cap -> cap expires -> spawns Review so stuck CI never deadlocks!
-    server.advance(TimeDelta::minutes(15) + TimeDelta::seconds(1));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    let spawns_stuck = mac_pro.runner.spawns();
-    assert_eq!(
-        spawns_stuck.len(),
-        3,
-        "stuck pending CI must spawn Review once wait cap expires: {spawns_stuck:?}"
-    );
-    assert!(spawns_stuck[2].spec.title.contains(t_stuck.as_str()));
-    assert!(
-        !spawns_stuck[2].spec.prompt.contains("ci_verified_head:"),
-        "pending CI must not claim ci_verified_head"
-    );
-}
-
-#[tokio::test]
-async fn pull_review_updates_behind_branch_before_review_and_bounces_on_conflict() {
-    let server = TestServer::start().await;
-    let board = server.create_autopilot_board("factory", 4).await;
-
-    let pr_behind_url = format!("https://{REPO}/pull/10365");
-    let pr_behind_conflict_url = format!("https://{REPO}/pull/10366");
-    let shared_gh = FakeGh::default();
-    shared_gh.put(open_pr(
-        &pr_behind_url,
-        "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
-        MergeState::Behind,
-        Checks::Passed,
-    ));
-
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 16, 0, Some(shared_gh.clone()));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-
-    let worker_agent: AgentId = "claude:worker-1036-beh".parse().unwrap();
-    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            device: "mac-pro".parse().unwrap(),
-            runtime: Runtime::Claude,
-            role: AgentRole::Worker,
-            repo: Some(REPO.to_owned()),
-            branch: Some("task/behind-1036".to_owned()),
-            cwd: None,
-            title: None,
-            forked_from: None,
-            native_ids: BTreeMap::new(),
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-
-    let t_behind = server.add_ready_task(&board, "Behind PR").await;
-    let claimed = worker_client.task_action(&t_behind, "claim").await.unwrap();
-    worker_client
-        .add_note(
-            &t_behind,
-            &AddNote {
-                agent: worker_agent.clone(),
-                kind: NoteKind::Note,
-                text: format!("pr: {pr_behind_url}"),
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .update_task(
-            &t_behind,
-            &UpdateTask {
-                status: Some(TaskStatus::Review),
-                ..update_task_base(worker_agent.clone(), claimed.version)
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    // 1. Behind PR calls `gh pr update-branch` deterministically at $0 and defers Review.
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    assert!(
-        shared_gh
-            .calls()
-            .iter()
-            .any(|c| c == &format!("update-branch {pr_behind_url}")),
-        "expected gh pr update-branch call: {:?}",
-        shared_gh.calls()
-    );
-    assert!(
-        mac_pro.runner.spawns().is_empty(),
-        "must not spawn LLM review right after update-branch"
-    );
-    let runs = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(t_behind.clone()),
-            kind: Some(RunKind::Review),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].state, RunState::Cancelled);
-    assert_eq!(
-        runs[0].outcome.as_ref().unwrap()["status"],
-        "review_branch_updated"
-    );
-
-    // 2. Once fresh checks settle after 60s cooldown, Review spawns normally!
-    let mut updated_pr = open_pr(
-        &pr_behind_url,
-        "ffff1111bbbb2222cccc3333dddd4444eeee5555",
-        MergeState::Clean,
-        Checks::Passed,
-    );
-    updated_pr.passed_checks = vec!["rust".to_owned()];
-    shared_gh.put(updated_pr);
-    server.advance(TimeDelta::seconds(61));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    assert_eq!(mac_pro.runner.spawns().len(), 1);
-    assert!(
-        mac_pro.runner.spawns()[0]
-            .spec
-            .title
-            .contains(t_behind.as_str())
-    );
-
-    // 3. Behind PR whose `gh pr update-branch` hits a conflict bounces directly at $0 to `open`.
-    shared_gh.conflicts.store(true, Ordering::SeqCst);
-    let mut conflict_pr = open_pr(
-        &pr_behind_conflict_url,
-        "99991111bbbb2222cccc3333dddd4444eeee5555",
-        MergeState::Behind,
-        Checks::Passed,
-    );
-    conflict_pr.head_ref = "task/behind-conflict".to_owned();
-    shared_gh.put(conflict_pr);
-
-    let board_b = server.create_autopilot_board("factory-b", 2).await;
-    let t_conflict = server
-        .add_ready_task(&board_b, "Behind PR that conflicts")
-        .await;
-    let claimed_c = worker_client
-        .task_action(&t_conflict, "claim")
-        .await
-        .unwrap();
-    worker_client
-        .add_note(
-            &t_conflict,
-            &AddNote {
-                agent: worker_agent.clone(),
-                kind: NoteKind::Note,
-                text: format!("pr: {pr_behind_conflict_url}"),
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .update_task(
-            &t_conflict,
-            &UpdateTask {
-                status: Some(TaskStatus::Review),
-                ..update_task_base(worker_agent.clone(), claimed_c.version)
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    let detail_c = server.user_client().task(&t_conflict).await.unwrap();
-    assert_eq!(detail_c.task.status, TaskStatus::Open);
-    assert!(
-        detail_c.notes.iter().any(|n| n
-            .text
-            .starts_with("decision: review: fail (conflict rework)")),
-        "expected conflict rework bounce note: {:?}",
-        detail_c.notes
-    );
-    let conflict_review_runs = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(t_conflict.clone()),
-            kind: Some(RunKind::Review),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(conflict_review_runs.len(), 1);
-    assert_eq!(conflict_review_runs[0].state, RunState::Cancelled);
-    assert_eq!(
-        conflict_review_runs[0].outcome.as_ref().unwrap()["status"],
-        "conflict_rework_bounced"
-    );
-}
-
-#[tokio::test]
-async fn pull_review_branch_update_extends_pending_ci_wait_anchor_and_clamps_at_cap() {
-    let server = TestServer::start().await;
-    let board = server.create_autopilot_board("factory", 4).await;
-
-    let pr_url = format!("https://{REPO}/pull/10367");
-    let shared_gh = FakeGh::default();
-    shared_gh.put(open_pr(
-        &pr_url,
-        "1010101010101010101010101010101010101010",
-        MergeState::Behind,
-        Checks::Passed,
-    ));
-
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 16, 0, Some(shared_gh.clone()));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-
-    let worker_agent: AgentId = "claude:worker-1036-anchor".parse().unwrap();
-    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            device: "mac-pro".parse().unwrap(),
-            runtime: Runtime::Claude,
-            role: AgentRole::Worker,
-            repo: Some(REPO.to_owned()),
-            branch: Some("task/behind-anchor".to_owned()),
-            cwd: None,
-            title: None,
-            forked_from: None,
-            native_ids: BTreeMap::new(),
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-
-    // Park task at t0 (`parked_at = t0`, default cap = 15m).
-    let t0 = server.now();
-    let task_id = server
-        .add_ready_task(&board, "Behind PR needing extended CI wait")
-        .await;
-    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-    worker_client
-        .add_note(
-            &task_id,
-            &AddNote {
-                agent: worker_agent.clone(),
-                kind: NoteKind::Note,
-                text: format!("pr: {pr_url}"),
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .update_task(
-            &task_id,
-            &UpdateTask {
-                status: Some(TaskStatus::Review),
-                ..update_task_base(worker_agent.clone(), claimed.version)
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    // 1. At t0 + 10m, PR is MergeState::Behind -> daemon calls `gh pr update-branch` and
-    //    cancels the pre-review run on TestServer, emitting a real `EventType::RunCancelled`
-    //    carrying `REVIEW_BRANCH_UPDATED_REASON_PREFIX`.
-    server.advance(TimeDelta::minutes(10));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    assert!(
-        mac_pro.runner.spawns().is_empty(),
-        "must defer after branch update"
-    );
-
-    // 2. Fresh CI runs are now pending. Advance to t0 + 16m (past original parked_at + 15m,
-    //    but inside extended anchor `(t0 + 10m) + 15m = t0 + 25m`). Must STILL defer at $0!
-    shared_gh.put(open_pr(
-        &pr_url,
-        "2020202020202020202020202020202020202020",
-        MergeState::Waits,
-        Checks::Pending,
-    ));
-    server.advance(TimeDelta::minutes(6));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    assert!(
-        mac_pro.runner.spawns().is_empty(),
-        "BranchUpdated RunCancelled event must extend pending-CI wait window past parked_at + 15m"
-    );
-    let runs = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
-            kind: Some(RunKind::Review),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    let latest_wait = runs
-        .iter()
-        .find(|r| {
-            r.outcome
-                .as_ref()
-                .and_then(|o| o.get("status"))
-                .and_then(serde_json::Value::as_str)
-                == Some("review_ci_pending")
-        })
-        .expect("expected review_ci_pending run after branch update");
-    assert_eq!(
-        latest_wait.outcome.as_ref().unwrap()["wait_until"],
-        (t0 + TimeDelta::minutes(25)).to_rfc3339()
-    );
-
-    // 3. A second branch update at t0 + 20m (past `parked_at + 15m`) must clamp anchor at
-    //    `parked_at + 15m` -> `wait_until = t0 + 30m` (never deadlocks).
-    shared_gh.put(open_pr(
-        &pr_url,
-        "3030303030303030303030303030303030303030",
-        MergeState::Behind,
-        Checks::Pending,
-    ));
-    server.advance(TimeDelta::minutes(4)); // t0 + 20m
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    assert!(mac_pro.runner.spawns().is_empty());
-
-    shared_gh.put(open_pr(
-        &pr_url,
-        "4040404040404040404040404040404040404040",
-        MergeState::Waits,
-        Checks::Pending,
-    ));
-    server.advance(TimeDelta::minutes(9)); // t0 + 29m (still < clamped t0 + 30m)
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    assert!(
-        mac_pro.runner.spawns().is_empty(),
-        "clamped wait window must still defer at t0 + 29m"
-    );
-    let runs_clamped = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
-            kind: Some(RunKind::Review),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        runs_clamped[0].outcome.as_ref().unwrap()["wait_until"],
-        (t0 + TimeDelta::minutes(30)).to_rfc3339()
-    );
-
-    // 4. At t0 + 30m + 1s (past clamped cap), Review finally spawns!
-    server.advance(TimeDelta::minutes(1) + TimeDelta::seconds(1));
-    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
-    mac_pro.daemon.reconcile(server.now()).await.unwrap();
-    assert_eq!(
-        mac_pro.runner.spawns().len(),
-        1,
-        "clamped pending-CI cap must expire at parked_at + 2*cap and spawn Review"
-    );
-    assert!(
-        mac_pro.runner.spawns()[0]
-            .spec
-            .title
-            .contains(task_id.as_str())
-    );
-}
-
-#[tokio::test]
-async fn pull_review_bounces_behind_pr_with_failed_checks_without_updating_branch() {
-    let server = TestServer::start().await;
-    let board = server.create_autopilot_board("factory", 2).await;
-
-    let pr_url = format!("https://{REPO}/pull/10368");
-    let head_oid = "feedface0123456789abcdef0123456789abcdef";
-    let shared_gh = FakeGh::default();
     let mut behind_failed = open_pr(
-        &pr_url,
-        head_oid,
+        &pr_behind_fail,
+        head_behind,
         MergeState::Behind,
         Checks::Failed(vec!["rust".to_owned(), "CodeQL".to_owned()]),
     );
@@ -7464,63 +6236,39 @@ async fn pull_review_bounces_behind_pr_with_failed_checks_without_updating_branc
     let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 0, Some(shared_gh.clone()));
     assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
 
-    let worker_agent: AgentId = "claude:worker-1036-behfail".parse().unwrap();
-    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            device: "mac-pro".parse().unwrap(),
-            runtime: Runtime::Claude,
-            role: AgentRole::Worker,
-            repo: Some(REPO.to_owned()),
-            branch: Some("task/behind-red-ci".to_owned()),
-            cwd: None,
-            title: None,
-            forked_from: None,
-            native_ids: BTreeMap::new(),
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-
-    let task_id = server.add_ready_task(&board, "Behind PR with red CI").await;
-    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-    worker_client
-        .add_note(
-            &task_id,
-            &AddNote {
-                agent: worker_agent.clone(),
-                kind: NoteKind::Note,
-                text: format!("Opened draft PR: {pr_url}"),
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .update_task(
-            &task_id,
-            &UpdateTask {
-                status: Some(TaskStatus::Review),
-                ..update_task_base(worker_agent.clone(), claimed.version)
-            },
-        )
-        .await
-        .unwrap();
-    worker_client
-        .set_state(
+    let worker_agent: AgentId = "claude:worker-1036-fail".parse().unwrap();
+    let worker_client = server
+        .register_worker(
+            &mac_pro.token,
+            "mac-pro",
             &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
+            Runtime::Claude,
+            Some("task/ci-fail-1036"),
+            None,
         )
-        .await
-        .unwrap();
+        .await;
+
+    let t_fail = server
+        .park_review_task(
+            &board,
+            &worker_client,
+            &worker_agent,
+            "Task with failing CI on draft PR",
+            &format!("Opened draft PR: {pr_fail}"),
+        )
+        .await;
+    let t_behind = server
+        .park_review_task(
+            &board,
+            &worker_client,
+            &worker_agent,
+            "Behind PR with red CI",
+            &format!("Opened draft PR: {pr_behind_fail}"),
+        )
+        .await;
+    server
+        .set_agent_state(&worker_client, &worker_agent, AgentState::Ended, None)
+        .await;
 
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
 
@@ -7534,37 +6282,419 @@ async fn pull_review_bounces_behind_pr_with_failed_checks_without_updating_branc
         shared_gh.calls()
     );
 
-    let review_runs = server
-        .user_client()
-        .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
-            kind: Some(RunKind::Review),
-            ..RunFilter::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(review_runs.len(), 1, "{review_runs:?}");
-    assert_eq!(review_runs[0].state, RunState::Cancelled);
-    assert_eq!(
-        review_runs[0].outcome.as_ref().unwrap()["status"],
-        "failed_checks_bounced"
-    );
+    for (tid, pr_url, head_oid) in [
+        (&t_fail, &pr_fail, head_fail),
+        (&t_behind, &pr_behind_fail, head_behind),
+    ] {
+        let review_runs = server
+            .user_client()
+            .list_runs(&RunFilter {
+                task: Some(tid.clone()),
+                kind: Some(RunKind::Review),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(review_runs.len(), 1, "{review_runs:?}");
+        assert_eq!(review_runs[0].state, RunState::Cancelled);
+        assert!(review_runs[0].started_at.is_none());
+        let outcome = review_runs[0].outcome.as_ref().unwrap();
+        assert_eq!(outcome["status"], "failed_checks_bounced");
+        assert_eq!(outcome["skipped_llm"], true);
+        assert_eq!(outcome["pr_url"], *pr_url);
+        assert_eq!(outcome["head_oid"], head_oid);
+        assert_eq!(
+            outcome["failed_checks"],
+            serde_json::json!(["rust", "CodeQL"])
+        );
 
-    let detail = server.user_client().task(&task_id).await.unwrap();
-    assert_eq!(detail.task.status, TaskStatus::Open);
-    assert!(detail.notes.iter().any(|n| {
-        n.kind == NoteKind::Decision
-            && n.text
-                .starts_with("decision: review: fail (failed CI checks)")
-            && n.text.contains(&pr_url)
-            && n.text.contains(head_oid)
-            && n.text.contains("rust, CodeQL")
-    }));
+        let detail = server.user_client().task(tid).await.unwrap();
+        assert_eq!(detail.task.status, TaskStatus::Open);
+        assert!(detail.task.owner.is_none());
+        assert!(detail.notes.iter().any(|n| {
+            n.kind == NoteKind::Decision
+                && n.agent.as_str() == "dispatch:mac-pro"
+                && n.text
+                    .starts_with("decision: review: fail (failed CI checks)")
+                && n.text.contains(pr_url.as_str())
+                && n.text.contains(head_oid)
+                && n.text.contains("rust, CodeQL")
+        }));
+    }
 
-    // Zero Review LLM spawns occurred (only the reopened Worker rework run).
+    // Zero Review LLM spawns occurred; both reopened tasks routed to Worker rework runs.
     let spawns = mac_pro.runner.spawns();
-    assert_eq!(spawns.len(), 1, "{spawns:?}");
-    assert!(!spawns[0].spec.title.starts_with("review "));
+    assert_eq!(spawns.len(), 2, "{spawns:?}");
+    assert!(spawns.iter().all(|s| !s.spec.title.starts_with("review ")));
+}
+
+#[tokio::test]
+async fn pull_review_defers_pending_ci_updates_behind_branch_and_clamps_extended_wait_cap() {
+    let server = TestServer::start().await;
+    let board_a = server.create_autopilot_board("factory-a", 4).await;
+    let board_b = server.create_autopilot_board("factory-b", 4).await;
+    let board_c = server.create_autopilot_board("factory-c", 4).await;
+    let board_d = server.create_autopilot_board("factory-d", 4).await;
+
+    let pr_pending = format!("https://{REPO}/pull/10362");
+    let pr_green = format!("https://{REPO}/pull/10363");
+    let pr_stuck = format!("https://{REPO}/pull/10364");
+    let pr_behind = format!("https://{REPO}/pull/10365");
+    let pr_behind_conflict = format!("https://{REPO}/pull/10366");
+    let pr_anchor = format!("https://{REPO}/pull/10367");
+    let pending_oid = "1111222233334444555566667777888899990000";
+    let green_oid = "aaaa222233334444555566667777888899990000";
+    let stuck_oid = "bbbb222233334444555566667777888899990000";
+
+    let shared_gh = FakeGh::default();
+    let mut pr_p = open_pr(&pr_pending, pending_oid, MergeState::Waits, Checks::Pending);
+    pr_p.draft = true;
+    shared_gh.put(pr_p);
+    let mut pr_g = open_pr(&pr_green, green_oid, MergeState::Clean, Checks::Passed);
+    pr_g.passed_checks = vec!["rust".to_owned(), "web".to_owned()];
+    shared_gh.put(pr_g);
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 32, 0, Some(shared_gh.clone()));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+
+    let worker_agent: AgentId = "claude:worker-1036-pend".parse().unwrap();
+    let worker_client = server
+        .register_worker(
+            &mac_pro.token,
+            "mac-pro",
+            &worker_agent,
+            Runtime::Claude,
+            Some("task/ci-pending"),
+            None,
+        )
+        .await;
+
+    // 1. Pending CI defers at $0 without starving green sibling, obeys 60s cooldown, spawns
+    //    when checks settle, and spawns stuck pending CI after 15m cap.
+    Box::pin(async {
+        let t_pending = server
+            .park_review_task(
+                &board_a,
+                &worker_client,
+                &worker_agent,
+                "Pending CI PR",
+                &format!("pr: {pr_pending}"),
+            )
+            .await;
+        let t_green = server
+            .park_review_task(
+                &board_a,
+                &worker_client,
+                &worker_agent,
+                "Green CI sibling PR",
+                &format!("pr: {pr_green}"),
+            )
+            .await;
+        server
+            .set_agent_state(&worker_client, &worker_agent, AgentState::Ended, None)
+            .await;
+
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        let pending_runs = server
+            .user_client()
+            .list_runs(&RunFilter {
+                task: Some(t_pending.clone()),
+                kind: Some(RunKind::Review),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (pending_runs.len(), pending_runs[0].state),
+            (1, RunState::Cancelled)
+        );
+        assert_eq!(
+            pending_runs[0].outcome.as_ref().unwrap()["status"],
+            "review_ci_pending"
+        );
+        let spawns_t1 = mac_pro.runner.spawns();
+        assert_eq!(spawns_t1.len(), 1);
+        assert!(spawns_t1[0].spec.title.contains(t_green.as_str()));
+        assert!(spawns_t1[0].spec.prompt.contains(&format!(
+            "ci_verified_head: {green_oid} | passed_checks: rust, web"
+        )));
+
+        server.advance(TimeDelta::seconds(30));
+        assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        assert_eq!(
+            server
+                .user_client()
+                .list_runs(&RunFilter {
+                    task: Some(t_pending.clone()),
+                    kind: Some(RunKind::Review),
+                    ..RunFilter::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mut pr_settled = open_pr(&pr_pending, pending_oid, MergeState::Clean, Checks::Passed);
+        pr_settled.passed_checks = vec!["rust".to_owned(), "web".to_owned(), "docker".to_owned()];
+        shared_gh.put(pr_settled);
+        server.advance(TimeDelta::seconds(35));
+        assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        let spawns_t3 = mac_pro.runner.spawns();
+        assert_eq!(spawns_t3.len(), 2);
+        assert!(spawns_t3[1].spec.title.contains(t_pending.as_str()));
+        assert!(spawns_t3[1].spec.prompt.contains(&format!(
+            "ci_verified_head: {pending_oid} | passed_checks: rust, web, docker"
+        )));
+
+        let mut pr_s = open_pr(&pr_stuck, stuck_oid, MergeState::Waits, Checks::Pending);
+        pr_s.draft = true;
+        shared_gh.put(pr_s);
+        let t_stuck = server
+            .park_review_task(
+                &board_b,
+                &worker_client,
+                &worker_agent,
+                "Stuck CI PR",
+                &format!("pr: {pr_stuck}"),
+            )
+            .await;
+        server
+            .set_agent_state(&worker_client, &worker_agent, AgentState::Ended, None)
+            .await;
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        assert_eq!(mac_pro.runner.spawns().len(), 2);
+        server.advance(TimeDelta::minutes(15) + TimeDelta::seconds(1));
+        assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        let spawns_stuck = mac_pro.runner.spawns();
+        assert_eq!(spawns_stuck.len(), 3);
+        assert!(spawns_stuck[2].spec.title.contains(t_stuck.as_str()));
+        assert!(!spawns_stuck[2].spec.prompt.contains("ci_verified_head:"));
+    })
+    .await;
+
+    // 2. Behind PR updates branch at $0 and defers, spawns once green after 60s cooldown,
+    //    and bounces to open on update-branch conflict.
+    Box::pin(async {
+        shared_gh.put(open_pr(
+            &pr_behind,
+            "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+            MergeState::Behind,
+            Checks::Passed,
+        ));
+        let t_behind = server
+            .park_review_task(
+                &board_c,
+                &worker_client,
+                &worker_agent,
+                "Behind PR",
+                &format!("pr: {pr_behind}"),
+            )
+            .await;
+        server
+            .set_agent_state(&worker_client, &worker_agent, AgentState::Ended, None)
+            .await;
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        assert!(
+            shared_gh
+                .calls()
+                .iter()
+                .any(|c| c == &format!("update-branch {pr_behind}"))
+        );
+        assert_eq!(mac_pro.runner.spawns().len(), 3);
+        let b_runs = server
+            .user_client()
+            .list_runs(&RunFilter {
+                task: Some(t_behind.clone()),
+                kind: Some(RunKind::Review),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!((b_runs.len(), b_runs[0].state), (1, RunState::Cancelled));
+        assert_eq!(
+            b_runs[0].outcome.as_ref().unwrap()["status"],
+            "review_branch_updated"
+        );
+
+        let mut updated_pr = open_pr(
+            &pr_behind,
+            "ffff1111bbbb2222cccc3333dddd4444eeee5555",
+            MergeState::Clean,
+            Checks::Passed,
+        );
+        updated_pr.passed_checks = vec!["rust".to_owned()];
+        shared_gh.put(updated_pr);
+        server.advance(TimeDelta::seconds(61));
+        assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        assert_eq!(mac_pro.runner.spawns().len(), 4);
+        assert!(
+            mac_pro.runner.spawns()[3]
+                .spec
+                .title
+                .contains(t_behind.as_str())
+        );
+
+        shared_gh.conflicts.store(true, Ordering::SeqCst);
+        let mut conflict_pr = open_pr(
+            &pr_behind_conflict,
+            "99991111bbbb2222cccc3333dddd4444eeee5555",
+            MergeState::Behind,
+            Checks::Passed,
+        );
+        conflict_pr.head_ref = "task/behind-conflict".to_owned();
+        shared_gh.put(conflict_pr);
+        let t_conflict = server
+            .park_review_task(
+                &board_c,
+                &worker_client,
+                &worker_agent,
+                "Behind PR that conflicts",
+                &format!("pr: {pr_behind_conflict}"),
+            )
+            .await;
+        server
+            .set_agent_state(&worker_client, &worker_agent, AgentState::Ended, None)
+            .await;
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        let detail_c = server.user_client().task(&t_conflict).await.unwrap();
+        assert_eq!(detail_c.task.status, TaskStatus::Open);
+        assert!(detail_c.notes.iter().any(|n| {
+            n.text
+                .starts_with("decision: review: fail (conflict rework)")
+        }));
+        let cruns = server
+            .user_client()
+            .list_runs(&RunFilter {
+                task: Some(t_conflict.clone()),
+                kind: Some(RunKind::Review),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!((cruns.len(), cruns[0].state), (1, RunState::Cancelled));
+        assert_eq!(
+            cruns[0].outcome.as_ref().unwrap()["status"],
+            "conflict_rework_bounced"
+        );
+        shared_gh.conflicts.store(false, Ordering::SeqCst);
+    })
+    .await;
+
+    // 3. Branch update extends pending-CI wait anchor (`t_anchor + 10m + 15m = t_anchor + 25m`),
+    //    second update clamps at `t_anchor + 2*15m = t_anchor + 30m`, and spawns at `+30m + 1s`.
+    Box::pin(async {
+        shared_gh.put(open_pr(
+            &pr_anchor,
+            "1010101010101010101010101010101010101010",
+            MergeState::Behind,
+            Checks::Passed,
+        ));
+        let t_anchor_time = server.now();
+        let t_anchor = server
+            .park_review_task(
+                &board_d,
+                &worker_client,
+                &worker_agent,
+                "Behind PR needing extended CI wait",
+                &format!("pr: {pr_anchor}"),
+            )
+            .await;
+        server
+            .set_agent_state(&worker_client, &worker_agent, AgentState::Ended, None)
+            .await;
+        let spawns_before_anchor = mac_pro.runner.spawns().len();
+
+        server.advance(TimeDelta::minutes(10));
+        assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        assert_eq!(mac_pro.runner.spawns().len(), spawns_before_anchor);
+
+        shared_gh.put(open_pr(
+            &pr_anchor,
+            "2020202020202020202020202020202020202020",
+            MergeState::Waits,
+            Checks::Pending,
+        ));
+        server.advance(TimeDelta::minutes(6)); // +16m
+        assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        assert_eq!(mac_pro.runner.spawns().len(), spawns_before_anchor);
+        let runs_ext = server
+            .user_client()
+            .list_runs(&RunFilter {
+                task: Some(t_anchor.clone()),
+                kind: Some(RunKind::Review),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap();
+        let latest_wait = runs_ext
+            .iter()
+            .find(|r| {
+                r.outcome
+                    .as_ref()
+                    .and_then(|o| o.get("status"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("review_ci_pending")
+            })
+            .unwrap();
+        assert_eq!(
+            latest_wait.outcome.as_ref().unwrap()["wait_until"],
+            (t_anchor_time + TimeDelta::minutes(25)).to_rfc3339()
+        );
+
+        shared_gh.put(open_pr(
+            &pr_anchor,
+            "3030303030303030303030303030303030303030",
+            MergeState::Behind,
+            Checks::Pending,
+        ));
+        server.advance(TimeDelta::minutes(4)); // +20m
+        assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        assert_eq!(mac_pro.runner.spawns().len(), spawns_before_anchor);
+
+        shared_gh.put(open_pr(
+            &pr_anchor,
+            "4040404040404040404040404040404040404040",
+            MergeState::Waits,
+            Checks::Pending,
+        ));
+        server.advance(TimeDelta::minutes(9)); // +29m
+        assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        assert_eq!(mac_pro.runner.spawns().len(), spawns_before_anchor);
+        let runs_clamped = server
+            .user_client()
+            .list_runs(&RunFilter {
+                task: Some(t_anchor.clone()),
+                kind: Some(RunKind::Review),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runs_clamped[0].outcome.as_ref().unwrap()["wait_until"],
+            (t_anchor_time + TimeDelta::minutes(30)).to_rfc3339()
+        );
+
+        server.advance(TimeDelta::minutes(1) + TimeDelta::seconds(1)); // +30m + 1s
+        assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+        mac_pro.daemon.reconcile(server.now()).await.unwrap();
+        assert_eq!(mac_pro.runner.spawns().len(), spawns_before_anchor + 1);
+        assert!(
+            mac_pro.runner.spawns()[spawns_before_anchor]
+                .spec
+                .title
+                .contains(t_anchor.as_str())
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -8939,7 +8069,7 @@ async fn renew_runs_cancels_waiting_external_worker_when_task_paused_auto_false_
 }
 
 #[tokio::test]
-async fn reconcile_preserves_waiting_worker_on_paused_task_until_pending_sticky_wakes_delivered() {
+async fn reconcile_preserves_waiting_worker_on_paused_task_for_sticky_wakes_and_quota_pause() {
     use board::local_db::LocalRunRecord;
     use board_proto::SteerRunRequest;
 
@@ -8977,56 +8107,80 @@ async fn reconcile_preserves_waiting_worker_on_paused_task_until_pending_sticky_
     .with_clock(Arc::new(move || clock_ref.now()));
     mac_air.daemon.send_heartbeat(server.now()).await.unwrap();
 
-    let task_id = server
+    let create_untracked_t3 = |agent: AgentId, task: TaskId, session: String| {
+        let air_client = server.device_client(&mac_air.token, None);
+        let board = board.clone();
+        async move {
+            let run = air_client
+                .create_run(&CreateRun {
+                    task_id: Some(task),
+                    board: Some(board),
+                    kind: RunKind::Worker,
+                    origin: RunOrigin::Managed,
+                    device: "mac-air".parse().unwrap(),
+                    runner: "t3".into(),
+                    agent_id: Some(agent),
+                    state: Some(RunState::Running),
+                    lease_ttl_secs: Some(600),
+                    lease_expires_at: None,
+                    worktree_branch: None,
+                    cwd: None,
+                    title: Some(format!("untracked {session}")),
+                    attach_hint: None,
+                    cost_units: 2,
+                    policy_version: None,
+                    conflict_keys: Vec::new(),
+                })
+                .await
+                .unwrap();
+            air_client
+                .update_run(
+                    &run.id,
+                    &UpdateRun {
+                        state: Some(RunState::WaitingExternal),
+                        lease_ttl_secs: Some(600),
+                        ..UpdateRun::default()
+                    },
+                )
+                .await
+                .unwrap();
+            run.id
+        }
+    };
+
+    // --- Phase 1: Pending sticky wakes (answered ask, steer, untracked t3) ---
+    let task1 = server
         .add_ready_task(&board, "Paused auto=false task with incoming wakes")
         .await;
-
-    // 1. Daemon claims and spawns a managed ACP worker.
     server.advance(TimeDelta::seconds(5));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
-    let spawns = mac_air.runner.spawns();
-    assert_eq!(spawns.len(), 1);
-    let native_id = spawns[0].handle.native_id.clone();
-    let worker_runs = user
+    let native1 = mac_air.runner.spawns()[0].handle.native_id.clone();
+    let r1 = user
         .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
+            task: Some(task1.clone()),
             kind: Some(RunKind::Worker),
             ..RunFilter::default()
         })
         .await
         .unwrap();
-    assert_eq!(worker_runs.len(), 1);
-    let run_id = worker_runs[0].id.clone();
-    let worker_agent = worker_runs[0]
-        .agent_id
-        .clone()
-        .expect("worker run should carry agent_id");
-
-    // Worker claims task, files an ask, parks task `blocked` with `auto = false`, and goes Idle.
-    let worker_client = server.device_client(&mac_air.token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            runtime: Runtime::Antigravity,
-            device: "mac-air".parse().unwrap(),
-            role: AgentRole::Worker,
-            title: Some("vps worker".into()),
-            repo: Some(REPO.into()),
-            branch: None,
-            cwd: None,
-            native_ids: BTreeMap::new(),
-            forked_from: None,
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-    let ask = worker_client
+    let run1 = r1[0].id.clone();
+    let agent1 = r1[0].agent_id.clone().unwrap();
+    let wc1 = server
+        .register_worker(
+            &mac_air.token,
+            "mac-air",
+            &agent1,
+            Runtime::Antigravity,
+            None,
+            None,
+        )
+        .await;
+    let c1 = wc1.task_action(&task1, "claim").await.unwrap();
+    let ask = wc1
         .create_ask(&CreateAsk {
-            agent: worker_agent.clone(),
+            agent: agent1.clone(),
             board: board.clone(),
-            task: Some(task_id.clone()),
+            task: Some(task1.clone()),
             kind: board_proto::AskKind::Decision,
             question: "Pause or keep going?".into(),
             options: vec!["Keep going".into(), "Pause".into()],
@@ -9035,74 +8189,49 @@ async fn reconcile_preserves_waiting_worker_on_paused_task_until_pending_sticky_
         })
         .await
         .unwrap();
-    worker_client
-        .update_task(
-            &task_id,
-            &UpdateTask {
-                status: Some(TaskStatus::Blocked),
-                auto: Some(false),
-                blocked_reason: Some(format!("waiting on ask #{}", ask.ask.id)),
-                ..update_task_base(worker_agent.clone(), claimed.version)
-            },
-        )
-        .await
-        .unwrap();
-    mac_air.runner.set_status(
-        &native_id,
-        RunnerStatus {
-            state: RunnerState::Idle,
-            runnable: true,
-            busy: false,
-            runs: Some(1),
-            workdir: None,
-            reason: None,
-            runtime: None,
+    wc1.update_task(
+        &task1,
+        &UpdateTask {
+            status: Some(TaskStatus::Blocked),
+            auto: Some(false),
+            blocked_reason: Some(format!("waiting on ask #{}", ask.ask.id)),
+            ..update_task_base(agent1.clone(), c1.version)
         },
-    );
+    )
+    .await
+    .unwrap();
+    mac_air
+        .runner
+        .set_status(&native1, idle_runner_status(None));
 
-    // Move run to `waiting_external` via full `reconcile(now)` while the ask is open.
     server.advance(TimeDelta::seconds(15));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
     assert_eq!(
-        user.get_run(&run_id).await.unwrap().state,
+        user.get_run(&run1).await.unwrap().state,
         RunState::WaitingExternal
     );
 
-    // 2. User answers the ask (ask closes, creating an undelivered `answered` sticky wake).
-    //    Full `reconcile(now)` runs `renew_runs` BEFORE `poll_sticky_wakes`: the guard must
-    //    preserve the run during `renew_runs` and deliver the answer in `poll_sticky_wakes`!
     user.answer(ask.ask.id, "Keep going with fix")
         .await
         .unwrap();
     server.advance(TimeDelta::seconds(15));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
     assert_eq!(
-        user.get_run(&run_id).await.unwrap().state,
-        RunState::WaitingExternal,
-        "reconcile(now) must NOT cancel waiting worker before delivering answered sticky wake"
+        user.get_run(&run1).await.unwrap().state,
+        RunState::WaitingExternal
     );
-    assert!(
-        mac_air.daemon.state.managed_runs.contains_key(&run_id),
-        "worker must stay in managed_runs while answered sticky wake is delivered"
-    );
-    assert!(
-        mac_air.runner.cancels().is_empty(),
-        "runner must NOT be closed before answered sticky wake delivery"
-    );
+    assert!(mac_air.daemon.state.managed_runs.contains_key(&run1));
+    assert!(mac_air.runner.cancels().is_empty());
     assert!(
         mac_air
             .runner
             .sends()
             .iter()
-            .any(|s| s.message.text.contains("Keep going with fix")),
-        "expected answered sticky wake to be delivered in the same reconcile tick: {:?}",
-        mac_air.runner.sends()
+            .any(|s| s.message.text.contains("Keep going with fix"))
     );
 
-    // 3. Steer wake on a `blocked` + `auto = false` task with no open ask: full `reconcile(now)`
-    //    must again preserve the run through `renew_runs` and deliver the steer message!
     user.steer_run(
-        &run_id,
+        &run1,
         &SteerRunRequest {
             message: "Please save checkpoint before pausing".into(),
         },
@@ -9112,111 +8241,55 @@ async fn reconcile_preserves_waiting_worker_on_paused_task_until_pending_sticky_
     server.advance(TimeDelta::seconds(15));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
     assert_eq!(
-        user.get_run(&run_id).await.unwrap().state,
-        RunState::WaitingExternal,
-        "reconcile(now) must NOT cancel waiting worker before delivering steer sticky wake"
+        user.get_run(&run1).await.unwrap().state,
+        RunState::WaitingExternal
     );
-    assert!(
-        mac_air.runner.sends().iter().any(|s| s
-            .message
+    assert!(mac_air.runner.sends().iter().any(|s| {
+        s.message
             .text
-            .contains("Please save checkpoint before pausing")),
-        "expected steer sticky wake to be delivered in the same reconcile tick: {:?}",
-        mac_air.runner.sends()
-    );
+            .contains("Please save checkpoint before pausing")
+    }));
 
-    // 4. Untracked local run path (`reconcile_stale_local_runs`): a non-ACP worker in
-    //    `local_runs` with a pending steer wake must NOT be cancelled until delivered.
-    let untracked_agent: AgentId = "t3:untracked-wake-worker".parse().unwrap();
-    let untracked_client = server.device_client(&mac_air.token, Some(untracked_agent.clone()));
-    untracked_client
-        .register(&RegisterAgent {
-            id: untracked_agent.clone(),
-            runtime: Runtime::Claude,
-            device: "mac-air".parse().unwrap(),
-            role: AgentRole::Worker,
-            title: Some("untracked wake worker".into()),
-            repo: Some(REPO.into()),
-            branch: None,
-            cwd: None,
-            native_ids: BTreeMap::new(),
-            forked_from: None,
-            parent_agent: None,
-            wakeable: Some(true),
-        })
-        .await
-        .unwrap();
-    let untracked_task = server
+    let ut_agent1: AgentId = "t3:untracked-wake-worker".parse().unwrap();
+    let ut_wc1 = server
+        .register_worker(
+            &mac_air.token,
+            "mac-air",
+            &ut_agent1,
+            Runtime::Claude,
+            None,
+            Some(true),
+        )
+        .await;
+    let ut_task1 = server
         .add_ready_task(&board, "Untracked paused task with steer wake")
         .await;
-    let ut_claimed = untracked_client
-        .task_action(&untracked_task, "claim")
-        .await
-        .unwrap();
-    untracked_client
+    let ut_c1 = ut_wc1.task_action(&ut_task1, "claim").await.unwrap();
+    ut_wc1
         .update_task(
-            &untracked_task,
+            &ut_task1,
             &UpdateTask {
                 status: Some(TaskStatus::Blocked),
                 auto: Some(false),
                 blocked_reason: Some("paused".into()),
-                ..update_task_base(untracked_agent.clone(), ut_claimed.version)
+                ..update_task_base(ut_agent1.clone(), ut_c1.version)
             },
         )
         .await
         .unwrap();
-    let air_client = server.device_client(&mac_air.token, None);
-    let untracked_run = air_client
-        .create_run(&CreateRun {
-            task_id: Some(untracked_task.clone()),
-            board: Some(board.clone()),
-            kind: RunKind::Worker,
-            origin: RunOrigin::Managed,
-            device: "mac-air".parse().unwrap(),
-            runner: "t3".into(),
-            agent_id: Some(untracked_agent.clone()),
-            state: Some(RunState::Running),
-            lease_ttl_secs: Some(600),
-            lease_expires_at: None,
-            worktree_branch: None,
-            cwd: None,
-            title: Some("untracked t3 worker".into()),
-            attach_hint: None,
-            cost_units: 2,
-            policy_version: None,
-            conflict_keys: Vec::new(),
-        })
-        .await
-        .unwrap();
-    air_client
-        .update_run(
-            &untracked_run.id,
-            &UpdateRun {
-                state: Some(RunState::WaitingExternal),
-                lease_ttl_secs: Some(600),
-                ..UpdateRun::default()
-            },
-        )
-        .await
-        .unwrap();
-    t3_runner.set_status(
-        "t3-session-wake",
-        RunnerStatus {
-            state: RunnerState::Idle,
-            runnable: true,
-            busy: false,
-            runs: Some(1),
-            workdir: None,
-            reason: None,
-            runtime: None,
-        },
-    );
+    let ut_run1 = create_untracked_t3(
+        ut_agent1.clone(),
+        ut_task1.clone(),
+        "t3-session-wake".into(),
+    )
+    .await;
+    t3_runner.set_status("t3-session-wake", idle_runner_status(None));
     mac_air
         .daemon
         .db()
         .upsert_local_run(&LocalRunRecord {
-            run_id: untracked_run.id.as_str().to_owned(),
-            task_id: Some(untracked_task.clone()),
+            run_id: ut_run1.as_str().to_owned(),
+            task_id: Some(ut_task1.clone()),
             board: board.clone(),
             kind: "worker".into(),
             runner: "t3".into(),
@@ -9235,7 +8308,7 @@ async fn reconcile_preserves_waiting_worker_on_paused_task_until_pending_sticky_
         .unwrap();
     let steer_resp = user
         .steer_run(
-            &untracked_run.id,
+            &ut_run1,
             &SteerRunRequest {
                 message: "hold until wake acked".into(),
             },
@@ -9247,298 +8320,141 @@ async fn reconcile_preserves_waiting_worker_on_paused_task_until_pending_sticky_
             .daemon
             .reconcile_stale_local_runs(server.now())
             .await,
-        0,
-        "reconcile_stale_local_runs must preserve untracked waiting worker while sticky wake is pending"
+        0
     );
     assert_eq!(
-        user.get_run(&untracked_run.id).await.unwrap().state,
+        user.get_run(&ut_run1).await.unwrap().state,
         RunState::WaitingExternal
     );
 
-    // Ack the untracked wake; next `reconcile(now)` cancels BOTH the managed paused worker
-    // (no remaining wakes) and the untracked paused worker!
     user.ack_wake(steer_resp.wake_id).await.unwrap();
     server.advance(TimeDelta::seconds(15));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
     assert_eq!(
-        user.get_run(&run_id).await.unwrap().state,
-        RunState::Cancelled,
-        "once all sticky wakes are delivered, reconcile(now) must cancel paused auto=false worker"
+        user.get_run(&run1).await.unwrap().state,
+        RunState::Cancelled
     );
-    assert!(
-        !mac_air.daemon.state.managed_runs.contains_key(&run_id),
-        "cancelled worker must be removed from managed_runs"
-    );
+    assert!(!mac_air.daemon.state.managed_runs.contains_key(&run1));
     assert_eq!(
-        user.get_run(&untracked_run.id).await.unwrap().state,
-        RunState::Cancelled,
-        "once untracked wake is acked, reconcile(now) must cancel untracked paused worker"
+        user.get_run(&ut_run1).await.unwrap().state,
+        RunState::Cancelled
     );
-}
 
-#[tokio::test]
-async fn reconcile_preserves_quota_paused_waiting_worker_on_blocked_auto_false_task() {
-    use board::local_db::LocalRunRecord;
-
-    let server = TestServer::start().await;
-    let board = server.create_autopilot_board("vps", 1).await;
-    let user = server.user_client();
-
-    let mut mac_air = spawn_device_node(&server, "mac-air", 4, 0, None);
-    let t3_runner = FakeRunner::new("t3");
-    let clock_ref = server.clock.clone();
-    let t3_registry = RunnerRegistry::new()
-        .with_runner(Arc::new(mac_air.runner.clone()))
-        .with_runner(Arc::new(t3_runner.clone()));
-    mac_air.daemon = Daemon::new(
-        Ctx {
-            home: Home::at(mac_air._dir.path().join("home")),
-            device: "mac-air".parse().unwrap(),
-            client: server.device_client(&mac_air.token, None),
-            config: Config {
-                server: Some(server.url.clone()),
-                device: Some("mac-air".parse().unwrap()),
-                weight_units: Some(4),
-                reserve_runs: Some(0),
-                projects: BTreeMap::from([(REPO.to_owned(), mac_air.project.clone())]),
-                dispatch_mode: DispatchMode::Auto,
-                ..Config::default()
-            },
-            repo: RepoInfo::default(),
-            known: None,
-        },
-        NoopT3,
-    )
-    .with_runner_registry(t3_registry)
-    .with_gh(FakeGh::default())
-    .with_clock(Arc::new(move || clock_ref.now()));
-    mac_air.daemon.send_heartbeat(server.now()).await.unwrap();
-
-    let task_id = server
+    // --- Phase 2: Quota-paused worker (`paused_until > now`), ended with future paused_until,
+    //     untracked t3 quota-paused worker, and cancellation after `paused_until` passes ---
+    let task2 = server
         .add_ready_task(&board, "Quota-paused worker task")
         .await;
-
-    // 1. Daemon claims and spawns a managed ACP worker.
     server.advance(TimeDelta::seconds(5));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
-    let spawns = mac_air.runner.spawns();
-    assert_eq!(spawns.len(), 1);
-    let native_id = spawns[0].handle.native_id.clone();
-    let worker_runs = user
+    let spawns2 = mac_air.runner.spawns();
+    assert_eq!(spawns2.len(), 2);
+    let native2 = spawns2[1].handle.native_id.clone();
+    let r2 = user
         .list_runs(&RunFilter {
-            task: Some(task_id.clone()),
+            task: Some(task2.clone()),
             kind: Some(RunKind::Worker),
             ..RunFilter::default()
         })
         .await
         .unwrap();
-    assert_eq!(worker_runs.len(), 1);
-    let run_id = worker_runs[0].id.clone();
-    let worker_agent = worker_runs[0]
-        .agent_id
-        .clone()
-        .expect("worker run should carry agent_id");
-
-    // Worker claims task, sets task `blocked` with `auto = false` and NO open ask, sets
-    // agent `Paused` with future `paused_until`, and goes Idle.
-    let worker_client = server.device_client(&mac_air.token, Some(worker_agent.clone()));
-    worker_client
-        .register(&RegisterAgent {
-            id: worker_agent.clone(),
-            runtime: Runtime::Antigravity,
-            device: "mac-air".parse().unwrap(),
-            role: AgentRole::Worker,
-            title: Some("quota worker".into()),
-            repo: Some(REPO.into()),
-            branch: None,
-            cwd: None,
-            native_ids: BTreeMap::new(),
-            forked_from: None,
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
-    worker_client
-        .update_task(
-            &task_id,
-            &UpdateTask {
-                status: Some(TaskStatus::Blocked),
-                auto: Some(false),
-                blocked_reason: Some("waiting on usage limit reset".into()),
-                ..update_task_base(worker_agent.clone(), claimed.version)
-            },
+    let run2 = r2[0].id.clone();
+    let agent2 = r2[0].agent_id.clone().unwrap();
+    let wc2 = server
+        .register_worker(
+            &mac_air.token,
+            "mac-air",
+            &agent2,
+            Runtime::Antigravity,
+            None,
+            None,
         )
-        .await
-        .unwrap();
-    let reset_at = server.now() + TimeDelta::seconds(90);
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Paused,
-                paused_until: Some(reset_at),
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
-    mac_air.runner.set_status(
-        &native_id,
-        RunnerStatus {
-            state: RunnerState::Idle,
-            runnable: true,
-            busy: false,
-            runs: Some(1),
-            workdir: None,
-            reason: None,
-            runtime: None,
+        .await;
+    let c2 = wc2.task_action(&task2, "claim").await.unwrap();
+    wc2.update_task(
+        &task2,
+        &UpdateTask {
+            status: Some(TaskStatus::Blocked),
+            auto: Some(false),
+            blocked_reason: Some("waiting on usage limit reset".into()),
+            ..update_task_base(agent2.clone(), c2.version)
         },
-    );
+    )
+    .await
+    .unwrap();
+    let reset_at = server.now() + TimeDelta::seconds(90);
+    server
+        .set_agent_state(&wc2, &agent2, AgentState::Paused, Some(reset_at))
+        .await;
+    mac_air
+        .runner
+        .set_status(&native2, idle_runner_status(None));
 
-    // 2. Full `reconcile(now)` while `paused_until > now` must preserve the run in
-    //    `WaitingExternal` (NOT cancel it!).
+    let cancels_before = mac_air.runner.cancels().len();
     server.advance(TimeDelta::seconds(30));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
     assert_eq!(
-        user.get_run(&run_id).await.unwrap().state,
-        RunState::WaitingExternal,
-        "reconcile(now) must preserve quota-paused waiting worker while paused_until > now"
+        user.get_run(&run2).await.unwrap().state,
+        RunState::WaitingExternal
     );
-    assert!(mac_air.daemon.state.managed_runs.contains_key(&run_id));
-    assert!(mac_air.runner.cancels().is_empty());
+    assert!(mac_air.daemon.state.managed_runs.contains_key(&run2));
+    assert_eq!(mac_air.runner.cancels().len(), cancels_before);
 
-    // 3. Agent marked `Ended` while future `paused_until` is still preserved on the server:
-    //    full `reconcile(now)` must STILL preserve the run.
-    worker_client
-        .set_state(
-            &worker_agent,
-            &AgentStateUpdate {
-                state: AgentState::Ended,
-                paused_until: None,
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
+    // Agent marked Ended while future paused_until is still preserved on the server.
+    server
+        .set_agent_state(&wc2, &agent2, AgentState::Ended, None)
+        .await;
+    server.advance(TimeDelta::seconds(30));
+    mac_air.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        user.get_run(&run2).await.unwrap().state,
+        RunState::WaitingExternal
+    );
+
+    // Untracked t3 worker with `paused_until > now`.
+    let ut_agent2: AgentId = "t3:untracked-quota-worker".parse().unwrap();
+    let ut_wc2 = server
+        .register_worker(
+            &mac_air.token,
+            "mac-air",
+            &ut_agent2,
+            Runtime::Claude,
+            None,
+            Some(true),
         )
-        .await
-        .unwrap();
-    server.advance(TimeDelta::seconds(30));
-    mac_air.daemon.reconcile(server.now()).await.unwrap();
-    assert_eq!(
-        user.get_run(&run_id).await.unwrap().state,
-        RunState::WaitingExternal,
-        "reconcile(now) must preserve worker when ended agent still has future paused_until"
-    );
-
-    // 4. Untracked local run path (`reconcile_stale_local_runs`): a non-ACP worker whose
-    //    agent has `paused_until > now` must also be preserved.
-    let untracked_agent: AgentId = "t3:untracked-quota-worker".parse().unwrap();
-    let untracked_client = server.device_client(&mac_air.token, Some(untracked_agent.clone()));
-    untracked_client
-        .register(&RegisterAgent {
-            id: untracked_agent.clone(),
-            runtime: Runtime::Claude,
-            device: "mac-air".parse().unwrap(),
-            role: AgentRole::Worker,
-            title: Some("untracked quota worker".into()),
-            repo: Some(REPO.into()),
-            branch: None,
-            cwd: None,
-            native_ids: BTreeMap::new(),
-            forked_from: None,
-            parent_agent: None,
-            wakeable: Some(true),
-        })
-        .await
-        .unwrap();
-    let untracked_task = server
+        .await;
+    let ut_task2 = server
         .add_ready_task(&board, "Untracked quota-paused task")
         .await;
-    let ut_claimed = untracked_client
-        .task_action(&untracked_task, "claim")
-        .await
-        .unwrap();
-    untracked_client
+    let ut_c2 = ut_wc2.task_action(&ut_task2, "claim").await.unwrap();
+    ut_wc2
         .update_task(
-            &untracked_task,
+            &ut_task2,
             &UpdateTask {
                 status: Some(TaskStatus::Blocked),
                 auto: Some(false),
                 blocked_reason: Some("waiting on quota reset".into()),
-                ..update_task_base(untracked_agent.clone(), ut_claimed.version)
+                ..update_task_base(ut_agent2.clone(), ut_c2.version)
             },
         )
         .await
         .unwrap();
-    untracked_client
-        .set_state(
-            &untracked_agent,
-            &AgentStateUpdate {
-                state: AgentState::Paused,
-                paused_until: Some(reset_at),
-                said: None,
-                token_usage: None,
-                stop: None,
-            },
-        )
-        .await
-        .unwrap();
-    let air_client = server.device_client(&mac_air.token, None);
-    let untracked_run = air_client
-        .create_run(&CreateRun {
-            task_id: Some(untracked_task.clone()),
-            board: Some(board.clone()),
-            kind: RunKind::Worker,
-            origin: RunOrigin::Managed,
-            device: "mac-air".parse().unwrap(),
-            runner: "t3".into(),
-            agent_id: Some(untracked_agent.clone()),
-            state: Some(RunState::Running),
-            lease_ttl_secs: Some(600),
-            lease_expires_at: None,
-            worktree_branch: None,
-            cwd: None,
-            title: Some("untracked quota t3 worker".into()),
-            attach_hint: None,
-            cost_units: 2,
-            policy_version: None,
-            conflict_keys: Vec::new(),
-        })
-        .await
-        .unwrap();
-    air_client
-        .update_run(
-            &untracked_run.id,
-            &UpdateRun {
-                state: Some(RunState::WaitingExternal),
-                lease_ttl_secs: Some(600),
-                ..UpdateRun::default()
-            },
-        )
-        .await
-        .unwrap();
-    t3_runner.set_status(
-        "t3-session-quota",
-        RunnerStatus {
-            state: RunnerState::Idle,
-            runnable: true,
-            busy: false,
-            runs: Some(1),
-            workdir: None,
-            reason: None,
-            runtime: None,
-        },
-    );
+    server
+        .set_agent_state(&ut_wc2, &ut_agent2, AgentState::Paused, Some(reset_at))
+        .await;
+    let ut_run2 = create_untracked_t3(
+        ut_agent2.clone(),
+        ut_task2.clone(),
+        "t3-session-quota".into(),
+    )
+    .await;
+    t3_runner.set_status("t3-session-quota", idle_runner_status(None));
     mac_air
         .daemon
         .db()
         .upsert_local_run(&LocalRunRecord {
-            run_id: untracked_run.id.as_str().to_owned(),
-            task_id: Some(untracked_task.clone()),
+            run_id: ut_run2.as_str().to_owned(),
+            task_id: Some(ut_task2.clone()),
             board: board.clone(),
             kind: "worker".into(),
             runner: "t3".into(),
@@ -9560,28 +8476,24 @@ async fn reconcile_preserves_quota_paused_waiting_worker_on_blocked_auto_false_t
             .daemon
             .reconcile_stale_local_runs(server.now())
             .await,
-        0,
-        "reconcile_stale_local_runs must preserve untracked quota-paused worker"
+        0
     );
     assert_eq!(
-        user.get_run(&untracked_run.id).await.unwrap().state,
+        user.get_run(&ut_run2).await.unwrap().state,
         RunState::WaitingExternal
     );
 
-    // 5. Once `paused_until` has passed (still `blocked`, `auto = false`, no open ask, no
-    //    pending sticky wakes), full `reconcile(now)` cancels both runs and releases capacity.
+    // Once `paused_until` passes, reconcile cancels both runs and releases capacity.
     server.advance(TimeDelta::seconds(40));
     mac_air.daemon.reconcile(server.now()).await.unwrap();
     assert_eq!(
-        user.get_run(&run_id).await.unwrap().state,
-        RunState::Cancelled,
-        "after paused_until passes, reconcile(now) must cancel paused auto=false worker"
+        user.get_run(&run2).await.unwrap().state,
+        RunState::Cancelled
     );
-    assert!(!mac_air.daemon.state.managed_runs.contains_key(&run_id));
+    assert!(!mac_air.daemon.state.managed_runs.contains_key(&run2));
     assert_eq!(
-        user.get_run(&untracked_run.id).await.unwrap().state,
-        RunState::Cancelled,
-        "after paused_until passes, reconcile(now) must cancel untracked paused worker"
+        user.get_run(&ut_run2).await.unwrap().state,
+        RunState::Cancelled
     );
 }
 
