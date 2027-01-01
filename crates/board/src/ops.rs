@@ -4688,11 +4688,8 @@ pub async fn run_logs_transcript(ctx: &Ctx, id: &RunId, entry: Option<usize>) ->
 
 /// Writes the verbatim raw JSONL transcript for `id` directly to stdout.
 pub async fn run_logs_transcript_raw(ctx: &Ctx, id: &RunId) -> Result<()> {
-    use std::io::Write as _;
     let (raw, _, _, _) = load_run_transcript_raw(ctx, id).await?;
-    let mut stdout = std::io::stdout().lock();
-    stdout.write_all(raw.as_bytes())?;
-    stdout.flush()?;
+    crate::stdout::write_all(raw.as_bytes())?;
     Ok(())
 }
 
@@ -4707,20 +4704,20 @@ pub async fn run_logs_follow(
 ) -> Result<()> {
     use crate::sse::Eventsource as _;
     use futures_util::StreamExt as _;
-    use std::io::Write as _;
 
     let run = ctx.client.get_run(id).await?;
     if run.state.is_terminal() {
         let events = ctx.client.list_run_events(id, after_seq, limit).await?;
-        let mut stdout = std::io::stdout().lock();
         if json {
             for ev in &events {
-                writeln!(stdout, "{}", serde_json::to_string(ev)?)?;
+                let line = serde_json::to_string(ev)?;
+                if crate::stdout::write_line(&line)?.is_broken_pipe() {
+                    return Ok(());
+                }
             }
         } else {
-            writeln!(stdout, "{}", render::run_events(&run, &events))?;
+            crate::stdout::write_line(&render::run_events(&run, &events))?;
         }
-        stdout.flush()?;
         return Ok(());
     }
 
@@ -4733,20 +4730,19 @@ pub async fn run_logs_follow(
     // Skip the immediate zero-delay first tick so we only poll after 2s.
     state_poll.tick().await;
 
-    let emit_event = |rec: &RunEventRecord, last_seq: &mut i64| -> Result<()> {
-        if rec.seq <= *last_seq {
-            return Ok(());
-        }
-        *last_seq = rec.seq;
-        let mut stdout = std::io::stdout().lock();
-        if json {
-            writeln!(stdout, "{}", serde_json::to_string(rec)?)?;
-        } else {
-            writeln!(stdout, "{}", render::run_event_line(rec))?;
-        }
-        stdout.flush()?;
-        Ok(())
-    };
+    let emit_event =
+        |rec: &RunEventRecord, last_seq: &mut i64| -> Result<crate::stdout::WriteOutcome> {
+            if rec.seq <= *last_seq {
+                return Ok(crate::stdout::WriteOutcome::Written);
+            }
+            *last_seq = rec.seq;
+            let line = if json {
+                serde_json::to_string(rec)?
+            } else {
+                render::run_event_line(rec)
+            };
+            Ok(crate::stdout::write_line(&line)?)
+        };
 
     loop {
         tokio::select! {
@@ -4760,17 +4756,21 @@ pub async fn run_logs_follow(
                 {
                     if let Ok(rest) = ctx.client.list_run_events(id, Some(last_seq), None).await {
                         for rec in &rest {
-                            emit_event(rec, &mut last_seq)?;
+                            if emit_event(rec, &mut last_seq)?.is_broken_pipe() {
+                                return Ok(());
+                            }
                         }
                     }
                     if !json {
                         if let Some(reason) =
                             latest.reason.as_deref().filter(|s| !s.trim().is_empty())
+                            && crate::stdout::write_line(&render::run_reason_line(reason))?
+                                .is_broken_pipe()
                         {
-                            println!("{}", render::run_reason_line(reason));
+                            return Ok(());
                         }
                         if let Some(uri) = &latest.transcript_uri {
-                            println!("transcript: {uri}");
+                            crate::stdout::write_line(&format!("transcript: {uri}"))?;
                         }
                     }
                     return Ok(());
@@ -4792,7 +4792,9 @@ pub async fn run_logs_follow(
                 }
                 let rec: RunEventRecord = serde_json::from_str(trimmed)
                     .with_context(|| format!("decoding run event frame: {trimmed}"))?;
-                emit_event(&rec, &mut last_seq)?;
+                if emit_event(&rec, &mut last_seq)?.is_broken_pipe() {
+                    return Ok(());
+                }
                 if matches!(
                     rec.kind,
                     RunEventKind::Done | RunEventKind::Cancelled | RunEventKind::Error
@@ -4801,17 +4803,21 @@ pub async fn run_logs_follow(
                 {
                     if let Ok(rest) = ctx.client.list_run_events(id, Some(last_seq), None).await {
                         for tail in &rest {
-                            emit_event(tail, &mut last_seq)?;
+                            if emit_event(tail, &mut last_seq)?.is_broken_pipe() {
+                                return Ok(());
+                            }
                         }
                     }
                     if !json {
                         if let Some(reason) =
                             latest.reason.as_deref().filter(|s| !s.trim().is_empty())
+                            && crate::stdout::write_line(&render::run_reason_line(reason))?
+                                .is_broken_pipe()
                         {
-                            println!("{}", render::run_reason_line(reason));
+                            return Ok(());
                         }
                         if let Some(uri) = &latest.transcript_uri {
-                            println!("transcript: {uri}");
+                            crate::stdout::write_line(&format!("transcript: {uri}"))?;
                         }
                     }
                     return Ok(());
@@ -4825,7 +4831,7 @@ pub async fn run_logs_follow(
         && let Ok(latest) = ctx.client.get_run(id).await
         && let Some(uri) = &latest.transcript_uri
     {
-        println!("transcript: {uri}");
+        crate::stdout::write_line(&format!("transcript: {uri}"))?;
     }
     Ok(())
 }

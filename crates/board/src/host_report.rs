@@ -858,7 +858,7 @@ pub async fn run_cli(
 
     if dry_run {
         let collected = collect(Some(&telemetry), schedules.as_ref(), Utc::now()).await;
-        println!("{}", serde_json::to_string_pretty(&collected)?);
+        crate::stdout::write_line(&serde_json::to_string_pretty(&collected)?)?;
         return Ok(());
     }
 
@@ -887,15 +887,15 @@ pub async fn run_cli(
         .with_connect_retries(crate::client::CONNECT_RETRY_DELAYS);
     let summary = collect_and_push(&client, &host, Some(&telemetry), schedules.as_ref()).await?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
+        crate::stdout::write_line(&serde_json::to_string_pretty(&summary)?)?;
     } else {
-        println!(
+        crate::stdout::write_line(&format!(
             "reported host {} (collector={}, schedules=[{}], jobs={})",
             summary.host,
             summary.collector,
             summary.schedule_sources.join(","),
             summary.total_jobs
-        );
+        ))?;
     }
     Ok(())
 }
