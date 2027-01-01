@@ -2133,4 +2133,80 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn goal_verdict_and_review_briefs_enforce_non_goals_within_char_caps() {
+        let goal_raw = judge_brief(JudgeKind::Goal, &board(), &[task(7)]);
+        let goal = flat(&goal_raw);
+        for rule in [
+            "for size M/L or scope-creep-prone proposals",
+            "1–2 line `Non-goals:` boundary",
+            "naming adjacent files, refactors, or behaviors not to touch",
+        ] {
+            assert!(goal.contains(rule), "goal brief missing {rule:?}: {goal}");
+        }
+
+        let verdict_raw = judge_brief(JudgeKind::Verdict, &board(), &[task(7)]);
+        let verdict = flat(&verdict_raw);
+        for rule in [
+            "when accepting a size M/L or scope-creep-prone proposal without negative scope",
+            "append a brief `Non-goals:` boundary",
+            "(distinct from `Out of scope (cut by a judge)`)",
+        ] {
+            assert!(
+                verdict.contains(rule),
+                "verdict brief missing {rule:?}: {verdict}"
+            );
+        }
+
+        let review_raw = judge_brief(JudgeKind::Review, &board(), &[task(7)]);
+        let review = flat(&review_raw);
+        for rule in [
+            "Check acceptance, `Non-goals`, invariants",
+            "Fail (`review: fail`, scope creep) if the diff crosses an explicit `Non-goals` boundary in the task body/notes",
+            "require dropping the out-of-scope diff and filing a separate proposal if warranted",
+        ] {
+            assert!(
+                review.contains(rule),
+                "review brief missing {rule:?}: {review}"
+            );
+        }
+
+        // Every filled worker and judge brief stays strictly within existing caps.
+        for include_t3_settle in [true, false] {
+            let worker_raw = worker_brief_with_options(
+                &board(),
+                &task(1000),
+                WORKER_CLOSER,
+                WorkerBriefOptions {
+                    include_climbs: false,
+                    include_revisits: false,
+                    include_t3_settle,
+                },
+            );
+            let worker_chars = worker_raw.chars().count();
+            assert!(
+                worker_chars <= WORKER_BRIEF_CHARS_MAX,
+                "worker brief (t3={include_t3_settle}) has {worker_chars} chars > {WORKER_BRIEF_CHARS_MAX}"
+            );
+
+            let tasks: Vec<TaskId> = (1000..1005).map(task).collect();
+            for kind in JudgeKind::ALL {
+                let kind_tasks = if kind.takes_tasks() {
+                    tasks.as_slice()
+                } else if kind == JudgeKind::Goal {
+                    &tasks[..1]
+                } else {
+                    &[]
+                };
+                let brief =
+                    judge_brief_with_options(kind, &board(), kind_tasks, None, include_t3_settle);
+                let chars = brief.chars().count();
+                assert!(
+                    chars <= JUDGE_BRIEF_CHARS_MAX,
+                    "{kind:?} judge brief (t3={include_t3_settle}) has {chars} chars > {JUDGE_BRIEF_CHARS_MAX}"
+                );
+            }
+        }
+    }
 }

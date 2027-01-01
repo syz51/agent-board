@@ -33,8 +33,10 @@ ready is `auto` and nothing is in progress.
    (`file:line`, DDL, or targeted cmd), observable acceptance checks, and no open/done
    duplicate (`board ls --board <slug> --search` only if unsure). File with
    `board add --proposal=true --auto false` (body starting `Proposal:` with problem,
-   evidence, change, size S/M/L, and priority); verdict judges decide `auto`. Follow any
-   per-board release rules in `## Assignment`.
+   evidence, change, size S/M/L, and priority); for size M/L or scope-creep-prone
+   proposals, include a 1–2 line `Non-goals:` boundary naming adjacent files, refactors,
+   or behaviors not to touch. Verdict judges decide `auto`. Follow any per-board release
+   rules in `## Assignment`.
 6. File work requiring a user decision (goal/direction change, spending, out-of-goal) too:
    ask and set `blocked`.
 7. Record a `decision` note starting `goal review:` on that `Last finished task` naming
