@@ -4537,6 +4537,7 @@ impl Hook<'_> {
             | Runtime::Acp
             | Runtime::Pi
             | Runtime::Herder
+            | Runtime::Script
             | Runtime::Unknown => context,
         }
     }
@@ -5007,6 +5008,7 @@ impl Hook<'_> {
                 Runtime::Acp => "acp_session",
                 Runtime::Pi => "pi_session",
                 Runtime::Herder => "herder_session",
+                Runtime::Script => "script_session",
                 Runtime::Unknown => "unknown_session",
             };
             native.insert(key.to_owned(), session.to_owned());

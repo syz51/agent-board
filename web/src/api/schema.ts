@@ -30,6 +30,7 @@ export const RUNTIMES = [
   "acp",
   "pi",
   "herder",
+  "script",
 ] as const;
 export const TASK_ORIGINS = ["user", "feedback", "agent"] as const;
 export const TASK_SIZES = ["xs", "s", "m", "l"] as const;

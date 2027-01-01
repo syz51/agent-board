@@ -181,11 +181,17 @@ describe("api client parsing", () => {
       handle: "herder:1234",
       runtime: "herder",
     };
+    const scriptAgent = {
+      ...state.agents(new URLSearchParams())[0]!,
+      id: "script:config-sync",
+      handle: "script:config-sync",
+      runtime: "script",
+    };
     const openApi = fakeFetch((url) => {
       if (url.startsWith("/v1/runs/run-01a2b3c4/events")) return json([futureEvent]);
       if (url.startsWith("/v1/runs/")) return json(futureRun);
       if (url === "/v1/devices") return json([futureDevice]);
-      if (url === "/v1/agents") return json([futureAgent, piAgent]);
+      if (url === "/v1/agents") return json([futureAgent, piAgent, scriptAgent]);
       return json([], 404);
     }).api;
     expect(await openApi.run("run-01a2b3c4")).toMatchObject({
@@ -202,6 +208,7 @@ describe("api client parsing", () => {
     expect(await openApi.agents()).toMatchObject([
       { id: "pi:future-1", runtime: "unknown" },
       { id: "herder:worker-1", runtime: "herder" },
+      { id: "script:config-sync", runtime: "script" },
     ]);
   });
 

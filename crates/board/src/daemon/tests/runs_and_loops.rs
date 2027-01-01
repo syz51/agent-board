@@ -942,7 +942,16 @@ async fn backfill_missing_run_tokens_recovers_antigravity_t3_acp_meta_and_intera
 #[test]
 fn dispatch_runtime_maps_configured_provider() {
     let mut cfg = Config::default();
-    assert_eq!(Daemon::runtime_for_config(&cfg), Runtime::Claude);
+    assert_eq!(Daemon::runtime_for_config(&cfg), Runtime::Script);
+
+    // Unrecognized provider falls back to neutral Runtime::Script, never Runtime::Claude.
+    cfg.thread_model = Some(crate::config::ThreadModel {
+        provider: "custom-runner".into(),
+        model: "default".into(),
+        options: BTreeMap::new(),
+    });
+    assert_eq!(Daemon::runtime_for_config(&cfg), Runtime::Script);
+    cfg.thread_model = None;
 
     // Judge-only host with `[judge_model] provider = "antigravity"` and no `[thread_model]`.
     cfg.judge_model = Some(crate::config::ThreadModel {

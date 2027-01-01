@@ -346,6 +346,7 @@ fn all_open_enums_decode_unknown_and_pin_wire_spellings() {
             (Runtime::Acp, "acp"),
             (Runtime::Pi, "pi"),
             (Runtime::Herder, "herder"),
+            (Runtime::Script, "script"),
         ],
         Runtime::Unknown,
     );
@@ -1274,6 +1275,7 @@ fn non_t3_harness_agent_and_runtime_v1_round_trip_and_unknown_decode() {
             AgentSource::Herder,
             Runtime::Herder,
         ),
+        ("script:ci", "script", AgentSource::Script, Runtime::Script),
         (
             "pi:future-5",
             "future_harness_v2",
