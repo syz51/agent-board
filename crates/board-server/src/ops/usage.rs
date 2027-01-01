@@ -440,7 +440,12 @@ pub(crate) fn latest_for_runtime(cx: &Ctx<'_>, runtime: Runtime) -> Result<Optio
         Runtime::Claude => LEGACY_USAGE_PROVIDER,
         Runtime::Antigravity => "antigravity",
         Runtime::Codex => "openai",
-        Runtime::Opencode | Runtime::Acp | Runtime::Pi | Runtime::Herder | Runtime::Unknown => {
+        Runtime::Opencode
+        | Runtime::Acp
+        | Runtime::Pi
+        | Runtime::Herder
+        | Runtime::Script
+        | Runtime::Unknown => {
             return Ok(None);
         }
     };

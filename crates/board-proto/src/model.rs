@@ -1901,6 +1901,8 @@ pub enum Runtime {
     Acp,
     Pi,
     Herder,
+    /// Non-LLM deterministic script, scheduled job, or unconfigured dispatcher.
+    Script,
     #[serde(other)]
     Unknown,
 }
@@ -1916,6 +1918,7 @@ impl Runtime {
             Self::Acp => "acp",
             Self::Pi => "pi",
             Self::Herder => "herder",
+            Self::Script => "script",
             Self::Unknown => "unknown",
         }
     }
