@@ -4585,6 +4585,17 @@ pub async fn admin_update_device(
     Ok(Output::new(device_line(&updated), &updated))
 }
 
+/// User-only deletion of a retired `(provider, account)` usage bucket
+/// (`DELETE /v1/usage/{provider}/{account}`).
+pub async fn admin_usage_delete(ctx: &Ctx, provider: &str, account: &str) -> Result<Output> {
+    let deleted = ctx.client.delete_usage_bucket(provider, account).await?;
+    let text = format!(
+        "deleted usage bucket {}/{} ({} anchors, {} samples)",
+        deleted.provider, deleted.account, deleted.deleted_anchors, deleted.deleted_samples
+    );
+    Ok(Output::new(text, &deleted))
+}
+
 /// Lists unified runs (managed + interactive across all devices) matching `filter`.
 pub async fn runs(ctx: &Ctx, filter: &RunFilter, now: Timestamp) -> Result<Output> {
     let list = ctx.client.list_runs(filter).await?;

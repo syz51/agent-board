@@ -1,16 +1,16 @@
 //! Per-(provider, account) usage buckets and legacy `/v1/usage` alias (`docs/API.md`, "Usage").
 
 use board_proto::{
-    ApprovedUsageReserve, DeviceName, EventType, LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER,
-    PACE_PROJECT_MINUTES, PutUsageBucket, PutUsageBucketReserve, ReportUsage, Runtime, Timestamp,
-    USAGE_BUCKET_KEY_MAX, USAGE_FRESH_MINUTES, Usage, UsageBucket, UsagePace, UsageReserve,
-    UsageWindow, check_usage_bucket_key,
+    ApprovedUsageReserve, DeleteUsageBucketResponse, DeviceName, EventType, LEGACY_USAGE_ACCOUNT,
+    LEGACY_USAGE_PROVIDER, PACE_PROJECT_MINUTES, PutUsageBucket, PutUsageBucketReserve,
+    ReportUsage, Runtime, Timestamp, USAGE_BUCKET_KEY_MAX, USAGE_FRESH_MINUTES, Usage, UsageBucket,
+    UsagePace, UsageReserve, UsageWindow, check_usage_bucket_key,
 };
 use chrono::TimeDelta;
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::db::{Ctx, parse_id, ts};
-use crate::error::{Result, forbidden, invalid};
+use crate::error::{Result, forbidden, invalid, not_found};
 use crate::text::check_text;
 
 /// Raw weekly readings are kept at full resolution this long (covering the 10–30m burn-rate
@@ -813,4 +813,78 @@ pub(crate) fn sweep_expired_reserves(cx: &mut Ctx<'_>) -> Result<usize> {
         swept += 1;
     }
     Ok(swept)
+}
+
+/// Atomically deletes a retired `(provider, account)` usage bucket along with its matching
+/// rows in `usage_bucket_anchors` and `usage_bucket_samples`, and emits a Trail Rule
+/// `usage_bucket_deleted` event recording the removed bucket metadata and row counts.
+pub(crate) fn delete_bucket(
+    cx: &mut Ctx<'_>,
+    provider: &str,
+    account: &str,
+    actor: &str,
+) -> Result<DeleteUsageBucketResponse> {
+    let provider = validate_bucket_key("provider", provider)?;
+    let account = validate_bucket_key("account", account)?;
+    let Some(existing) = load_stored_bucket(cx, &provider, &account)? else {
+        return Err(not_found(
+            format!("usage bucket {provider}/{account} does not exist"),
+            "run `GET /v1/usage/buckets` (or `board usage`) to list existing usage buckets",
+        ));
+    };
+    let deleted_anchors = cx.db.execute(
+        "DELETE FROM usage_bucket_anchors WHERE provider = ?1 AND account = ?2",
+        params![provider, account],
+    )? as u64;
+    let deleted_samples = cx.db.execute(
+        "DELETE FROM usage_bucket_samples WHERE provider = ?1 AND account = ?2",
+        params![provider, account],
+    )? as u64;
+    cx.db.execute(
+        "DELETE FROM usage_buckets WHERE provider = ?1 AND account = ?2",
+        params![provider, account],
+    )?;
+
+    let mut payload = serde_json::json!({
+        "provider": provider,
+        "account": account,
+        "deleted_anchors": deleted_anchors,
+        "deleted_samples": deleted_samples,
+    });
+    if let Some(read_at) = existing.read_at {
+        payload["read_at"] = serde_json::to_value(read_at).expect("timestamp serializes");
+    }
+    if let Some(device) = &existing.device {
+        payload["device"] = device.as_str().into();
+    }
+    if let Some(five_hour) = existing.five_hour {
+        payload["five_hour_pct"] = five_hour.percent.into();
+    }
+    if let Some(seven_day) = existing.seven_day {
+        payload["seven_day_pct"] = seven_day.percent.into();
+    }
+    if let Some(reserve) = existing.reserve {
+        payload["reserve"] = reserve.into();
+    }
+    if let Some(reserve_until) = existing.reserve_until {
+        payload["reserve_until"] =
+            serde_json::to_value(reserve_until).expect("timestamp serializes");
+        payload["reserve_prev"] =
+            serde_json::to_value(existing.reserve_prev).expect("option serializes");
+    }
+    cx.emit(None, actor, EventType::UsageBucketDeleted, None, payload)?;
+    tracing::info!(
+        provider,
+        account,
+        deleted_anchors,
+        deleted_samples,
+        actor,
+        "usage bucket deleted"
+    );
+    Ok(DeleteUsageBucketResponse {
+        provider,
+        account,
+        deleted_anchors,
+        deleted_samples,
+    })
 }

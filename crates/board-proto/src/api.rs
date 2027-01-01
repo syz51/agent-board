@@ -277,6 +277,18 @@ impl From<UsageReserve> for PutUsageBucketReserve {
     }
 }
 
+/// Response body of `DELETE /v1/usage/{provider}/{account}`: identifies the removed
+/// bucket and counts the deleted anchor and sample rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteUsageBucketResponse {
+    pub provider: String,
+    pub account: String,
+    #[serde(default)]
+    pub deleted_anchors: u64,
+    #[serde(default)]
+    pub deleted_samples: u64,
+}
+
 /// `POST /v1/boards/{slug}/judges`: the holder of the board's coordinator lease registers a
 /// judge, which then has the coordinator's rights on the board until its agent ends or
 /// for at most [`crate::JUDGE_HOURS_MAX`] hours. Registering the same agent again while
@@ -530,6 +542,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "POST /v1/usage/approved",
     "GET /v1/usage/buckets",
     "PUT /v1/usage/{provider}/{account}",
+    "DELETE /v1/usage/{provider}/{account}",
     "PUT /v1/usage/{provider}/{account}/reserve",
     "POST /v1/usage/{provider}/{account}/approved",
     "GET /v1/devices",

@@ -258,6 +258,7 @@ fn all_open_enums_decode_unknown_and_pin_wire_spellings() {
                 "scheduler_policy_updated",
             ),
             (EventType::UsageReserveUpdated, "usage_reserve_updated"),
+            (EventType::UsageBucketDeleted, "usage_bucket_deleted"),
             (EventType::HostHealthUpdated, "host_health_updated"),
             (EventType::SchedulesUpdated, "schedules_updated"),
         ],
@@ -499,6 +500,17 @@ fn legacy_minimal_v1_payloads_deserialize_without_new_additive_fields() {
     assert!(board.requires.is_empty());
     assert!(!board.temporary);
     assert!(!board.reserve_exempt);
+
+    // Minimal DeleteUsageBucketResponse (additive count fields default to 0).
+    let deleted: DeleteUsageBucketResponse = serde_json::from_value(json!({
+        "provider": "anthropic",
+        "account": "default"
+    }))
+    .expect("DeleteUsageBucketResponse must deserialize with defaults");
+    assert_eq!(deleted.provider, "anthropic");
+    assert_eq!(deleted.account, "default");
+    assert_eq!(deleted.deleted_anchors, 0);
+    assert_eq!(deleted.deleted_samples, 0);
 
     // Minimal v1 Task (predates origin, size, cooled_at, expedited, scheduler metadata)
     let task: Task = serde_json::from_value(json!({
