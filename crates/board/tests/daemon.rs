@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use board::client::Client;
-use board::config::{Config, Home, JudgeModels, ThreadModel};
-use board::daemon::{Daemon, RELEASE_GRACE};
+use board::config::{Config, Home, ThreadModel};
+use board::daemon::Daemon;
 use board::gh::{
     Checks, Gh, MergeState, MergeSubmit, PrState, PullRequest, ReviewDecision, Updated,
 };
@@ -139,17 +139,6 @@ struct FakeGh {
 impl FakeGh {
     fn put(&self, pr: PullRequest) {
         self.prs.lock().unwrap().insert(pr.url.clone(), pr);
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
-    }
-
-    fn ran(&self, command: &str) -> usize {
-        self.calls()
-            .iter()
-            .filter(|c| c.starts_with(command))
-            .count()
     }
 }
 
@@ -521,6 +510,13 @@ fn env() -> Env {
 fn env_with_projects(projects: BTreeMap<String, PathBuf>) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
+    stub.on(
+        "POST /v1/dispatch/claim",
+        board_proto::DispatchClaimResponse {
+            claimed: vec![],
+            holds_summary: vec![],
+        },
+    );
     let t3 = FakeT3::default();
     let daemon = daemon_at(dir.path(), &stub, projects, &t3);
     Env {
@@ -582,38 +578,6 @@ fn autopilot(coordinator: Option<&str>, homes: &[&str]) -> Board {
 
 fn agent_path(id: &str) -> String {
     format!("/v1/agents/{}", enc(id))
-}
-
-#[tokio::test]
-async fn nothing_is_dispatched_off_home_devices_or_after_a_refused_claim() {
-    // Not a home device.
-    let mut e = env();
-    e.stub.on("GET /v1/boards", [autopilot(None, &["mac-air"])]);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(e.t3.calls().is_empty());
-    assert!(dispatch_claims(&e).is_empty());
-
-    // Another device holds the lease.
-    let mut e = env();
-    e.stub.on(
-        "GET /v1/boards",
-        [autopilot(Some("dispatch:mac-air"), &[DEVICE])],
-    );
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e.stub.on_error(
-        "POST /v1/boards/factory/coordinator",
-        409,
-        "claim_refused",
-        "mac-air holds it",
-        "wait",
-    );
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(e.t3.calls().is_empty());
-    assert_eq!(dispatch_claims(&e).len(), 1);
-    assert!(e.stub.requests_to("GET /v1/tasks").is_empty());
 }
 
 /// An agent `t3:owner` of this device in the state `state`, whose thread `owner` is live, on a
@@ -1323,16 +1287,7 @@ async fn an_ended_agent_whose_thread_is_archived_is_not_woken_and_says_so() {
     let gone =
         "waking t3:owner: T3 no longer has its thread, archived it, or the thread's folder is gone";
     assert_eq!(
-        text.matches(&format!("{gone}; 1 wake-ups dropped")).count(),
-        1,
-        "{text}"
-    );
-    assert_eq!(
-        text.matches(&format!(
-            "{gone}; 1 answers to its asks or idle notices dropped: this device does not \
-             dispatch their boards"
-        ))
-        .count(),
+        text.matches(&format!("{gone}; 2 wake-ups dropped")).count(),
         1,
         "{text}"
     );
@@ -1845,34 +1800,6 @@ async fn releasing_the_coordinator_reads_the_board_the_server_returns() {
     assert_eq!(board.coordinator, None);
 }
 
-#[tokio::test]
-async fn a_device_without_the_project_never_claims_the_lease() {
-    let mut e = env_with_projects(BTreeMap::new());
-    e.daemon = e
-        .daemon
-        .with_dispatch_mode(board::config::DispatchMode::Legacy);
-    e.stub.on("GET /v1/boards", [autopilot(None, &[DEVICE])]);
-    for minutes in [0, 1, 5, 60] {
-        e.daemon
-            .reconcile(at() + chrono::Duration::minutes(minutes))
-            .await
-            .unwrap();
-    }
-    assert!(
-        e.stub.requests().iter().all(|r| r.method == "GET"
-            && ["/v1/boards", "/v1/usage", "/v1/agents", "/v1/tasks"].contains(&r.path.as_str())),
-        "only read-only board/usage/agent/task reads: {:?}",
-        e.stub.requests()
-    );
-    assert!(e.t3.calls().is_empty());
-}
-
-fn releases(e: &Env) -> usize {
-    e.stub
-        .requests_to("DELETE /v1/boards/factory/coordinator")
-        .len()
-}
-
 fn saved_state(e: &Env) -> board::daemon::WatchState {
     board::daemon::load_watch_state(&Home::at(e._dir.path().join("home")))
 }
@@ -1980,6 +1907,13 @@ fn watch_backs_off_reconnecting_and_stops_on_sigterm() {
     let stub = Stub::start();
     stub.on("GET /healthz", json!({"ok": true, "seq": 5}));
     stub.on("GET /v1/boards", Vec::<Board>::new());
+    stub.on(
+        "POST /v1/dispatch/claim",
+        board_proto::DispatchClaimResponse {
+            claimed: vec![],
+            holds_summary: vec![],
+        },
+    );
     // Not an event stream: every connection ends at once.
     stub.on(
         "GET /v1/events",
@@ -2051,88 +1985,6 @@ fn home_of(e: &Env) -> Home {
     Home::at(e._dir.path().join("home"))
 }
 
-/// Reconciles once with `config` on a home device of the autopilot `board`, whose lease is
-/// free and whose task `<slug>-1` is ready, and returns the fake `t3` and the stub.
-async fn start_with(board: Board, config: Config) -> (FakeT3, Stub) {
-    let (t3, stub, _, _) = start_daemon(board, config).await;
-    (t3, stub)
-}
-
-/// [`start_with`], keeping the daemon and its home.
-async fn start_daemon(
-    mut board: Board,
-    config: Config,
-) -> (FakeT3, Stub, Daemon, tempfile::TempDir) {
-    board.autopilot = true;
-    board.home_devices = vec![DEVICE.parse().unwrap()];
-    let slug = board.slug.clone();
-    let dir = tempfile::tempdir().unwrap();
-    let stub = Stub::start();
-    stub.on("GET /v1/boards", [board.clone()]);
-    board.coordinator = Some(DISPATCH.parse().unwrap());
-    stub.on(&format!("POST /v1/boards/{slug}/coordinator"), board);
-    stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    let task = ready_task(&format!("{slug}-1"), board_proto::Priority::P2, 0);
-    stub.on(
-        &format!("GET /v1/tasks/{}", task.id),
-        task_detail_for(task.clone()),
-    );
-    stub.on(&format!("POST /v1/tasks/{}/notes", task.id), note(&task.id));
-    stub.on("GET /v1/tasks", [task]);
-    let t3 = FakeT3::default();
-    let ctx = Ctx {
-        home: Home::at(dir.path().join("home")),
-        device: DEVICE.parse().unwrap(),
-        client: Client::new(&stub.url, TOKEN.into(), None, None).unwrap(),
-        config: Config {
-            server: Some(stub.url.clone()),
-            device: Some(DEVICE.parse().unwrap()),
-            ..config
-        },
-        repo: RepoInfo::default(),
-        known: None,
-    };
-    let mut daemon = Daemon::new(ctx, t3.clone());
-    daemon.reconcile(at()).await.unwrap();
-    (t3, stub, daemon, dir)
-}
-
-fn started(t3: &FakeT3) -> (PathBuf, String) {
-    let calls = t3.calls();
-    let [
-        Call::Start {
-            project, message, ..
-        },
-    ] = calls.as_slice()
-    else {
-        panic!("{calls:?}");
-    };
-    (project.clone(), message.clone())
-}
-
-#[tokio::test]
-async fn a_board_without_a_mapped_repo_starts_in_its_board_projects_path() {
-    let config = Config {
-        board_projects: [("board-feedback".parse().unwrap(), src("feedback"))].into(),
-        ..Config::default()
-    };
-    let (t3, _) = start_with(board_fixture("board-feedback", &[]), config).await;
-    let (project, _) = started(&t3);
-    assert_eq!(project, src("feedback"));
-
-    // A board repo under [projects] wins over [board_projects].
-    let config = Config {
-        projects: projects(),
-        board_projects: [(factory(), src("elsewhere"))].into(),
-        ..Config::default()
-    };
-    let (t3, _) = start_with(board_fixture("factory", &[REPO]), config).await;
-    assert_eq!(started(&t3).0, src("agent-board"));
-}
-
 /// Runs git in `dir` with no user or system config, and panics when it fails.
 fn git(dir: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -2145,79 +1997,6 @@ fn git(dir: &Path, args: &[&str]) {
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
-}
-
-#[tokio::test]
-async fn a_git_project_starts_the_worker_in_its_own_worktree() {
-    let dir = tempfile::tempdir().unwrap();
-    let origin = dir.path().join("origin");
-    std::fs::create_dir(&origin).unwrap();
-    git(&origin, &["init", "--quiet", "--initial-branch=trunk"]);
-    git(
-        &origin,
-        &["commit", "--quiet", "--allow-empty", "-m", "first"],
-    );
-    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
-    let repo = dir.path().join("repo");
-
-    let config = Config {
-        projects: [(REPO.to_owned(), repo.clone())].into(),
-        ..Config::default()
-    };
-    let (t3, _) = start_with(board_fixture("factory", &[REPO]), config.clone()).await;
-    let calls = t3.calls();
-    let [
-        Call::Start {
-            project, worktree, ..
-        },
-    ] = calls.as_slice()
-    else {
-        panic!("{calls:?}");
-    };
-    assert_eq!(project, &repo, "T3 finds the project by its folder");
-    // The remote's default branch, not `main`, and a stable branch per task.
-    let expected = NewWorktree {
-        base: "origin/trunk".into(),
-        branch: "task/factory-1".into(),
-    };
-    assert_eq!(worktree.as_ref(), Some(&expected));
-
-    // A re-start leaves the branch and worktree an earlier worker left, which a live thread
-    // may still use, and takes a branch of its own.
-    let old = dir.path().join("old");
-    git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "--quiet",
-            "-b",
-            "task/factory-1",
-            old.to_str().unwrap(),
-            "origin/trunk",
-        ],
-    );
-    let (t3, _) = start_with(board_fixture("factory", &[REPO]), config).await;
-    let calls = t3.calls();
-    let [Call::Start { worktree, .. }] = calls.as_slice() else {
-        panic!("{calls:?}");
-    };
-    let branch = worktree.as_ref().map(|w| w.branch.as_str()).unwrap_or("");
-    assert!(branch.starts_with("task/factory-1-"), "{worktree:?}");
-    assert!(old.exists());
-
-    // A folder outside git starts in the folder itself.
-    let config = Config {
-        board_projects: [(factory(), dir.path().join("plain"))].into(),
-        ..Config::default()
-    };
-    std::fs::create_dir(dir.path().join("plain")).unwrap();
-    let (t3, _) = start_with(board_fixture("factory", &[]), config).await;
-    let calls = t3.calls();
-    let [Call::Start { worktree, .. }] = calls.as_slice() else {
-        panic!("{calls:?}");
-    };
-    assert_eq!(worktree, &None);
 }
 
 /// An env whose daemon has no project for the factory board yet, nor a `config.toml`.
@@ -2260,18 +2039,25 @@ async fn a_project_added_to_config_toml_starts_the_worker_without_a_restart() {
     let mut e = unmapped_env();
 
     e.daemon.reconcile(at()).await.unwrap();
-    assert!(e.t3.calls().is_empty(), "no project: nothing to start");
+    let reqs = e.stub.requests_to("POST /v1/dispatch/claim");
+    assert_eq!(reqs.len(), 1);
     assert!(
-        e.stub
-            .requests_to("POST /v1/boards/factory/coordinator")
-            .is_empty()
+        reqs[0]
+            .body
+            .get("repos")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty()),
+        "no project mapped yet: {:?}",
+        reqs[0].body
     );
 
-    // Mapped while the daemon runs: the next reconcile starts it, at the same instant, so
-    // the failed start's back-off does not hold it either.
+    // Mapped while the daemon runs: the next reconcile reloads config.toml and advertises
+    // the repo in POST /v1/dispatch/claim without a restart.
     write_config(&e, projects());
     e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(started(&e.t3).0, src("agent-board"));
+    let reqs = e.stub.requests_to("POST /v1/dispatch/claim");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1].body["repos"], json!([REPO]));
 }
 
 #[tokio::test]
@@ -2279,20 +2065,37 @@ async fn an_unreadable_config_toml_keeps_the_projects_in_use() {
     let mut e = unmapped_env();
     write_config(&e, BTreeMap::new());
     let home = Home::at(e._dir.path().join("home"));
+    let claim_repos_empty = |req: &Recorded| {
+        req.body
+            .get("repos")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty())
+    };
     e.daemon.reconcile(at()).await.unwrap();
-    assert!(e.t3.calls().is_empty());
+    assert!(claim_repos_empty(
+        &e.stub.requests_to("POST /v1/dispatch/claim")[0]
+    ));
 
     std::fs::write(home.config_path(), "projects = [not toml").unwrap();
     e.daemon.reconcile(at()).await.unwrap();
-    assert!(e.t3.calls().is_empty(), "an invalid file changes nothing");
+    assert!(
+        claim_repos_empty(&e.stub.requests_to("POST /v1/dispatch/claim")[1]),
+        "an invalid file changes nothing"
+    );
     std::fs::remove_file(home.config_path()).unwrap();
     e.daemon.reconcile(at()).await.unwrap();
-    assert!(e.t3.calls().is_empty(), "a missing file changes nothing");
+    assert!(
+        claim_repos_empty(&e.stub.requests_to("POST /v1/dispatch/claim")[2]),
+        "a missing file changes nothing"
+    );
 
     // Fixed: read again.
     write_config(&e, projects());
     e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(started(&e.t3).0, src("agent-board"));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/dispatch/claim")[3].body["repos"],
+        json!([REPO])
+    );
 }
 
 /// An env whose daemon follows the stub's event stream after seq 5, with a client that
@@ -2300,6 +2103,13 @@ async fn an_unreadable_config_toml_keeps_the_projects_in_use() {
 fn following_env(request: Duration) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
+    stub.on(
+        "POST /v1/dispatch/claim",
+        board_proto::DispatchClaimResponse {
+            claimed: vec![],
+            holds_summary: vec![],
+        },
+    );
     let t3 = FakeT3::default();
     let mut daemon = daemon_timed(dir.path(), &stub, projects(), &t3, Some(request));
     daemon.state.last_seq = Some(5);
@@ -2491,6 +2301,13 @@ fn a_second_watch_on_the_same_home_exits_naming_the_first() {
     let stub = Stub::start();
     stub.on("GET /healthz", json!({"ok": true, "seq": 5}));
     stub.on("GET /v1/boards", Vec::<Board>::new());
+    stub.on(
+        "POST /v1/dispatch/claim",
+        board_proto::DispatchClaimResponse {
+            claimed: vec![],
+            holds_summary: vec![],
+        },
+    );
     stub.on_stream("GET /v1/events", vec![]);
     let home = home_for(dir.path(), &stub.url);
     disable_memory_gate(&home);
@@ -2590,6 +2407,13 @@ fn an_unreadable_watch_state_is_kept_aside_with_a_warning() {
     stub.on("GET /healthz", json!({"ok": true, "seq": 9}));
     stub.on("GET /v1/boards", Vec::<Board>::new());
     stub.on(
+        "POST /v1/dispatch/claim",
+        board_proto::DispatchClaimResponse {
+            claimed: vec![],
+            holds_summary: vec![],
+        },
+    );
+    stub.on(
         "GET /v1/events",
         board_proto::EventsPage {
             events: vec![],
@@ -2624,70 +2448,6 @@ fn an_unreadable_watch_state_is_kept_aside_with_a_warning() {
         saved.last_seq,
         Some(9),
         "started fresh from the server's seq"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_worker_start_is_logged() {
-    let dir = tempfile::tempdir().unwrap();
-    let stub = Stub::start();
-    stub.on("GET /healthz", json!({"ok": true, "seq": 5}));
-    stub.on("GET /v1/boards", [autopilot(None, &[DEVICE])]);
-    stub.on(
-        "POST /v1/boards/factory/coordinator",
-        autopilot(Some(DISPATCH), &[DEVICE]),
-    );
-    stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    let task = ready_task("factory-1", board_proto::Priority::P2, 0);
-    stub.on("GET /v1/tasks/factory-1", task_detail_for(task.clone()));
-    stub.on("POST /v1/tasks/factory-1/notes", note(&task.id));
-    stub.on("GET /v1/tasks", [task]);
-    stub.on(
-        "GET /v1/events",
-        board_proto::EventsPage {
-            events: vec![],
-            next_since: 5,
-        },
-    );
-    let t3 = dir.path().join("t3");
-    common::script::write_script(
-        &t3,
-        &format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n\
-             'thread start') cat >/dev/null; echo '{{\"threadId\":\"{NEW_THREAD}\"}}' ;;\n\
-             'thread show') echo '{{\"thread\":{{\"archived\":false}}}}' ;;\n\
-             'thread list') echo '{{\"threads\":[]}}' ;;\n\
-             *) cat >/dev/null ;;\nesac\n"
-        ),
-    );
-    let home = home_for(dir.path(), &stub.url);
-    let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
-    std::fs::write(
-        home.join("config.toml"),
-        format!(
-            "{config}t3_bin = {:?}\n[projects]\n{REPO:?} = {:?}\n[memory_gate]\nenabled = false\n",
-            t3.display().to_string(),
-            src("agent-board").display().to_string()
-        ),
-    )
-    .unwrap();
-
-    let out = board(&home, dir.path(), &[], &["watch", "--once"], "");
-    assert!(out.status.success(), "{}", stderr(&out));
-    let log = stderr(&out);
-    assert!(
-        log.contains(&format!(
-            "started worker thread {NEW_THREAD} for factory-1 on factory"
-        )),
-        "{log}"
-    );
-    assert!(
-        log.contains(&format!("{DISPATCH} dispatches factory")),
-        "{log}"
     );
 }
 
@@ -3243,39 +3003,6 @@ fn ready_task(id: &str, priority: board_proto::Priority, minutes: i64) -> board_
     task
 }
 
-/// The task `id` as `GET /v1/tasks/{id}` gives it: `status`, owned by `owner`.
-fn task_at(e: &Env, id: &str, status: TaskStatus, owner: Option<&str>) {
-    let mut detail = detail(id, status == TaskStatus::Open && owner.is_none(), &[]);
-    detail.task.title = format!("Task {id}");
-    detail.task.status = status;
-    detail.task.owner = owner.map(|o| o.parse().unwrap());
-    e.stub.on(&format!("GET /v1/tasks/{id}"), detail);
-}
-
-/// A daemon-dispatch board this device runs, with `tasks` ready.
-fn dispatch_env(tasks: &[board_proto::Task]) -> Env {
-    let e = env();
-    e.stub.on("GET /v1/boards", [daemon_board(None)]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        daemon_board(Some(DISPATCH)),
-    );
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e.stub.on("GET /v1/tasks", tasks);
-    for task in tasks {
-        e.stub.on(
-            &format!("GET /v1/tasks/{}", task.id),
-            task_detail_for(task.clone()),
-        );
-        e.stub
-            .on(&format!("POST /v1/tasks/{}/notes", task.id), note(&task.id));
-    }
-    e
-}
-
 #[test]
 fn the_worker_brief_says_how_to_run_a_climb() {
     let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3307,285 +3034,8 @@ fn the_worker_brief_says_how_to_run_a_climb() {
     }
 }
 
-/// A board from a server that predates the `dispatch` field reads as `thread`, and the
-/// daemon dispatches it all the same.
-#[tokio::test]
-async fn a_board_that_reads_thread_dispatch_is_dispatched() {
-    let task = ready_task("factory-4", board_proto::Priority::P1, 0);
-    let e = dispatch_env(std::slice::from_ref(&task));
-    let mut board = daemon_board(None);
-    board.dispatch = board_proto::Dispatch::Thread;
-    e.stub.on("GET /v1/boards", [board]);
-    let mut e = e;
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-}
-
 fn note(task: &board_proto::TaskId) -> serde_json::Value {
     json!({"id": 1, "task": task, "agent": DISPATCH, "kind": "note", "text": "noted", "at": at()})
-}
-
-fn worker_starts(t3: &FakeT3) -> Vec<(String, String)> {
-    t3.calls()
-        .into_iter()
-        .filter_map(|c| match c {
-            Call::Start { title, message, .. } => Some((title, message)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn dispatch_claims(e: &Env) -> Vec<Recorded> {
-    e.stub.requests_to("POST /v1/boards/factory/coordinator")
-}
-
-#[tokio::test]
-async fn a_daemon_board_gets_a_worker_for_its_highest_priority_oldest_ready_task() {
-    use board_proto::Priority::{P1, P2};
-    let mut not_auto = ready_task("factory-2", P1, -5);
-    not_auto.auto = false;
-    let tasks = [
-        ready_task("factory-3", P2, -10),
-        not_auto,
-        ready_task("factory-5", P1, 2),
-        ready_task("factory-4", P1, 1),
-    ];
-    let mut e = dispatch_env(&tasks);
-
-    e.daemon.reconcile(at()).await.unwrap();
-
-    // The lease is held as the device's dispatch agent, registered first.
-    let registered = e.stub.requests_to("POST /v1/agents");
-    assert_eq!(registered.len(), 1);
-    assert_eq!(registered[0].body["id"], DISPATCH);
-    assert_eq!(registered[0].body["device"], DEVICE);
-    let claims = dispatch_claims(&e);
-    assert_eq!(claims.len(), 1);
-    assert_eq!(claims[0].body, json!({"device": DEVICE, "agent": DISPATCH}));
-    assert_eq!(claims[0].agent.as_deref(), Some(DISPATCH));
-
-    // One worker, for the p1 task created first, with the worker brief.
-    let starts = worker_starts(&e.t3);
-    assert_eq!(
-        starts,
-        [(
-            "factory-4 Task factory-4".to_owned(),
-            board::brief::worker_brief(
-                &factory(),
-                &"factory-4".parse().unwrap(),
-                board::brief::WORKER_CLOSER
-            )
-        )]
-    );
-    let worker = &e.daemon.state.workers[&"factory-4".parse().unwrap()];
-    assert_eq!(worker.thread.as_deref(), Some(NEW_THREAD));
-    assert!(worker.noted);
-
-    // Its link is noted on the task, by the dispatch agent.
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].agent.as_deref(), Some(DISPATCH));
-    assert_eq!(notes[0].body["agent"], DISPATCH);
-    let text = notes[0].body["text"].as_str().unwrap();
-    assert!(
-        text.contains(&format!("https://t3.example.test/threads/{NEW_THREAD}")),
-        "{text}"
-    );
-
-    // Recorded in watch.json, so a restarted daemon follows the same worker.
-    let restarted = daemon_at(e._dir.path(), &e.stub, projects(), &e.t3);
-    assert_eq!(restarted.state.workers, e.daemon.state.workers);
-
-    // While the worker has not claimed the task, its slot is held: no second worker, and
-    // the lease is not claimed again before its renewal.
-    e.stub.on("GET /v1/boards", [daemon_board(Some(DISPATCH))]);
-    task_at(&e, "factory-4", TaskStatus::Open, None);
-    let later = at() + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    assert_eq!(dispatch_claims(&e).len(), 1);
-
-    // Claimed, it still holds the slot; the lease is renewed after RENEW_EVERY.
-    let owner = format!("t3:{NEW_THREAD}");
-    task_at(&e, "factory-4", TaskStatus::Doing, Some(&owner));
-    let renew = at() + board::daemon::RENEW_EVERY;
-    e.daemon.reconcile(renew).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    assert_eq!(dispatch_claims(&e).len(), 2);
-    assert!(e.daemon.state.workers[&"factory-4".parse().unwrap()].claimed);
-
-    // Parked in review, the slot is free: the next task gets a worker.
-    task_at(&e, "factory-4", TaskStatus::Review, Some(&owner));
-    e.stub.on("GET /v1/tasks", &tasks[..3]);
-    e.daemon.reconcile(renew).await.unwrap();
-    let starts = worker_starts(&e.t3);
-    assert_eq!(starts.len(), 2);
-    assert_eq!(starts[1].0, "factory-5 Task factory-5");
-    assert!(
-        !e.daemon
-            .state
-            .workers
-            .contains_key(&"factory-4".parse().unwrap())
-    );
-}
-
-#[tokio::test]
-async fn a_worker_that_leaves_its_task_open_frees_its_slot_and_the_task_waits() {
-    use board_proto::Priority::P1;
-    let tasks = [
-        ready_task("factory-4", P1, 0),
-        ready_task("factory-5", P1, 1),
-    ];
-    let mut e = dispatch_env(&tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    let owner = format!("t3:{NEW_THREAD}");
-    task_at(&e, "factory-4", TaskStatus::Doing, Some(&owner));
-    let later = at() + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-
-    // It gives the task back with nothing else in progress: another task gets the slot,
-    // and factory-4 waits its retry.
-    task_at(&e, "factory-4", TaskStatus::Open, None);
-    e.daemon.reconcile(later).await.unwrap();
-    let starts = worker_starts(&e.t3);
-    assert_eq!(starts.len(), 2);
-    assert_eq!(starts[1].0, "factory-5 Task factory-5");
-
-    // A worker that ends without claiming its task frees the slot too, and factory-4 still
-    // waits its retry: nothing more starts.
-    let worker_agent = format!("t3:{NEW_THREAD}");
-    task_at(&e, "factory-5", TaskStatus::Open, None);
-    e.stub.on(
-        &format!("GET {}", agent_path(&worker_agent)),
-        agent_fixture(&worker_agent, DEVICE, AgentState::Ended),
-    );
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 2);
-    assert!(e.daemon.state.workers.is_empty());
-    assert_eq!(e.daemon.state.worker_retry.len(), 2);
-
-    // After the retry wait, factory-4 gets a new worker.
-    let retry = later + board::daemon::WORKER_RETRY;
-    e.daemon.reconcile(retry).await.unwrap();
-    let starts = worker_starts(&e.t3);
-    assert_eq!(starts.len(), 3);
-    assert_eq!(starts[2].0, "factory-4 Task factory-4");
-}
-
-#[tokio::test]
-async fn a_worker_that_never_claims_its_task_frees_the_slot_after_the_claim_wait() {
-    let tasks = [ready_task("factory-4", board_proto::Priority::P1, 0)];
-    let mut e = dispatch_env(&tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    task_at(&e, "factory-4", TaskStatus::Open, None);
-    // Its session never registers.
-    let wait = at() + board::daemon::WORKER_CLAIM_WAIT;
-    e.daemon
-        .reconcile(wait - chrono::Duration::seconds(1))
-        .await
-        .unwrap();
-    assert_eq!(e.daemon.state.workers.len(), 1);
-    e.daemon.reconcile(wait).await.unwrap();
-    assert!(e.daemon.state.workers.is_empty());
-    assert_eq!(worker_starts(&e.t3).len(), 1, "the task waits its retry");
-}
-
-#[tokio::test]
-async fn a_failed_worker_start_is_found_again_or_retried_after_a_delay() {
-    let tasks = [ready_task("factory-4", board_proto::Priority::P1, 0)];
-    let mut e = dispatch_env(&tasks);
-    *e.t3.clock.lock().unwrap() = at();
-    e.t3.die_after_create.lock().unwrap().replace(false);
-    e.daemon.reconcile(at()).await.unwrap();
-    let worker = &e.daemon.state.workers[&"factory-4".parse().unwrap()];
-    assert_eq!(worker.thread, None, "recorded before the start");
-
-    // The thread the failed start created is found, briefed and followed: no second start.
-    e.t3.die_after_create.lock().unwrap().take();
-    task_at(&e, "factory-4", TaskStatus::Open, None);
-    let later = at() + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    let worker = &e.daemon.state.workers[&"factory-4".parse().unwrap()];
-    assert_eq!(worker.thread.as_deref(), Some(ORPHAN));
-    assert!(worker.noted);
-    let sends = e.t3.sends();
-    assert_eq!(sends.len(), 1);
-    assert_eq!(sends[0].0, ORPHAN);
-    assert!(sends[0].1.contains("factory-4"), "{}", sends[0].1);
-
-    // A start that made no thread is dropped, its task waits WORKER_RETRY, and the next
-    // task starts once the board's start backoff ends.
-    let tasks = [
-        ready_task("factory-4", board_proto::Priority::P1, 0),
-        ready_task("factory-5", board_proto::Priority::P1, 1),
-    ];
-    let mut e = dispatch_env(&tasks);
-    e.t3.fail_start.store(true, Ordering::SeqCst);
-    e.daemon.reconcile(at()).await.unwrap();
-    e.t3.fail_start.store(false, Ordering::SeqCst);
-    e.daemon
-        .reconcile(at() + chrono::Duration::seconds(30))
-        .await
-        .unwrap();
-    assert!(e.daemon.state.workers.is_empty());
-    assert!(
-        e.daemon
-            .state
-            .worker_retry
-            .contains_key(&"factory-4".parse().unwrap())
-    );
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    e.daemon
-        .reconcile(at() + board::daemon::START_RETRY_FIRST)
-        .await
-        .unwrap();
-    let starts = worker_starts(&e.t3);
-    assert_eq!(starts.len(), 2);
-    assert_eq!(starts[1].0, "factory-5 Task factory-5");
-}
-
-#[tokio::test]
-async fn a_daemon_board_starts_nothing_while_paused_or_at_its_usage_stop() {
-    let tasks = [ready_task("factory-4", board_proto::Priority::P1, 0)];
-    let mut e = dispatch_env(&tasks);
-    let mut paused = daemon_board(None);
-    paused.status = board_proto::BoardStatus::Paused;
-    e.stub.on("GET /v1/boards", [&paused]);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(dispatch_claims(&e).is_empty());
-    assert!(worker_starts(&e.t3).is_empty());
-
-    let mut active = daemon_board(None);
-    active.usage_stop_at = 90;
-    let mut active_claimed = daemon_board(Some(DISPATCH));
-    active_claimed.usage_stop_at = 90;
-    e.stub.on("GET /v1/boards", [active]);
-    e.stub
-        .on("POST /v1/boards/factory/coordinator", active_claimed);
-    e.stub.on("GET /v1/usage", usage_reading(95.0, at()));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(dispatch_claims(&e).len(), 1, "the lease is still held");
-    assert!(worker_starts(&e.t3).is_empty());
-    assert!(e.t3.sends().is_empty());
-
-    e.stub.on("GET /v1/usage", usage_reading(40.0, at()));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-}
-
-/// The stubs a reconcile of a daemon board needs once its dispatcher claims the lease.
-#[tokio::test]
-async fn a_board_no_longer_run_here_releases_the_dispatch_lease() {
-    let mut e = dispatch_env(&[]);
-    let mut off = daemon_board(Some(DISPATCH));
-    off.autopilot = false;
-    e.stub.on("GET /v1/boards", [off]);
-    e.stub
-        .on("DELETE /v1/boards/factory/coordinator", daemon_board(None));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(releases(&e), 1);
-    assert!(dispatch_claims(&e).is_empty());
 }
 
 #[tokio::test]
@@ -3600,57 +3050,29 @@ async fn a_judge_registration_asks_for_no_reconcile() {
 }
 
 #[tokio::test]
-async fn a_task_change_asks_for_a_reconcile_only_on_a_daemon_board_run_here() {
-    let mut e = dispatch_env(&[]);
-    e.daemon.reconcile(at()).await.unwrap();
-    task_at(&e, "factory-4", TaskStatus::Review, Some("t3:w"));
-    let moved = event(10, EventType::TaskUpdated, Some("factory-4"), "t3:w");
-    assert!(e.daemon.on_event(&moved, at()).await.unwrap());
-
-    // A board whose home is another device does not.
-    let mut e = env();
-    e.stub.on(
-        "GET /v1/boards",
-        [autopilot(Some("t3:other"), &["mac-air"])],
-    );
-    e.daemon.reconcile(at()).await.unwrap();
-    task_at(&e, "factory-4", TaskStatus::Review, Some("t3:w"));
-    assert!(!e.daemon.on_event(&moved, at()).await.unwrap());
-}
-
-#[tokio::test]
-async fn a_task_in_doing_that_no_worker_here_follows_takes_the_slot() {
-    use board_proto::Priority::P1;
-    // A thread this daemon did not start, such as one the user started.
-    let mut child = ready_task("factory-9", P1, -60);
-    child.status = TaskStatus::Doing;
-    child.owner = Some("t3:old-child".parse().unwrap());
-    let mut e = dispatch_env(&[child, ready_task("factory-4", P1, 0)]);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(dispatch_claims(&e).len(), 1);
-    assert!(worker_starts(&e.t3).is_empty());
-}
-
-#[tokio::test]
-async fn a_device_without_the_project_folder_leaves_the_dispatch_lease_to_another() {
-    let tasks = [ready_task("factory-4", board_proto::Priority::P1, 0)];
-    let mut e = dispatch_env(&tasks);
-    e.daemon = daemon_at(e._dir.path(), &e.stub, BTreeMap::new(), &e.t3);
-    e.stub.on("GET /v1/boards", [daemon_board(Some(DISPATCH))]);
-    e.stub
-        .on("DELETE /v1/boards/factory/coordinator", daemon_board(None));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(dispatch_claims(&e).is_empty());
-    assert_eq!(releases(&e), 1);
-    assert!(worker_starts(&e.t3).is_empty());
-}
-
-#[tokio::test]
 async fn a_worker_entry_this_version_cannot_read_is_skipped_not_the_rest_of_the_state() {
-    let tasks = [ready_task("factory-4", board_proto::Priority::P1, 0)];
-    let mut e = dispatch_env(&tasks);
-    e.daemon.reconcile(at()).await.unwrap();
+    let mut e = env();
+    e.daemon.state.workers.insert(
+        "factory-4".parse().unwrap(),
+        board::daemon::Worker {
+            thread: Some(NEW_THREAD.to_owned()),
+            title: "factory-4".to_owned(),
+            branch: Some("task/factory-4".to_owned()),
+            repo: None,
+            project: None,
+            runner: Some("t3".to_owned()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            run_id: Some("run-worker-factory-4".to_owned()),
+            cost_units: Some(2),
+            started_at: at(),
+            claimed: false,
+            noted: false,
+        },
+    );
     let state_dir = home_of(&e).state_dir();
+    std::fs::create_dir_all(&state_dir).unwrap();
     for suffix in ["daemon.db", "daemon.db-wal", "daemon.db-shm"] {
         let _ = std::fs::remove_file(state_dir.join(suffix));
     }
@@ -3679,1069 +3101,6 @@ async fn a_worker_entry_this_version_cannot_read_is_skipped_not_the_rest_of_the_
         [&"factory-8".parse::<board_proto::TaskId>().unwrap()]
     );
     assert_eq!(restarted.state.owed.len(), 1);
-}
-
-/// A daemon-dispatch board this device runs with `slots` tasks at once, with `tasks` ready.
-fn slots_env(slots: u32, tasks: &[board_proto::Task]) -> Env {
-    let e = dispatch_env(tasks);
-    let mut board = daemon_board(None);
-    board.parallel_tasks = slots;
-    let mut held = daemon_board(Some(DISPATCH));
-    held.parallel_tasks = slots;
-    e.stub.on("GET /v1/boards", [board]);
-    e.stub.on("POST /v1/boards/factory/coordinator", held);
-    e
-}
-
-/// A task in `doing` owned by `owner`, as the list of tasks gives it.
-fn doing_task(id: &str, owner: &str, blockers: &[&str]) -> board_proto::Task {
-    let mut task = ready_task(id, board_proto::Priority::P1, -60);
-    task.status = TaskStatus::Doing;
-    task.ready = false;
-    task.owner = Some(owner.parse().unwrap());
-    task.blockers = blockers.iter().map(|b| b.parse().unwrap()).collect();
-    task
-}
-
-fn titles(t3: &FakeT3) -> Vec<String> {
-    worker_starts(t3)
-        .into_iter()
-        .map(|(title, _)| title)
-        .collect()
-}
-
-#[tokio::test]
-async fn two_slots_start_two_independent_tasks_and_an_unclaimed_worker_holds_its_slot() {
-    use board_proto::Priority::P1;
-    let tasks = [
-        ready_task("factory-4", P1, 0),
-        ready_task("factory-5", P1, 1),
-        ready_task("factory-6", P1, 2),
-    ];
-    let mut e = slots_env(2, &tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        titles(&e.t3),
-        ["factory-4 Task factory-4", "factory-5 Task factory-5"]
-    );
-    assert_eq!(e.daemon.state.workers.len(), 2);
-
-    // Neither has claimed its task yet: both still hold their slots.
-    task_at(&e, "factory-4", TaskStatus::Open, None);
-    task_at(&e, "factory-5", TaskStatus::Open, None);
-    let later = at() + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 2);
-
-    // A task in doing that no worker here follows counts with the unclaimed one.
-    let mut e = slots_env(2, &tasks);
-    e.stub.on(
-        "GET /v1/tasks",
-        [
-            doing_task("factory-9", "t3:old-child", &[]),
-            tasks[0].clone(),
-            tasks[1].clone(),
-        ],
-    );
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-    task_at(&e, "factory-4", TaskStatus::Open, None);
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1, "both slots are taken");
-
-    // Parked, the worker frees its slot for the next task.
-    let owner = format!("t3:{NEW_THREAD}");
-    task_at(&e, "factory-4", TaskStatus::Review, Some(&owner));
-    e.stub.on(
-        "GET /v1/tasks",
-        [
-            doing_task("factory-9", "t3:old-child", &[]),
-            tasks[1].clone(),
-        ],
-    );
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(
-        titles(&e.t3),
-        ["factory-4 Task factory-4", "factory-5 Task factory-5"]
-    );
-}
-
-#[tokio::test]
-async fn a_task_that_waits_on_a_task_in_progress_or_that_one_waits_on_is_not_started() {
-    use board_proto::Priority::{P1, P2};
-    // It waits on the task in progress.
-    // It waits on the task in progress: the server does not count it ready.
-    let mut waits = ready_task("factory-4", P1, 0);
-    waits.blockers = vec!["factory-9".parse().unwrap()];
-    waits.ready = false;
-    let mut e = slots_env(2, &[]);
-    e.stub.on(
-        "GET /v1/tasks",
-        [doing_task("factory-9", "t3:other", &[]), waits.clone()],
-    );
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-
-    // An independent task takes the slot instead.
-    let f5 = ready_task("factory-5", P2, 1);
-    e.stub.on(
-        "GET /v1/tasks",
-        [doing_task("factory-9", "t3:other", &[]), waits, f5.clone()],
-    );
-    e.stub.on("GET /v1/tasks/factory-5", task_detail_for(f5));
-    e.stub.on(
-        "POST /v1/tasks/factory-5/notes",
-        note(&"factory-5".parse().unwrap()),
-    );
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-5 Task factory-5"]);
-
-    // The task in progress waits on it.
-    let mut e = slots_env(2, &[ready_task("factory-4", P1, 0)]);
-    e.stub.on(
-        "GET /v1/tasks",
-        [
-            doing_task("factory-9", "t3:other", &["factory-4"]),
-            ready_task("factory-4", P1, 0),
-        ],
-    );
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-}
-
-#[tokio::test]
-async fn after_a_usage_limit_stop_since_the_tasks_in_progress_started_no_further_task_starts() {
-    use board_proto::Priority::P1;
-    let mut e = slots_env(2, &[ready_task("factory-4", P1, 0)]);
-    e.stub.on(
-        "GET /v1/tasks",
-        [
-            doing_task("factory-9", "t3:other", &[]),
-            ready_task("factory-4", P1, 0),
-        ],
-    );
-    // An agent of the board stopped on its usage limit after factory-9 started.
-    let member = "t3:member";
-    let mut info = agent_fixture(member, DEVICE, AgentState::Paused);
-    info.boards = vec![factory()];
-    e.stub.on(&format!("GET {}", agent_path(member)), &info);
-    let stop = state_changed(
-        40,
-        member,
-        AgentState::Paused,
-        Some(at() + chrono::Duration::hours(2)),
-    );
-    e.daemon.on_event(&stop, at()).await.unwrap();
-    assert_eq!(e.daemon.state.usage_stops.len(), 1);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-
-    // An agent of another board stopping does not count.
-    info.boards = vec![];
-    e.stub.on(&format!("GET {}", agent_path(member)), &info);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-
-    // Nor does a stop from before the tasks in progress started.
-    let mut e = slots_env(2, &[ready_task("factory-4", P1, 0)]);
-    let mut started = doing_task("factory-9", "t3:other", &[]);
-    started.updated_at = at() + chrono::Duration::minutes(5);
-    e.stub
-        .on("GET /v1/tasks", [started, ready_task("factory-4", P1, 0)]);
-    info.boards = vec![factory()];
-    e.stub.on(&format!("GET {}", agent_path(member)), &info);
-    e.daemon.on_event(&stop, at()).await.unwrap();
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(6))
-        .await
-        .unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-}
-
-#[tokio::test]
-async fn a_usage_limit_stop_ends_at_its_reset_when_the_agent_runs_or_the_account_is_not_full() {
-    use board_proto::Priority::P1;
-    let member = "t3:member";
-    let reset = at() + chrono::Duration::hours(2);
-    // A board with a task in progress since before the stop, an agent of it paused on a
-    // limit as `info` says, and the usage as `reading` says, if any.
-    let env = |info: board_proto::Agent, reading: Option<serde_json::Value>| async move {
-        let mut e = slots_env(2, &[ready_task("factory-4", P1, 0)]);
-        e.stub.on(
-            "GET /v1/tasks",
-            [
-                doing_task("factory-9", "t3:other", &[]),
-                ready_task("factory-4", P1, 0),
-            ],
-        );
-        e.stub.on(&format!("GET {}", agent_path(member)), &info);
-        if let Some(reading) = reading {
-            e.stub.on("GET /v1/usage", reading);
-        }
-        let stop = state_changed(40, member, AgentState::Paused, Some(reset));
-        e.daemon.on_event(&stop, at()).await.unwrap();
-        e
-    };
-    let mut paused = agent_fixture(member, DEVICE, AgentState::Paused);
-    paused.boards = vec![factory()];
-    paused.paused_until = Some(reset);
-
-    // Before its reset, with no reading after it, the stop holds.
-    let mut e = env(paused.clone(), None).await;
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-    // After its reset it no longer does.
-    let later = reset + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-
-    // An agent whose session ended on the limit holds until the reset too.
-    let mut ended = paused.clone();
-    ended.state = AgentState::Ended;
-    let mut e = env(ended.clone(), None).await;
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-    // Ended after its reset, or after it ran again, the server keeps no `paused_until`:
-    // the stop is over.
-    ended.paused_until = None;
-    let mut e = env(ended, None).await;
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-
-    // An agent that runs again holds nothing.
-    let mut running = paused.clone();
-    running.state = AgentState::Running;
-    let mut e = env(running, None).await;
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-
-    // A reading after the stop with no full window: the limit was not the account's, such
-    // as one model's, and the workers start.
-    let read = at() + chrono::Duration::minutes(1);
-    let mut e = env(paused.clone(), Some(usage_reading(50.0, read))).await;
-    e.daemon.reconcile(read).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-
-    // A full window in that reading keeps the stop.
-    let mut e = env(paused.clone(), Some(usage_reading(100.0, read))).await;
-    e.daemon.reconcile(read).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-
-    // So does a reading without windows, which says nothing.
-    let empty = json!({ "read_at": read, "device": DEVICE });
-    let mut e = env(paused.clone(), Some(empty)).await;
-    e.daemon.reconcile(read).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-
-    // So does a reading from before the stop.
-    let before = at() - chrono::Duration::minutes(1);
-    let mut e = env(paused, Some(usage_reading(50.0, before))).await;
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-}
-
-#[tokio::test]
-async fn a_task_left_open_on_a_lease_overlap_waits_until_a_task_in_progress_ends() {
-    use board_proto::Priority::P1;
-    let tasks = [
-        ready_task("factory-4", P1, 0),
-        ready_task("factory-5", P1, 1),
-    ];
-    let mut e = slots_env(2, &tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    let owner = format!("t3:{NEW_THREAD}");
-    task_at(&e, "factory-4", TaskStatus::Doing, Some(&owner));
-    task_at(&e, "factory-5", TaskStatus::Doing, Some(&owner));
-    let later = at() + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 2);
-
-    // factory-5's lease overlaps factory-4: its worker gives it back and ends. It is not
-    // started again while factory-4 is in progress, however long that takes.
-    task_at(&e, "factory-5", TaskStatus::Open, None);
-    e.daemon.reconcile(later).await.unwrap();
-    let f4: board_proto::TaskId = "factory-4".parse().unwrap();
-    let f5: board_proto::TaskId = "factory-5".parse().unwrap();
-    assert_eq!(
-        e.daemon.state.worker_skips[&f5],
-        std::collections::BTreeSet::from([f4.clone()])
-    );
-    assert!(e.daemon.state.worker_retry.is_empty());
-    let much_later = later + board::daemon::WORKER_RETRY * 3;
-    e.daemon.reconcile(much_later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 2);
-
-    // Saved, so a restarted daemon keeps the skip.
-    let restarted = daemon_at(e._dir.path(), &e.stub, projects(), &e.t3);
-    assert_eq!(restarted.state.worker_skips, e.daemon.state.worker_skips);
-
-    // Moving factory-4 to review keeps its leases, so factory-5 stays skipped.
-    let f4_review = review_task("factory-4", 0);
-    task_at(&e, "factory-4", TaskStatus::Review, Some(&owner));
-    e.stub.on("GET /v1/tasks", [f4_review, tasks[1].clone()]);
-    e.daemon.reconcile(much_later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 2);
-    assert_eq!(
-        e.daemon.state.worker_skips[&f5],
-        std::collections::BTreeSet::from([f4.clone()])
-    );
-
-    // factory-4 leaves review: factory-5 starts again at once.
-    task_at(&e, "factory-4", TaskStatus::Done, Some(&owner));
-    e.stub.on("GET /v1/tasks", &tasks[1..]);
-    e.daemon.reconcile(much_later).await.unwrap();
-    let starts = titles(&e.t3);
-    assert_eq!(starts.len(), 3);
-    assert_eq!(starts[2], "factory-5 Task factory-5");
-    assert!(e.daemon.state.worker_skips.is_empty());
-}
-
-#[tokio::test]
-async fn a_task_left_open_beside_a_review_task_waits_until_review_ends() {
-    use board_proto::Priority::P1;
-    let f4_review = review_task("factory-4", 0);
-    let f5_ready = ready_task("factory-5", P1, 1);
-    let tasks = [f4_review, f5_ready.clone()];
-    let mut e = slots_env(1, &tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-5 Task factory-5"]);
-
-    let owner = format!("t3:{NEW_THREAD}");
-    task_at(&e, "factory-5", TaskStatus::Doing, Some(&owner));
-    let later = at() + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-
-    // factory-5 overlaps factory-4 (which is in review, with nothing in doing) and gives
-    // it back: it is skipped until factory-4 leaves review, not put on WORKER_RETRY.
-    task_at(&e, "factory-5", TaskStatus::Open, None);
-    e.daemon.reconcile(later).await.unwrap();
-    let f4: board_proto::TaskId = "factory-4".parse().unwrap();
-    let f5: board_proto::TaskId = "factory-5".parse().unwrap();
-    assert_eq!(
-        e.daemon.state.worker_skips[&f5],
-        std::collections::BTreeSet::from([f4.clone()])
-    );
-    assert!(e.daemon.state.worker_retry.is_empty());
-    let drops = read_daemon_drops(&e);
-    assert!(
-        drops.iter().any(|d| {
-            d["kind"] == "worker_give_back"
-                && d["task"] == "factory-5"
-                && d["subject"]["waiting_on"] == json!(["factory-4"])
-        }),
-        "expected worker_give_back drop waiting on factory-4, got {drops:?}"
-    );
-
-    // Saved, so a restarted daemon keeps the skip.
-    let restarted = daemon_at(e._dir.path(), &e.stub, projects(), &e.t3);
-    assert_eq!(restarted.state.worker_skips, e.daemon.state.worker_skips);
-
-    // Two minutes later, while factory-4 is still in review, factory-5 stays skipped.
-    let soon = later + chrono::Duration::minutes(2);
-    e.daemon.reconcile(soon).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-
-    // As soon as factory-4 leaves review (well before WORKER_RETRY), factory-5 starts on
-    // the next reconcile without waiting 30 minutes.
-    task_at(&e, "factory-4", TaskStatus::Done, Some(WORKER));
-    e.stub.on("GET /v1/tasks", [f5_ready.clone()]);
-    e.daemon.reconcile(soon).await.unwrap();
-    assert_eq!(
-        titles(&e.t3),
-        ["factory-5 Task factory-5", "factory-5 Task factory-5"]
-    );
-    assert!(e.daemon.state.worker_skips.is_empty());
-
-    // Conversely, if a review task stays in review past WORKER_RETRY, the skipped task
-    // keeps waiting instead of retrying after 30 minutes.
-    let mut e = slots_env(1, &tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    task_at(&e, "factory-5", TaskStatus::Doing, Some(&owner));
-    e.daemon.reconcile(later).await.unwrap();
-    task_at(&e, "factory-5", TaskStatus::Open, None);
-    e.daemon.reconcile(later).await.unwrap();
-    let much_later = later + board::daemon::WORKER_RETRY * 3;
-    e.daemon.reconcile(much_later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    assert_eq!(
-        e.daemon.state.worker_skips[&f5],
-        std::collections::BTreeSet::from([f4])
-    );
-}
-
-#[tokio::test]
-async fn a_task_left_open_with_no_doing_or_review_task_waits_worker_retry() {
-    use board_proto::Priority::P1;
-    let tasks = [ready_task("factory-5", P1, 0)];
-    let mut e = slots_env(1, &tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-5 Task factory-5"]);
-
-    let owner = format!("t3:{NEW_THREAD}");
-    task_at(&e, "factory-5", TaskStatus::Doing, Some(&owner));
-    let later = at() + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-
-    // No other task is in doing or review: giving the task back triggers WORKER_RETRY.
-    task_at(&e, "factory-5", TaskStatus::Open, None);
-    e.daemon.reconcile(later).await.unwrap();
-    let f5: board_proto::TaskId = "factory-5".parse().unwrap();
-    let retry_at = later + board::daemon::WORKER_RETRY;
-    assert!(e.daemon.state.worker_skips.is_empty());
-    assert_eq!(e.daemon.state.worker_retry.get(&f5), Some(&retry_at));
-    let drops = read_daemon_drops(&e);
-    assert!(
-        drops.iter().any(|d| {
-            d["kind"] == "worker_give_back"
-                && d["task"] == "factory-5"
-                && d["subject"]["retry_at"].is_string()
-        }),
-        "expected worker_give_back retry drop for factory-5, got {drops:?}"
-    );
-
-    // Still held just before WORKER_RETRY expires, then eligible once it passes.
-    e.daemon
-        .reconcile(retry_at - chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    e.daemon.reconcile(retry_at).await.unwrap();
-    assert_eq!(
-        titles(&e.t3),
-        ["factory-5 Task factory-5", "factory-5 Task factory-5"]
-    );
-}
-
-/// A daemon-dispatch board this device runs, its lease held, with factory-7 `status` and
-/// owned by `owner`, ready to be set open.
-async fn owed_env(status: TaskStatus, owner: &str) -> Env {
-    let mut e = dispatch_env(&[]);
-    e.daemon.reconcile(at()).await.unwrap();
-    let mut task = detail("factory-7", false, &[]);
-    task.task.status = status;
-    task.task.owner = Some(owner.parse().unwrap());
-    e.stub.on("GET /v1/tasks/factory-7", &task);
-    e.stub
-        .on("POST /v1/tasks/factory-7/notes", note(&task.task.id));
-    let mut open = task.task.clone();
-    open.status = TaskStatus::Open;
-    open.owner = None;
-    e.stub.on("POST /v1/tasks/factory-7/release", open);
-    if status == TaskStatus::Doing {
-        e.stub
-            .on("GET /v1/tasks", [doing_task("factory-7", owner, &[])]);
-    }
-    e
-}
-
-fn set_open(e: &Env) -> Vec<Recorded> {
-    e.stub.requests_to("POST /v1/tasks/factory-7/release")
-}
-
-#[tokio::test]
-async fn an_answer_to_a_gone_asker_is_noted_on_its_task_and_the_task_set_open() {
-    // An asker no daemon can wake, ended: the dispatcher does the step on its reconcile.
-    let asker = "claude:session";
-    let mut e = owed_env(TaskStatus::Blocked, asker).await;
-    e.stub.on(
-        &format!("GET {}", agent_path(asker)),
-        agent_fixture(asker, DEVICE, AgentState::Ended),
-    );
-    let ev = answered(&e, 30, 3, asker);
-    assert!(e.daemon.on_event(&ev, at()).await.unwrap());
-    e.daemon.flush(at()).await;
-    assert!(e.t3.sends().is_empty());
-    e.daemon.reconcile(at()).await.unwrap();
-
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-7/notes");
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].agent.as_deref(), Some(DISPATCH));
-    assert_eq!(notes[0].body["kind"], "decision");
-    let text = notes[0].body["text"].as_str().unwrap();
-    assert!(
-        text.contains("ask #3") && text.contains("sqlite <b>"),
-        "{text}"
-    );
-    let opened = set_open(&e);
-    assert_eq!(opened.len(), 1);
-    assert_eq!(opened[0].body, json!({ "agent": DISPATCH }));
-    assert!(e.daemon.state.owed.is_empty());
-
-    // A task its asker parked in review goes back to open too.
-    let mut e = owed_env(TaskStatus::Review, asker).await;
-    e.stub.on(
-        &format!("GET {}", agent_path(asker)),
-        agent_fixture(asker, DEVICE, AgentState::Ended),
-    );
-    let ev = answered(&e, 30, 3, asker);
-    e.daemon.on_event(&ev, at()).await.unwrap();
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(set_open(&e).len(), 1);
-
-    // A live asker hears of its answer itself: nothing is done for it while it is there.
-    let mut e = owed_env(TaskStatus::Blocked, asker).await;
-    e.stub.on(
-        &format!("GET {}", agent_path(asker)),
-        agent_fixture(asker, DEVICE, AgentState::Idle),
-    );
-    let ev = answered(&e, 30, 3, asker);
-    e.daemon.on_event(&ev, at()).await.unwrap();
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-7/notes")
-            .is_empty()
-    );
-    assert!(set_open(&e).is_empty());
-    assert_eq!(
-        e.daemon.state.owed.len(),
-        1,
-        "kept while the asker is there"
-    );
-
-    // It ends without taking the answer up: the step is done.
-    e.stub.on(
-        &format!("GET {}", agent_path(asker)),
-        agent_fixture(asker, DEVICE, AgentState::Ended),
-    );
-    let later = at() + chrono::Duration::minutes(5);
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(set_open(&e).len(), 1);
-    assert!(e.daemon.state.owed.is_empty());
-
-    // A T3 asker whose thread is gone: found at the flush, then done by the dispatcher.
-    let gone = "t3:gone";
-    let mut e = owed_env(TaskStatus::Blocked, gone).await;
-    e.stub.on(
-        &format!("GET {}", agent_path(gone)),
-        agent_fixture(gone, DEVICE, AgentState::Ended),
-    );
-    let ev = answered(&e, 30, 3, gone);
-    e.daemon.on_event(&ev, at()).await.unwrap();
-    e.daemon.flush(at()).await;
-    e.daemon.flush(at()).await;
-    assert_eq!(e.daemon.state.owed.len(), 1);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-7/notes").len(),
-        1
-    );
-    assert_eq!(set_open(&e).len(), 1);
-    assert!(e.t3.sends().is_empty(), "no thread to pass it to");
-
-    // Another home device holds the lease: this one owes nothing it could never do.
-    let mut e = owed_env(TaskStatus::Blocked, asker).await;
-    e.stub.on(
-        "GET /v1/boards",
-        [daemon_board(Some("dispatch:other-device"))],
-    );
-    e.stub.on_error(
-        "POST /v1/boards/factory/coordinator",
-        409,
-        "claim_refused",
-        "held by dispatch:other-device",
-        "wait",
-    );
-    e.daemon.reconcile(at()).await.unwrap();
-    e.stub.on(
-        &format!("GET {}", agent_path(asker)),
-        agent_fixture(asker, DEVICE, AgentState::Ended),
-    );
-    let ev = answered(&e, 30, 3, asker);
-    e.daemon.on_event(&ev, at()).await.unwrap();
-    assert!(e.daemon.state.owed.is_empty());
-}
-
-#[tokio::test]
-async fn an_answer_to_a_gone_asker_reopens_an_ownerless_blocked_task() {
-    // An ownerless blocked task whose asker cannot be woken cannot use `/release` (the server
-    // refuses `POST /v1/tasks/{id}/release` with 403 `nobody owns ...`): the dispatcher must
-    // note the answer and move the task to `open` via `PATCH /v1/tasks/{id}`.
-    let asker = "claude:session";
-    let mut e = dispatch_env(&[]);
-    e.daemon.reconcile(at()).await.unwrap();
-    let mut blocked = detail("factory-7", false, &[]);
-    blocked.task.status = TaskStatus::Blocked;
-    blocked.task.owner = None;
-    blocked.task.blocked_reason = Some("waiting on ask #3".into());
-    blocked.task.version = 4;
-    e.stub.on("GET /v1/tasks/factory-7", &blocked);
-    e.stub
-        .on("POST /v1/tasks/factory-7/notes", note(&blocked.task.id));
-    e.stub.on_error(
-        "POST /v1/tasks/factory-7/release",
-        403,
-        "forbidden",
-        "nobody owns factory-7, so it cannot be released by you",
-        "claim it first with task_claim factory-7",
-    );
-    let mut opened = blocked.task.clone();
-    opened.status = TaskStatus::Open;
-    opened.owner = None;
-    opened.blocked_reason = None;
-    opened.version = 5;
-    e.stub.on("PATCH /v1/tasks/factory-7", opened);
-    e.stub.on(
-        &format!("GET {}", agent_path(asker)),
-        agent_fixture(asker, DEVICE, AgentState::Ended),
-    );
-
-    let ev = answered(&e, 30, 3, asker);
-    assert!(e.daemon.on_event(&ev, at()).await.unwrap());
-    e.daemon.flush(at()).await;
-    assert!(e.t3.sends().is_empty());
-    e.daemon.reconcile(at()).await.unwrap();
-
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-7/notes");
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].agent.as_deref(), Some(DISPATCH));
-    assert_eq!(notes[0].body["kind"], "decision");
-    let text = notes[0].body["text"].as_str().unwrap();
-    assert!(
-        text.contains("ask #3") && text.contains("sqlite <b>"),
-        "{text}"
-    );
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-7/release")
-            .is_empty(),
-        "ownerless blocked task must not call /release"
-    );
-    let patched = e.stub.requests_to("PATCH /v1/tasks/factory-7");
-    assert_eq!(patched.len(), 1);
-    assert_eq!(patched[0].agent.as_deref(), Some(DISPATCH));
-    assert_eq!(patched[0].body["agent"], DISPATCH);
-    assert_eq!(patched[0].body["version"], 4);
-    assert_eq!(patched[0].body["status"], "open");
-    assert!(
-        patched[0].body.get("blocked_reason").is_none()
-            || patched[0].body["blocked_reason"].is_null(),
-        "PATCH to open must not send a blocked_reason: {}",
-        patched[0].body
-    );
-    assert!(e.daemon.state.owed.is_empty());
-    assert!(
-        !read_daemon_drops(&e)
-            .iter()
-            .any(|d| d["kind"] == "owed_failed"),
-        "reopening an ownerless blocked task must not record an owed_failed drop"
-    );
-}
-
-/// The server's idle notice for factory-7, away since 40 minutes before `at()`, at `noticed`.
-fn idle_notice(seq: i64, away: &str, noticed: Timestamp) -> Event {
-    let since = at() - chrono::Duration::minutes(40);
-    let mut notice = event(seq, EventType::TaskUpdated, Some("factory-7"), "server");
-    notice.at = noticed;
-    notice.payload = json!({ "fields": [], "idle_doing": since, "away": away });
-    notice
-}
-
-#[tokio::test]
-async fn an_owner_still_away_at_the_repeat_notice_loses_its_task() {
-    let owner = "t3:worker";
-    let mut e = owed_env(TaskStatus::Doing, owner).await;
-    let mut info = agent_fixture(owner, DEVICE, AgentState::Idle);
-    info.branch = Some("task/factory-7".into());
-    info.native_ids.insert(
-        "t3_link".into(),
-        "https://t3.example.test/threads/worker".into(),
-    );
-    e.stub.on(&format!("GET {}", agent_path(owner)), &info);
-
-    // The first notice wakes the owner as before, and releases nothing.
-    e.daemon
-        .on_event(&idle_notice(30, owner, at()), at())
-        .await
-        .unwrap();
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(set_open(&e).is_empty());
-    assert_eq!(e.daemon.state.wakes.len(), 1);
-
-    // The repeat wakes the owner again; the dispatcher gives it time to come back.
-    let repeat = at() + chrono::Duration::minutes(40);
-    assert!(
-        e.daemon
-            .on_event(&idle_notice(31, owner, repeat), repeat)
-            .await
-            .unwrap()
-    );
-    e.daemon.reconcile(repeat).await.unwrap();
-    assert!(set_open(&e).is_empty());
-    assert_eq!(e.daemon.state.owed.len(), 1);
-
-    // Still away after that: the task goes back to open with a note.
-    let graced = repeat + RELEASE_GRACE;
-    e.daemon.reconcile(graced).await.unwrap();
-    let opened = set_open(&e);
-    assert_eq!(opened.len(), 1);
-    assert_eq!(opened[0].agent.as_deref(), Some(DISPATCH));
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-7/notes");
-    assert_eq!(notes.len(), 1);
-    let text = notes[0].body["text"].as_str().unwrap();
-    assert!(
-        text.contains("https://t3.example.test/threads/worker") && text.contains("task/factory-7"),
-        "{text}"
-    );
-    assert!(e.daemon.state.owed.is_empty());
-    assert!(e.daemon.state.idle_notices.is_empty());
-
-    // An owner back at work since the repeat keeps its task.
-    let mut e = owed_env(TaskStatus::Doing, owner).await;
-    let mut back = agent_fixture(owner, DEVICE, AgentState::Running);
-    back.last_seen = repeat + chrono::Duration::minutes(1);
-    e.stub.on(&format!("GET {}", agent_path(owner)), &back);
-    e.daemon
-        .on_event(&idle_notice(30, owner, at()), at())
-        .await
-        .unwrap();
-    e.daemon
-        .on_event(&idle_notice(31, owner, repeat), repeat)
-        .await
-        .unwrap();
-    e.daemon.reconcile(graced).await.unwrap();
-    assert!(set_open(&e).is_empty());
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-7/notes")
-            .is_empty()
-    );
-    assert!(e.daemon.state.owed.is_empty());
-
-    // A notice of a new spell is a first notice again.
-    let mut e = owed_env(TaskStatus::Doing, owner).await;
-    e.stub.on(&format!("GET {}", agent_path(owner)), &info);
-    e.daemon
-        .on_event(&idle_notice(30, owner, at()), at())
-        .await
-        .unwrap();
-    let mut later = idle_notice(31, owner, repeat);
-    later.payload["idle_doing"] = json!(at());
-    e.daemon.on_event(&later, repeat).await.unwrap();
-    e.daemon.reconcile(graced).await.unwrap();
-    assert!(set_open(&e).is_empty());
-}
-
-#[tokio::test]
-async fn a_worker_whose_thread_is_gone_with_its_task_in_doing_frees_the_slot() {
-    let tasks = [ready_task("factory-4", board_proto::Priority::P1, 0)];
-    let mut e = dispatch_env(&tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    let worker = format!("t3:{NEW_THREAD}");
-    task_at(&e, "factory-4", TaskStatus::Doing, Some(&worker));
-    let later = at() + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-
-    // Its thread is archived, its agent ended: the task stays in doing, holding the slot,
-    // until the server's notice that its owner is away.
-    e.t3.threads.lock().unwrap().remove(NEW_THREAD);
-    let mut info = agent_fixture(&worker, DEVICE, AgentState::Ended);
-    info.branch = Some("task/factory-4".into());
-    e.stub.on(&format!("GET {}", agent_path(&worker)), &info);
-    let mut doing = detail("factory-4", false, &[]);
-    doing.task.status = TaskStatus::Doing;
-    doing.task.owner = Some(worker.parse().unwrap());
-    let mut open = doing.task.clone();
-    open.status = TaskStatus::Open;
-    open.owner = None;
-    e.stub.on("POST /v1/tasks/factory-4/release", open);
-    let noticed = at() + chrono::Duration::minutes(40);
-    let mut notice = event(30, EventType::TaskUpdated, Some("factory-4"), "server");
-    notice.at = noticed;
-    notice.payload = json!({ "fields": [], "idle_doing": later, "away": worker });
-    e.daemon.on_event(&notice, noticed).await.unwrap();
-    e.daemon.flush(noticed).await;
-    e.daemon.flush(noticed).await;
-    assert_eq!(
-        e.daemon.state.owed.len(),
-        1,
-        "the wake found the thread gone"
-    );
-
-    // The task goes back to open, naming the old thread and branch, and a new worker
-    // starts for it at once.
-    // On a real server `POST /v1/tasks/factory-4/release` moves the task to open, so the
-    // read inside `pay_owed` sees `doing` and the re-check before `start_worker` sees `open`.
-    e.stub.once("GET /v1/tasks/factory-4", &doing);
-    task_at(&e, "factory-4", TaskStatus::Open, None);
-    e.daemon.reconcile(noticed + RELEASE_GRACE).await.unwrap();
-    let opened = e.stub.requests_to("POST /v1/tasks/factory-4/release");
-    assert_eq!(opened.len(), 1);
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    let texts: Vec<&str> = notes
-        .iter()
-        .map(|n| n.body["text"].as_str().unwrap())
-        .collect();
-    assert_eq!(texts.len(), 3, "{texts:?}");
-    assert!(
-        texts[1].contains(&worker) && texts[1].contains("task/factory-4"),
-        "{}",
-        texts[1]
-    );
-    assert_eq!(worker_starts(&e.t3).len(), 2);
-}
-
-#[tokio::test]
-async fn reconcile_releases_away_owners_when_repeat_notice_never_reached_the_dispatcher() {
-    let twice = chrono::Duration::minutes(60);
-
-    // 1. Both idle_doing notices were sent BEFORE this dispatcher started (Gap 1), and the
-    //    owner runs on another device (Gap 3): reconcile scans `doing` task history, owes a
-    //    Release, and immediately releases once past `RELEASE_GRACE`.
-    let owner = "t3:other-device-worker";
-    let mut e = owed_env(TaskStatus::Doing, owner).await;
-    let since = at() - chrono::Duration::minutes(90);
-    let first_at = at() - chrono::Duration::minutes(55);
-    let repeat_at = at() - chrono::Duration::minutes(20);
-    let mut info = agent_fixture(owner, "other-device", AgentState::Ended);
-    info.last_seen = first_at + chrono::Duration::minutes(1); // T3 closed session before repeat
-    info.branch = Some("task/factory-7".into());
-    e.stub.on(&format!("GET {}", agent_path(owner)), &info);
-
-    let mut claimed = event(10, EventType::TaskClaimed, Some("factory-7"), owner);
-    claimed.at = since - chrono::Duration::minutes(10);
-    let mut n1 = event(11, EventType::TaskUpdated, Some("factory-7"), "server");
-    n1.at = first_at;
-    n1.payload = json!({ "fields": [], "idle_doing": since, "away": owner });
-    let mut n2 = event(12, EventType::TaskUpdated, Some("factory-7"), "server");
-    n2.at = repeat_at;
-    n2.payload = json!({ "fields": [], "idle_doing": since, "away": owner });
-
-    let mut task_detail = detail("factory-7", false, &[]);
-    task_detail.task.status = TaskStatus::Doing;
-    task_detail.task.owner = Some(owner.parse().unwrap());
-    task_detail.history = vec![claimed, n1, n2];
-    e.stub.on("GET /v1/tasks/factory-7", &task_detail);
-
-    // No SSE events delivered to this daemon; reconcile alone scans and releases.
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(set_open(&e).len(), 1);
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-7/notes").len(),
-        1
-    );
-    assert!(e.daemon.state.owed.is_empty());
-
-    // 2. Late first notice arriving at twice the idle period (Gap 2): the server sends no
-    //    separate repeat, so live `on_event` owes a Release directly and releases after grace.
-    let late_owner = "t3:late-worker";
-    let mut e = owed_env(TaskStatus::Doing, late_owner).await;
-    let mut late_info = agent_fixture(late_owner, DEVICE, AgentState::Idle);
-    late_info.last_seen = at() - twice;
-    e.stub
-        .on(&format!("GET {}", agent_path(late_owner)), &late_info);
-    let mut late_notice = event(20, EventType::TaskUpdated, Some("factory-7"), "server");
-    late_notice.at = at();
-    late_notice.payload = json!({
-        "fields": [],
-        "idle_doing": at() - twice,
-        "away": late_owner
-    });
-    assert!(e.daemon.on_event(&late_notice, at()).await.unwrap());
-    assert_eq!(e.daemon.state.owed.len(), 1);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(set_open(&e).is_empty(), "waits out RELEASE_GRACE");
-    e.daemon.reconcile(at() + RELEASE_GRACE).await.unwrap();
-    assert_eq!(set_open(&e).len(), 1);
-
-    // 3. Reconcile scan also catches a late first notice from task history even without SSE,
-    //    and a single missed notice when the local T3 thread is archived/gone.
-    let late_hist_owner = "t3:late-history-remote";
-    let mut e = owed_env(TaskStatus::Doing, late_hist_owner).await;
-    let mut late_hist_info = agent_fixture(late_hist_owner, "other-device", AgentState::Idle);
-    late_hist_info.last_seen = at() - chrono::Duration::minutes(75);
-    e.stub.on(
-        &format!("GET {}", agent_path(late_hist_owner)),
-        &late_hist_info,
-    );
-    let mut late_hist_notice = event(22, EventType::TaskUpdated, Some("factory-7"), "server");
-    late_hist_notice.at = at() - chrono::Duration::minutes(10);
-    late_hist_notice.payload = json!({
-        "fields": [],
-        "idle_doing": at() - chrono::Duration::minutes(75),
-        "away": late_hist_owner
-    });
-    let mut late_hist_detail = detail("factory-7", false, &[]);
-    late_hist_detail.task.status = TaskStatus::Doing;
-    late_hist_detail.task.owner = Some(late_hist_owner.parse().unwrap());
-    late_hist_detail.history = vec![late_hist_notice];
-    e.stub.on("GET /v1/tasks/factory-7", &late_hist_detail);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        set_open(&e).len(),
-        1,
-        "late first notice in history released"
-    );
-
-    let gone_local = "t3:archived-local";
-    let mut e = owed_env(TaskStatus::Doing, gone_local).await;
-    let mut gone_info = agent_fixture(gone_local, DEVICE, AgentState::Ended);
-    gone_info.last_seen = at() - chrono::Duration::minutes(40);
-    e.stub
-        .on(&format!("GET {}", agent_path(gone_local)), &gone_info);
-    let mut single_notice = event(21, EventType::TaskUpdated, Some("factory-7"), "server");
-    single_notice.at = at() - chrono::Duration::minutes(10);
-    single_notice.payload = json!({
-        "fields": [],
-        "idle_doing": at() - chrono::Duration::minutes(45),
-        "away": gone_local
-    });
-    let mut gone_detail = detail("factory-7", false, &[]);
-    gone_detail.task.status = TaskStatus::Doing;
-    gone_detail.task.owner = Some(gone_local.parse().unwrap());
-    gone_detail.history = vec![single_notice.clone()];
-    e.stub.on("GET /v1/tasks/factory-7", &gone_detail);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(set_open(&e).len(), 1, "archived local thread released");
-
-    // A single early notice for a remote owner must NOT release before the repeat notice.
-    let remote_early = "t3:remote-early";
-    let mut e = owed_env(TaskStatus::Doing, remote_early).await;
-    let mut remote_info = agent_fixture(remote_early, "other-device", AgentState::Ended);
-    remote_info.last_seen = at() - chrono::Duration::minutes(45);
-    e.stub
-        .on(&format!("GET {}", agent_path(remote_early)), &remote_info);
-    let mut early_detail = detail("factory-7", false, &[]);
-    early_detail.task.status = TaskStatus::Doing;
-    early_detail.task.owner = Some(remote_early.parse().unwrap());
-    single_notice.payload["away"] = json!(remote_early);
-    early_detail.history = vec![single_notice.clone()];
-    e.stub.on("GET /v1/tasks/factory-7", &early_detail);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        set_open(&e).is_empty(),
-        "single early notice for remote T3 owner must wait for repeat"
-    );
-
-    // A single early notice for an ended non-T3 owner must also wait for the repeat notice
-    // (matching docs/DESIGN.md and pull-dispatch housekeeping).
-    let non_t3_ended = "claude:cli-ended";
-    let mut e = owed_env(TaskStatus::Doing, non_t3_ended).await;
-    let mut non_t3_info = agent_fixture(non_t3_ended, DEVICE, AgentState::Ended);
-    non_t3_info.last_seen = at() - chrono::Duration::minutes(45);
-    e.stub
-        .on(&format!("GET {}", agent_path(non_t3_ended)), &non_t3_info);
-    let mut non_t3_detail = detail("factory-7", false, &[]);
-    non_t3_detail.task.status = TaskStatus::Doing;
-    non_t3_detail.task.owner = Some(non_t3_ended.parse().unwrap());
-    let mut non_t3_notice = single_notice.clone();
-    non_t3_notice.payload["away"] = json!(non_t3_ended);
-    non_t3_detail.history = vec![non_t3_notice];
-    e.stub.on("GET /v1/tasks/factory-7", &non_t3_detail);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        set_open(&e).is_empty(),
-        "single early notice for ended non-T3 owner must wait for repeat"
-    );
-
-    // Local T3 owner marked Running and seen after the notice must not thrash owe/drop
-    // even if its local thread reports not runnable.
-    let running_gone = "t3:running-after-notice";
-    let mut e = owed_env(TaskStatus::Doing, running_gone).await;
-    let mut running_info = agent_fixture(running_gone, DEVICE, AgentState::Running);
-    running_info.last_seen = single_notice.at + chrono::Duration::minutes(2);
-    e.stub
-        .on(&format!("GET {}", agent_path(running_gone)), &running_info);
-    let mut running_detail = detail("factory-7", false, &[]);
-    running_detail.task.status = TaskStatus::Doing;
-    running_detail.task.owner = Some(running_gone.parse().unwrap());
-    let mut running_notice = single_notice;
-    running_notice.payload["away"] = json!(running_gone);
-    running_detail.history = vec![running_notice];
-    e.stub.on("GET /v1/tasks/factory-7", &running_detail);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        set_open(&e).is_empty(),
-        "running owner seen after notice must keep its task"
-    );
-    assert!(
-        e.daemon.state.owed.is_empty(),
-        "must not owe a release that pay() would immediately drop"
-    );
-
-    // 4. Guards: an owner waiting on a usage-limit reset or active after the notice keeps its
-    //    task, and a single early notice for a live remote owner does not release.
-    let reset_owner = "t3:paused-reset";
-    let mut e = owed_env(TaskStatus::Doing, reset_owner).await;
-    let mut reset_info = agent_fixture(reset_owner, "other-device", AgentState::Ended);
-    reset_info.paused_until = Some(at() + chrono::Duration::hours(2));
-    reset_info.last_seen = repeat_at - chrono::Duration::minutes(5);
-    e.stub
-        .on(&format!("GET {}", agent_path(reset_owner)), &reset_info);
-    let mut reset_detail = detail("factory-7", false, &[]);
-    reset_detail.task.status = TaskStatus::Doing;
-    reset_detail.task.owner = Some(reset_owner.parse().unwrap());
-    let mut r1 = event(30, EventType::TaskUpdated, Some("factory-7"), "server");
-    r1.at = first_at;
-    r1.payload = json!({ "fields": [], "idle_doing": since, "away": reset_owner });
-    let mut r2 = event(31, EventType::TaskUpdated, Some("factory-7"), "server");
-    r2.at = repeat_at;
-    r2.payload = json!({ "fields": [], "idle_doing": since, "away": reset_owner });
-    reset_detail.history = vec![r1.clone(), r2.clone()];
-    e.stub.on("GET /v1/tasks/factory-7", &reset_detail);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        set_open(&e).is_empty(),
-        "owner waiting on usage-limit reset must keep its task"
-    );
-
-    // Owner that showed activity after the repeat notice (including resuming and later
-    // ending) must not be prematurely released from a stale history spell.
-    for state in [AgentState::Idle, AgentState::Ended] {
-        let active_owner = "t3:active-again";
-        let mut e = owed_env(TaskStatus::Doing, active_owner).await;
-        let mut active_info = agent_fixture(active_owner, "other-device", state);
-        active_info.last_seen = repeat_at + chrono::Duration::minutes(2);
-        e.stub
-            .on(&format!("GET {}", agent_path(active_owner)), &active_info);
-        let mut active_detail = detail("factory-7", false, &[]);
-        active_detail.task.status = TaskStatus::Doing;
-        active_detail.task.owner = Some(active_owner.parse().unwrap());
-        let mut a1 = r1.clone();
-        let mut a2 = r2.clone();
-        a1.payload["away"] = json!(active_owner);
-        a2.payload["away"] = json!(active_owner);
-        active_detail.history = vec![a1, a2];
-        e.stub.on("GET /v1/tasks/factory-7", &active_detail);
-        e.daemon.reconcile(at()).await.unwrap();
-        assert!(
-            set_open(&e).is_empty(),
-            "owner seen after repeat notice ({state:?}) must keep its task"
-        );
-    }
-
-    // Live SSE: returning to running during RELEASE_GRACE cancels a pending Owed::Release
-    // even if the owner stops back to Idle before reconcile runs.
-    let resumed_owner = "t3:resumed-briefly";
-    let mut e = owed_env(TaskStatus::Doing, resumed_owner).await;
-    let mut resumed_info = agent_fixture(resumed_owner, DEVICE, AgentState::Idle);
-    resumed_info.last_seen = at() + chrono::Duration::minutes(2);
-    e.stub
-        .on(&format!("GET {}", agent_path(resumed_owner)), &resumed_info);
-    let mut late_ev = event(40, EventType::TaskUpdated, Some("factory-7"), "server");
-    late_ev.at = at();
-    late_ev.payload = json!({
-        "fields": [],
-        "idle_doing": at() - twice,
-        "away": resumed_owner
-    });
-    assert!(e.daemon.on_event(&late_ev, at()).await.unwrap());
-    assert_eq!(e.daemon.state.owed.len(), 1);
-    let mut back_ev = event(41, EventType::AgentStateChanged, None, resumed_owner);
-    back_ev.at = at() + chrono::Duration::minutes(1);
-    back_ev.payload = json!({ "from": "idle", "to": "running", "paused_until": null });
-    e.daemon
-        .on_event(&back_ev, at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert!(e.daemon.state.owed.is_empty());
-    e.daemon.reconcile(at() + RELEASE_GRACE).await.unwrap();
-    assert!(
-        set_open(&e).is_empty(),
-        "owner that resumed during grace must not lose its task"
-    );
 }
 
 /// A reading with a weekly pace whose projection is `projected` against a line at 80.
@@ -5230,19 +3589,6 @@ async fn near_a_pace_line_the_endpoint_is_read_every_minute_despite_a_t3_snapsho
 
 const PR: &str = "https://github.com/syz51/agent-board/pull/12";
 const JUDGE: &str = "t3:thread:project:p1:judge";
-const WORKER: &str = "t3:thread:project:p1:worker";
-const J1: &str = "thread:project:p1:j1";
-const J2: &str = "thread:project:p1:j2";
-
-/// A task its worker parked in `review`, `minutes` after [`at`].
-fn review_task(id: &str, minutes: i64) -> board_proto::Task {
-    let mut task = ready_task(id, board_proto::Priority::P1, -60);
-    task.status = TaskStatus::Review;
-    task.ready = false;
-    task.owner = Some(WORKER.parse().unwrap());
-    task.updated_at = at() + chrono::Duration::minutes(minutes);
-    task
-}
 
 fn task_note(id: i64, task: &board_proto::Task, agent: &str, kind: &str, text: &str) -> Note {
     serde_json::from_value(json!({
@@ -5250,65 +3596,6 @@ fn task_note(id: i64, task: &board_proto::Task, agent: &str, kind: &str, text: &
         "at": task.updated_at + chrono::Duration::minutes(id),
     }))
     .unwrap()
-}
-
-/// A judge's pass on `task`, with its check and `pr` line.
-fn pass_note(task: &board_proto::Task, pr: &str) -> Note {
-    let text = format!(
-        "decision: review: pass. The limit is now 80 characters.\ncheck: cargo test --workspace => 0\npr: {pr}"
-    );
-    task_note(2, task, JUDGE, "decision", &text)
-}
-
-/// The dispatcher's note that names the review judge it started for `task`.
-fn judge_note(task: &board_proto::Task) -> Note {
-    let text = format!(
-        "note: the dispatcher started a review judge for this task: thread j (agent {JUDGE})"
-    );
-    task_note(1, task, DISPATCH, "note", &text)
-}
-
-/// What `GET /v1/tasks/{id}` gives for `task`, with `notes`.
-fn review_detail(e: &Env, task: &board_proto::Task, notes: Vec<Note>) {
-    let mut d = detail(task.id.as_str(), false, &[]);
-    d.task = task.clone();
-    d.notes = notes;
-    e.stub.on(&format!("GET /v1/tasks/{}", task.id), d);
-}
-
-fn judge(thread: &str, kind: &str, tasks: &[&str], running: bool) -> serde_json::Value {
-    json!({
-        "board": "factory", "agent": format!("t3:{thread}"), "kind": kind, "tasks": tasks,
-        "registered_by": DISPATCH, "created_at": at(),
-        "expires_at": at() + chrono::Duration::hours(2), "running": running,
-    })
-}
-
-fn judges_at_work(e: &Env, judges: &[serde_json::Value]) {
-    e.stub.on("GET /v1/boards/factory/judges", judges);
-}
-
-/// A daemon-dispatch board this device runs, with `tasks` on it and no judge at work.
-fn judges_env(tasks: &[board_proto::Task]) -> Env {
-    let e = dispatch_env(tasks);
-    judges_at_work(&e, &[]);
-    e.stub.on(
-        "POST /v1/boards/factory/judges",
-        judge(NEW_THREAD, "review", &[], true),
-    );
-    e
-}
-
-/// The judges the daemon registered, as it sent them.
-fn registered(e: &Env) -> Vec<serde_json::Value> {
-    e.stub
-        .requests_to("POST /v1/boards/factory/judges")
-        .into_iter()
-        .map(|r| {
-            assert_eq!(r.agent.as_deref(), Some(DISPATCH));
-            r.body
-        })
-        .collect()
 }
 
 fn open_pr(merge_state: MergeState, checks: Checks) -> PullRequest {
@@ -5330,172 +3617,6 @@ fn open_pr(merge_state: MergeState, checks: Checks) -> PullRequest {
     }
 }
 
-/// A board with factory-4 in `review`, passed by a judge with `pr`, its worker `worker`.
-fn passed_env(pr: &str, worker: AgentState) -> Env {
-    let task = review_task("factory-4", 0);
-    let e = judges_env(std::slice::from_ref(&task));
-    review_detail(&e, &task, vec![judge_note(&task), pass_note(&task, pr)]);
-    e.stub.on(
-        &format!("GET {}", agent_path(WORKER)),
-        agent_fixture(WORKER, DEVICE, worker),
-    );
-    let mut handed = task.clone();
-    handed.owner = Some(DISPATCH.parse().unwrap());
-    handed.version = 4;
-    e.stub.on("PATCH /v1/tasks/factory-4", &handed);
-    let mut done = handed.clone();
-    done.status = TaskStatus::Done;
-    e.stub.on("POST /v1/tasks/factory-4/done", &done);
-    let mut open = task;
-    open.status = TaskStatus::Open;
-    open.owner = None;
-    e.stub.on("POST /v1/tasks/factory-4/release", open);
-    e
-}
-
-fn finishes(e: &Env) -> Vec<Recorded> {
-    e.stub.requests_to("POST /v1/tasks/factory-4/done")
-}
-
-#[tokio::test]
-async fn a_task_moved_to_review_gets_one_review_judge() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    let parked = task_note(
-        1,
-        &task,
-        WORKER,
-        "note",
-        &format!("note: parked in review, PR {PR}"),
-    );
-    review_detail(&e, &task, vec![parked]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-    e.daemon.reconcile(at()).await.unwrap();
-
-    // One judge thread with the review brief, registered as a judge of the board.
-    let id: board_proto::TaskId = "factory-4".parse().unwrap();
-    let mut expected_brief = board::brief::judge_brief(
-        board::brief::JudgeKind::Review,
-        &factory(),
-        std::slice::from_ref(&id),
-    );
-    board::brief::append_review_board_repos_assignment(&mut expected_brief, &[REPO.to_owned()]);
-    assert_eq!(
-        worker_starts(&e.t3),
-        [("review factory-4 Task factory-4".to_owned(), expected_brief)]
-    );
-    // Its worktree starts on the head of the task's pull request.
-    assert_eq!(e.t3.gh.calls(), [format!("view {PR}")]);
-    assert_eq!(
-        registered(&e),
-        [json!({
-            "agent": format!("t3:{NEW_THREAD}"), "kind": "review", "tasks": ["factory-4"],
-        })]
-    );
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert_eq!(notes.len(), 1);
-    let text = notes[0].body["text"].as_str().unwrap();
-    assert!(
-        text.contains("review judge")
-            && text.contains(&format!("https://t3.example.test/threads/{NEW_THREAD}")),
-        "{text}"
-    );
-    let run = &e.daemon.state.judges[0];
-    assert!(run.registered && run.noted);
-    // Recorded in watch.json, so a restarted daemon follows the same judge.
-    assert_eq!(saved_state(&e).judges, e.daemon.state.judges);
-
-    // While it runs, the task gets no second judge.
-    judges_at_work(&e, &[judge(NEW_THREAD, "review", &["factory-4"], true)]);
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-
-    // It ended without a verdict: the task waits its retry.
-    judges_at_work(&e, &[judge(NEW_THREAD, "review", &["factory-4"], false)]);
-    e.daemon.reconcile(at() + minute * 2).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    assert!(e.daemon.state.judges.is_empty());
-    let retry = at() + minute * 2 + board::daemon::JUDGE_RETRY;
-    e.daemon.reconcile(retry - minute).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1, "before the retry");
-
-    // A task parked again since is reviewed at once.
-    let mut again = task.clone();
-    again.updated_at = at() + minute * 3;
-    e.stub.on("GET /v1/tasks", [&again]);
-    review_detail(&e, &again, vec![]);
-    e.t3.ids.lock().unwrap().push_back(J1.to_owned());
-    e.daemon.reconcile(at() + minute * 3).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 2);
-    assert_eq!(registered(&e)[1]["agent"], format!("t3:{J1}"));
-}
-
-#[tokio::test]
-async fn a_judge_that_ended_without_its_verdict_is_started_again_after_the_retry() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    review_detail(&e, &task, vec![]);
-    e.daemon.reconcile(at()).await.unwrap();
-    judges_at_work(&e, &[]);
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    let retry = at() + minute + board::daemon::JUDGE_RETRY;
-    e.daemon.reconcile(retry).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 2);
-}
-
-#[tokio::test]
-async fn at_most_two_judges_run_at_once_and_the_longest_wait_goes_first() {
-    let tasks = [
-        review_task("factory-4", 2),
-        review_task("factory-5", 0),
-        review_task("factory-6", 1),
-    ];
-    let mut e = judges_env(&tasks);
-    for task in &tasks {
-        review_detail(&e, task, vec![]);
-    }
-    e.t3.ids
-        .lock()
-        .unwrap()
-        .extend([J1.to_owned(), J2.to_owned()]);
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at() + minute * 5).await.unwrap();
-    assert_eq!(
-        titles(&e.t3),
-        [
-            "review factory-5 Task factory-5",
-            "review factory-6 Task factory-6"
-        ]
-    );
-
-    // Both run: the third task waits.
-    judges_at_work(
-        &e,
-        &[
-            judge(J1, "review", &["factory-5"], true),
-            judge(J2, "review", &["factory-6"], true),
-        ],
-    );
-    e.daemon.reconcile(at() + minute * 6).await.unwrap();
-    assert_eq!(titles(&e.t3).len(), 2);
-
-    // One ends: the third gets its judge, and the ended one's task waits its retry.
-    judges_at_work(
-        &e,
-        &[
-            judge(J1, "review", &["factory-5"], false),
-            judge(J2, "review", &["factory-6"], true),
-        ],
-    );
-    e.daemon.reconcile(at() + minute * 7).await.unwrap();
-    let titles = titles(&e.t3);
-    assert_eq!(titles.len(), 3);
-    assert_eq!(titles[2], "review factory-4 Task factory-4");
-}
-
 fn proposal(id: &str, parent: Option<&str>, minutes: i64) -> board_proto::Task {
     let mut task = ready_task(id, board_proto::Priority::P2, minutes);
     task.auto = false;
@@ -5506,65 +3627,6 @@ fn proposal(id: &str, parent: Option<&str>, minutes: i64) -> board_proto::Task {
     task
 }
 
-#[tokio::test]
-async fn proposals_get_one_verdict_judge_per_parent_with_at_most_five_each() {
-    let mut tasks: Vec<board_proto::Task> = (0..7)
-        .map(|n| proposal(&format!("factory-1{n}"), Some("factory-1"), n))
-        .collect();
-    tasks.push(proposal("factory-20", Some("factory-2"), -1));
-    tasks.push(proposal("factory-30", None, 10));
-    let mut e = judges_env(&tasks);
-    e.t3.ids
-        .lock()
-        .unwrap()
-        .extend([J1.to_owned(), J2.to_owned()]);
-    e.daemon.reconcile(at()).await.unwrap();
-
-    // The oldest proposal's group first; five of the seven under factory-1.
-    let batch = [
-        "factory-10",
-        "factory-11",
-        "factory-12",
-        "factory-13",
-        "factory-14",
-    ];
-    assert_eq!(
-        registered(&e),
-        [
-            json!({"agent": format!("t3:{J1}"), "kind": "verdict", "tasks": ["factory-20"]}),
-            json!({"agent": format!("t3:{J2}"), "kind": "verdict", "tasks": batch}),
-        ]
-    );
-    let ids: Vec<board_proto::TaskId> = batch.iter().map(|t| t.parse().unwrap()).collect();
-    let starts = worker_starts(&e.t3);
-    assert_eq!(starts[0].0, "verdict factory-20 (under factory-2)");
-    assert_eq!(
-        starts[1],
-        (
-            "verdict factory-10 (under factory-1)".to_owned(),
-            board::brief::judge_brief(board::brief::JudgeKind::Verdict, &factory(), &ids)
-        )
-    );
-
-    // While the judge of factory-1's proposals runs, the other two wait for it; the
-    // proposals without a parent take the slot the other judge left.
-    judges_at_work(&e, &[judge(J2, "verdict", &batch, true)]);
-    e.stub.on("GET /v1/tasks", &tasks[..]);
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    let judged = registered(&e);
-    assert_eq!(judged.len(), 3);
-    assert_eq!(judged[2]["tasks"], json!(["factory-30"]));
-
-    // It gave its verdicts and ended: the rest of factory-1's proposals get a judge.
-    judges_at_work(&e, &[]);
-    e.stub.on("GET /v1/tasks", &tasks[5..7]);
-    e.daemon.reconcile(at() + minute * 2).await.unwrap();
-    let judged = registered(&e);
-    assert_eq!(judged.len(), 4);
-    assert_eq!(judged[3]["tasks"], json!(["factory-15", "factory-16"]));
-}
-
 /// Whether the stub was answering a request whose `METHOD path?query` contains `a` when
 /// one containing `b` arrived, or the other way round: the daemon sent them at once.
 fn at_once(stub: &Stub, a: &str, b: &str) -> bool {
@@ -5573,62 +3635,6 @@ fn at_once(stub: &Stub, a: &str, b: &str) -> bool {
         let beside = |other: &str| r.beside.iter().any(|o| o.contains(other));
         (this.contains(a) && beside(b)) || (this.contains(b) && beside(a))
     })
-}
-
-#[tokio::test]
-async fn the_proposals_and_the_ready_tasks_are_listed_at_once() {
-    let tasks = [proposal("factory-10", Some("factory-1"), 0)];
-    let mut e = judges_env(&tasks);
-    e.stub.delay("GET /v1/tasks", Duration::from_millis(100));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        at_once(&e.stub, "proposal=true", "ready=true&proposal=false"),
-        "{:#?}",
-        e.stub.requests_to("GET /v1/tasks")
-    );
-    // The judge the proposals call for is started all the same.
-    assert_eq!(
-        registered(&e),
-        [json!({"agent": format!("t3:{NEW_THREAD}"), "kind": "verdict", "tasks": ["factory-10"]})]
-    );
-}
-
-#[tokio::test]
-async fn the_tasks_of_an_ended_judge_are_read_at_once_and_each_keeps_its_own_date() {
-    let batch = ["factory-10", "factory-11", "factory-12"];
-    let tasks: Vec<board_proto::Task> = (0..3)
-        .map(|n| proposal(batch[n], Some("factory-1"), n as i64))
-        .collect();
-    let mut e = judges_env(&tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(registered(&e).len(), 1);
-
-    // The judge ended. Each task changed at its own time; the first is the slowest to read.
-    let changed = |n: usize| at() + chrono::Duration::seconds(n as i64 + 1);
-    for (n, id) in batch.iter().enumerate() {
-        let mut read = detail(id, false, &[]);
-        read.task.updated_at = changed(n);
-        let route = format!("GET /v1/tasks/{id}");
-        e.stub.on(&route, read);
-        e.stub
-            .delay(&route, Duration::from_millis(if n == 0 { 200 } else { 50 }));
-    }
-    e.stub.clear();
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    for other in &batch[1..] {
-        assert!(
-            at_once(&e.stub, "tasks/factory-10?", &format!("tasks/{other}?")),
-            "{other}: {:#?}",
-            e.stub.requests()
-        );
-    }
-    for (n, id) in batch.iter().enumerate() {
-        let retry = &e.daemon.state.judge_retry[&format!("verdict:{id}")];
-        assert_eq!(retry.updated_at, Some(changed(n)), "{id}");
-    }
 }
 
 /// The tasks that waited on a finished one are read side by side, and the wake-ups keep the
@@ -5676,1559 +3682,6 @@ async fn the_tasks_a_done_task_blocked_are_read_at_once_and_woken_in_order() {
     assert_eq!(woken, waiting);
     // The finished task is read once, and each blocker of a waiting task once.
     assert_eq!(e.stub.requests_to("GET /v1/tasks/other-3").len(), 4);
-}
-
-#[tokio::test]
-async fn a_goal_review_starts_once_a_task_was_finished_and_the_board_rests() {
-    let goal_board = |coordinator| {
-        let mut board = daemon_board(coordinator);
-        board.goal = "Lists answer in under a second.".into();
-        board
-    };
-    let mut e = judges_env(&[]);
-    e.stub.on("GET /v1/boards", [goal_board(None)]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        goal_board(Some(DISPATCH)),
-    );
-    // Nothing was finished since the daemon started: no goal review.
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-
-    let mut done = detail("factory-3", false, &[]);
-    done.task.status = TaskStatus::Done;
-    e.stub.on("GET /v1/tasks/factory-3", done);
-    e.daemon
-        .on_event(
-            &event(40, EventType::TaskDone, Some("factory-3"), WORKER),
-            at(),
-        )
-        .await
-        .unwrap();
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    let done_id: board_proto::TaskId = "factory-3".parse().unwrap();
-    assert_eq!(
-        worker_starts(&e.t3),
-        [(
-            "goal review factory".to_owned(),
-            board::brief::judge_brief(
-                board::brief::JudgeKind::Goal,
-                &factory(),
-                std::slice::from_ref(&done_id),
-            )
-        )]
-    );
-    assert_eq!(
-        registered(&e),
-        [json!({"agent": format!("t3:{NEW_THREAD}"), "kind": "goal", "tasks": ["factory-3"]})]
-    );
-
-    // One review per finished task: the next waits for another task to finish.
-    judges_at_work(&e, &[judge(NEW_THREAD, "goal", &["factory-3"], false)]);
-    e.daemon
-        .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
-        .await
-        .unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-
-    // A board with work left gets a worker, and no goal review.
-    let mut e = judges_env(&[ready_task("factory-4", board_proto::Priority::P1, 0)]);
-    e.stub.on("GET /v1/boards", [goal_board(None)]);
-    e.daemon
-        .state
-        .goal_due
-        .insert(factory(), Some(done_id.clone()));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-    assert_eq!(
-        e.daemon.state.goal_due.get(&factory()),
-        Some(&Some(done_id)),
-        "still due with the finishing task preserved"
-    );
-}
-
-#[tokio::test]
-async fn a_goal_review_with_last_done_task_backs_off_under_goal_board_key() {
-    let goal_board = |coordinator| {
-        let mut board = daemon_board(coordinator);
-        board.goal = "Lists answer in under a second.".into();
-        board
-    };
-    let mut e = judges_env(&[]);
-    e.stub.on("GET /v1/boards", [goal_board(None)]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        goal_board(Some(DISPATCH)),
-    );
-    let done_id: board_proto::TaskId = "factory-3".parse().unwrap();
-    e.daemon
-        .state
-        .goal_due
-        .insert(factory(), Some(done_id.clone()));
-
-    // First start fails before spawning a thread: the JudgeRun stays pending with
-    // `tasks = ["factory-3"]` and `goal_due` still holds `factory-3`.
-    e.t3.fail_start.store(true, Ordering::SeqCst);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(registered(&e).is_empty());
-    assert_eq!(e.daemon.state.judges.len(), 1);
-    assert_eq!(
-        e.daemon.state.judges[0].tasks,
-        std::slice::from_ref(&done_id)
-    );
-
-    // On reconcile, `settle_judge_starts` finds no thread and calls `end_run` with
-    // `JUDGE_START_RETRY`. Even though `run.tasks` carries `factory-3`, `end_run` must
-    // record backoff under `goal:factory` (not `goal:factory-3`), must not fetch
-    // `GET /v1/tasks/factory-3`, and must hold off respawning until `JUDGE_START_RETRY`.
-    e.t3.fail_start.store(false, Ordering::SeqCst);
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    assert!(e.daemon.state.judges.is_empty());
-    assert!(registered(&e).is_empty(), "must back off after start fail");
-    assert!(
-        e.daemon.state.judge_retry.contains_key("goal:factory"),
-        "expected board-level goal retry key: {:?}",
-        e.daemon.state.judge_retry
-    );
-    assert!(
-        !e.daemon.state.judge_retry.contains_key("goal:factory-3"),
-        "must not write unread per-task goal retry key: {:?}",
-        e.daemon.state.judge_retry
-    );
-    assert_eq!(
-        e.stub.requests_to("GET /v1/tasks/factory-3").len(),
-        0,
-        "end_run must not fetch the last finished task for a goal review"
-    );
-
-    // Still inside the backoff window: no goal review starts.
-    e.daemon
-        .reconcile(at() + minute + board::daemon::JUDGE_START_RETRY - chrono::Duration::seconds(1))
-        .await
-        .unwrap();
-    assert!(registered(&e).is_empty());
-    assert_eq!(
-        worker_starts(&e.t3).len(),
-        1,
-        "only the initial failed attempt should exist during backoff"
-    );
-
-    // Once `JUDGE_START_RETRY` passes, the goal review starts with `Last finished task: factory-3`.
-    e.daemon
-        .reconcile(at() + minute + board::daemon::JUDGE_START_RETRY)
-        .await
-        .unwrap();
-    assert_eq!(
-        registered(&e),
-        [json!({"agent": format!("t3:{NEW_THREAD}"), "kind": "goal", "tasks": ["factory-3"]})]
-    );
-    let expected_start = (
-        "goal review factory".to_owned(),
-        board::brief::judge_brief(
-            board::brief::JudgeKind::Goal,
-            &factory(),
-            std::slice::from_ref(&done_id),
-        ),
-    );
-    assert_eq!(
-        worker_starts(&e.t3),
-        [expected_start.clone(), expected_start]
-    );
-}
-
-#[tokio::test]
-async fn a_ready_item_on_the_feedback_board_gets_a_triage_judge_and_no_worker() {
-    let mut item = feedback_fixture("factory-9", None);
-    item.board = factory();
-    let mut e = judges_env(std::slice::from_ref(&item));
-    let home = Home::at(e._dir.path().join("home"));
-    std::fs::create_dir_all(home.config_path().parent().unwrap()).unwrap();
-    let config = format!(
-        "feedback_board = \"factory\"\n[projects]\n\"{REPO}\" = '{}'\n",
-        src("agent-board").display()
-    );
-    std::fs::write(home.config_path(), config).unwrap();
-    e.daemon.reconcile(at()).await.unwrap();
-    let id: board_proto::TaskId = "factory-9".parse().unwrap();
-    assert_eq!(
-        worker_starts(&e.t3),
-        [(
-            "triage factory-9".to_owned(),
-            board::brief::judge_brief(
-                board::brief::JudgeKind::Triage,
-                &factory(),
-                std::slice::from_ref(&id)
-            )
-        )]
-    );
-    assert_eq!(
-        registered(&e),
-        [json!({"agent": format!("t3:{NEW_THREAD}"), "kind": "triage", "tasks": ["factory-9"]})]
-    );
-}
-
-#[tokio::test]
-async fn a_passed_task_is_merged_once_its_checks_pass_and_finished_with_the_judges_summary() {
-    let mut e = passed_env(PR, AgentState::Idle);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Pending));
-    let every = board::daemon::PR_READ_EVERY;
-
-    // Its checks still run: read, not merged.
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(e.t3.gh.calls(), [format!("view {PR}")]);
-
-    // The pull request is read at most every two minutes.
-    e.daemon
-        .reconcile(at() + every - chrono::Duration::seconds(1))
-        .await
-        .unwrap();
-    assert_eq!(e.t3.gh.ran("view"), 1);
-
-    // Behind its base: its branch is updated, and it waits for the new checks.
-    e.t3.gh.put(open_pr(MergeState::Behind, Checks::Passed));
-    e.daemon.reconcile(at() + every).await.unwrap();
-    assert_eq!(e.t3.gh.ran("view"), 2);
-    assert_eq!(e.t3.gh.ran("update-branch"), 1);
-    e.daemon.reconcile(at() + every * 2).await.unwrap();
-    assert_eq!(e.t3.gh.ran("view"), 3);
-    assert_eq!(e.t3.gh.ran("update-branch"), 1);
-    assert_eq!(e.t3.gh.ran("merge"), 0);
-    assert!(finishes(&e).is_empty());
-
-    // Every check passed on an up-to-date branch: merged, and the task finished by the
-    // dispatcher with the pull request, the merge commit and the judge's checks.
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-    e.daemon.reconcile(at() + every * 3).await.unwrap();
-    assert_eq!(e.t3.gh.ran("merge"), 1);
-    let handed = e.stub.requests_to("PATCH /v1/tasks/factory-4");
-    assert_eq!(handed.len(), 1);
-    assert_eq!(handed[0].body["owner"], DISPATCH);
-    assert_eq!(handed[0].body["version"], 3);
-    let done = finishes(&e);
-    assert_eq!(done.len(), 1);
-    assert_eq!(done[0].agent.as_deref(), Some(DISPATCH));
-    let body = &done[0].body;
-    assert_eq!(body["version"], 4);
-    assert_eq!(body["summary"], "The limit is now 80 characters.");
-    let evidence: Vec<(&str, &str, Option<i64>)> = body["evidence"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| {
-            (
-                e["kind"].as_str().unwrap(),
-                e["value"].as_str().unwrap(),
-                e["exit_code"].as_i64(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        evidence,
-        [
-            ("pr", PR, None),
-            ("commit", MERGE_COMMIT, None),
-            ("check", "cargo test --workspace", Some(0)),
-        ]
-    );
-    assert!(e.daemon.state.merges.is_empty());
-    // A passed task gets no second review, and no verdict was changed.
-    assert!(worker_starts(&e.t3).is_empty());
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-4/notes")
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn a_passed_draft_pr_is_marked_ready_then_merged_and_finished() {
-    let mut e = passed_env(PR, AgentState::Idle);
-    let mut draft = open_pr(MergeState::Waits, Checks::Passed);
-    draft.draft = true;
-    e.t3.gh.put(draft);
-    let every = board::daemon::PR_READ_EVERY;
-
-    // First reconcile sees the draft PR, marks it ready, and waits for GitHub to update
-    // its merge state and any ready_for_review checks before merging.
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        e.t3.gh.calls(),
-        [format!("view {PR}"), format!("ready {PR}")]
-    );
-    assert_eq!(e.t3.gh.ran("merge"), 0);
-    assert!(finishes(&e).is_empty());
-
-    // Next reconcile sees the ready, clean, passing PR -> merges and finishes the task.
-    e.daemon.reconcile(at() + every).await.unwrap();
-    assert_eq!(e.t3.gh.ran("ready"), 1);
-    assert_eq!(e.t3.gh.ran("merge"), 1);
-    let done = finishes(&e);
-    assert_eq!(done.len(), 1);
-    assert_eq!(done[0].agent.as_deref(), Some(DISPATCH));
-}
-
-#[tokio::test]
-async fn a_passed_conflicting_draft_pr_is_reopened_without_marking_ready() {
-    let mut e = passed_env(PR, AgentState::Idle);
-    let mut draft = open_pr(MergeState::Conflict, Checks::Passed);
-    draft.draft = true;
-    e.t3.gh.put(draft);
-
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(e.t3.gh.ran("ready"), 0);
-    assert_eq!(e.t3.gh.ran("merge"), 0);
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-4/release").len(),
-        1
-    );
-    assert!(finishes(&e).is_empty());
-}
-
-#[tokio::test]
-async fn shared_pr_in_legacy_dispatch_holds_until_both_tasks_pass_same_head() {
-    let t4 = review_task("factory-4", 0);
-    let t5 = review_task("factory-5", 1);
-    let mut e = judges_env(&[t4.clone(), t5.clone()]);
-    e.stub.on(
-        &format!("GET {}", agent_path(WORKER)),
-        agent_fixture(WORKER, DEVICE, AgentState::Idle),
-    );
-    for t in [&t4, &t5] {
-        let mut handed = t.clone();
-        handed.owner = Some(DISPATCH.parse().unwrap());
-        handed.version = 4;
-        e.stub.on(&format!("PATCH /v1/tasks/{}", t.id), &handed);
-        let mut done = handed.clone();
-        done.status = TaskStatus::Done;
-        e.stub.on(&format!("POST /v1/tasks/{}/done", t.id), &done);
-    }
-
-    // factory-4 passed; factory-5 shares PR and has a running review judge (no verdict yet).
-    review_detail(&e, &t4, vec![judge_note(&t4), pass_note(&t4, PR)]);
-    review_detail(
-        &e,
-        &t5,
-        vec![task_note(
-            1,
-            &t5,
-            WORKER,
-            "note",
-            &format!("PR {PR} also does factory-5."),
-        )],
-    );
-    judges_at_work(&e, &[judge("j-t5", "review", &["factory-5"], true)]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        e.t3.gh.ran("merge"),
-        0,
-        "shared PR must not merge while factory-5 has a running review judge"
-    );
-    assert!(finishes(&e).is_empty());
-    let hold_notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert_eq!(hold_notes.len(), 1);
-    let note_text = hold_notes[0].body["text"].as_str().unwrap_or_default();
-    assert!(
-        note_text.starts_with("note: merge held for shared PR")
-            && note_text.contains("factory-5")
-            && note_text.contains("review judge running"),
-        "unexpected hold note: {note_text}"
-    );
-
-    // Once factory-5's judge finishes and posts review: pass on the same PR, the shared PR merges!
-    judges_at_work(&e, &[]);
-    review_detail(&e, &t5, vec![judge_note(&t5), pass_note(&t5, PR)]);
-    let every = board::daemon::PR_READ_EVERY;
-    e.daemon.reconcile(at() + every).await.unwrap();
-    assert_eq!(e.t3.gh.ran("merge"), 1);
-    assert_eq!(finishes(&e).len(), 1);
-    assert_eq!(e.stub.requests_to("POST /v1/tasks/factory-5/done").len(), 1);
-}
-
-#[tokio::test]
-async fn a_review_task_whose_pr_merged_without_a_verdict_is_reviewed_on_base_and_finished() {
-    let dir = tempfile::tempdir().unwrap();
-    let origin = dir.path().join("origin");
-    std::fs::create_dir(&origin).unwrap();
-    git(&origin, &["init", "--quiet", "--initial-branch=trunk"]);
-    git(
-        &origin,
-        &["commit", "--quiet", "--allow-empty", "-m", "first"],
-    );
-    git(&origin, &["branch", "fork"]);
-    git(&origin, &["branch", "feat/merged"]);
-    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
-    let repo = dir.path().join("repo");
-
-    let task = review_task("factory-4", 0);
-    let mut e = env_with_projects([(REPO.to_owned(), repo)].into());
-    e.stub.on("GET /v1/boards", [daemon_board(None)]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        daemon_board(Some(DISPATCH)),
-    );
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e.stub.on("GET /v1/tasks", std::slice::from_ref(&task));
-    e.stub.on("POST /v1/tasks/factory-4/notes", note(&task.id));
-    judges_at_work(&e, &[]);
-    e.stub.on(
-        "POST /v1/boards/factory/judges",
-        judge(NEW_THREAD, "review", &["factory-4"], true),
-    );
-    let parked = task_note(
-        1,
-        &task,
-        WORKER,
-        "finding",
-        &format!("PR {PR} opened; squash-merged as {MERGE_COMMIT} at user request"),
-    );
-    review_detail(&e, &task, vec![parked.clone()]);
-    e.stub.on(
-        &format!("GET {}", agent_path(WORKER)),
-        agent_fixture(WORKER, DEVICE, AgentState::Ended),
-    );
-    let mut handed = task.clone();
-    handed.owner = Some(DISPATCH.parse().unwrap());
-    handed.version = 4;
-    e.stub.on("PATCH /v1/tasks/factory-4", &handed);
-    let mut done = handed.clone();
-    done.status = TaskStatus::Done;
-    e.stub.on("POST /v1/tasks/factory-4/done", &done);
-
-    // Even when the merged PR came from a fork and its head branch still exists on origin,
-    // the review judge starts on the PR's base branch (`origin/fork`), which holds the merge.
-    let mut merged = open_pr(MergeState::Waits, Checks::Passed);
-    merged.state = PrState::Merged;
-    merged.base_ref = "fork".to_owned();
-    merged.head_ref = "feat/merged".to_owned();
-    merged.cross_repository = true;
-    merged.merge_commit = Some(MERGE_COMMIT.to_owned());
-    e.t3.gh.put(merged);
-
-    // Reconcile 1: no pass verdict yet -> daemon routes it to a review judge on `origin/fork`.
-    e.daemon.reconcile(at()).await.unwrap();
-    let starts: Vec<Option<NewWorktree>> =
-        e.t3.calls()
-            .into_iter()
-            .filter_map(|c| match c {
-                Call::Start { worktree, .. } => Some(worktree),
-                _ => None,
-            })
-            .collect();
-    assert_eq!(
-        starts,
-        [Some(NewWorktree {
-            base: "origin/fork".into(),
-            branch: "review/factory-4".into(),
-        })]
-    );
-    assert_eq!(registered(&e).len(), 1);
-    assert!(finishes(&e).is_empty());
-
-    // Reconcile 2: the review judge passes the already-merged PR and ends -> daemon closes
-    // the task directly with the PR, merge commit, checks and summary, with no merge call.
-    judges_at_work(&e, &[judge(NEW_THREAD, "review", &["factory-4"], false)]);
-    let started = task_note(
-        2,
-        &task,
-        DISPATCH,
-        "note",
-        &format!(
-            "note: the dispatcher started a review judge for this task: thread j (agent t3:{NEW_THREAD})"
-        ),
-    );
-    let mut pass = pass_note(&task, PR);
-    pass.id = 3;
-    pass.agent = format!("t3:{NEW_THREAD}").parse().unwrap();
-    review_detail(&e, &task, vec![parked, started, pass]);
-
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert_eq!(e.t3.gh.ran("merge"), 0);
-    assert_eq!(e.t3.gh.ran("update-branch"), 0);
-    let done = finishes(&e);
-    assert_eq!(done.len(), 1);
-    assert_eq!(done[0].agent.as_deref(), Some(DISPATCH));
-    assert_eq!(done[0].body["summary"], "The limit is now 80 characters.");
-    let evidence: Vec<(&str, &str, Option<i64>)> = done[0].body["evidence"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|ev| {
-            (
-                ev["kind"].as_str().unwrap(),
-                ev["value"].as_str().unwrap(),
-                ev["exit_code"].as_i64(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        evidence,
-        [
-            ("pr", PR, None),
-            ("commit", MERGE_COMMIT, None),
-            ("check", "cargo test --workspace", Some(0)),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn a_passed_task_whose_pull_request_conflicts_is_set_open_with_a_note() {
-    for behind in [false, true] {
-        let mut e = passed_env(PR, AgentState::Idle);
-        if behind {
-            // `gh pr update-branch` finds the conflict.
-            e.t3.gh.put(open_pr(MergeState::Behind, Checks::Passed));
-            e.t3.gh.conflicts.store(true, Ordering::SeqCst);
-        } else {
-            e.t3.gh.put(open_pr(MergeState::Conflict, Checks::Passed));
-        }
-        e.daemon.reconcile(at()).await.unwrap();
-        let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].body["kind"], "decision");
-        let text = notes[0].body["text"].as_str().unwrap();
-        assert!(
-            text.starts_with("decision: review: void") && text.contains(PR),
-            "{text}"
-        );
-        let opened = e.stub.requests_to("POST /v1/tasks/factory-4/release");
-        assert_eq!(opened.len(), 1);
-        assert_eq!(opened[0].body, json!({ "agent": DISPATCH }));
-        assert_eq!(e.t3.gh.ran("merge"), 0);
-        assert!(finishes(&e).is_empty());
-    }
-}
-
-#[tokio::test]
-async fn failed_checks_are_noted_once_and_nothing_is_merged() {
-    let mut e = passed_env(PR, AgentState::Idle);
-    e.t3.gh.put(open_pr(
-        MergeState::Clean,
-        Checks::Failed(vec!["rust".into()]),
-    ));
-    e.daemon.reconcile(at()).await.unwrap();
-    e.daemon
-        .reconcile(at() + board::daemon::PR_READ_EVERY)
-        .await
-        .unwrap();
-    assert_eq!(e.t3.gh.ran("view"), 2);
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert_eq!(notes.len(), 1, "once per head commit");
-    assert_eq!(notes[0].body["kind"], "finding");
-    assert!(notes[0].body["text"].as_str().unwrap().contains("rust"));
-    assert_eq!(e.t3.gh.ran("merge"), 0);
-    assert!(finishes(&e).is_empty());
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-4/release")
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn failed_checks_holding_past_limit_void_pass_and_reopen_with_check_names() {
-    let mut e = passed_env(PR, AgentState::Idle);
-    e.t3.gh.put(open_pr(
-        MergeState::Clean,
-        Checks::Failed(vec!["rust".into(), "web".into()]),
-    ));
-    let hold = board::daemon::PR_HOLD_WAIT;
-    let every = board::daemon::PR_READ_EVERY;
-
-    // Initial read notes the failure once and starts the hold timer.
-    e.daemon.reconcile(at()).await.unwrap();
-    // Just before the hold expires: still waiting, no second note and no reopen.
-    e.daemon.reconcile(at() + hold - every).await.unwrap();
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-4/notes").len(),
-        1
-    );
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-4/release")
-            .is_empty()
-    );
-
-    // At the hold limit on the same head commit: void the pass with failed check names and reopen.
-    e.daemon.reconcile(at() + hold).await.unwrap();
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert_eq!(notes.len(), 2);
-    assert_eq!(notes[1].body["kind"], "decision");
-    let text = notes[1].body["text"].as_str().unwrap();
-    assert!(
-        text.starts_with("decision: review: void")
-            && text.contains("rust, web")
-            && text.contains(PR)
-            && text.contains("feat/limit"),
-        "{text}"
-    );
-    let opened = e.stub.requests_to("POST /v1/tasks/factory-4/release");
-    assert_eq!(opened.len(), 1);
-    assert_eq!(opened[0].body, json!({ "agent": DISPATCH }));
-    assert_eq!(e.t3.gh.ran("merge"), 0);
-    assert!(e.daemon.state.merges.is_empty());
-}
-
-#[tokio::test]
-async fn failed_checks_hold_resets_on_new_head_or_rerun() {
-    let mut e = passed_env(PR, AgentState::Idle);
-    let hold = board::daemon::PR_HOLD_WAIT;
-    let t0 = at();
-    let mut pr = open_pr(MergeState::Clean, Checks::Failed(vec!["rust".into()]));
-    e.t3.gh.put(pr.clone());
-
-    e.daemon.reconcile(t0).await.unwrap();
-    // New head pushed after 20 minutes resets the hold timer and notes the new commit.
-    pr.head_oid = "newhead123456".to_owned();
-    e.t3.gh.put(pr.clone());
-    e.daemon
-        .reconcile(t0 + chrono::Duration::minutes(20))
-        .await
-        .unwrap();
-    // 30 minutes after t0 is only 10 minutes on the new head -> must NOT reopen yet.
-    e.daemon.reconcile(t0 + hold).await.unwrap();
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-4/release")
-            .is_empty()
-    );
-
-    // A rerun goes Pending at t0+40m (clearing the hold), then fails again at t0+42m.
-    pr.checks = Checks::Pending;
-    e.t3.gh.put(pr.clone());
-    e.daemon
-        .reconcile(t0 + chrono::Duration::minutes(40))
-        .await
-        .unwrap();
-    pr.checks = Checks::Failed(vec!["rust".into()]);
-    e.t3.gh.put(pr);
-    let t_fail2 = t0 + chrono::Duration::minutes(42);
-    e.daemon.reconcile(t_fail2).await.unwrap();
-    // 50 minutes after t0 (30m after new head, but only 8m after rerun failure) -> still waits.
-    e.daemon
-        .reconcile(t0 + chrono::Duration::minutes(50))
-        .await
-        .unwrap();
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-4/release")
-            .is_empty()
-    );
-
-    // 30 minutes after the rerun failure -> reopens!
-    e.daemon.reconcile(t_fail2 + hold).await.unwrap();
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-4/release").len(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn a_draft_pr_that_stays_draft_past_limit_is_reopened() {
-    let mut e = passed_env(PR, AgentState::Idle);
-    let mut draft = open_pr(MergeState::Waits, Checks::Passed);
-    draft.draft = true;
-    e.t3.gh.put(draft);
-    e.t3.gh.ready_fails.store(true, Ordering::SeqCst);
-    let hold = board::daemon::PR_HOLD_WAIT;
-
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(e.t3.gh.ran("ready"), 1);
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-4/release")
-            .is_empty()
-    );
-
-    // After PR_HOLD_WAIT on the same head commit, voids pass and reopens without retrying ready.
-    e.daemon.reconcile(at() + hold).await.unwrap();
-    assert_eq!(e.t3.gh.ran("ready"), 1);
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert_eq!(notes.len(), 1);
-    let text = notes[0].body["text"].as_str().unwrap();
-    assert!(
-        text.starts_with("decision: review: void") && text.contains("draft") && text.contains(PR),
-        "{text}"
-    );
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-4/release").len(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn merge_waits_reopens_after_limit_and_wakes_user_when_human_review_is_required() {
-    let hold = board::daemon::PR_HOLD_WAIT;
-
-    // 1. Generic MergeState::Waits (no required human review) reopens after PR_HOLD_WAIT.
-    {
-        let mut e = passed_env(PR, AgentState::Idle);
-        e.t3.gh.put(open_pr(MergeState::Waits, Checks::Passed));
-        e.daemon.reconcile(at()).await.unwrap();
-        assert!(
-            e.stub
-                .requests_to("POST /v1/tasks/factory-4/release")
-                .is_empty()
-        );
-        e.daemon.reconcile(at() + hold).await.unwrap();
-        let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-        assert_eq!(notes.len(), 1);
-        assert!(
-            notes[0].body["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("decision: review: void")
-        );
-        assert_eq!(
-            e.stub.requests_to("POST /v1/tasks/factory-4/release").len(),
-            1
-        );
-    }
-
-    // 2. ChangesRequested reopens after PR_HOLD_WAIT naming changes requested.
-    {
-        let mut e = passed_env(PR, AgentState::Idle);
-        let mut pr = open_pr(MergeState::Waits, Checks::Passed);
-        pr.review_decision = ReviewDecision::ChangesRequested;
-        e.t3.gh.put(pr);
-        e.daemon.reconcile(at()).await.unwrap();
-        e.daemon.reconcile(at() + hold).await.unwrap();
-        let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-        let text = notes[0].body["text"].as_str().unwrap();
-        assert!(
-            text.starts_with("decision: review: void") && text.contains("changes were requested"),
-            "{text}"
-        );
-        assert_eq!(
-            e.stub.requests_to("POST /v1/tasks/factory-4/release").len(),
-            1
-        );
-    }
-
-    // 3. ReviewRequired creates an Action ask and moves the task to blocked instead of reopening.
-    {
-        let mut e = passed_env(PR, AgentState::Idle);
-        let mut pr = open_pr(MergeState::Waits, Checks::Passed);
-        pr.review_decision = ReviewDecision::ReviewRequired;
-        e.t3.gh.put(pr);
-        e.stub.on("GET /v1/asks", json!([]));
-        e.stub.on(
-            "POST /v1/asks",
-            json!({
-                "id": 77,
-                "board": "factory",
-                "task": "factory-4",
-                "agent": DISPATCH,
-                "kind": "action",
-                "question": "review required",
-                "options": ["Approved — resume merge", "Reopen for a worker"],
-                "status": "open",
-                "answer": null,
-                "answered_via": null,
-                "created_at": at(),
-                "answered_at": null,
-            }),
-        );
-        let mut blocked = review_task("factory-4", 0);
-        blocked.status = TaskStatus::Blocked;
-        blocked.version = 4;
-        e.stub.on("PATCH /v1/tasks/factory-4", &blocked);
-
-        e.daemon.reconcile(at()).await.unwrap();
-        assert!(e.stub.requests_to("POST /v1/asks").is_empty());
-
-        e.daemon.reconcile(at() + hold).await.unwrap();
-        let asks = e.stub.requests_to("POST /v1/asks");
-        assert_eq!(asks.len(), 1);
-        assert_eq!(asks[0].body["kind"], "action");
-        assert_eq!(asks[0].body["task"], "factory-4");
-        assert!(
-            asks[0].body["question"]
-                .as_str()
-                .unwrap()
-                .contains("Reason: only-me")
-        );
-        let patches = e.stub.requests_to("PATCH /v1/tasks/factory-4");
-        assert_eq!(patches.len(), 1);
-        assert_eq!(patches[0].body["status"], "blocked");
-        assert!(
-            patches[0].body["blocked_reason"]
-                .as_str()
-                .unwrap()
-                .contains("ask #77")
-        );
-        assert!(
-            e.stub
-                .requests_to("POST /v1/tasks/factory-4/release")
-                .is_empty()
-        );
-        assert!(e.daemon.state.merges.is_empty());
-    }
-}
-
-#[tokio::test]
-async fn legacy_dispatch_answers_human_review_ask_and_ignores_moved_tasks() {
-    let ask_event = |seq: i64, id: i64| {
-        let mut ev = event(seq, EventType::AskAnswered, Some("factory-4"), "user");
-        ev.payload = json!({ "id": id, "agent": DISPATCH, "via": "telegram" });
-        ev
-    };
-    let ask_fixture = |id: i64, answer: &str| {
-        json!({
-            "id": id,
-            "board": "factory",
-            "task": "factory-4",
-            "agent": DISPATCH,
-            "kind": "action",
-            "question": "PR requires human review",
-            "options": ["Approved — resume merge", "Reopen for a worker"],
-            "status": "answered",
-            "answer": answer,
-            "answered_via": "telegram",
-            "created_at": at(),
-            "answered_at": at(),
-        })
-    };
-
-    // 1. Approved answer moves blocked task back to review via PATCH (not release).
-    {
-        let mut e = judges_env(&[]);
-        let mut blocked = review_task("factory-4", 0);
-        blocked.status = TaskStatus::Blocked;
-        blocked.blocked_reason = Some(format!("waiting on ask #77: required human review on {PR}"));
-        let mut d = detail("factory-4", false, &[]);
-        d.task = blocked.clone();
-        e.stub.on("GET /v1/tasks/factory-4", &d);
-        e.stub
-            .on("POST /v1/tasks/factory-4/notes", note(&blocked.id));
-        e.stub.on(
-            "GET /v1/asks/77",
-            ask_fixture(77, "Approved — resume merge"),
-        );
-        e.stub.on("GET /v1/asks", json!([]));
-        let mut back = blocked.clone();
-        back.status = TaskStatus::Review;
-        back.blocked_reason = None;
-        back.version += 1;
-        e.stub.on("PATCH /v1/tasks/factory-4", &back);
-
-        e.daemon.reconcile(at()).await.unwrap();
-        e.daemon.on_event(&ask_event(90, 77), at()).await.unwrap();
-        e.daemon.reconcile(at()).await.unwrap();
-        let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-        assert_eq!(notes.len(), 1);
-        assert!(
-            notes[0].body["text"]
-                .as_str()
-                .unwrap()
-                .contains("Approved — resume merge")
-        );
-        let patches = e.stub.requests_to("PATCH /v1/tasks/factory-4");
-        assert_eq!(patches.len(), 1);
-        assert_eq!(patches[0].body["status"], "review");
-        assert!(
-            e.stub
-                .requests_to("POST /v1/tasks/factory-4/release")
-                .is_empty()
-        );
-    }
-
-    // 2. Reopen answer voids pass and sets task open via PATCH (works even if owner is None).
-    {
-        let mut e = judges_env(&[]);
-        let mut blocked = review_task("factory-4", 0);
-        blocked.status = TaskStatus::Blocked;
-        blocked.owner = None;
-        blocked.blocked_reason = Some(format!("waiting on ask #78: required human review on {PR}"));
-        let mut d = detail("factory-4", false, &[]);
-        d.task = blocked.clone();
-        e.stub.on("GET /v1/tasks/factory-4", &d);
-        e.stub
-            .on("POST /v1/tasks/factory-4/notes", note(&blocked.id));
-        e.stub
-            .on("GET /v1/asks/78", ask_fixture(78, "Reopen for a worker"));
-        e.stub.on("GET /v1/asks", json!([]));
-        let mut opened = blocked.clone();
-        opened.status = TaskStatus::Open;
-        opened.blocked_reason = None;
-        opened.version += 1;
-        e.stub.on("PATCH /v1/tasks/factory-4", &opened);
-
-        e.daemon.reconcile(at()).await.unwrap();
-        e.daemon.on_event(&ask_event(91, 78), at()).await.unwrap();
-        e.daemon.reconcile(at()).await.unwrap();
-        let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-        assert_eq!(notes.len(), 1);
-        assert!(
-            notes[0].body["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("decision: review: void")
-        );
-        let patches = e.stub.requests_to("PATCH /v1/tasks/factory-4");
-        assert_eq!(patches.len(), 1);
-        assert_eq!(patches[0].body["status"], "open");
-        assert!(
-            e.stub
-                .requests_to("POST /v1/tasks/factory-4/release")
-                .is_empty()
-        );
-    }
-
-    // 3. Task already moved out of blocked: noop with no spurious note and no status patch.
-    {
-        let mut e = judges_env(&[]);
-        let task = review_task("factory-4", 0);
-        let mut d = detail("factory-4", false, &[]);
-        d.task = task;
-        e.stub.on("GET /v1/tasks/factory-4", &d);
-        e.stub.on(
-            "GET /v1/asks/79",
-            ask_fixture(79, "Approved — resume merge"),
-        );
-
-        e.daemon.reconcile(at()).await.unwrap();
-        e.daemon.on_event(&ask_event(92, 79), at()).await.unwrap();
-        e.daemon.reconcile(at()).await.unwrap();
-        assert!(
-            e.stub
-                .requests_to("POST /v1/tasks/factory-4/notes")
-                .is_empty()
-        );
-        assert!(e.stub.requests_to("PATCH /v1/tasks/factory-4").is_empty());
-        assert!(
-            e.stub
-                .requests_to("POST /v1/tasks/factory-4/release")
-                .is_empty()
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_passed_task_without_a_pull_request_is_finished_once_its_worker_stops() {
-    // Its worker still runs: it may still write its report.
-    let mut e = passed_env("none", AgentState::Running);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(finishes(&e).is_empty());
-
-    e.stub.on(
-        &format!("GET {}", agent_path(WORKER)),
-        agent_fixture(WORKER, DEVICE, AgentState::Ended),
-    );
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    let done = finishes(&e);
-    assert_eq!(done.len(), 1);
-    assert_eq!(done[0].body["summary"], "The limit is now 80 characters.");
-    let evidence = done[0].body["evidence"].as_array().unwrap();
-    assert_eq!(evidence.len(), 1);
-    assert_eq!(evidence[0]["kind"], "check");
-    assert!(e.t3.gh.calls().is_empty(), "no pull request to read");
-}
-
-#[tokio::test]
-async fn a_pass_the_worker_wrote_or_one_before_the_task_was_parked_again_is_no_pass() {
-    // The task's own worker cannot pass it.
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    let mut own = pass_note(&task, "none");
-    own.agent = WORKER.parse().unwrap();
-    review_detail(&e, &task, vec![own]);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["review factory-4 Task factory-4"]);
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-4/done")
-            .is_empty()
-    );
-
-    // A pass from before the task went back to its worker is void: a new review.
-    let mut e = judges_env(std::slice::from_ref(&task));
-    let pass = pass_note(&task, "none");
-    let mut d = detail("factory-4", false, &[]);
-    d.task = task.clone();
-    let mut parked = event(50, EventType::TaskUpdated, Some("factory-4"), WORKER);
-    parked.at = pass.at + chrono::Duration::minutes(5);
-    parked.payload = json!({"from": "doing", "to": "review"});
-    d.notes = vec![judge_note(&task), pass];
-    d.history = vec![parked];
-    e.stub.on("GET /v1/tasks/factory-4", d);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["review factory-4 Task factory-4"]);
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-4/done")
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn a_pass_by_an_agent_the_dispatcher_did_not_start_as_judge_closes_nothing() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    // No note of the dispatcher names the author as this task's judge.
-    review_detail(&e, &task, vec![pass_note(&task, PR)]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(e.t3.gh.ran("merge"), 0);
-    assert!(finishes(&e).is_empty());
-    assert_eq!(titles(&e.t3), ["review factory-4 Task factory-4"]);
-}
-
-#[tokio::test]
-async fn a_passed_pull_request_is_merged_at_the_head_read_and_not_while_its_worker_runs() {
-    let mut e = passed_env(PR, AgentState::Running);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(e.t3.gh.calls().is_empty(), "its worker may still push");
-
-    e.stub.on(
-        &format!("GET {}", agent_path(WORKER)),
-        agent_fixture(WORKER, DEVICE, AgentState::Idle),
-    );
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert!(
-        e.t3.gh
-            .calls()
-            .contains(&format!("merge {PR} at 9c1e44d0a7b2c3")),
-        "{:?}",
-        e.t3.gh.calls()
-    );
-    assert_eq!(finishes(&e).len(), 1);
-}
-
-#[tokio::test]
-async fn manual_deploy_mode_merges_and_finishes_without_after_merge_judge() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    let mut manual_board = autopilot(Some(DISPATCH), &[DEVICE]);
-    manual_board.deploy_mode = board_proto::DeployMode::Manual;
-    e.stub.on("GET /v1/boards", [manual_board]);
-
-    let pre_pass = task_note(
-        2,
-        &task,
-        JUDGE,
-        "decision",
-        &format!(
-            "decision: review: pass. Fixed the limit.\ncheck: cargo test --workspace => 0\nafter merge: deploy/upgrade.sh --yes and check /healthz\npr: {PR}"
-        ),
-    );
-    review_detail(&e, &task, vec![judge_note(&task), pre_pass]);
-    e.stub.on(
-        &format!("GET {}", agent_path(WORKER)),
-        agent_fixture(WORKER, DEVICE, AgentState::Idle),
-    );
-    let mut handed = task.clone();
-    handed.owner = Some(DISPATCH.parse().unwrap());
-    handed.version = 4;
-    e.stub.on("PATCH /v1/tasks/factory-4", &handed);
-    let mut done = handed;
-    done.status = TaskStatus::Done;
-    e.stub.on("POST /v1/tasks/factory-4/done", &done);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        e.t3.gh
-            .calls()
-            .contains(&format!("merge {PR} at 9c1e44d0a7b2c3")),
-        "{:?}",
-        e.t3.gh.calls()
-    );
-    assert!(
-        worker_starts(&e.t3).is_empty(),
-        "manual deploy mode must not launch an after-merge judge: {:?}",
-        worker_starts(&e.t3)
-    );
-    let posted_notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert!(
-        posted_notes.iter().any(|r| {
-            r.body["text"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("note: board deploy_mode=manual; skipped post-merge checks")
-        }),
-        "expected Trail Rule manual-deploy skip note: {posted_notes:?}"
-    );
-    assert!(
-        !posted_notes.iter().any(|r| {
-            r.body["text"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("note: merged; waiting for after-merge checks")
-        }),
-        "must not write AFTER_MERGE_READY_NOTE in manual deploy mode: {posted_notes:?}"
-    );
-    assert_eq!(
-        finishes(&e).len(),
-        1,
-        "task should close immediately on merge in manual deploy mode"
-    );
-}
-
-#[tokio::test]
-async fn a_passed_task_with_after_merge_checks_runs_after_merge_judge_before_finishing() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    let pre_pass = task_note(
-        2,
-        &task,
-        JUDGE,
-        "decision",
-        &format!(
-            "decision: review: pass. Fixed the limit.\ncheck: cargo test --workspace => 0\nafter merge: deploy/upgrade.sh --yes and check /healthz\npr: {PR}"
-        ),
-    );
-    review_detail(&e, &task, vec![judge_note(&task), pre_pass.clone()]);
-    e.stub.on(
-        &format!("GET {}", agent_path(WORKER)),
-        agent_fixture(WORKER, DEVICE, AgentState::Idle),
-    );
-    // Even if the pre-merge review judge retry cooldown is active, the after-merge judge
-    // uses its own retry key and starts immediately once the PR merges.
-    e.daemon.state.judge_retry.insert(
-        "review:factory-4".to_owned(),
-        board::daemon::judges::JudgeRetry::timed(
-            at() + chrono::Duration::minutes(30),
-            Some(task.updated_at),
-        ),
-    );
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-
-    // Tick 1: merges PR, does NOT call task_done, writes AFTER_MERGE_READY_NOTE, and
-    // launches the after-merge review judge with the AfterMerge brief.
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        e.t3.gh
-            .calls()
-            .contains(&format!("merge {PR} at 9c1e44d0a7b2c3")),
-        "{:?}",
-        e.t3.gh.calls()
-    );
-    assert!(
-        finishes(&e).is_empty(),
-        "must not finish task while after-merge checks remain"
-    );
-    let posted_notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert!(
-        posted_notes.iter().any(|r| {
-            r.body["text"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("note: merged; waiting for after-merge checks")
-        }),
-        "expected Trail Rule after-merge handoff note: {posted_notes:?}"
-    );
-    let starts = worker_starts(&e.t3);
-    assert_eq!(starts.len(), 1, "{starts:?}");
-    assert_eq!(starts[0].0, "after-merge factory-4 Task factory-4");
-    assert!(
-        starts[0].1.contains("## After-merge review")
-            && starts[0].1.contains("after merge:")
-            && !starts[0].1.contains("deploy/upgrade.sh"),
-        "non-agent-board after-merge brief should stay generic: {}",
-        starts[0].1
-    );
-    assert!(e.daemon.state.judges.iter().any(|j| j.after_merge));
-
-    // Tick 2: the after-merge judge finished and wrote a clean `review: pass` (no
-    // `after merge:` lines). Dispatcher finishes the task with BOTH pre-merge and
-    // post-merge check evidence plus PR and merge commit.
-    let ready_text = posted_notes
-        .iter()
-        .find_map(|r| {
-            let t = r.body["text"].as_str()?;
-            t.starts_with("note: merged; waiting for after-merge checks")
-                .then(|| t.to_owned())
-        })
-        .unwrap();
-    let ready_note = task_note(3, &task, DISPATCH, "note", &ready_text);
-    let after_judge_agent = format!("t3:{NEW_THREAD}");
-    let after_judge_note = task_note(
-        4,
-        &task,
-        DISPATCH,
-        "note",
-        &format!(
-            "note: the dispatcher started a review judge for this task: thread {NEW_THREAD} (after-merge) (agent {after_judge_agent})"
-        ),
-    );
-    let post_pass = task_note(
-        5,
-        &task,
-        &after_judge_agent,
-        "decision",
-        &format!(
-            "decision: review: pass. Deployed and verified.\ncheck: deploy/upgrade.sh --yes deadbeef => 0\npr: {PR}"
-        ),
-    );
-    review_detail(
-        &e,
-        &task,
-        vec![
-            judge_note(&task),
-            pre_pass,
-            ready_note,
-            after_judge_note,
-            post_pass,
-        ],
-    );
-    let mut handed = task.clone();
-    handed.owner = Some(DISPATCH.parse().unwrap());
-    handed.version = 4;
-    e.stub.on("PATCH /v1/tasks/factory-4", &handed);
-    let mut done = handed;
-    done.status = TaskStatus::Done;
-    e.stub.on("POST /v1/tasks/factory-4/done", &done);
-
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(3))
-        .await
-        .unwrap();
-    let done_reqs = finishes(&e);
-    assert_eq!(done_reqs.len(), 1, "{done_reqs:?}");
-    let evidence = done_reqs[0].body["evidence"].as_array().unwrap();
-    assert!(
-        evidence
-            .iter()
-            .any(|ev| ev["kind"] == "pr" && ev["value"] == PR),
-        "{evidence:?}"
-    );
-    assert!(
-        evidence
-            .iter()
-            .any(|ev| ev["kind"] == "check" && ev["value"] == "cargo test --workspace"),
-        "pre-merge check evidence must be preserved: {evidence:?}"
-    );
-    assert!(
-        evidence.iter().any(|ev| {
-            ev["kind"] == "check" && ev["value"] == "deploy/upgrade.sh --yes deadbeef"
-        }),
-        "post-merge check evidence must be attached: {evidence:?}"
-    );
-}
-
-#[tokio::test]
-async fn an_after_merge_pass_that_still_leaves_after_merge_checks_reopens_without_looping() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    let pre_pass = task_note(
-        2,
-        &task,
-        JUDGE,
-        "decision",
-        &format!(
-            "decision: review: pass. Code ok.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: {PR}"
-        ),
-    );
-    let ready_note = task_note(
-        3,
-        &task,
-        DISPATCH,
-        "note",
-        &format!(
-            "note: merged; waiting for after-merge checks (pass #2):\npr: {PR}\nbase: main\nleft: deploy/upgrade.sh --yes"
-        ),
-    );
-    let after_judge_agent = format!("t3:{NEW_THREAD}");
-    let after_judge_note = task_note(
-        4,
-        &task,
-        DISPATCH,
-        "note",
-        &format!(
-            "note: the dispatcher started a review judge for this task: thread {NEW_THREAD} (after-merge) (agent {after_judge_agent})"
-        ),
-    );
-    let bad_post_pass = task_note(
-        5,
-        &task,
-        &after_judge_agent,
-        "decision",
-        &format!(
-            "decision: review: pass. Still not deployed.\nafter merge: deploy/upgrade.sh --yes\npr: {PR}"
-        ),
-    );
-    review_detail(
-        &e,
-        &task,
-        vec![
-            judge_note(&task),
-            pre_pass,
-            ready_note,
-            after_judge_note,
-            bad_post_pass,
-        ],
-    );
-    e.stub.on(
-        &format!("GET {}", agent_path(WORKER)),
-        agent_fixture(WORKER, DEVICE, AgentState::Idle),
-    );
-    let mut open = task;
-    open.status = TaskStatus::Open;
-    open.owner = None;
-    e.stub.on("POST /v1/tasks/factory-4/release", open);
-    let mut merged = open_pr(MergeState::Clean, Checks::Passed);
-    merged.state = PrState::Merged;
-    merged.merge_commit = Some("deadbeef1234".to_owned());
-    e.t3.gh.put(merged);
-
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        finishes(&e).is_empty(),
-        "must never finish with unrun checks"
-    );
-    assert!(
-        worker_starts(&e.t3).is_empty(),
-        "must not spawn another after-merge judge in a loop"
-    );
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-4/release").len(),
-        1
-    );
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert!(
-        notes.iter().any(|r| r.body["kind"] == "finding"
-            && r.body["text"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("left post-merge checks unrun")),
-        "{notes:?}"
-    );
-    assert!(
-        notes.iter().any(|r| r.body["kind"] == "decision"
-            && r.body["text"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("decision: review: void")),
-        "{notes:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_pull_request_outside_the_boards_repositories_or_named_without_its_url_is_left() {
-    for pr in ["https://github.com/o/other/pull/3", "#12"] {
-        let mut e = passed_env(pr, AgentState::Idle);
-        e.daemon.reconcile(at()).await.unwrap();
-        assert!(e.t3.gh.calls().is_empty(), "{pr}: {:?}", e.t3.gh.calls());
-        assert!(finishes(&e).is_empty(), "{pr}: not finished as without one");
-        assert!(worker_starts(&e.t3).is_empty());
-    }
-}
-
-#[tokio::test]
-async fn a_passed_task_whose_pull_request_was_closed_is_set_open_with_a_note() {
-    let mut e = passed_env(PR, AgentState::Idle);
-    let mut closed = open_pr(MergeState::Waits, Checks::Passed);
-    closed.state = PrState::Closed;
-    e.t3.gh.put(closed);
-    e.daemon.reconcile(at()).await.unwrap();
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert_eq!(notes.len(), 1);
-    let text = notes[0].body["text"].as_str().unwrap();
-    assert!(
-        text.starts_with("decision: review: void") && text.contains("closed"),
-        "{text}"
-    );
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-4/release").len(),
-        1
-    );
-    assert!(finishes(&e).is_empty());
-}
-
-#[tokio::test]
-async fn a_board_at_its_usage_stop_gets_no_new_judge() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    let mut stop_90 = daemon_board(None);
-    stop_90.usage_stop_at = 90;
-    let mut stop_90_claimed = daemon_board(Some(DISPATCH));
-    stop_90_claimed.usage_stop_at = 90;
-    e.stub.on("GET /v1/boards", [stop_90]);
-    e.stub
-        .on("POST /v1/boards/factory/coordinator", stop_90_claimed);
-    review_detail(&e, &task, vec![]);
-    e.stub.on("GET /v1/usage", usage_reading(95.0, at()));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(worker_starts(&e.t3).is_empty());
-
-    e.stub.on("GET /v1/usage", usage_reading(40.0, at()));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["review factory-4 Task factory-4"]);
-}
-
-#[tokio::test]
-async fn review_judge_skips_soft_pace_hold_while_other_judges_and_hard_limits_still_hold() {
-    let review = review_task("factory-4", 0);
-    let prop = proposal("factory-5", None, 1);
-
-    // Helper producing a Usage reading with a specific weekly percent and pace state.
-    let paced_usage = |week_pct: f64, line: f64, hard: bool| {
-        let day_start = at() - chrono::Duration::hours(2);
-        let resets = day_start + chrono::Duration::days(6);
-        json!({
-            "five_hour": { "percent": 5.0, "resets_at": at() + chrono::Duration::hours(3) },
-            "seven_day": { "percent": week_pct, "resets_at": resets },
-            "read_at": at(),
-            "device": DEVICE,
-            "pace": {
-                "reserve": 5.0,
-                "day_start": day_start,
-                "anchor": 0.0,
-                "line": line,
-                "projected": week_pct,
-                "hard_since": hard.then_some(at()),
-            }
-        })
-    };
-
-    // 1. Soft daily pace hold (25% >= line 15.8%, below usage_stop_at=90 and hard=95):
-    //    review judge starts, verdict judge waits!
-    let mut e = judges_env(&[review.clone(), prop]);
-    let mut stop_90 = daemon_board(None);
-    stop_90.usage_stop_at = 90;
-    let mut stop_90_claimed = daemon_board(Some(DISPATCH));
-    stop_90_claimed.usage_stop_at = 90;
-    e.stub.on("GET /v1/boards", [stop_90.clone()]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        stop_90_claimed.clone(),
-    );
-    review_detail(&e, &review, vec![]);
-    e.stub.on("GET /v1/usage", paced_usage(25.0, 15.8, false));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        titles(&e.t3),
-        ["review factory-4 Task factory-4"],
-        "review judge must skip soft daily pace hold while verdict waits"
-    );
-    // Escalating the same board from soft pace hold to hard usage_stop_at must write a
-    // distinct `judge_hard` drop record (never deduplicated away by the soft hold key).
-    let review2 = review_task("factory-6", 2);
-    e.stub.on("GET /v1/tasks", [review2.clone()]);
-    review_detail(&e, &review2, vec![]);
-    e.stub.on("GET /v1/usage", paced_usage(92.0, 80.0, false));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        titles(&e.t3),
-        ["review factory-4 Task factory-4"],
-        "escalated usage_stop_at must hold the new review judge"
-    );
-    let drops = read_daemon_drops(&e);
-    assert!(
-        drops
-            .iter()
-            .any(|d| d["kind"] == "usage_hold" && d["subject"]["kind"] == "judge"),
-        "expected soft-pace judge hold drop record: {drops:?}"
-    );
-    assert!(
-        drops
-            .iter()
-            .any(|d| d["kind"] == "usage_hold" && d["subject"]["kind"] == "judge_hard"),
-        "expected distinct hard-limit judge_hard drop record after escalation: {drops:?}"
-    );
-
-    // 2. Hard reserve line (96% >= 95%): review judge is held even when usage_stop_at=99!
-    let mut e_hard = judges_env(std::slice::from_ref(&review));
-    let mut high_stop = autopilot(Some(DISPATCH), &[DEVICE]);
-    high_stop.usage_stop_at = 99;
-    e_hard.stub.on("GET /v1/boards", [high_stop]);
-    review_detail(&e_hard, &review, vec![]);
-    e_hard
-        .stub
-        .on("GET /v1/usage", paced_usage(96.0, 80.0, true));
-    e_hard.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        worker_starts(&e_hard.t3).is_empty(),
-        "hard reserve line must hold review judge"
-    );
-
-    // 3. Board usage_stop_at (92% >= 90%, below hard reserve 95%): review judge is held!
-    let mut e_stop = judges_env(std::slice::from_ref(&review));
-    e_stop.stub.on("GET /v1/boards", [stop_90]);
-    e_stop
-        .stub
-        .on("POST /v1/boards/factory/coordinator", stop_90_claimed);
-    review_detail(&e_stop, &review, vec![]);
-    e_stop
-        .stub
-        .on("GET /v1/usage", paced_usage(92.0, 80.0, false));
-    e_stop.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        worker_starts(&e_stop.t3).is_empty(),
-        "usage_stop_at must hold review judge"
-    );
-}
-
-#[tokio::test]
-async fn a_judge_start_that_made_no_thread_is_tried_again_soon() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    review_detail(&e, &task, vec![]);
-    e.t3.fail_start.store(true, Ordering::SeqCst);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(registered(&e).is_empty());
-    assert_eq!(
-        e.daemon.state.judges.len(),
-        1,
-        "kept until its thread is looked for"
-    );
-
-    // No thread came of it: the start is tried again after the short wait, not the
-    // retry of a judge that ran.
-    e.t3.fail_start.store(false, Ordering::SeqCst);
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    assert!(e.daemon.state.judges.is_empty());
-    assert!(registered(&e).is_empty());
-    e.daemon
-        .reconcile(at() + minute + board::daemon::JUDGE_START_RETRY)
-        .await
-        .unwrap();
-    assert_eq!(registered(&e).len(), 1);
-}
-
-#[tokio::test]
-async fn a_judge_start_the_daemon_did_not_finish_is_registered_with_the_thread_it_made() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    review_detail(&e, &task, vec![]);
-    // T3 made the thread, and the start then timed out.
-    *e.t3.clock.lock().unwrap() = at();
-    *e.t3.die_after_create.lock().unwrap() = Some(true);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(registered(&e).is_empty());
-
-    *e.t3.die_after_create.lock().unwrap() = None;
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert_eq!(
-        registered(&e),
-        [json!({"agent": format!("t3:{ORPHAN}"), "kind": "review", "tasks": ["factory-4"]})]
-    );
-    assert_eq!(worker_starts(&e.t3).len(), 1, "no second thread");
-    // The judge's agent id ends the dispatcher's note: a pass counts only from it.
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    let text = notes[0].body["text"].as_str().unwrap();
-    assert!(text.ends_with(&format!("(agent t3:{ORPHAN})")), "{text}");
 }
 
 /// A wake-up asks for no snapshot call: its lines name the change, and the woken agent's
@@ -7293,943 +3746,6 @@ async fn a_wake_up_prompt_carries_the_board_change_without_a_snapshot_call() {
     assert_eq!(asked.last().unwrap().query_pairs()["kind"], "delta");
 }
 
-/// A second daemon-dispatch board this device runs, with one judge of it at work.
-fn other_board_with_a_judge(e: &mut Env, slots: u32) {
-    let mut board = daemon_board(None);
-    board.parallel_tasks = slots;
-    let mut held = daemon_board(Some(DISPATCH));
-    held.parallel_tasks = slots;
-    let mut other = held.clone();
-    other.slug = "other".parse().unwrap();
-    e.stub.on("GET /v1/boards", [board, other.clone()]);
-    e.stub.on("POST /v1/boards/factory/coordinator", held);
-    e.stub.on("POST /v1/boards/other/coordinator", other);
-    e.daemon.state.judges.push(board::daemon::judges::JudgeRun {
-        board: "other".parse().unwrap(),
-        kind: board_proto::JudgeKind::Goal,
-        tasks: Vec::new(),
-        thread: Some(J2.to_owned()),
-        runner: None,
-        agent_id: None,
-        worktree_id: None,
-        worktree_path: None,
-        run_id: None,
-        title: "goal review other".to_owned(),
-        started_at: at(),
-        registered: false,
-        noted: false,
-        worktree_note: None,
-        after_merge: false,
-    });
-}
-
-#[tokio::test]
-async fn the_device_limit_counts_the_runs_of_every_board_and_keeps_a_slot_for_judges() {
-    use board_proto::Priority::P1;
-    let tasks = [
-        ready_task("factory-4", P1, 0),
-        ready_task("factory-5", P1, 1),
-        ready_task("factory-6", P1, 2),
-    ];
-    // Four runs at once (default reserve 1 -> daemon limit 3): two may be workers, and the
-    // other board's judge is one.
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(4);
-    other_board_with_a_judge(&mut e, 3);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3).len(), 2);
-
-    // Three runs at once (daemon limit 2): the judge has one, and a worker takes the other.
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(3);
-    other_board_with_a_judge(&mut e, 3);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-
-    // A paused board's judge still runs, so it keeps its slot.
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(3);
-    other_board_with_a_judge(&mut e, 3);
-    let mut paused = daemon_board(Some(DISPATCH));
-    paused.slug = "other".parse().unwrap();
-    paused.status = board_proto::BoardStatus::Paused;
-    let mut board = daemon_board(None);
-    board.parallel_tasks = 3;
-    e.stub.on("GET /v1/boards", [board, paused]);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-
-    // Without a limit of the device, the board's own three slots fill.
-    let mut e = slots_env(3, &tasks);
-    other_board_with_a_judge(&mut e, 3);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3).len(), 3);
-}
-
-#[tokio::test]
-async fn runs_at_once_in_the_configuration_replaces_the_default_device_limit() {
-    use board_proto::Priority::P1;
-    let tasks = [
-        ready_task("factory-4", P1, 0),
-        ready_task("factory-5", P1, 1),
-        ready_task("factory-6", P1, 2),
-    ];
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(2);
-    let config = Config {
-        server: Some(e.stub.url.clone()),
-        device: Some(DEVICE.parse().unwrap()),
-        projects: projects(),
-        runs_at_once: std::num::NonZeroU32::new(4),
-        ..Config::default()
-    };
-    let path = e._dir.path().join("home").join("config.toml");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        titles(&e.t3).len(),
-        2,
-        "four runs with default reserve 1 leave daemon limit 3 (two workers, one judge)"
-    );
-}
-
-fn running_lists(t3: &FakeT3) -> usize {
-    let calls = t3.calls().into_iter();
-    calls.filter(|c| matches!(c, Call::Running(_))).count()
-}
-
-/// The holds by the device limit in the device's trail file.
-fn holds(home: &Home) -> Vec<serde_json::Value> {
-    let text = std::fs::read_to_string(home.state_dir().join("device-holds.jsonl"));
-    let text = text.unwrap_or_default();
-    text.lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
-#[tokio::test]
-async fn the_turns_of_other_threads_take_the_slots_of_the_device() {
-    use board_proto::Priority::P1;
-    let tasks = [
-        ready_task("factory-4", P1, 0),
-        ready_task("factory-5", P1, 1),
-        ready_task("factory-6", P1, 2),
-    ];
-    // Two threads the dispatcher did not start run on the device: on a four-run device
-    // (default reserve 1 -> daemon limit 3), one slot is left so one worker starts and the
-    // next task is held, with a note that says why.
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(4);
-    *e.t3.running.lock().unwrap() = vec!["user-1".to_owned(), "agent-child-2".to_owned()];
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-    // T3 is asked once in the reconcile, for the one project of this device.
-    assert_eq!(running_lists(&e.t3), 1);
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-5/notes");
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].agent.as_deref(), Some(DISPATCH));
-    let text = notes[0].body["text"].as_str().unwrap();
-    for part in [
-        "The device limit holds this task",
-        "has 3 of 4 runs (daemon limit 3, 1 reserved): 1 of the dispatcher, 2 turns of other threads",
-        "agent-child-2, user-1",
-    ] {
-        assert!(text.contains(part), "{part}: {text}");
-    }
-    assert!(text.chars().count() <= 800, "{text}");
-    // The device's trail file has the hold too: the time, the task, the load, the threads.
-    let held = holds(&home_of(&e));
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0]["kind"], "worker");
-    assert_eq!(held[0]["subject"], "factory-5");
-    assert_eq!(held[0]["board"], "factory");
-    assert_eq!(held[0]["others"], json!(["agent-child-2", "user-1"]));
-    assert!(held[0]["at"].is_string(), "{held:?}");
-    let cause = held[0]["cause"].as_str().unwrap();
-    assert!(
-        cause.contains("has 3 of 4 runs (daemon limit 3, 1 reserved)"),
-        "{cause}"
-    );
-
-    // The dispatcher's own run is among the running threads and counts once.
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(3);
-    other_board_with_a_judge(&mut e, 3);
-    *e.t3.running.lock().unwrap() = vec![J2.to_owned()];
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-
-    // A full device starts nothing, and a task held in two reconciles gets one note.
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(2);
-    *e.t3.running.lock().unwrap() = vec!["user-1".to_owned(), "user-2".to_owned()];
-    e.daemon.reconcile(at()).await.unwrap();
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert!(titles(&e.t3).is_empty());
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-4/notes").len(),
-        1
-    );
-    assert_eq!(holds(&home_of(&e)).len(), 1);
-
-    // A device without a limit asks T3 for nothing.
-    let mut e = slots_env(3, &tasks);
-    *e.t3.running.lock().unwrap() = vec!["user-1".to_owned()];
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3).len(), 3);
-    assert_eq!(running_lists(&e.t3), 0);
-}
-
-/// The limit protects the device's memory, so a T3 that cannot list the running threads
-/// leaves the load unknown: the dispatcher starts nothing and records the hold.
-#[tokio::test]
-async fn a_t3_that_cannot_list_threads_holds_every_start_with_a_record() {
-    use board_proto::Priority::P1;
-    let tasks = [
-        ready_task("factory-4", P1, 0),
-        ready_task("factory-5", P1, 1),
-    ];
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(4);
-    e.t3.fail_list.store(true, Ordering::SeqCst);
-    e.daemon.reconcile(at()).await.unwrap();
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert!(titles(&e.t3).is_empty());
-    // One line in the trail file and one note on the task, for both passes.
-    let held = holds(&home_of(&e));
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0]["kind"], "worker");
-    assert_eq!(held[0]["subject"], "factory-4");
-    let cause = held[0]["cause"].as_str().unwrap();
-    assert!(
-        cause.contains("T3 could not list the running threads of")
-            && cause.contains("server not running")
-            && cause.contains("nothing starts"),
-        "{cause}"
-    );
-    assert_eq!(held[0]["unread"].as_array().unwrap().len(), 1, "{held:?}");
-    let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
-    assert_eq!(notes.len(), 1);
-    let text = notes[0].body["text"].as_str().unwrap();
-    assert!(
-        text.contains("T3 could not list the running threads")
-            && text.contains("device-holds.jsonl"),
-        "{text}"
-    );
-
-    // T3 answers again: the task starts.
-    e.t3.fail_list.store(false, Ordering::SeqCst);
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(2))
-        .await
-        .unwrap();
-    assert_eq!(titles(&e.t3)[0], "factory-4 Task factory-4");
-}
-
-/// A hold whose cause changes gets a line for each cause, and a hold older than
-/// [`board::daemon::HOLD_KEPT`] is written again.
-#[tokio::test]
-async fn a_hold_gets_a_line_per_cause_and_a_new_one_after_a_week() {
-    use board_proto::Priority::P1;
-    let tasks = [ready_task("factory-4", P1, 0)];
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(2);
-    *e.t3.running.lock().unwrap() = vec!["user-1".to_owned(), "user-2".to_owned()];
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(holds(&home_of(&e)).len(), 1);
-
-    // T3 stops answering: the same task is held for another cause.
-    e.t3.fail_list.store(true, Ordering::SeqCst);
-    let later = at() + chrono::Duration::minutes(1);
-    e.daemon.reconcile(later).await.unwrap();
-    e.daemon
-        .reconcile(later + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    let held = holds(&home_of(&e));
-    assert_eq!(held.len(), 2, "{held:?}");
-    assert_eq!(held[0]["unread"], json!([]));
-    assert_eq!(held[1]["unread"].as_array().unwrap().len(), 1);
-    let notes = || e.stub.requests_to("POST /v1/tasks/factory-4/notes").len();
-    assert_eq!(notes(), 1);
-
-    // Still held after the daemon forgot the records: both are written again.
-    let week = later + board::daemon::HOLD_KEPT + chrono::Duration::minutes(1);
-    e.daemon.reconcile(week).await.unwrap();
-    assert_eq!(holds(&home_of(&e)).len(), 3);
-    assert_eq!(notes(), 2);
-}
-
-/// The daemon keeps the holds it recorded, so a restart writes none of them again.
-#[tokio::test]
-async fn a_restart_writes_no_second_record_of_a_hold() {
-    use board_proto::Priority::P1;
-    let tasks = [ready_task("factory-4", P1, 0)];
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(2);
-    *e.t3.running.lock().unwrap() = vec!["user-1".to_owned(), "user-2".to_owned()];
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(holds(&home_of(&e)).len(), 1);
-    let notes = || e.stub.requests_to("POST /v1/tasks/factory-4/notes").len();
-    assert_eq!(notes(), 1);
-
-    let mut restarted =
-        daemon_at(e._dir.path(), &e.stub, projects(), &e.t3).with_default_run_limit(2);
-    restarted
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert!(titles(&e.t3).is_empty());
-    assert_eq!(holds(&home_of(&e)).len(), 1);
-    assert_eq!(notes(), 1);
-
-    // The task starts: the daemon forgets the hold, so a later one is recorded anew.
-    *e.t3.running.lock().unwrap() = Vec::new();
-    restarted
-        .reconcile(at() + chrono::Duration::minutes(2))
-        .await
-        .unwrap();
-    assert_eq!(titles(&e.t3), ["factory-4 Task factory-4"]);
-    assert!(
-        restarted.state.holds.is_empty(),
-        "{:?}",
-        restarted.state.holds
-    );
-    assert!(restarted.state.hold_notes.is_empty());
-}
-
-/// A judge is held like a worker while T3 cannot list the running threads.
-#[tokio::test]
-async fn a_judge_waits_while_t3_cannot_list_threads() {
-    let tasks = [review_task("factory-4", 0)];
-    let mut e = judges_env(&tasks);
-    review_detail(&e, &tasks[0], vec![]);
-    e.daemon = e.daemon.with_default_run_limit(4);
-    e.t3.fail_list.store(true, Ordering::SeqCst);
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(5))
-        .await
-        .unwrap();
-    assert!(titles(&e.t3).is_empty());
-    let held = holds(&home_of(&e));
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0]["kind"], "judge");
-    let cause = held[0]["cause"].as_str().unwrap();
-    assert!(
-        cause.contains("T3 could not list the running threads"),
-        "{cause}"
-    );
-}
-
-#[tokio::test]
-async fn a_judge_waits_while_other_threads_fill_the_device() {
-    let tasks = [review_task("factory-4", 0)];
-    let mut e = judges_env(&tasks);
-    review_detail(&e, &tasks[0], vec![]);
-    e.daemon = e.daemon.with_default_run_limit(3);
-    *e.t3.running.lock().unwrap() = vec!["user-1".to_owned(), "user-2".to_owned()];
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(5))
-        .await
-        .unwrap();
-    assert!(titles(&e.t3).is_empty());
-    // A held judge gets no note: the device's trail file is its record, once per hold.
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(5) + chrono::Duration::seconds(30))
-        .await
-        .unwrap();
-    let held = holds(&home_of(&e));
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0]["kind"], "judge");
-    assert_eq!(held[0]["subject"], "review factory-4 Task factory-4");
-    assert_eq!(held[0]["others"], json!(["user-1", "user-2"]));
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-4/notes")
-            .is_empty()
-    );
-
-    // One of them ends: the judge starts (leaving 1 reserved slot on the 3-run device).
-    *e.t3.running.lock().unwrap() = vec!["user-1".to_owned()];
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(6))
-        .await
-        .unwrap();
-    assert_eq!(titles(&e.t3), ["review factory-4 Task factory-4"]);
-}
-
-#[tokio::test]
-async fn a_judge_waits_while_the_device_is_at_its_limit() {
-    let tasks = [review_task("factory-4", 0), review_task("factory-5", 1)];
-    let mut e = judges_env(&tasks);
-    for task in &tasks {
-        review_detail(&e, task, vec![]);
-    }
-    e.t3.ids
-        .lock()
-        .unwrap()
-        .extend([J1.to_owned(), J2.to_owned()]);
-    e.daemon = e.daemon.with_default_run_limit(3);
-    other_board_with_a_judge(&mut e, 1);
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(5))
-        .await
-        .unwrap();
-    assert_eq!(titles(&e.t3), ["review factory-4 Task factory-4"]);
-}
-
-#[tokio::test]
-async fn the_daemon_holds_workers_and_judges_for_the_reserved_turn_and_records_each_hold() {
-    use board_proto::Priority::P1;
-    // On a 4-run device with default reserve 1 (daemon limit 3), two workers and one judge
-    // can run, but a third worker or a second judge is held for the reserved turn.
-    let tasks = [
-        ready_task("factory-4", P1, 0),
-        ready_task("factory-5", P1, 1),
-        ready_task("factory-6", P1, 2),
-    ];
-    let mut e = slots_env(3, &tasks);
-    e.daemon = e.daemon.with_default_run_limit(4);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        titles(&e.t3),
-        ["factory-4 Task factory-4", "factory-5 Task factory-5"]
-    );
-    let held = holds(&home_of(&e));
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0]["kind"], "worker");
-    assert_eq!(held[0]["subject"], "factory-6");
-    assert_eq!(held[0]["limit"], 2);
-    assert!(
-        held[0]["cause"]
-            .as_str()
-            .unwrap()
-            .contains("has 2 of 4 runs (daemon limit 3, 1 reserved)"),
-        "{held:?}"
-    );
-
-    // Judges also yield to the reserved turn: on a 2-run device (daemon limit 1) with one
-    // judge already running, a second judge is held with a trail record.
-    let review_tasks = [review_task("factory-4", 0)];
-    let mut je = judges_env(&review_tasks);
-    review_detail(&je, &review_tasks[0], vec![]);
-    je.daemon = je.daemon.with_default_run_limit(2);
-    other_board_with_a_judge(&mut je, 1);
-    je.daemon
-        .reconcile(at() + chrono::Duration::minutes(5))
-        .await
-        .unwrap();
-    assert!(titles(&je.t3).is_empty());
-    let jheld = holds(&home_of(&je));
-    assert_eq!(jheld.len(), 1, "{jheld:?}");
-    assert_eq!(jheld[0]["kind"], "judge");
-    assert_eq!(jheld[0]["limit"], 1);
-    assert!(
-        jheld[0]["cause"]
-            .as_str()
-            .unwrap()
-            .contains("has 1 of 2 runs (daemon limit 1, 1 reserved)"),
-        "{jheld:?}"
-    );
-
-    // Hot-reloading config.toml with reserve_runs = 0 lifts the reserve without a restart.
-    let config = Config {
-        server: Some(je.stub.url.clone()),
-        device: Some(DEVICE.parse().unwrap()),
-        projects: projects(),
-        runs_at_once: std::num::NonZeroU32::new(2),
-        reserve_runs: Some(0),
-        ..Config::default()
-    };
-    let path = je._dir.path().join("home").join("config.toml");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
-    je.daemon
-        .reconcile(at() + chrono::Duration::minutes(6))
-        .await
-        .unwrap();
-    assert_eq!(titles(&je.t3), ["review factory-4 Task factory-4"]);
-}
-
-#[tokio::test]
-async fn a_ranked_task_starts_before_the_older_tasks_of_its_priority_level() {
-    use board_proto::Priority::{P1, P2};
-    let mut second = ready_task("factory-6", P2, 3);
-    second.rank = Some(2);
-    let mut first = ready_task("factory-7", P2, 4);
-    first.rank = Some(1);
-    let mut low = ready_task("factory-8", P2, -30);
-    low.rank = None;
-    let tasks = [low, second, first];
-    let mut e = dispatch_env(&tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    // The rank leads, not the age: the newest task holds rank 1.
-    let starts = worker_starts(&e.t3);
-    assert_eq!(starts.len(), 1);
-    assert_eq!(starts[0].0, "factory-7 Task factory-7");
-
-    // A rank orders one level only: a higher priority still starts first.
-    let mut ranked = ready_task("factory-6", P2, 3);
-    ranked.rank = Some(1);
-    let tasks = [ranked, ready_task("factory-9", P1, 5)];
-    let mut e = dispatch_env(&tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(worker_starts(&e.t3)[0].0, "factory-9 Task factory-9");
-}
-
-/// The active board `slug` with this device as a home, not on autopilot.
-fn off_autopilot(slug: &str) -> Board {
-    let mut board = daemon_board(None);
-    board.slug = slug.parse().unwrap();
-    board.autopilot = false;
-    board
-}
-
-/// A device with `boards`, each holding `tasks` and no judge at work.
-fn off_autopilot_env(boards: &[Board], tasks: &[board_proto::Task]) -> Env {
-    let e = env();
-    e.stub.on("GET /v1/boards", boards);
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e.stub.on("GET /v1/tasks", tasks);
-    for board in boards {
-        let judges = format!("/v1/boards/{}/judges", board.slug);
-        e.stub.on(&format!("GET {judges}"), json!([]));
-        e.stub.on(
-            &format!("POST {judges}"),
-            judge(NEW_THREAD, "verdict", &[], true),
-        );
-    }
-    e
-}
-
-/// The user's choice in ask #171 (agent-board-491): proposals get their verdict on every
-/// home board, and a board that is not on autopilot gets nothing else.
-#[tokio::test]
-async fn a_home_board_off_autopilot_gets_verdict_judges_and_no_other_run() {
-    // Work that an autopilot board would start a worker, a review judge and, with the
-    // goal due, a goal judge for.
-    let tasks = [
-        ready_task("factory-4", board_proto::Priority::P1, 0),
-        review_task("factory-5", 0),
-        proposal("factory-10", Some("factory-1"), 0),
-        proposal("factory-11", Some("factory-1"), 1),
-    ];
-    let mut board = off_autopilot("factory");
-    board.goal = "Ship the factory".into();
-    let mut e = off_autopilot_env(&[board], &tasks);
-    review_detail(&e, &tasks[1], vec![]);
-    e.daemon.reconcile(at()).await.unwrap();
-
-    assert_eq!(titles(&e.t3), ["verdict factory-10 (under factory-1)"]);
-    assert_eq!(
-        registered(&e),
-        [json!({
-            "agent": format!("t3:{NEW_THREAD}"), "kind": "verdict",
-            "tasks": ["factory-10", "factory-11"],
-        })]
-    );
-    // No lease, and nothing read of the board but its proposals.
-    assert!(dispatch_claims(&e).is_empty());
-    let lists = e.stub.requests_to("GET /v1/tasks");
-    assert!(
-        lists.iter().all(|r| r.query.contains("proposal=true")),
-        "{lists:#?}"
-    );
-    assert!(e.stub.requests_to("GET /v1/tasks/factory-5").is_empty());
-    assert!(e.stub.requests_to("PATCH /v1/tasks/factory-4").is_empty());
-
-    // While that judge runs, nothing more starts.
-    e.stub.on(
-        "GET /v1/boards/factory/judges",
-        [judge(
-            NEW_THREAD,
-            "verdict",
-            &["factory-10", "factory-11"],
-            true,
-        )],
-    );
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert_eq!(titles(&e.t3).len(), 1);
-}
-
-#[tokio::test]
-async fn a_board_off_autopilot_gets_no_judge_where_this_device_is_no_home_or_it_is_paused() {
-    let tasks = [proposal("factory-10", None, 0)];
-    let mut elsewhere = off_autopilot("factory");
-    elsewhere.home_devices = vec!["mac-pro".parse().unwrap()];
-    let mut homeless = off_autopilot("other");
-    homeless.home_devices = Vec::new();
-    let mut paused = off_autopilot("third");
-    paused.status = board_proto::BoardStatus::Paused;
-    let mut e = off_autopilot_env(&[elsewhere, homeless, paused], &tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(titles(&e.t3).is_empty());
-    assert!(e.stub.requests_to("GET /v1/tasks").is_empty());
-    assert!(e.stub.requests_to("POST /v1/agents").is_empty());
-}
-
-#[tokio::test]
-async fn a_board_off_autopilot_at_its_usage_stop_gets_no_verdict_judge() {
-    let tasks = [proposal("factory-10", None, 0)];
-    let mut board = off_autopilot("factory");
-    board.usage_stop_at = 90;
-    let mut e = off_autopilot_env(&[board], &tasks);
-    e.stub.on("GET /v1/usage", usage_reading(95.0, at()));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(titles(&e.t3).is_empty());
-
-    e.stub.on("GET /v1/usage", usage_reading(40.0, at()));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3), ["verdict factory-10 (no parent)"]);
-}
-
-#[tokio::test]
-async fn the_boards_off_autopilot_share_two_verdict_judges_and_a_held_one_is_recorded() {
-    let tasks = [proposal("factory-10", None, 0)];
-    let boards = ["factory", "other", "third"].map(off_autopilot);
-    let mut e = off_autopilot_env(&boards, &tasks);
-    e.t3.ids
-        .lock()
-        .unwrap()
-        .extend([J1.to_owned(), J2.to_owned()]);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3).len(), 2);
-    for (slug, started) in [("factory", 1), ("other", 1), ("third", 0)] {
-        let path = format!("POST /v1/boards/{slug}/judges");
-        assert_eq!(e.stub.requests_to(&path).len(), started, "{slug}");
-    }
-    let held = holds(&home_of(&e));
-    assert_eq!(held.len(), 1, "{held:#?}");
-    assert_eq!(
-        (&held[0]["kind"], &held[0]["board"], &held[0]["limit"]),
-        (&json!("judge"), &json!("third"), &json!(2))
-    );
-    assert_eq!(held[0]["subject"], "verdict factory-10 (no parent)");
-    assert_eq!(
-        held[0]["cause"],
-        "2 verdict judges run on the boards that are not on autopilot"
-    );
-
-    // The same hold is not written again, and the board starts once a slot is free.
-    let minute = chrono::Duration::minutes(1);
-    for (slug, thread) in [("factory", J1), ("other", J2)] {
-        e.stub.on(
-            &format!("GET /v1/boards/{slug}/judges"),
-            [judge(thread, "verdict", &["factory-10"], true)],
-        );
-    }
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    assert_eq!(titles(&e.t3).len(), 2);
-    assert_eq!(holds(&home_of(&e)).len(), 1);
-    // A paused board's judge is followed no longer, and takes none of the two.
-    let mut boards = boards;
-    boards[0].status = board_proto::BoardStatus::Paused;
-    e.stub.on("GET /v1/boards", &boards[..]);
-    e.daemon.reconcile(at() + minute * 2).await.unwrap();
-    assert_eq!(e.stub.requests_to("POST /v1/boards/third/judges").len(), 1);
-}
-
-/// No lease gives a board off autopilot to one device, so the device whose judge is at
-/// work has its proposals.
-#[tokio::test]
-async fn a_board_off_autopilot_that_another_home_device_judges_gets_no_judge_here() {
-    let tasks = [
-        proposal("factory-10", None, 0),
-        proposal("factory-11", None, 1),
-    ];
-    let mut e = off_autopilot_env(&[off_autopilot("factory")], &tasks);
-    let mut theirs = judge(J1, "verdict", &["factory-10"], true);
-    theirs["registered_by"] = json!("dispatch:another-device");
-    e.stub.on("GET /v1/boards/factory/judges", [theirs]);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(titles(&e.t3).is_empty());
-
-    e.stub.on("GET /v1/boards/factory/judges", json!([]));
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert_eq!(titles(&e.t3).len(), 1);
-}
-
-/// The trail rule: what keeps a board's proposals from their verdicts is written to the
-/// device's trail, once.
-#[tokio::test]
-async fn a_failure_of_the_verdict_judges_of_a_board_off_autopilot_is_recorded_once() {
-    let tasks = [proposal("factory-10", None, 0)];
-    // The server does not answer for the board's judges.
-    let mut e = off_autopilot_env(&[], &tasks);
-    e.stub.on("GET /v1/boards", [off_autopilot("factory")]);
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at()).await.unwrap();
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    assert!(titles(&e.t3).is_empty());
-    let held = holds(&home_of(&e));
-    assert_eq!(held.len(), 1, "{held:#?}");
-    assert_eq!(
-        (&held[0]["kind"], &held[0]["board"]),
-        (&json!("verdicts"), &json!("factory"))
-    );
-    assert_eq!(held[0]["subject"], "the verdict judges of factory");
-    let cause = held[0]["cause"].as_str().unwrap();
-    assert!(cause.contains("listing the board's judges"), "{cause}");
-    // The dispatch agent is registered again after a failure: the server may have lost it.
-    assert_eq!(e.stub.requests_to("POST /v1/agents").len(), 2);
-
-    e.stub.on("GET /v1/boards/factory/judges", json!([]));
-    e.stub.on(
-        "POST /v1/boards/factory/judges",
-        judge(NEW_THREAD, "verdict", &[], true),
-    );
-    e.daemon.reconcile(at() + minute * 2).await.unwrap();
-    assert_eq!(titles(&e.t3), ["verdict factory-10 (no parent)"]);
-}
-
-/// A board whose autopilot is switched off while a review judge runs: that judge's
-/// rights ended with the lease, so its run is dropped and keeps no judge slot.
-#[tokio::test]
-async fn a_review_judge_of_a_board_switched_off_autopilot_keeps_no_slot() {
-    let task = review_task("factory-4", 0);
-    let mut e = judges_env(std::slice::from_ref(&task));
-    let parked = task_note(
-        1,
-        &task,
-        WORKER,
-        "note",
-        &format!("note: parked in review, PR {PR}"),
-    );
-    review_detail(&e, &task, vec![parked]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(titles(&e.t3).len(), 1);
-
-    e.stub.on("GET /v1/boards", [off_autopilot("factory")]);
-    e.stub.on(
-        "GET /v1/tasks",
-        [
-            proposal("factory-10", Some("factory-1"), 0),
-            proposal("factory-11", Some("factory-2"), 1),
-        ],
-    );
-    e.t3.ids
-        .lock()
-        .unwrap()
-        .extend([J1.to_owned(), J2.to_owned()]);
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    // Both of the board's judge slots go to its proposals.
-    assert_eq!(
-        titles(&e.t3)[1..],
-        [
-            "verdict factory-10 (under factory-1)",
-            "verdict factory-11 (under factory-2)"
-        ]
-    );
-}
-
-#[tokio::test]
-async fn a_home_board_off_autopilot_with_verdict_judges_off_gets_no_judge() {
-    let tasks = [proposal("factory-10", None, 0)];
-    let mut board = off_autopilot("factory");
-    board.verdict_judges = false;
-    let mut e = off_autopilot_env(&[board.clone()], &tasks);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(titles(&e.t3).is_empty());
-    assert!(
-        e.stub
-            .requests_to("GET /v1/boards/factory/judges")
-            .is_empty()
-    );
-    assert!(e.stub.requests_to("GET /v1/tasks").is_empty());
-    assert!(e.stub.requests_to("POST /v1/agents").is_empty());
-    assert!(
-        e.stub
-            .requests_to("POST /v1/boards/factory/judges")
-            .is_empty()
-    );
-
-    // Turning verdict judges back on dispatches the pending proposal.
-    board.verdict_judges = true;
-    e.stub.on("GET /v1/boards", [&board]);
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert_eq!(titles(&e.t3), ["verdict factory-10 (no parent)"]);
-
-    // Disabling verdict judges while a verdict judge is tracked drops the tracked run, so
-    // re-enabling after it ended starts a new judge immediately instead of waiting JUDGE_RETRY.
-    board.verdict_judges = false;
-    e.stub.on("GET /v1/boards", [&board]);
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(2))
-        .await
-        .unwrap();
-
-    board.verdict_judges = true;
-    e.stub.on("GET /v1/boards", [&board]);
-    e.stub.on("GET /v1/boards/factory/judges", json!([]));
-    e.t3.ids.lock().unwrap().push_back(J2.to_owned());
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(3))
-        .await
-        .unwrap();
-    assert_eq!(
-        titles(&e.t3),
-        [
-            "verdict factory-10 (no parent)",
-            "verdict factory-10 (no parent)"
-        ]
-    );
-}
-
-fn started_models(t3: &FakeT3) -> Vec<(String, Option<ThreadModel>)> {
-    t3.calls()
-        .into_iter()
-        .filter_map(|call| match call {
-            Call::Start { title, model, .. } => Some((title, model)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn env_with_models(
-    tasks: &[board_proto::Task],
-    thread_model: Option<ThreadModel>,
-    judge_model: Option<ThreadModel>,
-    judge_models: JudgeModels,
-) -> Env {
-    let dir = tempfile::tempdir().unwrap();
-    let stub = Stub::start();
-    let t3 = FakeT3::default();
-    let config = Config {
-        server: Some(stub.url.clone()),
-        device: Some(DEVICE.parse().unwrap()),
-        projects: projects(),
-        thread_model,
-        judge_model,
-        judge_models,
-        ..Config::default()
-    };
-    let home = Home::at(dir.path().join("home"));
-    config.save(&home).unwrap();
-    let daemon = daemon_configured(dir.path(), &stub, &t3, None, config);
-    let board = autopilot(Some(DISPATCH), &[DEVICE]);
-    stub.on("GET /v1/boards", [&board]);
-    stub.on("POST /v1/boards/factory/coordinator", &board);
-    stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    stub.on("GET /v1/tasks", tasks);
-    stub.on("GET /v1/boards/factory/judges", json!([]));
-    stub.on(
-        "POST /v1/boards/factory/judges",
-        judge(NEW_THREAD, "verdict", &[], true),
-    );
-    for task in tasks {
-        stub.on(
-            &format!("GET /v1/tasks/{}", task.id),
-            task_detail_for(task.clone()),
-        );
-        stub.on(&format!("POST /v1/tasks/{}/notes", task.id), note(&task.id));
-    }
-    Env {
-        stub,
-        t3,
-        daemon,
-        _dir: dir,
-    }
-}
-
-#[tokio::test]
-async fn workers_use_thread_model_while_judges_prefer_judge_model_and_fall_back() {
-    let worker_model = ThreadModel {
-        provider: "antigravity".into(),
-        model: "gemini-4-neon".into(),
-        options: [("thought_level".into(), "high".into())].into(),
-    };
-    let judge_model = ThreadModel {
-        provider: "antigravity".into(),
-        model: "gemini-4-neon".into(),
-        options: [("thought_level".into(), "medium".into())].into(),
-    };
-    let tasks = [
-        ready_task("factory-1", board_proto::Priority::P1, 0),
-        proposal("factory-2", None, 1),
-    ];
-
-    // With both set, judges get [judge_model] and workers get [thread_model].
-    let mut e = env_with_models(
-        &tasks,
-        Some(worker_model.clone()),
-        Some(judge_model.clone()),
-        JudgeModels::default(),
-    );
-    e.t3.ids.lock().unwrap().push_back(J2.to_owned());
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        started_models(&e.t3),
-        [
-            (
-                "verdict factory-2 (no parent)".into(),
-                Some(judge_model.clone())
-            ),
-            (
-                "factory-1 Task factory-1".into(),
-                Some(worker_model.clone())
-            ),
-        ]
-    );
-
-    // Without [judge_model], judges fall back to [thread_model].
-    let mut e = env_with_models(
-        &tasks,
-        Some(worker_model.clone()),
-        None,
-        JudgeModels::default(),
-    );
-    e.t3.ids.lock().unwrap().push_back(J2.to_owned());
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        started_models(&e.t3),
-        [
-            (
-                "verdict factory-2 (no parent)".into(),
-                Some(worker_model.clone())
-            ),
-            ("factory-1 Task factory-1".into(), Some(worker_model)),
-        ]
-    );
-
-    // Without either, both judges and workers leave project defaults (None).
-    let mut e = env_with_models(&tasks, None, None, JudgeModels::default());
-    e.t3.ids.lock().unwrap().push_back(J2.to_owned());
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        started_models(&e.t3),
-        [
-            ("verdict factory-2 (no parent)".into(), None),
-            ("factory-1 Task factory-1".into(), None),
-        ]
-    );
-}
-
 #[derive(Clone, Default)]
 struct LogBuf(Arc<Mutex<Vec<u8>>>);
 struct BufWriter(Arc<Mutex<Vec<u8>>>);
@@ -8262,21 +3778,36 @@ async fn reload_config_warns_to_restart_when_judge_model_changes_and_keeps_activ
         options: [("thought_level".into(), "low".into())].into(),
     };
 
-    let tasks = [proposal("factory-10", None, 0)];
-    let mut e = env_with_models(
-        &tasks,
-        None,
-        Some(original_judge.clone()),
-        JudgeModels::default(),
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on("GET /v1/boards", Vec::<Board>::new());
+    stub.on(
+        "POST /v1/dispatch/claim",
+        board_proto::DispatchClaimResponse {
+            claimed: vec![],
+            holds_summary: vec![],
+        },
     );
-    let home = Home::at(e._dir.path().join("home"));
+    let t3 = FakeT3::default();
+    let home = Home::at(dir.path().join("home"));
+    let initial_cfg = Config {
+        server: Some(stub.url.clone()),
+        device: Some(DEVICE.parse().unwrap()),
+        projects: projects(),
+        judge_model: Some(original_judge.clone()),
+        ..Config::default()
+    };
+    initial_cfg.save(&home).unwrap();
+    let mut daemon = daemon_configured(dir.path(), &stub, &t3, None, initial_cfg);
 
-    // Rewrite config.toml with an updated [judge_model] before reconcile reloads it.
+    // Rewrite config.toml with an updated [judge_model] AND unsupported dispatch_mode = "legacy"
+    // before reconcile reloads it.
     Config {
-        server: Some(e.stub.url.clone()),
+        server: Some(stub.url.clone()),
         device: Some(DEVICE.parse().unwrap()),
         projects: projects(),
         judge_model: Some(updated_judge),
+        dispatch_mode: board::config::DispatchMode::Legacy,
         ..Config::default()
     }
     .save(&home)
@@ -8289,7 +3820,7 @@ async fn reload_config_warns_to_restart_when_judge_model_changes_and_keeps_activ
         .with_writer(buf.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    e.daemon.reconcile(at()).await.unwrap();
+    daemon.reconcile(at()).await.unwrap();
     drop(_guard);
 
     let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
@@ -8297,72 +3828,14 @@ async fn reload_config_warns_to_restart_when_judge_model_changes_and_keeps_activ
         logs.contains("judge_model") && logs.contains("restart board watch"),
         "expected restart warning for judge_model change, got: {logs:?}"
     );
-    assert_eq!(
-        started_models(&e.t3),
-        [(
-            "verdict factory-10 (no parent)".into(),
-            Some(original_judge)
-        )]
+    assert!(
+        logs.contains("ignoring unsupported dispatch_mode") && logs.contains("legacy"),
+        "expected warning ignoring hot-reloaded dispatch_mode = legacy, got: {logs:?}"
     );
-}
-
-/// Sets up a real git clone whose `origin` has `trunk` as its default branch plus
-/// `extra_branches`, and a daemon-dispatch board with `tasks` in `review`.
-fn git_review_env(
-    extra_branches: &[&str],
-    tasks: &[board_proto::Task],
-) -> (tempfile::TempDir, Env) {
-    let dir = tempfile::tempdir().unwrap();
-    let origin = dir.path().join("origin");
-    std::fs::create_dir(&origin).unwrap();
-    git(&origin, &["init", "--quiet", "--initial-branch=trunk"]);
-    git(
-        &origin,
-        &["commit", "--quiet", "--allow-empty", "-m", "first"],
+    assert!(
+        daemon.is_pull_mode(),
+        "hot-reloading dispatch_mode = legacy must keep active pull mode"
     );
-    for branch in extra_branches {
-        git(&origin, &["branch", branch]);
-    }
-    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
-    let repo = dir.path().join("repo");
-
-    let e = env_with_projects([(REPO.to_owned(), repo)].into());
-    e.stub.on("GET /v1/boards", [daemon_board(None)]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        daemon_board(Some(DISPATCH)),
-    );
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e.stub.on("GET /v1/tasks", tasks);
-    for task in tasks {
-        e.stub.on(
-            &format!("GET /v1/tasks/{}", task.id),
-            task_detail_for(task.clone()),
-        );
-        e.stub
-            .on(&format!("POST /v1/tasks/{}/notes", task.id), note(&task.id));
-    }
-    judges_at_work(&e, &[]);
-    e.stub.on(
-        "POST /v1/boards/factory/judges",
-        judge(NEW_THREAD, "review", &[], true),
-    );
-    (dir, e)
-}
-
-fn started_reviews(t3: &FakeT3) -> Vec<(Option<NewWorktree>, String)> {
-    t3.calls()
-        .into_iter()
-        .filter_map(|c| match c {
-            Call::Start {
-                worktree, message, ..
-            } => Some((worktree, message)),
-            _ => None,
-        })
-        .collect()
 }
 
 fn capture_warns() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
@@ -8374,1001 +3847,6 @@ fn capture_warns() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
         .finish();
     let guard = tracing::subscriber::set_default(subscriber);
     (buf.0, guard)
-}
-
-fn flat_text(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-#[tokio::test]
-async fn a_review_without_pr_starts_on_the_workers_suffixed_branch_fetched_from_origin() {
-    let task = review_task("factory-4", 0);
-    let (_dir, mut e) = git_review_env(
-        &["task/factory-4", "task/factory-4-20261108-132005"],
-        std::slice::from_ref(&task),
-    );
-    let started = task_note(
-        1,
-        &task,
-        DISPATCH,
-        "note",
-        "note: the dispatcher started a worker for this task on branch task/factory-4-20261108-132005: https://t3.example.test/threads/w1",
-    );
-    review_detail(&e, &task, vec![started]);
-
-    e.daemon.reconcile(at()).await.unwrap();
-    let starts = started_reviews(&e.t3);
-    assert_eq!(starts.len(), 1);
-    assert_eq!(
-        starts[0].0,
-        Some(NewWorktree {
-            base: "origin/task/factory-4-20261108-132005".into(),
-            branch: "review/factory-4".into(),
-        })
-    );
-    let brief = flat_text(&starts[0].1);
-    assert!(
-        brief.contains("origin/task/factory-4-20261108-132005"),
-        "brief should name the worker branch: {brief}"
-    );
-    assert!(
-        !brief.contains("on the head of its pull request"),
-        "brief must not claim PR head when started from worker branch: {brief}"
-    );
-
-    // Without a dispatcher note, falls back to `task/<id>` on origin.
-    let task_plain = review_task("factory-5", 0);
-    let (_dir2, mut e2) = git_review_env(&["task/factory-5"], std::slice::from_ref(&task_plain));
-    review_detail(&e2, &task_plain, vec![]);
-    e2.daemon.reconcile(at()).await.unwrap();
-    let starts2 = started_reviews(&e2.t3);
-    assert_eq!(starts2.len(), 1);
-    assert_eq!(
-        starts2[0].0,
-        Some(NewWorktree {
-            base: "origin/task/factory-5".into(),
-            branch: "review/factory-5".into(),
-        })
-    );
-}
-
-#[tokio::test]
-async fn a_review_without_pr_or_pushed_branch_waits_then_uses_the_recorded_pr() {
-    let task = review_task("factory-4", 0);
-    let (_dir, mut e) = git_review_env(&["feat/custom"], std::slice::from_ref(&task));
-    let started = task_note(
-        1,
-        &task,
-        DISPATCH,
-        "note",
-        "note: the dispatcher started a worker for this task on branch task/factory-4: https://t3.example.test/threads/w1",
-    );
-    review_detail(&e, &task, vec![started.clone()]);
-
-    // Reconcile right when parked: no PR recorded yet and `task/factory-4` is not on origin.
-    // Must wait rather than silently starting on `origin/trunk`, and record the hold once
-    // in `state/device-holds.jsonl` (trail rule).
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        started_reviews(&e.t3).is_empty(),
-        "must wait a tick instead of falling back to default base immediately"
-    );
-    let home = Home::at(e._dir.path().join("home"));
-    let recorded = holds(&home);
-    assert_eq!(
-        recorded.len(),
-        1,
-        "expected one review_wait hold: {recorded:?}"
-    );
-    assert_eq!(recorded[0]["kind"], "review_wait");
-    assert_eq!(recorded[0]["board"], "factory");
-    assert_eq!(recorded[0]["subject"], "review factory-4 Task factory-4");
-    assert!(
-        recorded[0]["cause"]
-            .as_str()
-            .unwrap()
-            .contains("task/factory-4"),
-        "{:?}",
-        recorded[0]
-    );
-
-    // Repeating while still waiting writes no duplicate hold line.
-    e.daemon
-        .reconcile(at() + chrono::Duration::seconds(30))
-        .await
-        .unwrap();
-    assert_eq!(holds(&home).len(), 1, "once per cause");
-
-    // One minute later, the worker's parking note names the PR on `feat/custom`.
-    let parked = task_note(
-        2,
-        &task,
-        WORKER,
-        "note",
-        &format!("note: parked in review, PR {PR}"),
-    );
-    review_detail(&e, &task, vec![started, parked]);
-    let mut pr = open_pr(MergeState::Clean, Checks::Passed);
-    pr.head_ref = "feat/custom".into();
-    e.t3.gh.put(pr);
-
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    let starts = started_reviews(&e.t3);
-    assert_eq!(starts.len(), 1);
-    assert_eq!(
-        starts[0].0,
-        Some(NewWorktree {
-            base: "origin/feat/custom".into(),
-            branch: "review/factory-4".into(),
-        })
-    );
-    assert!(
-        flat_text(&starts[0].1).contains("on the head of its pull request"),
-        "{}",
-        starts[0].1
-    );
-}
-
-#[tokio::test]
-async fn a_review_with_a_recorded_same_repo_pr_starts_on_the_pr_head() {
-    let task = review_task("factory-4", 0);
-    let (_dir, mut e) = git_review_env(
-        &["task/factory-4", "feat/limit"],
-        std::slice::from_ref(&task),
-    );
-    let parked = task_note(
-        1,
-        &task,
-        WORKER,
-        "note",
-        &format!("note: parked in review, PR {PR}"),
-    );
-    review_detail(&e, &task, vec![parked]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-
-    e.daemon.reconcile(at()).await.unwrap();
-    let starts = started_reviews(&e.t3);
-    assert_eq!(starts.len(), 1);
-    assert_eq!(
-        starts[0].0,
-        Some(NewWorktree {
-            base: "origin/feat/limit".into(),
-            branch: "review/factory-4".into(),
-        })
-    );
-    assert!(
-        flat_text(&starts[0].1).contains("on the head of its pull request"),
-        "{}",
-        starts[0].1
-    );
-}
-
-#[tokio::test]
-async fn a_no_code_review_starts_without_starving_and_names_the_base_in_its_brief() {
-    // Subcase A: explicit `pr: none` starts right away on the default base without waiting,
-    // even when an earlier note cites a PR URL.
-    let task_none = review_task("factory-4", 0);
-    let (_dir, mut e) = git_review_env(&[], std::slice::from_ref(&task_none));
-    let worker_note = task_note(
-        1,
-        &task_none,
-        WORKER,
-        "note",
-        &format!("Superseded by {PR}; no code changes here.\npr: none"),
-    );
-    review_detail(&e, &task_none, vec![worker_note]);
-
-    let (buf, guard) = capture_warns();
-    e.daemon.reconcile(at()).await.unwrap();
-    drop(guard);
-    let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-    assert!(
-        logs.contains("factory-4") && logs.contains("origin/trunk"),
-        "expected warning naming task and base, got: {logs:?}"
-    );
-    let starts = started_reviews(&e.t3);
-    assert_eq!(starts.len(), 1);
-    assert_eq!(
-        starts[0].0,
-        Some(NewWorktree {
-            base: "origin/trunk".into(),
-            branch: "review/factory-4".into(),
-        })
-    );
-    let brief = flat_text(&starts[0].1);
-    assert!(
-        brief.contains("origin/trunk") && !brief.contains("on the head of its pull request"),
-        "brief must name base instead of PR head: {brief}"
-    );
-
-    // Subcase B: no `pr: none`, no PR URL, no worker branch on origin -> waits up to the
-    // bounded wait, then starts so the task is never starved.
-    let task_plain = review_task("factory-5", 0);
-    let (_dir2, mut e2) = git_review_env(&[], std::slice::from_ref(&task_plain));
-    review_detail(&e2, &task_plain, vec![]);
-
-    e2.daemon.reconcile(at()).await.unwrap();
-    e2.daemon
-        .reconcile(at() + board::daemon::REVIEW_PR_WAIT - chrono::Duration::seconds(1))
-        .await
-        .unwrap();
-    assert!(
-        started_reviews(&e2.t3).is_empty(),
-        "still within bounded wait"
-    );
-
-    let (buf2, guard2) = capture_warns();
-    e2.daemon
-        .reconcile(at() + board::daemon::REVIEW_PR_WAIT)
-        .await
-        .unwrap();
-    drop(guard2);
-    let logs2 = String::from_utf8(buf2.lock().unwrap().clone()).unwrap();
-    assert!(
-        logs2.contains("factory-5") && logs2.contains("origin/trunk"),
-        "expected warning after bounded wait, got: {logs2:?}"
-    );
-    let starts2 = started_reviews(&e2.t3);
-    assert_eq!(starts2.len(), 1);
-    assert_eq!(
-        starts2[0].0,
-        Some(NewWorktree {
-            base: "origin/trunk".into(),
-            branch: "review/factory-5".into(),
-        })
-    );
-    let brief2 = flat_text(&starts2[0].1);
-    assert!(
-        brief2.contains("origin/trunk") && !brief2.contains("on the head of its pull request"),
-        "brief must name base instead of PR head: {brief2}"
-    );
-}
-
-#[tokio::test]
-async fn an_unresolvable_pr_warns_and_names_the_default_base_in_the_judges_brief() {
-    for (case, setup_pr) in [
-        ("gh_view_error", None),
-        (
-            "fork_pr",
-            Some({
-                let mut pr = open_pr(MergeState::Clean, Checks::Passed);
-                pr.cross_repository = true;
-                pr
-            }),
-        ),
-        (
-            "missing_remote_head",
-            Some({
-                let mut pr = open_pr(MergeState::Clean, Checks::Passed);
-                pr.head_ref = "feat/deleted-on-origin".into();
-                pr
-            }),
-        ),
-    ] {
-        let task = review_task("factory-4", 0);
-        let (_dir, mut e) = git_review_env(&[], std::slice::from_ref(&task));
-        let parked = task_note(
-            1,
-            &task,
-            WORKER,
-            "note",
-            &format!("note: parked in review, PR {PR}"),
-        );
-        review_detail(&e, &task, vec![parked]);
-        if let Some(pr) = setup_pr {
-            e.t3.gh.put(pr);
-        }
-
-        let (buf, guard) = capture_warns();
-        e.daemon.reconcile(at()).await.unwrap();
-        drop(guard);
-        let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-        assert!(
-            logs.contains("factory-4") && logs.contains("origin/trunk"),
-            "{case}: expected warning naming task and base, got: {logs:?}"
-        );
-        let starts = started_reviews(&e.t3);
-        assert_eq!(starts.len(), 1, "{case}");
-        assert_eq!(
-            starts[0].0,
-            Some(NewWorktree {
-                base: "origin/trunk".into(),
-                branch: "review/factory-4".into(),
-            }),
-            "{case}"
-        );
-        let brief = flat_text(&starts[0].1);
-        assert!(
-            brief.contains("origin/trunk") && !brief.contains("on the head of its pull request"),
-            "{case}: brief must name default base instead of PR head: {brief}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_recovered_review_judge_start_keeps_its_worktree_note_after_reload() {
-    let task = review_task("factory-4", 0);
-    let (_dir, mut e) = git_review_env(&["task/factory-4"], std::slice::from_ref(&task));
-    let started = task_note(
-        1,
-        &task,
-        DISPATCH,
-        "note",
-        "note: the dispatcher started a worker for this task on branch task/factory-4: https://t3.example.test/threads/w1",
-    );
-    review_detail(&e, &task, vec![started]);
-
-    // T3 created the thread without delivering the brief (`ran == false`), then start failed.
-    *e.t3.clock.lock().unwrap() = at();
-    *e.t3.die_after_create.lock().unwrap() = Some(false);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(registered(&e).is_empty());
-
-    // Confirm `worktree_note` survived watch.json persistence.
-    let reloaded = saved_state(&e);
-    assert_eq!(reloaded.judges.len(), 1);
-    let saved_note = reloaded.judges[0]
-        .worktree_note
-        .as_deref()
-        .expect("worktree_note persisted in watch.json");
-    assert!(saved_note.contains("origin/task/factory-4"), "{saved_note}");
-
-    // Reload state into the daemon and recover the unbriefed thread.
-    e.daemon.state = reloaded;
-    *e.t3.die_after_create.lock().unwrap() = None;
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    let sends = e.t3.sends();
-    assert_eq!(sends.len(), 1);
-    assert_eq!(sends[0].0, ORPHAN);
-    let resent = flat_text(&sends[0].1);
-    assert!(
-        resent.contains("origin/task/factory-4")
-            && !resent.contains("on the head of its pull request"),
-        "recovered brief must keep worktree_note: {resent}"
-    );
-}
-
-#[tokio::test]
-async fn per_kind_judge_models_select_each_kind_and_warn_on_reload() {
-    let worker_model = ThreadModel {
-        provider: "antigravity".into(),
-        model: "gemini-4-neon".into(),
-        options: [("thought_level".into(), "high".into())].into(),
-    };
-    let fallback_judge = ThreadModel {
-        provider: "antigravity".into(),
-        model: "gemini-4-neon".into(),
-        options: [("thought_level".into(), "medium".into())].into(),
-    };
-    let verdict_model = ThreadModel {
-        provider: "antigravity".into(),
-        model: "gemini-4-neon".into(),
-        options: [("thought_level".into(), "low".into())].into(),
-    };
-    let goal_model = ThreadModel {
-        provider: "antigravity".into(),
-        model: "gemini-4-neon".into(),
-        options: [("thought_level".into(), "high".into())].into(),
-    };
-
-    // Phase 1: pending proposal starts a verdict judge using [judge_models.verdict], and
-    // rewriting config.toml warns to restart while keeping the original selection active.
-    let tasks = [proposal("factory-12", None, 0)];
-    let mut e = env_with_models(
-        &tasks,
-        Some(worker_model.clone()),
-        Some(fallback_judge.clone()),
-        JudgeModels {
-            verdict: Some(verdict_model.clone()),
-            goal: Some(goal_model.clone()),
-            ..JudgeModels::default()
-        },
-    );
-    let mut board = autopilot(Some(DISPATCH), &[DEVICE]);
-    board.goal = "Keep latency low.".into();
-    e.stub.on("GET /v1/boards", [&board]);
-    e.stub.on("POST /v1/boards/factory/coordinator", &board);
-
-    let home = Home::at(e._dir.path().join("home"));
-    Config {
-        server: Some(e.stub.url.clone()),
-        device: Some(DEVICE.parse().unwrap()),
-        projects: projects(),
-        thread_model: Some(worker_model),
-        judge_model: Some(fallback_judge.clone()),
-        judge_models: JudgeModels {
-            verdict: Some(goal_model.clone()),
-            goal: Some(goal_model.clone()),
-            ..JudgeModels::default()
-        },
-        ..Config::default()
-    }
-    .save(&home)
-    .unwrap();
-
-    let buf = LogBuf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(buf.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    e.daemon.reconcile(at()).await.unwrap();
-    drop(_guard);
-
-    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-    assert!(
-        logs.contains("judge_models") && logs.contains("restart board watch"),
-        "expected restart warning for judge_models change, got: {logs:?}"
-    );
-
-    // Phase 2: once the board rests with a done task, goal review uses [judge_models.goal].
-    e.stub.on("GET /v1/tasks", json!([]));
-    e.stub.on("GET /v1/boards/factory/judges", json!([]));
-    e.t3.threads.lock().unwrap().clear();
-    e.t3.ids.lock().unwrap().push_back(J2.to_owned());
-    let mut done = detail("factory-11", false, &[]);
-    done.task.status = TaskStatus::Done;
-    e.stub.on("GET /v1/tasks/factory-11", done);
-    e.daemon
-        .on_event(
-            &event(40, EventType::TaskDone, Some("factory-11"), WORKER),
-            at() + chrono::Duration::minutes(1),
-        )
-        .await
-        .unwrap();
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(2))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        started_models(&e.t3),
-        [
-            ("verdict factory-12 (no parent)".into(), Some(verdict_model)),
-            ("goal review factory".into(), Some(goal_model.clone())),
-        ]
-    );
-
-    // Phase 3: an unset kind in [judge_models] falls back to [judge_model].
-    let mut e2 = env_with_models(
-        &tasks,
-        None,
-        Some(fallback_judge.clone()),
-        JudgeModels {
-            goal: Some(goal_model),
-            ..JudgeModels::default()
-        },
-    );
-    e2.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        started_models(&e2.t3),
-        [(
-            "verdict factory-12 (no parent)".into(),
-            Some(fallback_judge)
-        )]
-    );
-}
-
-#[tokio::test]
-async fn daemon_with_non_t3_runner_owns_git_worktree_lifecycle_and_safe_cleanup() {
-    use board::runner::{FakeRunner, RunEventKind, RunnerState};
-    use board::worktree::WorktreeStatus;
-
-    let git_dir = tempfile::tempdir().unwrap();
-    let origin = git_dir.path().join("origin");
-    std::fs::create_dir(&origin).unwrap();
-    git(&origin, &["init", "--quiet", "--initial-branch=main"]);
-    git(
-        &origin,
-        &["commit", "--quiet", "--allow-empty", "-m", "init"],
-    );
-    git(git_dir.path(), &["clone", "--quiet", "origin", "repo"]);
-    let repo = git_dir.path().join("repo");
-
-    let mut e = env_with_projects([(REPO.to_owned(), repo.clone())].into());
-    let home = Home::at(e._dir.path().join("home"));
-    let fake = FakeRunner::new("acp")
-        .with_home(home.clone())
-        .with_clock(std::sync::Arc::new(at));
-    e.daemon = e.daemon.with_runner(fake.clone());
-    assert_eq!(e.daemon.runner_kind(), "acp");
-
-    let t1 = ready_task("factory-1", board_proto::Priority::P1, 0);
-    let t2 = ready_task("factory-2", board_proto::Priority::P2, 1);
-    e.stub.on("GET /v1/boards", [daemon_board(None)]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        daemon_board(Some(DISPATCH)),
-    );
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e.stub.on("GET /v1/tasks", [t1.clone(), t2.clone()]);
-    e.stub
-        .on("GET /v1/tasks/factory-1", task_detail_for(t1.clone()));
-    e.stub
-        .on("GET /v1/tasks/factory-2", task_detail_for(t2.clone()));
-    e.stub.on("POST /v1/tasks/factory-1/notes", note(&t1.id));
-    e.stub.on("POST /v1/tasks/factory-2/notes", note(&t2.id));
-    judges_at_work(&e, &[]);
-
-    // Reconcile 1: starts worker for `factory-1` in a daemon-owned worktree with zero T3 calls.
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(
-        e.t3.calls().is_empty(),
-        "non-T3 runner must not invoke T3 CLI: {:?}",
-        e.t3.calls()
-    );
-    let spawns = fake.spawns();
-    assert_eq!(spawns.len(), 1);
-    assert_eq!(
-        spawns[0].spec.worktree, None,
-        "daemon created worktree directly instead of delegating --worktree"
-    );
-    assert!(
-        spawns[0].workdir.starts_with(home.root().join("worktrees")),
-        "workdir must be under $BOARD_HOME/worktrees: {}",
-        spawns[0].workdir.display()
-    );
-    assert!(spawns[0].workdir.exists());
-    let wt1_path = spawns[0].workdir.clone();
-    let wt1_id = e.daemon.state.workers[&t1.id]
-        .worktree_id
-        .clone()
-        .expect("worktree_id tracked on worker");
-    assert_eq!(
-        e.daemon.worktrees().records().unwrap().len(),
-        1,
-        "WorktreeManager tracked the active worktree"
-    );
-
-    // Poll events and cancel via Daemon's Runner boundary.
-    let events = e
-        .daemon
-        .poll_run_events(&spawns[0].handle, 0)
-        .await
-        .unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, RunEventKind::Phase);
-
-    e.daemon
-        .cancel_run(&spawns[0].handle, "preempted for test")
-        .await
-        .unwrap();
-    let cancel_events = e
-        .daemon
-        .poll_run_events(&spawns[0].handle, 1)
-        .await
-        .unwrap();
-    assert_eq!(cancel_events.len(), 1);
-    assert_eq!(cancel_events[0].kind, RunEventKind::Cancelled);
-    assert_eq!(fake.cancels()[0].reason, "preempted for test");
-    assert_eq!(
-        board::runner::Runner::status(&fake, &spawns[0].handle)
-            .await
-            .unwrap()
-            .state,
-        RunnerState::Cancelled
-    );
-    assert!(home.state_dir().join("runner-cancels.jsonl").exists());
-
-    // Mark `factory-1` done so the worker frees its slot and `Daemon` cleans up the clean worktree.
-    let mut done_t1 = detail("factory-1", false, &[]);
-    done_t1.task.status = TaskStatus::Done;
-    e.stub.on("GET /v1/tasks/factory-1", done_t1);
-    e.stub.on("GET /v1/tasks", [t2.clone()]);
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert!(
-        !wt1_path.exists(),
-        "clean worktree must be removed when worker ends"
-    );
-    assert_eq!(
-        e.daemon.worktrees().store().get(&wt1_id).unwrap(),
-        None,
-        "removed worktree record cleared from store"
-    );
-
-    // Second worker (`factory-2`) started; dirty its worktree before it ends -> MUST NOT delete.
-    let spawns = fake.spawns();
-    assert_eq!(spawns.len(), 2);
-    let wt2_path = spawns[1].workdir.clone();
-    let wt2_id = e.daemon.state.workers[&t2.id]
-        .worktree_id
-        .clone()
-        .expect("second worktree_id tracked");
-    std::fs::write(wt2_path.join("uncommitted.txt"), "keep me").unwrap();
-
-    let mut done_t2 = detail("factory-2", false, &[]);
-    done_t2.task.status = TaskStatus::Done;
-    e.stub.on("GET /v1/tasks/factory-2", done_t2);
-    e.stub.on("GET /v1/tasks", json!([]));
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(2))
-        .await
-        .unwrap();
-    assert!(
-        wt2_path.join("uncommitted.txt").exists(),
-        "dirty worktree must never be deleted silently"
-    );
-    let rec2 = e
-        .daemon
-        .worktrees()
-        .store()
-        .get(&wt2_id)
-        .unwrap()
-        .expect("dirty skipped record kept");
-    assert_eq!(rec2.status, WorktreeStatus::DirtySkipped);
-    let trail = std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
-    assert!(trail.contains("cleanup_skipped_dirty"), "{trail}");
-    assert!(trail.contains("uncommitted.txt"), "{trail}");
-}
-
-#[tokio::test]
-async fn daemon_with_non_t3_runner_creates_and_cleans_up_review_judge_worktree() {
-    use board::runner::FakeRunner;
-
-    let task = review_task("factory-4", 0);
-    let (_dir, mut e) = git_review_env(&["feat/limit"], std::slice::from_ref(&task));
-    let home = Home::at(e._dir.path().join("home"));
-    let fake = FakeRunner::new("acp")
-        .with_home(home.clone())
-        .with_clock(std::sync::Arc::new(at));
-    e.daemon = e.daemon.with_runner(fake.clone());
-
-    let parked = task_note(
-        1,
-        &task,
-        WORKER,
-        "note",
-        &format!("note: parked in review, PR {PR}"),
-    );
-    review_detail(&e, &task, vec![parked]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
-    e.stub.on(
-        "POST /v1/boards/factory/judges",
-        json!({
-            "board": "factory",
-            "agent": "antigravity:acp-run-1",
-            "kind": "review",
-            "tasks": ["factory-4"],
-            "registered_by": DISPATCH,
-            "created_at": at(),
-            "expires_at": at() + chrono::Duration::hours(2),
-            "running": true,
-        }),
-    );
-
-    e.daemon.reconcile(at()).await.unwrap();
-    assert!(e.t3.calls().is_empty());
-    let spawns = fake.spawns();
-    assert_eq!(spawns.len(), 1);
-    assert_eq!(spawns[0].spec.worktree, None);
-    let wt_path = spawns[0].workdir.clone();
-    assert!(wt_path.starts_with(home.root().join("worktrees")));
-    assert!(wt_path.exists());
-
-    // Judge finishes: server no longer lists it as running -> daemon cleans up clean review worktree.
-    judges_at_work(&e, &[]);
-    e.daemon
-        .reconcile(at() + chrono::Duration::minutes(1))
-        .await
-        .unwrap();
-    assert!(
-        !wt_path.exists(),
-        "clean review judge worktree must be removed when judge ends"
-    );
-    assert!(e.daemon.worktrees().records().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn failed_acp_judge_spawn_rolls_back_server_judge_and_local_state() {
-    use board::local_db::LocalRunState;
-    use board::runner::FakeRunner;
-    use board_proto::{
-        CreateBoard, CreateTask, RegisterAgent, RegisterJudge, UpdateBoard, UpdateTask,
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("server.db");
-    let db = board_server::Db::open(&db_path).unwrap();
-    let mac_token = board_server::create_device(&db_path, &DEVICE.parse().unwrap(), false).unwrap();
-    let air_token = board_server::create_device(&db_path, &"air".parse().unwrap(), false).unwrap();
-    let user_token =
-        board_server::create_device(&db_path, &"admin".parse().unwrap(), true).unwrap();
-    let cfg = board_server::ServerConfig::new(&db_path);
-    let clock = Arc::new(board_server::ManualClock::new(at()));
-    let state = board_server::AppState::new(db, &cfg, clock);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, board_server::app(state)).await;
-    });
-    let server_url = format!("http://{addr}");
-
-    let user = Client::new(&server_url, user_token, None, None).unwrap();
-    let mac_worker = Client::new(
-        &server_url,
-        mac_token.clone(),
-        Some(WORKER.parse().unwrap()),
-        None,
-    )
-    .unwrap();
-    let air_dispatch = Client::new(
-        &server_url,
-        air_token,
-        Some("dispatch:air".parse().unwrap()),
-        None,
-    )
-    .unwrap();
-
-    // Off-autopilot board with `verdict_judges: true` and two home devices: `mac` and `air`.
-    let slug: board_proto::BoardSlug = "factory".parse().unwrap();
-    user.create_board(&CreateBoard {
-        slug: slug.clone(),
-        title: "Factory".into(),
-        goal: "Ship cleanly".into(),
-        repos: vec![REPO.into()],
-        autopilot: false,
-        home_devices: vec![DEVICE.parse().unwrap(), "air".parse().unwrap()],
-        temporary: false,
-    })
-    .await
-    .unwrap();
-    user.update_board(
-        &slug,
-        &UpdateBoard {
-            verdict_judges: Some(true),
-            ..UpdateBoard::default()
-        },
-    )
-    .await
-    .unwrap();
-    mac_worker
-        .register(&RegisterAgent {
-            id: WORKER.parse().unwrap(),
-            runtime: Runtime::Claude,
-            device: DEVICE.parse().unwrap(),
-            role: board_proto::AgentRole::Worker,
-            title: None,
-            repo: Some(REPO.into()),
-            branch: None,
-            cwd: None,
-            native_ids: BTreeMap::new(),
-            forked_from: None,
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-    air_dispatch
-        .register(&RegisterAgent {
-            id: "dispatch:air".parse().unwrap(),
-            runtime: Runtime::Claude,
-            device: "air".parse().unwrap(),
-            role: board_proto::AgentRole::Worker,
-            title: None,
-            repo: None,
-            branch: None,
-            cwd: None,
-            native_ids: BTreeMap::new(),
-            forked_from: None,
-
-            parent_agent: None,
-            wakeable: None,
-        })
-        .await
-        .unwrap();
-    // Create a pending proposal so `mac`'s legacy `start_judge` tries to launch an ACP
-    // verdict judge for it.
-    let create_prop: CreateTask = serde_json::from_value(json!({
-        "board": slug,
-        "agent": WORKER,
-        "title": "Proposal: test rollback",
-        "body": "Proposal: test rollback body",
-        "repo": REPO,
-        "auto": false,
-    }))
-    .unwrap();
-    let prop = mac_worker.create_task(&create_prop).await.unwrap();
-
-    // Set up a git repo for `mac` so `start_judge` runs end-to-end with an ACP runner
-    // whose spawn fails after pre-registration.
-    let origin = dir.path().join("origin");
-    std::fs::create_dir(&origin).unwrap();
-    git(&origin, &["init", "--quiet", "--initial-branch=main"]);
-    git(
-        &origin,
-        &["commit", "--quiet", "--allow-empty", "-m", "init"],
-    );
-    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
-    let repo = dir.path().join("repo");
-
-    let home = Home::at(dir.path().join("home"));
-    let fake = FakeRunner::new("acp")
-        .with_home(home.clone())
-        .with_clock(Arc::new(at));
-    fake.set_fail_spawn(Some("acp handshake failed"));
-
-    let mut config = Config::default();
-    config.projects.insert(REPO.to_owned(), repo);
-    let client = Client::new(&server_url, mac_token, None, None).unwrap();
-    let ctx = Ctx {
-        home,
-        config,
-        device: DEVICE.parse().unwrap(),
-        repo: RepoInfo::default(),
-        known: None,
-        client,
-    };
-    let t3 = FakeT3::default();
-    let mut daemon = Daemon::new(ctx, t3.clone())
-        .with_gh(t3.gh.clone())
-        .with_dispatch_mode(board::config::DispatchMode::Legacy)
-        .with_runner(fake.clone());
-
-    daemon.reconcile(at()).await.unwrap();
-
-    // `FakeRunner::spawn` bails before recording a successful spawn, while `start_judge`
-    // wrote the `local_runs` record and pre-registered the ACP judge on the server before
-    // calling `spawn()`.
-    assert!(fake.spawns().is_empty());
-    // Server must have NO live judge left behind (the pre-registered judge was ended).
-    let live_judges = user.judges(&slug).await.unwrap();
-    assert!(
-        live_judges.is_empty(),
-        "failed ACP judge spawn must end pre-registered server judge, got: {live_judges:?}"
-    );
-    // Confirm the server actually saw both pre-registration and rollback events.
-    let judge_events: Vec<serde_json::Value> = {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT payload FROM events WHERE board = 'factory' AND type = 'board_updated' \
-                 ORDER BY seq",
-            )
-            .unwrap();
-        stmt.query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .filter_map(|row| serde_json::from_str::<serde_json::Value>(&row.unwrap()).ok())
-            .filter(|v| v.get("judge").is_some())
-            .collect()
-    };
-    assert_eq!(
-        judge_events.len(),
-        2,
-        "expected register + rollback board_updated judge events, got: {judge_events:?}"
-    );
-    assert_eq!(judge_events[0]["ended"], serde_json::Value::Null);
-    assert_eq!(judge_events[1]["ended"], json!(true));
-    assert_eq!(judge_events[0]["judge"], judge_events[1]["judge"]);
-
-    // Local daemon state must have no pending judge, no active local_runs row, a Failed
-    // local_runs record, no leaked resource_ledger entry, and no leftover worktree.
-    assert!(
-        daemon.state.judges.is_empty(),
-        "failed ACP judge spawn must remove judge from state.judges: {:?}",
-        daemon.state.judges
-    );
-    let local_runs = daemon.db().list_local_runs().unwrap();
-    assert_eq!(local_runs.len(), 1, "{local_runs:?}");
-    assert_eq!(local_runs[0].state, LocalRunState::Failed);
-    assert!(
-        local_runs.iter().all(|r| !matches!(
-            r.state,
-            LocalRunState::Intent | LocalRunState::Starting | LocalRunState::Running
-        )),
-        "no active local_runs row may remain: {local_runs:?}"
-    );
-    assert!(
-        daemon.db().list_resources().unwrap().is_empty(),
-        "resource_ledger must be synced with no leaked judge entry: {:?}",
-        daemon.db().list_resources().unwrap()
-    );
-    assert!(daemon.worktrees().records().unwrap().is_empty());
-
-    // Another home device (`air`) must NOT be wedged by `OTHER_DEVICE`: it can register
-    // a verdict judge right away.
-    let air_judge: board_proto::AgentId = "antigravity:air-verdict-1".parse().unwrap();
-    let registered = air_dispatch
-        .register_judge(
-            &slug,
-            &RegisterJudge {
-                agent: air_judge.clone(),
-                kind: board_proto::JudgeKind::Verdict,
-                tasks: vec![prop.id.clone()],
-            },
-        )
-        .await
-        .expect("other home device must not be blocked by rolled-back judge");
-    assert_eq!(registered.agent, air_judge);
-    air_dispatch.end_judge(&slug, &air_judge).await.unwrap();
-    assert!(user.judges(&slug).await.unwrap().is_empty());
-
-    // Now test review judge with daemon-managed worktree + recovery once spawn succeeds:
-    // accept proposal on autopilot board, park in review, fail once, then succeed.
-    user.update_board(
-        &slug,
-        &UpdateBoard {
-            autopilot: Some(true),
-            ..UpdateBoard::default()
-        },
-    )
-    .await
-    .unwrap();
-    let accept_update: UpdateTask = serde_json::from_value(json!({
-        "version": prop.version,
-        "auto": true,
-    }))
-    .unwrap();
-    user.update_task(&prop.id, &accept_update).await.unwrap();
-    let claimed = mac_worker
-        .claim_task(&prop.id, false, None, false)
-        .await
-        .unwrap();
-    let park_update: UpdateTask = serde_json::from_value(json!({
-        "agent": WORKER,
-        "version": claimed.version,
-        "status": "review",
-    }))
-    .unwrap();
-    mac_worker
-        .add_note(
-            &prop.id,
-            &board_proto::AddNote {
-                agent: WORKER.parse().unwrap(),
-                kind: board_proto::NoteKind::Note,
-                text: "Done.\npr: none".into(),
-            },
-        )
-        .await
-        .unwrap();
-    mac_worker
-        .update_task(&prop.id, &park_update)
-        .await
-        .unwrap();
-
-    // Fail the review judge spawn: worktree + pre-registered judge + local state all roll back.
-    daemon
-        .reconcile(at() + chrono::Duration::seconds(10))
-        .await
-        .unwrap();
-    assert!(fake.spawns().is_empty());
-    assert!(user.judges(&slug).await.unwrap().is_empty());
-    assert!(daemon.state.judges.is_empty());
-    assert!(daemon.worktrees().records().unwrap().is_empty());
-    let runs_after_review_fail = daemon.db().list_local_runs().unwrap();
-    assert_eq!(runs_after_review_fail.len(), 2);
-    assert!(
-        runs_after_review_fail
-            .iter()
-            .all(|r| r.state == LocalRunState::Failed),
-        "{runs_after_review_fail:?}"
-    );
-    assert!(daemon.db().list_resources().unwrap().is_empty());
-
-    // Once spawn recovers, the next reconcile spawns and registers a live judge cleanly.
-    fake.set_fail_spawn(None);
-    daemon
-        .reconcile(at() + chrono::Duration::seconds(20))
-        .await
-        .unwrap();
-    assert_eq!(fake.spawns().len(), 1);
-    assert_eq!(user.judges(&slug).await.unwrap().len(), 1);
-    assert_eq!(daemon.state.judges.len(), 1);
-
-    server_handle.abort();
 }
 
 #[tokio::test]
@@ -9447,57 +3925,6 @@ async fn non_t3_runner_wakes_its_own_agents_verifies_unsure_wakes_and_ignores_t3
     assert_eq!(unsure_wakes(&e, acp_agent), None);
     assert!(e.t3.calls().is_empty());
     assert_eq!(e.t3.message_reads.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn legacy_watch_state_workers_without_runner_field_still_resolve_as_t3() {
-    use board::runner::FakeRunner;
-
-    let mut e = dispatch_env(&[]);
-    let home = Home::at(e._dir.path().join("home"));
-    let fake = FakeRunner::new("acp")
-        .with_home(home)
-        .with_clock(std::sync::Arc::new(at));
-    e.daemon = e.daemon.with_runner(fake);
-
-    // Simulate an in-flight legacy watch.json worker (runner: None) while switching to `acp`.
-    let task_id: board_proto::TaskId = "factory-9".parse().unwrap();
-    e.daemon.state.workers.insert(
-        task_id.clone(),
-        board::daemon::Worker {
-            thread: Some("legacy-thread-1".to_owned()),
-            title: "factory-9 Legacy".to_owned(),
-            branch: Some("task/factory-9".to_owned()),
-            repo: None,
-            project: None,
-            runner: None,
-            agent_id: None,
-            worktree_id: None,
-            worktree_path: None,
-            run_id: None,
-            cost_units: None,
-            started_at: at(),
-            claimed: false,
-            noted: true,
-        },
-    );
-    let mut doing = detail("factory-9", false, &[]);
-    doing.task.status = TaskStatus::Doing;
-    doing.task.owner = Some("t3:legacy-thread-1".parse().unwrap());
-    e.stub.on("GET /v1/tasks/factory-9", doing);
-    judges_at_work(&e, &[]);
-
-    e.daemon.reconcile(at()).await.unwrap();
-    let worker = e
-        .daemon
-        .state
-        .workers
-        .get(&task_id)
-        .expect("legacy t3 worker still holds its slot");
-    assert!(
-        worker.claimed,
-        "legacy runner: None worker must resolve to t3:legacy-thread-1 and mark claimed"
-    );
 }
 
 fn read_daemon_drops(e: &Env) -> Vec<serde_json::Value> {
@@ -9649,126 +4076,6 @@ async fn crash_mid_wake_send_persists_unsure_wake_before_send_and_never_sends_tw
 }
 
 #[tokio::test]
-async fn crash_between_worktree_creation_and_spawn_leaves_durable_local_run_naming_branch() {
-    use board::local_db::LocalRunState;
-
-    let git_dir = tempfile::tempdir().unwrap();
-    let origin = git_dir.path().join("origin");
-    std::fs::create_dir(&origin).unwrap();
-    git(&origin, &["init", "--quiet", "--initial-branch=main"]);
-    git(
-        &origin,
-        &["commit", "--quiet", "--allow-empty", "-m", "init"],
-    );
-    git(git_dir.path(), &["clone", "--quiet", "origin", "repo"]);
-    let repo = git_dir.path().join("repo");
-
-    let mut e = env_with_projects([(REPO.to_owned(), repo.clone())].into());
-    let t1 = ready_task("factory-4", board_proto::Priority::P1, 0);
-    e.stub.on("GET /v1/boards", [daemon_board(None)]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        daemon_board(Some(DISPATCH)),
-    );
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e.stub
-        .on("GET /v1/tasks/factory-4", task_detail_for(t1.clone()));
-    e.stub.on("GET /v1/tasks", [t1]);
-    judges_at_work(&e, &[]);
-
-    // Hang inside `t3.start_thread` (after worker_worktree resolved branch `task/factory-4`)
-    // and drop the reconcile future (simulating SIGKILL mid-spawn).
-    e.t3.hang_start_in.lock().unwrap().push(repo.clone());
-    let waited = tokio::select! {
-        _ = e.daemon.reconcile(at()) => false,
-        () = e.t3.start_hung.notified() => true,
-    };
-    assert!(waited, "reconcile reached runner.spawn and hung");
-
-    // Reopen daemon.db from a fresh daemon instance (no post-reconcile save() ran!).
-    let restarted = daemon_at(
-        e._dir.path(),
-        &e.stub,
-        [(REPO.to_owned(), repo)].into(),
-        &e.t3,
-    );
-    let task_id: board_proto::TaskId = "factory-4".parse().unwrap();
-    let worker = restarted
-        .state
-        .workers
-        .get(&task_id)
-        .expect("worker record persisted BEFORE spawn");
-    assert_eq!(worker.branch.as_deref(), Some("task/factory-4"));
-    assert_eq!(worker.thread, None);
-
-    let runs = restarted.db().list_active_local_runs().unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].task_id.as_ref(), Some(&task_id));
-    assert_eq!(runs[0].branch.as_deref(), Some("task/factory-4"));
-    assert_eq!(runs[0].state, LocalRunState::Starting);
-    assert_eq!(runs[0].session_id, None);
-}
-
-#[tokio::test]
-async fn crash_mid_owed_step_persists_noted_before_release_without_duplicate_note() {
-    let mut e = dispatch_env(&[]);
-    let ask_id = 55;
-    let task_id: board_proto::TaskId = "factory-7".parse().unwrap();
-    e.stub
-        .on("GET /v1/asks/55", answered_ask(ask_id, "claude:gone"));
-    let mut blocked = detail("factory-7", false, &[]);
-    blocked.task.status = TaskStatus::Blocked;
-    blocked.task.owner = Some("claude:gone".parse().unwrap());
-    e.stub.on("GET /v1/tasks/factory-7", blocked);
-    e.stub.on("POST /v1/tasks/factory-7/notes", note(&task_id));
-    // First attempt: note succeeds, release fails transiently (503).
-    e.stub.on_error(
-        "POST /v1/tasks/factory-7/release",
-        503,
-        "internal",
-        "restarting",
-        "retry",
-    );
-    e.daemon.state.owed.push(board::daemon::Owed::Answer {
-        board: factory(),
-        ask: ask_id,
-        asker: "claude:gone".parse().unwrap(),
-        check_gone: false,
-        noted: false,
-        at: at(),
-    });
-    e.daemon.save().unwrap();
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-7/notes").len(),
-        1
-    );
-
-    // Restart from daemon.db: `noted = true` was persisted BEFORE release, so retrying
-    // releases the task WITHOUT posting a duplicate decision note!
-    let mut opened = detail("factory-7", false, &[]).task;
-    opened.status = TaskStatus::Open;
-    opened.owner = None;
-    e.stub.on("POST /v1/tasks/factory-7/release", opened);
-
-    let mut restarted = daemon_at(e._dir.path(), &e.stub, projects(), &e.t3);
-    restarted.reconcile(minute(1)).await.unwrap();
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-7/notes").len(),
-        1,
-        "decision note must NOT be posted twice after crash between note and release"
-    );
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-7/release").len(),
-        2
-    );
-    assert!(restarted.state.owed.is_empty());
-}
-
-#[tokio::test]
 async fn trail_rule_records_daemon_drops_give_backs_refusals_and_usage_holds() {
     use board::daemon::WAKE_TTL;
 
@@ -9812,17 +4119,6 @@ async fn trail_rule_records_daemon_drops_give_backs_refusals_and_usage_holds() {
     );
     e.daemon.flush(at()).await;
 
-    // Expired owed step + reconcile-dropped owed step for gone board.
-    e.daemon.state.owed.push(board::daemon::Owed::Answer {
-        board: "vanished".parse().unwrap(),
-        ask: 99,
-        asker: "claude:old".parse().unwrap(),
-        check_gone: false,
-        noted: false,
-        at: at(),
-    });
-    e.daemon.reconcile(at()).await.unwrap();
-
     // Non-transient event error (400 on GET /v1/tasks/factory-99).
     e.stub.on_error(
         "GET /v1/tasks/factory-99",
@@ -9837,30 +4133,12 @@ async fn trail_rule_records_daemon_drops_give_backs_refusals_and_usage_holds() {
         .push(event(99, EventType::TaskDone, Some("factory-99"), "user"));
     e.daemon.retry_failed(at()).await;
 
-    // Refused coordinator claim + usage hold.
-    let mut e2 = env();
-    let board = autopilot(Some("dispatch:mac-other"), &[DEVICE]);
-    e2.stub.on("GET /v1/boards", [board]);
-    e2.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e2.stub.on_error(
-        "POST /v1/boards/factory/coordinator",
-        409,
-        "claim_refused",
-        "another device holds it",
-        "wait",
-    );
-    e2.daemon.reconcile(at()).await.unwrap();
-
     let drops = read_daemon_drops(&e);
     let kinds: Vec<&str> = drops.iter().filter_map(|d| d["kind"].as_str()).collect();
     for expected in [
         "unsure_wake_expired",
         "wake_expired",
         "wake_lookup_failed",
-        "reconcile_dropped_owed",
         "event_non_transient",
     ] {
         assert!(
@@ -9868,30 +4146,26 @@ async fn trail_rule_records_daemon_drops_give_backs_refusals_and_usage_holds() {
             "expected trail drop {expected:?} in {kinds:?} (all: {drops:#?})"
         );
     }
-    let drops2 = read_daemon_drops(&e2);
-    assert!(
-        drops2.iter().any(|d| d["kind"] == "claim_refused"),
-        "expected claim_refused trail drop in {drops2:#?}"
-    );
     let _ = agent;
 }
 
 #[tokio::test]
 async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_units() {
     use board::local_db::ResourceOrigin;
-    use board_proto::{Priority::P1, ResourceWeight};
-
-    let mut heavy = ready_task("factory-101", P1, 0);
-    heavy.weight = Some(ResourceWeight::Heavy); // 4 units
-    let mut light = ready_task("factory-102", P1, 1);
-    light.weight = Some(ResourceWeight::Light); // 1 unit
 
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
+    stub.on(
+        "POST /v1/dispatch/claim",
+        board_proto::DispatchClaimResponse {
+            claimed: vec![],
+            holds_summary: vec![],
+        },
+    );
     let t3 = FakeT3::default();
     // 6 total units, reserve_runs = 1 (2u interactive floor) => 4 daemon units available with
     // 0 or 1 interactive thread (2u). With 2 interactive threads (4u), only 2 free units remain
-    // (6 - 0 managed - max(4 interactive, 2 reserve) = 2), so heavy (4 units) MUST be held!
+    // (6 - 0 managed - max(4 interactive, 2 reserve) = 2).
     let config = Config {
         server: Some(stub.url.clone()),
         device: Some(DEVICE.parse().unwrap()),
@@ -9901,35 +4175,13 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
         ..Config::default()
     };
     let mut daemon = daemon_configured(dir.path(), &stub, &t3, None, config);
-    let mut b = daemon_board(Some(DISPATCH));
-    b.parallel_tasks = 4;
-    stub.on("GET /v1/boards", [b.clone()]);
-    stub.on("POST /v1/boards/factory/coordinator", b);
-    stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    stub.on("GET /v1/tasks", [heavy.clone(), light.clone()]);
-    stub.on("GET /v1/tasks/factory-101", task_detail_for(heavy.clone()));
-    stub.on("GET /v1/tasks/factory-102", task_detail_for(light.clone()));
-    stub.on("POST /v1/tasks/factory-101/notes", note(&heavy.id));
-    stub.on("POST /v1/tasks/factory-102/notes", note(&light.id));
-    stub.on(
-        "GET /v1/boards/factory/judges",
-        Vec::<board_proto::Judge>::new(),
-    );
+    stub.on("GET /v1/boards", [daemon_board(None)]);
     t3.running
         .lock()
         .unwrap()
         .extend(["interactive-1".into(), "interactive-2".into()]);
 
-    // First reconcile: heavy (4 units) is first in priority order and exceeds free_units (2),
-    // so it is held.
     daemon.reconcile(at()).await.unwrap();
-    assert!(
-        worker_starts(&t3).is_empty(),
-        "4-unit heavy task must not start when only 2 free units remain"
-    );
     let ledger = daemon.db().list_resources().unwrap();
     assert_eq!(
         ledger
@@ -9941,33 +4193,7 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
     );
     assert_eq!(daemon.db().free_units(6, 2).unwrap(), 2);
 
-    // Drop to 1 interactive turn (2u): it uses the 2u interactive floor without double-charging,
-    // leaving 6 - 0 - max(2, 2) = 4 free units so heavy (4 units) starts!
-    t3.running.lock().unwrap().truncate(1);
-    daemon.reconcile(minute(1)).await.unwrap();
-    assert_eq!(worker_starts(&t3).len(), 1);
-    assert!(daemon.state.workers.contains_key(&heavy.id));
-    assert_eq!(daemon.state.workers[&heavy.id].cost_units, Some(4));
-    assert_eq!(daemon.db().active_units().unwrap(), 6);
-    assert_eq!(daemon.db().free_units(6, 2).unwrap(), 0);
-
-    // Weighted hold record must report exact weighted unit numbers (never usize::MAX!).
-    let holds_text =
-        std::fs::read_to_string(dir.path().join("home/state/device-holds.jsonl")).unwrap();
-    assert!(
-        holds_text.contains("weight units active") && holds_text.contains("need 4"),
-        "expected weighted unit numbers in device-holds.jsonl: {holds_text}"
-    );
-    assert!(
-        !holds_text.contains(&usize::MAX.to_string()),
-        "must never print usize::MAX in hold record: {holds_text}"
-    );
-
-    // With heavy (4 units) occupying all 4 daemon units, light (1 unit) is ALSO held — even
-    // when interactive drops to 0, because the 2u interactive headroom floor protects those 2u.
-    assert!(!daemon.state.workers.contains_key(&light.id));
-
-    // Also verify send_heartbeat refreshes interactive turns even without a reconcile:
+    // Verify send_heartbeat refreshes interactive turns even without a reconcile:
     // 1 interactive turn (2u) fits within the 2u reserve floor (4 free), a 2nd interactive turn
     // (4u) reduces free_units to 2, and clearing all interactive turns restores 4 free.
     let hb_route = format!("PUT /v1/devices/{DEVICE}/heartbeat");
@@ -9995,7 +4221,6 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
             telemetry_at: None,
         },
     );
-    daemon.state.workers.clear();
     {
         let mut running = t3.running.lock().unwrap();
         running.clear();
@@ -10162,236 +4387,6 @@ fn daemon_drops(home: &Home) -> Vec<serde_json::Value> {
 }
 
 #[tokio::test]
-async fn a_task_claimed_or_closed_after_next_tasks_gets_no_worker_worktree_or_branch() {
-    use board::runner::FakeRunner;
-    use board_proto::Priority::P1;
-
-    let init_repo = || -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let origin = dir.path().join("origin");
-        std::fs::create_dir(&origin).unwrap();
-        git(&origin, &["init", "--quiet", "--initial-branch=main"]);
-        git(
-            &origin,
-            &["commit", "--quiet", "--allow-empty", "-m", "init"],
-        );
-        git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
-        let repo = dir.path().join("repo");
-        (dir, repo)
-    };
-
-    // 1. Claimed by another agent between `next_tasks` and `start_worker`: no worker thread,
-    //    no worktree, no branch, and on a 1-slot board the newly-doing task occupies the slot
-    //    so a second queued task does not start beside it.
-    {
-        let (_git_dir, repo) = init_repo();
-        let mut e = env_with_projects([(REPO.to_owned(), repo.clone())].into());
-        let home = Home::at(e._dir.path().join("home"));
-        let fake = FakeRunner::new("acp")
-            .with_home(home.clone())
-            .with_clock(std::sync::Arc::new(at));
-        e.daemon = e.daemon.with_runner(fake.clone());
-
-        let t1 = ready_task("factory-1", P1, 0);
-        let t2 = ready_task("factory-2", P1, 1);
-        let mut t1_claimed = t1.clone();
-        t1_claimed.status = TaskStatus::Doing;
-        t1_claimed.ready = false;
-        t1_claimed.owner = Some("t3:other".parse().unwrap());
-
-        e.stub.on("GET /v1/boards", [daemon_board(None)]);
-        e.stub.on(
-            "POST /v1/boards/factory/coordinator",
-            daemon_board(Some(DISPATCH)),
-        );
-        e.stub.on(
-            "POST /v1/agents",
-            agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-        );
-        e.stub.on("GET /v1/tasks", [t1.clone(), t2.clone()]);
-        e.stub
-            .on("GET /v1/tasks/factory-1", task_detail_for(t1_claimed));
-        e.stub
-            .on("GET /v1/tasks/factory-2", task_detail_for(t2.clone()));
-        e.stub.on("POST /v1/tasks/factory-1/notes", note(&t1.id));
-        e.stub.on("POST /v1/tasks/factory-2/notes", note(&t2.id));
-        judges_at_work(&e, &[]);
-
-        e.daemon.reconcile(at()).await.unwrap();
-
-        assert_eq!(e.stub.requests_to("GET /v1/tasks/factory-1").len(), 1);
-        assert!(fake.spawns().is_empty(), "claimed task must not spawn");
-        assert!(e.t3.calls().is_empty());
-        assert!(e.daemon.state.workers.is_empty());
-        assert!(
-            git_output(&repo, &["branch", "--list", "task/*"])
-                .trim()
-                .is_empty(),
-            "no task/* branch may be created"
-        );
-        assert_eq!(
-            git_output(&repo, &["worktree", "list", "--porcelain"])
-                .matches("worktree ")
-                .count(),
-            1,
-            "only the main checkout worktree may exist"
-        );
-        let drops = daemon_drops(&home);
-        assert!(
-            drops
-                .iter()
-                .any(|d| d["kind"] == "worker_skipped_not_ready" && d["task"] == "factory-1"),
-            "expected trail rule record for skipped claimed task: {drops:#?}"
-        );
-    }
-
-    // 2. Closed (`Done` or `Dropped`) between `next_tasks` and `start_worker`: skipped with
-    //    no worker, worktree or branch, and the next ready task starts instead.
-    for closed_status in [TaskStatus::Done, TaskStatus::Dropped] {
-        let (_git_dir, repo) = init_repo();
-        let mut e = env_with_projects([(REPO.to_owned(), repo.clone())].into());
-        let home = Home::at(e._dir.path().join("home"));
-        let fake = FakeRunner::new("acp")
-            .with_home(home.clone())
-            .with_clock(std::sync::Arc::new(at));
-        e.daemon = e.daemon.with_runner(fake.clone());
-
-        let t1 = ready_task("factory-1", P1, 0);
-        let t2 = ready_task("factory-2", P1, 1);
-        let mut t1_closed = t1.clone();
-        t1_closed.status = closed_status;
-        t1_closed.ready = false;
-
-        e.stub.on("GET /v1/boards", [daemon_board(None)]);
-        e.stub.on(
-            "POST /v1/boards/factory/coordinator",
-            daemon_board(Some(DISPATCH)),
-        );
-        e.stub.on(
-            "POST /v1/agents",
-            agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-        );
-        e.stub.on("GET /v1/tasks", [t1.clone(), t2.clone()]);
-        e.stub
-            .on("GET /v1/tasks/factory-1", task_detail_for(t1_closed));
-        e.stub
-            .on("GET /v1/tasks/factory-2", task_detail_for(t2.clone()));
-        e.stub.on("POST /v1/tasks/factory-1/notes", note(&t1.id));
-        e.stub.on("POST /v1/tasks/factory-2/notes", note(&t2.id));
-        judges_at_work(&e, &[]);
-
-        e.daemon.reconcile(at()).await.unwrap();
-
-        let spawns = fake.spawns();
-        assert_eq!(
-            spawns.len(),
-            1,
-            "only factory-2 should start ({closed_status:?})"
-        );
-        assert!(
-            spawns[0].spec.title.starts_with("factory-2 "),
-            "{:?}",
-            spawns[0].spec.title
-        );
-        assert!(
-            !e.daemon.state.workers.contains_key(&t1.id),
-            "closed task must not be recorded as a worker"
-        );
-        assert!(
-            git_output(&repo, &["branch", "--list", "task/factory-1*"])
-                .trim()
-                .is_empty(),
-            "no branch for closed factory-1"
-        );
-        let drops = daemon_drops(&home);
-        assert!(
-            drops
-                .iter()
-                .any(|d| d["kind"] == "worker_skipped_not_ready" && d["task"] == "factory-1"),
-            "expected trail rule record for closed task: {drops:#?}"
-        );
-    }
-
-    // 3. `auto=false`, `ready=false`, live owner (`owner_stale=false`), and `404 not_found`
-    //    are all skipped; a stale owner (`owner_stale=true`) on an open, ready, auto task is
-    //    still eligible and starts.
-    for (label, mutate) in [
-        (
-            "auto_false",
-            Box::new(|t: &mut board_proto::Task| {
-                t.auto = false;
-            }) as Box<dyn Fn(&mut board_proto::Task)>,
-        ),
-        (
-            "ready_false",
-            Box::new(|t: &mut board_proto::Task| {
-                t.ready = false;
-            }),
-        ),
-        (
-            "live_owner",
-            Box::new(|t: &mut board_proto::Task| {
-                t.owner = Some("t3:live".parse().unwrap());
-                t.owner_stale = false;
-            }),
-        ),
-    ] {
-        let mut e = dispatch_env(&[ready_task("factory-1", P1, 0)]);
-        let mut updated = ready_task("factory-1", P1, 0);
-        mutate(&mut updated);
-        e.stub
-            .on("GET /v1/tasks/factory-1", task_detail_for(updated));
-        e.daemon.reconcile(at()).await.unwrap();
-        assert!(
-            worker_starts(&e.t3).is_empty(),
-            "{label}: task must be skipped"
-        );
-        assert!(e.daemon.state.workers.is_empty(), "{label}");
-    }
-
-    // Deleted (`404`) between `next_tasks` and `start_worker`: skipped cleanly.
-    {
-        let mut e = dispatch_env(&[ready_task("factory-1", P1, 0)]);
-        e.stub.on_error(
-            "GET /v1/tasks/factory-1",
-            404,
-            "not_found",
-            "no task factory-1",
-            "list tasks",
-        );
-        e.daemon.reconcile(at()).await.unwrap();
-        assert!(worker_starts(&e.t3).is_empty());
-        assert!(e.daemon.state.workers.is_empty());
-    }
-
-    // Stale owner (`owner_stale=true`) on an open, ready, auto task: no live owner, so it starts.
-    {
-        let mut e = dispatch_env(&[ready_task("factory-1", P1, 0)]);
-        let mut stale = ready_task("factory-1", P1, 0);
-        stale.owner = Some("t3:stale".parse().unwrap());
-        stale.owner_stale = true;
-        e.stub.on("GET /v1/tasks/factory-1", task_detail_for(stale));
-        e.daemon.reconcile(at()).await.unwrap();
-        assert_eq!(worker_starts(&e.t3).len(), 1);
-    }
-
-    // Transient server error on re-read: does not start a worker.
-    {
-        let mut e = dispatch_env(&[ready_task("factory-1", P1, 0)]);
-        e.stub.on_error(
-            "GET /v1/tasks/factory-1",
-            500,
-            "internal",
-            "db busy",
-            "retry",
-        );
-        e.daemon.reconcile(at()).await.unwrap();
-        assert!(worker_starts(&e.t3).is_empty());
-        assert!(e.daemon.state.workers.is_empty());
-    }
-}
-
-#[tokio::test]
 async fn pull_dispatch_cancels_claimed_worker_when_task_is_no_longer_ready() {
     use board::config::DispatchMode;
     use board::local_db::LocalRunState;
@@ -10427,7 +4422,6 @@ async fn pull_dispatch_cancels_claimed_worker_when_task_is_no_longer_ready() {
         .with_clock(std::sync::Arc::new(at));
     let mut daemon =
         daemon_configured(dir.path(), &stub, &t3, None, config).with_runner(fake.clone());
-    daemon.set_dispatch_claim_supported(true);
 
     let board = daemon_board(None);
     stub.on("GET /v1/boards", [&board]);
@@ -10611,20 +4605,15 @@ async fn reserve_exempt_board_dispatches_workers_judges_and_wakes_under_hard_res
         })
     };
 
-    // 1. Worker + judge dispatch under breached hard reserve (96% >= 95%, usage_stop_at = 99):
-    //    exempt board dispatches worker AND review judge; non-exempt board holds both!
-    let mut exempt_board = daemon_board(Some(DISPATCH));
+    // 1. Under breached hard reserve (96% >= 95%, usage_stop_at = 99):
+    //    exempt board is NOT held by weekly pace/reserve; non-exempt board IS held.
+    let mut exempt_board = daemon_board(None);
     exempt_board.usage_stop_at = 99;
     exempt_board.parallel_tasks = 2;
     exempt_board.reserve_exempt = true;
 
-    let ready_worker = task_fixture("factory-1", "Exempt worker task");
-    let review = review_task("factory-4", 0);
-    let mut e = judges_env(&[ready_worker.clone(), review.clone()]);
+    let mut e = env();
     e.stub.on("GET /v1/boards", [exempt_board.clone()]);
-    e.stub
-        .on("POST /v1/boards/factory/coordinator", exempt_board.clone());
-    review_detail(&e, &review, vec![]);
     e.stub.on("GET /v1/usage", hard_usage(96.0, 10.0));
     e.daemon.reconcile(at()).await.unwrap();
 
@@ -10636,33 +4625,16 @@ async fn reserve_exempt_board_dispatches_workers_judges_and_wakes_under_hard_res
         !e.daemon.usage_holds_hard(&factory(), at()),
         "reserve_exempt board must not be hard-held by weekly reserve"
     );
-    let started = titles(&e.t3);
-    assert!(
-        started.iter().any(|t| t.contains("review factory-4")),
-        "exempt board must dispatch review judge under hard reserve: {started:?}"
-    );
-    assert!(
-        started.iter().any(|t| t.contains("factory-1")),
-        "exempt board must dispatch worker under hard reserve: {started:?}"
-    );
 
     // Same setup WITHOUT reserve_exempt: held!
     let mut normal_board = exempt_board.clone();
     normal_board.reserve_exempt = false;
-    let mut e_norm = judges_env(&[ready_worker, review.clone()]);
-    e_norm.stub.on("GET /v1/boards", [normal_board.clone()]);
-    e_norm
-        .stub
-        .on("POST /v1/boards/factory/coordinator", normal_board);
-    review_detail(&e_norm, &review, vec![]);
+    let mut e_norm = env();
+    e_norm.stub.on("GET /v1/boards", [normal_board]);
     e_norm.stub.on("GET /v1/usage", hard_usage(96.0, 10.0));
     e_norm.daemon.reconcile(at()).await.unwrap();
     assert!(e_norm.daemon.usage_holds(&factory(), at()));
     assert!(e_norm.daemon.usage_holds_hard(&factory(), at()));
-    assert!(
-        worker_starts(&e_norm.t3).is_empty(),
-        "non-exempt board must stay held under hard reserve"
-    );
 
     // 2. usage_stop_at STILL holds an exempt board when breached (5h = 99% >= 99%)!
     e.stub.on("GET /v1/usage", hard_usage(96.0, 99.0));
@@ -11210,7 +5182,6 @@ async fn external_drain_over_hook_sock_blocks_pull_claims_and_completes_when_acp
     // Short reconcile_every so at least one full pull reconcile executes while draining.
     e.daemon.timing.reconcile_every = Duration::from_millis(120);
     e.daemon.timing.drain_poll_every = Duration::from_millis(40);
-    e.daemon.set_dispatch_claim_supported(true);
 
     let home = Home::at(e._dir.path().join("home"));
     let fake = FakeRunner::new("acp").with_home(home.clone());
@@ -11449,7 +5420,6 @@ async fn external_drain_poll_is_not_starved_by_faster_loop_ticks() {
     e.daemon.timing.reconcile_every = Duration::from_secs(60);
     e.daemon.timing.flush_every = Duration::from_millis(15);
     e.daemon.timing.drain_poll_every = Duration::from_millis(80);
-    e.daemon.set_dispatch_claim_supported(true);
 
     let home = Home::at(e._dir.path().join("home"));
     let fake = FakeRunner::new("acp").with_home(home.clone());
@@ -11603,81 +5573,17 @@ async fn external_drain_poll_is_not_starved_by_faster_loop_ticks() {
     followed.unwrap();
 }
 
-/// Sets up a real git repo (`origin` with `trunk` plus optional `fork` and extra branches
-/// carrying marker files) and a push-mode daemon-dispatch board with one open ready task.
-fn git_worker_push_env(
-    task: &board_proto::Task,
-    notes: Vec<Note>,
-    base_branch: Option<&str>,
-    branch_files: &[(&str, &str, &str)],
-) -> (tempfile::TempDir, Env, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let origin = dir.path().join("origin");
-    std::fs::create_dir(&origin).unwrap();
-    git(&origin, &["init", "--quiet", "--initial-branch=trunk"]);
-    std::fs::write(origin.join("base.txt"), "trunk\n").unwrap();
-    git(&origin, &["add", "base.txt"]);
-    git(&origin, &["commit", "--quiet", "-m", "trunk commit"]);
-    for (branch, file, contents) in branch_files {
-        git(&origin, &["checkout", "--quiet", "-b", branch, "trunk"]);
-        std::fs::write(origin.join(file), contents).unwrap();
-        git(&origin, &["add", file]);
-        git(
-            &origin,
-            &["commit", "--quiet", "-m", &format!("commit on {branch}")],
-        );
-    }
-    git(&origin, &["checkout", "--quiet", "trunk"]);
-    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
-    let repo = dir.path().join("repo");
-
-    let stub = Stub::start();
-    let t3 = FakeT3::default();
-    let mut config = Config {
-        server: Some(stub.url.clone()),
-        device: Some(DEVICE.parse().unwrap()),
-        projects: [(REPO.to_owned(), repo.clone())].into(),
-        ..Config::default()
-    };
-    if let Some(base) = base_branch {
-        config
-            .project_base_branches
-            .insert(REPO.to_owned(), base.to_owned());
-    }
-    let daemon = daemon_configured(dir.path(), &stub, &t3, None, config);
-    let e = Env {
-        _dir: tempfile::tempdir().unwrap(),
-        stub,
-        t3,
-        daemon,
-    };
-    e.stub.on("GET /v1/boards", [daemon_board(None)]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        daemon_board(Some(DISPATCH)),
-    );
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e.stub.on("GET /v1/tasks", std::slice::from_ref(task));
-    review_detail(&e, task, notes);
-    e.stub
-        .on(&format!("POST /v1/tasks/{}/notes", task.id), note(&task.id));
-    judges_at_work(&e, &[]);
-    (dir, e, repo)
-}
-
 /// Runs one pull-loop `RunKind::Worker` dispatch with a real git repo and daemon-managed ACP
 /// worktree, returning the spawned worktree path and captured warnings.
-async fn run_pull_worker_dispatch(
+async fn run_pull_worker_dispatch_with_repo_setup(
     task: &board_proto::Task,
     notes: Vec<Note>,
     pr: Option<PullRequest>,
     base_branch: Option<&str>,
     branch_files: &[(&str, &str, &str)],
     pre_create_local_branch: Option<&str>,
-) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    setup_repo: impl FnOnce(&Path, &Path),
+) -> (tempfile::TempDir, PathBuf, PathBuf, String) {
     use board::config::DispatchMode;
     use board::runner::FakeRunner;
     use board_proto::{
@@ -11706,6 +5612,7 @@ async fn run_pull_worker_dispatch(
     if let Some(local_branch) = pre_create_local_branch {
         git(&repo, &["branch", local_branch, "origin/trunk"]);
     }
+    setup_repo(dir.path(), &repo);
 
     let stub = Stub::start();
     let t3 = FakeT3::default();
@@ -11730,7 +5637,6 @@ async fn run_pull_worker_dispatch(
         .with_clock(std::sync::Arc::new(at));
     let mut daemon =
         daemon_configured(dir.path(), &stub, &t3, None, config).with_runner(fake.clone());
-    daemon.set_dispatch_claim_supported(true);
 
     let board = daemon_board(None);
     stub.on("GET /v1/boards", [&board]);
@@ -11798,14 +5704,38 @@ async fn run_pull_worker_dispatch(
     running_run.state = RunState::Running;
     stub.on(&format!("PATCH /v1/runs/{run_id}"), running_run);
 
+    let (logs, guard) = capture_warns();
     daemon.reconcile(at()).await.unwrap();
+    drop(guard);
+    let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
     let spawns = fake.spawns();
     assert_eq!(spawns.len(), 1, "expected exactly one ACP worker spawn");
-    (dir, repo, spawns[0].workdir.clone())
+    (dir, repo, spawns[0].workdir.clone(), warn_text)
+}
+
+async fn run_pull_worker_dispatch(
+    task: &board_proto::Task,
+    notes: Vec<Note>,
+    pr: Option<PullRequest>,
+    base_branch: Option<&str>,
+    branch_files: &[(&str, &str, &str)],
+    pre_create_local_branch: Option<&str>,
+) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (dir, repo, wt_path, _) = run_pull_worker_dispatch_with_repo_setup(
+        task,
+        notes,
+        pr,
+        base_branch,
+        branch_files,
+        pre_create_local_branch,
+        |_, _| {},
+    )
+    .await;
+    (dir, repo, wt_path)
 }
 
 #[tokio::test]
-async fn reopened_worker_starts_from_open_pr_branch_in_push_and_pull_dispatch() {
+async fn reopened_worker_starts_from_open_pr_branch_in_pull_dispatch() {
     use board_proto::Priority::P1;
 
     let task = ready_task("factory-4", P1, 0);
@@ -11837,38 +5767,10 @@ async fn reopened_worker_starts_from_open_pr_branch_in_push_and_pull_dispatch() 
     pr.base_ref = "fork".to_owned();
     pr.head_ref = "task/factory-4".to_owned();
 
-    // 1. Push-mode `start_worker`: even with configured `base_branch = "fork"` and an
-    // existing local `task/factory-4` branch, fetches `origin/task/factory-4`, bases the
-    // new worktree on it, and chooses a fresh timestamp-suffixed local branch name.
-    let (_dir, mut e, repo) = git_worker_push_env(
-        &task,
-        notes.clone(),
-        Some("fork"),
-        &[
-            ("fork", "fork.txt", "fork-base\n"),
-            ("task/factory-4", "pr-work.txt", "prior-pr-commits\n"),
-        ],
-    );
-    git(&repo, &["branch", "task/factory-4", "origin/trunk"]);
-    e.t3.gh.put(pr.clone());
-
-    e.daemon.reconcile(at()).await.unwrap();
-    let starts = started_reviews(&e.t3);
-    assert_eq!(starts.len(), 1);
-    assert_eq!(
-        starts[0].0,
-        Some(NewWorktree {
-            base: "origin/task/factory-4".into(),
-            branch: "task/factory-4-20261106-120000".into(),
-        })
-    );
-    assert_eq!(
-        git_output(&repo, &["show", "origin/task/factory-4:pr-work.txt"]),
-        "prior-pr-commits\n"
-    );
-
-    // 2. Pull-loop `RunKind::Worker` (daemon-managed worktree): created worktree is checked
-    // out at `origin/task/factory-4` with the existing PR commits intact.
+    // Pull-loop `RunKind::Worker` (daemon-managed worktree): even with configured
+    // `base_branch = "fork"` and an existing local `task/factory-4` branch, fetches
+    // `origin/task/factory-4`, checks out the existing PR commits intact, and chooses a
+    // fresh timestamp-suffixed local branch name.
     let (_pull_dir, pull_repo, wt_path) = run_pull_worker_dispatch(
         &task,
         notes,
@@ -11922,64 +5824,41 @@ async fn reopened_worker_ignores_merged_closed_cross_repo_and_invalid_prs() {
     invalid_ref.head_ref = "--upload-pack=evil".to_owned();
 
     for (label, pr) in [
-        ("merged", merged.clone()),
+        ("merged", merged),
         ("closed", closed),
         ("cross_repository", cross_repo),
         ("invalid_head_ref", invalid_ref),
     ] {
         // Even though `origin/task/factory-4` still exists on origin, ignored PRs must fall
         // back to the board's configured base branch (`origin/fork`).
-        let (_dir, mut e, _repo) = git_worker_push_env(
+        let (_pull_dir, _pull_repo, wt_path) = run_pull_worker_dispatch(
             &task,
             notes.clone(),
+            Some(pr),
             Some("fork"),
             &[
                 ("fork", "fork.txt", "fork-base\n"),
                 ("task/factory-4", "stale.txt", "stale-pr\n"),
             ],
+            None,
+        )
+        .await;
+        assert!(
+            wt_path.join("fork.txt").exists(),
+            "{label} PR must fall back to configured fork base"
         );
-        e.t3.gh.put(pr);
-        e.daemon.reconcile(at()).await.unwrap();
-        let starts = started_reviews(&e.t3);
-        assert_eq!(starts.len(), 1, "{label}");
-        assert_eq!(
-            starts[0].0,
-            Some(NewWorktree {
-                base: "origin/fork".into(),
-                branch: "task/factory-4".into(),
-            }),
-            "{label} PR must fall back to configured base branch"
+        assert!(
+            !wt_path.join("stale.txt").exists(),
+            "{label} PR must not inherit stale remote task branch commits"
         );
     }
-
-    // Also verify merged PR fallback in pull-loop `RunKind::Worker` path.
-    let (_pull_dir, _pull_repo, wt_path) = run_pull_worker_dispatch(
-        &task,
-        notes,
-        Some(merged),
-        Some("fork"),
-        &[
-            ("fork", "fork.txt", "fork-base\n"),
-            ("task/factory-4", "stale.txt", "stale-pr\n"),
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        wt_path.join("fork.txt").exists(),
-        "merged PR in pull-loop must fall back to configured fork base"
-    );
-    assert!(
-        !wt_path.join("stale.txt").exists(),
-        "merged PR in pull-loop must not inherit stale remote task branch commits"
-    );
 }
 
 #[tokio::test]
 async fn reopened_worker_without_pr_uses_remote_task_branch_and_respects_pr_none() {
     use board_proto::Priority::P1;
 
-    // 1. Push mode: no PR recorded yet, previously noted suffixed worker branch exists on origin.
+    // 1. No PR recorded yet, previously noted suffixed worker branch exists on origin.
     let task_noted = ready_task("factory-4", P1, 0);
     let noted_branch = "task/factory-4-20261108-120000";
     let notes_noted = vec![task_note(
@@ -11991,29 +5870,26 @@ async fn reopened_worker_without_pr_uses_remote_task_branch_and_respects_pr_none
             "note: the dispatcher started a worker for this task on branch {noted_branch}: https://t3.example.test/threads/w1"
         ),
     )];
-    let (_dir, mut e, _repo) = git_worker_push_env(
+    let (_dir1, _repo1, wt_noted) = run_pull_worker_dispatch(
         &task_noted,
         notes_noted,
+        None,
         Some("fork"),
         &[
             ("fork", "fork.txt", "fork-base\n"),
             (noted_branch, "wip.txt", "noted-wip\n"),
             ("task/factory-4", "canonical.txt", "canonical-wip\n"),
         ],
-    );
-    e.daemon.reconcile(at()).await.unwrap();
-    let starts = started_reviews(&e.t3);
-    assert_eq!(starts.len(), 1);
+        None,
+    )
+    .await;
     assert_eq!(
-        starts[0].0,
-        Some(NewWorktree {
-            base: format!("origin/{noted_branch}"),
-            branch: "task/factory-4".into(),
-        })
+        std::fs::read_to_string(wt_noted.join("wip.txt")).unwrap(),
+        "noted-wip\n",
+        "reopened worker must prefer noted suffixed branch on origin"
     );
 
-    // 2. Pull-loop `RunKind::Worker`: no PR recorded and no dispatcher note, canonical
-    // `origin/task/<id>` exists on origin -> fetches and bases worktree on it.
+    // 2. No PR recorded and no dispatcher note, canonical `origin/task/<id>` exists on origin.
     let task_canonical = ready_task("factory-5", P1, 0);
     let (_pull_dir, _pull_repo, wt_path) = run_pull_worker_dispatch(
         &task_canonical,
@@ -12042,21 +5918,18 @@ async fn reopened_worker_without_pr_uses_remote_task_branch_and_respects_pr_none
         "note",
         "Ops check only.\npr: none",
     )];
-    let (_dir3, mut e3, _repo3) = git_worker_push_env(
+    let (_dir3, _repo3, wt_no_code) = run_pull_worker_dispatch(
         &task_no_code,
         notes_no_code,
         None,
+        None,
         &[("task/factory-6", "wip.txt", "ignored\n")],
-    );
-    e3.daemon.reconcile(at()).await.unwrap();
-    let starts3 = started_reviews(&e3.t3);
-    assert_eq!(starts3.len(), 1);
-    assert_eq!(
-        starts3[0].0,
-        Some(NewWorktree {
-            base: "origin/trunk".into(),
-            branch: "task/factory-6".into(),
-        })
+        None,
+    )
+    .await;
+    assert!(
+        !wt_no_code.join("wip.txt").exists(),
+        "pr: none must ignore remote task branch and use default base"
     );
 }
 
@@ -12074,440 +5947,83 @@ async fn reopened_worker_fetch_failure_warns_and_falls_back_and_fresh_task_uses_
 
     // 1. Fetch failure with an existing local `origin/<head>` tracking ref: logs a warning and
     // reuses local `origin/feat/pr-62` rather than discarding prior work.
-    let (dir, mut e, repo) = git_worker_push_env(
+    let (_dir, _repo, wt1, warn_text) = run_pull_worker_dispatch_with_repo_setup(
         &task,
         notes.clone(),
+        Some(pr),
         None,
         &[("feat/pr-62", "pr.txt", "local-cached-pr\n")],
-    );
-    git(&repo, &["fetch", "--quiet", "origin", "feat/pr-62"]);
-    git(
-        &repo,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &dir.path().join("broken-origin").to_string_lossy(),
-        ],
-    );
-    e.t3.gh.put(pr);
-    let (logs, guard) = capture_warns();
-    e.daemon.reconcile(at()).await.unwrap();
-    drop(guard);
-    let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        None,
+        |dir, repo| {
+            git(repo, &["fetch", "--quiet", "origin", "feat/pr-62"]);
+            git(
+                repo,
+                &[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    &dir.join("broken-origin").to_string_lossy(),
+                ],
+            );
+        },
+    )
+    .await;
     assert!(
         warn_text.contains("origin/feat/pr-62"),
         "expected tracing::warn! on PR branch fetch failure, got: {warn_text:?}"
     );
-    let starts = started_reviews(&e.t3);
-    assert_eq!(starts.len(), 1);
     assert_eq!(
-        starts[0].0,
-        Some(NewWorktree {
-            base: "origin/feat/pr-62".into(),
-            branch: "task/factory-4".into(),
-        })
+        std::fs::read_to_string(wt1.join("pr.txt")).unwrap(),
+        "local-cached-pr\n"
     );
 
     // 2. Fetch failure without a local `origin/<head>` tracking ref: logs a warning and falls
     // back cleanly to `default_base` (`origin/trunk`).
     let mut missing_pr = open_pr(MergeState::Clean, Checks::Passed);
     missing_pr.head_ref = "feat/never-fetched".to_owned();
-    let (dir2, mut e2, repo2) = git_worker_push_env(&task, notes, None, &[]);
-    git(
-        &repo2,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &dir2.path().join("broken-origin").to_string_lossy(),
-        ],
-    );
-    e2.t3.gh.put(missing_pr);
-    let (logs2, guard2) = capture_warns();
-    e2.daemon.reconcile(at()).await.unwrap();
-    drop(guard2);
-    let warn_text2 = String::from_utf8(logs2.lock().unwrap().clone()).unwrap();
+    let (_dir2, _repo2, wt2, warn_text2) = run_pull_worker_dispatch_with_repo_setup(
+        &task,
+        notes,
+        Some(missing_pr),
+        None,
+        &[],
+        None,
+        |dir, repo| {
+            git(
+                repo,
+                &[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    &dir.join("broken-origin").to_string_lossy(),
+                ],
+            );
+        },
+    )
+    .await;
     assert!(
         warn_text2.contains("origin/feat/never-fetched"),
         "expected tracing::warn! on missing PR branch fetch failure, got: {warn_text2:?}"
     );
-    let starts2 = started_reviews(&e2.t3);
-    assert_eq!(starts2.len(), 1);
-    assert_eq!(
-        starts2[0].0,
-        Some(NewWorktree {
-            base: "origin/trunk".into(),
-            branch: "task/factory-4".into(),
-        })
-    );
+    assert!(wt2.join("base.txt").exists());
 
     // 3. Fresh task with no PR and no remote task branch: falls back to default base with no warn.
     let fresh_task = ready_task("factory-9", P1, 0);
-    let (_dir3, mut e3, _repo3) = git_worker_push_env(&fresh_task, vec![], None, &[]);
-    let (logs3, guard3) = capture_warns();
-    e3.daemon.reconcile(at()).await.unwrap();
-    drop(guard3);
-    let warn_text3 = String::from_utf8(logs3.lock().unwrap().clone()).unwrap();
+    let (_dir3, _repo3, wt3, warn_text3) = run_pull_worker_dispatch_with_repo_setup(
+        &fresh_task,
+        vec![],
+        None,
+        None,
+        &[],
+        None,
+        |_, _| {},
+    )
+    .await;
     assert!(
         warn_text3.is_empty(),
         "fresh task must not log warnings when no remote task branch exists: {warn_text3:?}"
     );
-    let starts3 = started_reviews(&e3.t3);
-    assert_eq!(starts3.len(), 1);
-    assert_eq!(
-        starts3[0].0,
-        Some(NewWorktree {
-            base: "origin/trunk".into(),
-            branch: "task/factory-9".into(),
-        })
-    );
-}
-
-#[tokio::test]
-async fn verdict_judge_holds_unchanged_pending_proposal_past_judge_retry_with_board_record() {
-    let p_noted = proposal("factory-10", None, 0);
-    let p_silent = proposal("factory-11", None, 1);
-    let tasks = [p_noted.clone(), p_silent.clone()];
-    let mut e = judges_env(&tasks);
-    e.t3.ids
-        .lock()
-        .unwrap()
-        .extend([J1.to_owned(), J2.to_owned()]);
-
-    // Start first verdict judge for both proposals.
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    assert_eq!(registered(&e).len(), 1);
-
-    // Judge ends: left a pending note on `factory-10`, left NO note on `factory-11`.
-    let pending_note = task_note(
-        1,
-        &p_noted,
-        &format!("t3:{J1}"),
-        "decision",
-        "No verdict yet; it stays pending while blocker is open.",
-    );
-    review_detail(&e, &p_noted, vec![pending_note]);
-    review_detail(&e, &p_silent, vec![]);
-    let dispatcher_note = task_note(
-        2,
-        &p_silent,
-        DISPATCH,
-        "note",
-        "note: holding verdict judges for factory-11",
-    );
-    e.stub
-        .on("POST /v1/tasks/factory-11/notes", &dispatcher_note);
-    judges_at_work(
-        &e,
-        &[judge(J1, "verdict", &["factory-10", "factory-11"], false)],
-    );
-
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-
-    // Trail Rule: `factory-10` already had the judge's pending note (no extra dispatcher note);
-    // `factory-11` got one dispatcher hold note, and `GET /v1/tasks/factory-11` now returns it.
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-10/notes")
-            .is_empty(),
-        "factory-10 already has the judge's pending note"
-    );
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-11/notes").len(),
-        1,
-        "factory-11 must record one dispatcher hold note when judge left none"
-    );
-    review_detail(&e, &p_silent, vec![dispatcher_note]);
-
-    // Even well past JUDGE_RETRY (30 min and 2 hours), no second verdict judge starts.
-    e.daemon
-        .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
-        .await
-        .unwrap();
-    e.daemon
-        .reconcile(at() + chrono::Duration::hours(2))
-        .await
-        .unwrap();
-    assert_eq!(
-        worker_starts(&e.t3).len(),
-        1,
-        "unchanged pending proposals must not re-dispatch past JUDGE_RETRY"
-    );
-    assert_eq!(
-        e.stub.requests_to("POST /v1/tasks/factory-11/notes").len(),
-        1,
-        "dispatcher hold note must be written once per cause"
-    );
-}
-
-#[tokio::test]
-async fn held_proposal_becomes_eligible_when_note_body_blockers_or_blocker_done_changes() {
-    let minute = chrono::Duration::minutes(1);
-
-    // Helper: set up a pending proposal with open blocker `factory-9`, run one verdict judge
-    // that leaves a pending note and ends, and confirm it stays held past JUDGE_RETRY.
-    async fn setup_held(blocker_status: TaskStatus) -> (Env, board_proto::Task, board_proto::Task) {
-        let mut p = proposal("factory-10", None, 0);
-        p.blockers = vec!["factory-9".parse().unwrap()];
-        let mut blk = ready_task("factory-9", board_proto::Priority::P2, -10);
-        blk.status = blocker_status;
-        let mut e = judges_env(std::slice::from_ref(&p));
-        e.t3.ids
-            .lock()
-            .unwrap()
-            .extend([J1.to_owned(), J2.to_owned()]);
-        e.daemon.reconcile(at()).await.unwrap();
-        assert_eq!(worker_starts(&e.t3).len(), 1);
-
-        let pending = task_note(
-            1,
-            &p,
-            &format!("t3:{J1}"),
-            "decision",
-            "No verdict yet; waiting on factory-9.",
-        );
-        review_detail(&e, &p, vec![pending]);
-        review_detail(&e, &blk, vec![]);
-        judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
-        e.daemon
-            .reconcile(at() + chrono::Duration::minutes(1))
-            .await
-            .unwrap();
-        e.daemon
-            .reconcile(at() + chrono::Duration::minutes(1) + board::daemon::JUDGE_RETRY)
-            .await
-            .unwrap();
-        assert_eq!(
-            worker_starts(&e.t3).len(),
-            1,
-            "must stay held past JUDGE_RETRY"
-        );
-        (e, p, blk)
-    }
-
-    // 1. New note added on the proposal -> eligible again.
-    {
-        let (mut e, p, _) = setup_held(TaskStatus::Open).await;
-        let n1 = task_note(1, &p, &format!("t3:{J1}"), "decision", "No verdict yet.");
-        let n2 = task_note(2, &p, WORKER, "note", "Added missing benchmark counts.");
-        review_detail(&e, &p, vec![n1, n2]);
-        e.daemon.reconcile(at() + minute * 40).await.unwrap();
-        assert_eq!(
-            worker_starts(&e.t3).len(),
-            2,
-            "new note must wake held proposal"
-        );
-    }
-
-    // 2. Body updated (`updated_at` advances) -> eligible again.
-    {
-        let (mut e, mut p, _) = setup_held(TaskStatus::Open).await;
-        p.body = "Proposal: updated body with evidence.".into();
-        p.updated_at = at() + minute * 40;
-        e.stub.on("GET /v1/tasks", std::slice::from_ref(&p));
-        review_detail(&e, &p, vec![]);
-        e.daemon.reconcile(at() + minute * 40).await.unwrap();
-        assert_eq!(
-            worker_starts(&e.t3).len(),
-            2,
-            "body/updated_at change must wake held proposal"
-        );
-    }
-
-    // 3. Blockers list changed -> eligible again.
-    {
-        let (mut e, mut p, _) = setup_held(TaskStatus::Open).await;
-        p.blockers.clear();
-        e.stub.on("GET /v1/tasks", std::slice::from_ref(&p));
-        review_detail(&e, &p, vec![]);
-        e.daemon.reconcile(at() + minute * 40).await.unwrap();
-        assert_eq!(
-            worker_starts(&e.t3).len(),
-            2,
-            "blockers change must wake held proposal"
-        );
-    }
-
-    // 4. An undone blocker (`factory-9`) becomes `done` -> eligible again.
-    {
-        let (mut e, _p, mut blk) = setup_held(TaskStatus::Open).await;
-        blk.status = TaskStatus::Done;
-        review_detail(&e, &blk, vec![]);
-        e.daemon.reconcile(at() + minute * 40).await.unwrap();
-        assert_eq!(
-            worker_starts(&e.t3).len(),
-            2,
-            "done blocker must wake held proposal"
-        );
-    }
-}
-
-#[tokio::test]
-async fn verdict_judge_retries_after_judge_retry_when_task_unreadable_after_end() {
-    let p = proposal("factory-10", None, 0);
-    let mut e = judges_env(std::slice::from_ref(&p));
-    e.t3.ids
-        .lock()
-        .unwrap()
-        .extend([J1.to_owned(), J2.to_owned()]);
-    e.daemon.reconcile(at()).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-
-    // Judge ends, but reading the task back fails with HTTP 500.
-    e.stub.on_status(
-        "GET /v1/tasks/factory-10",
-        500,
-        json!({ "code": "internal", "message": "db busy", "next": "retry" }),
-    );
-    judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
-    let minute = chrono::Duration::minutes(1);
-    e.daemon.reconcile(at() + minute).await.unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-    assert!(
-        !e.daemon.state.judge_retry["verdict:factory-10"].hold_until_changed,
-        "unreadable task must fall back to timed JUDGE_RETRY, not indefinite hold"
-    );
-
-    // Before JUDGE_RETRY passes, no retry starts.
-    e.daemon
-        .reconcile(at() + minute + board::daemon::JUDGE_RETRY - minute)
-        .await
-        .unwrap();
-    assert_eq!(worker_starts(&e.t3).len(), 1);
-
-    // Once JUDGE_RETRY has passed, the proposal is retried as before.
-    e.daemon
-        .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
-        .await
-        .unwrap();
-    assert_eq!(
-        worker_starts(&e.t3).len(),
-        2,
-        "unreadable proposal must be retried after JUDGE_RETRY"
-    );
-}
-
-#[tokio::test]
-async fn verdict_judge_holds_proposal_with_already_dropped_blocker() {
-    let minute = chrono::Duration::minutes(1);
-
-    // 1. Proposal whose blocker is ALREADY `dropped` when the verdict judge finishes must
-    //    stay held (not enter an infinite re-dispatch loop on every reconcile tick).
-    {
-        let mut p = proposal("factory-10", None, 0);
-        p.blockers = vec!["factory-9".parse().unwrap()];
-        let mut blk = ready_task("factory-9", board_proto::Priority::P2, -10);
-        blk.status = TaskStatus::Dropped;
-        let mut e = judges_env(std::slice::from_ref(&p));
-        e.t3.ids
-            .lock()
-            .unwrap()
-            .extend([J1.to_owned(), J2.to_owned()]);
-
-        e.daemon.reconcile(at()).await.unwrap();
-        assert_eq!(worker_starts(&e.t3).len(), 1);
-
-        let pending = task_note(
-            1,
-            &p,
-            &format!("t3:{J1}"),
-            "decision",
-            "No verdict yet; waiting on follow-up.",
-        );
-        review_detail(&e, &p, vec![pending]);
-        review_detail(&e, &blk, vec![]);
-        judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
-
-        e.daemon.reconcile(at() + minute).await.unwrap();
-        assert_eq!(worker_starts(&e.t3).len(), 1);
-        assert!(
-            e.daemon.state.judge_retry["verdict:factory-10"]
-                .undone_blockers
-                .is_empty(),
-            "already-dropped blocker must not be recorded in undone_blockers"
-        );
-
-        // Next tick and past JUDGE_RETRY must NOT re-dispatch another verdict judge.
-        e.daemon.reconcile(at() + minute * 2).await.unwrap();
-        e.daemon
-            .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
-            .await
-            .unwrap();
-        assert_eq!(
-            worker_starts(&e.t3).len(),
-            1,
-            "proposal with already-dropped blocker must stay held, not re-dispatch"
-        );
-    }
-
-    // 2. An `open` blocker that later becomes `dropped` DOES wake the held proposal once,
-    //    and if the next judge still leaves it pending, it stays held thereafter.
-    {
-        let mut p = proposal("factory-10", None, 0);
-        p.blockers = vec!["factory-9".parse().unwrap()];
-        let mut blk = ready_task("factory-9", board_proto::Priority::P2, -10);
-        blk.status = TaskStatus::Open;
-        let mut e = judges_env(std::slice::from_ref(&p));
-        e.t3.ids
-            .lock()
-            .unwrap()
-            .extend([J1.to_owned(), J2.to_owned()]);
-
-        e.daemon.reconcile(at()).await.unwrap();
-        assert_eq!(worker_starts(&e.t3).len(), 1);
-
-        let n1 = task_note(
-            1,
-            &p,
-            &format!("t3:{J1}"),
-            "decision",
-            "No verdict yet; waiting on factory-9.",
-        );
-        review_detail(&e, &p, vec![n1.clone()]);
-        review_detail(&e, &blk, vec![]);
-        judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
-        e.daemon.reconcile(at() + minute).await.unwrap();
-        assert_eq!(
-            e.daemon.state.judge_retry["verdict:factory-10"].undone_blockers,
-            vec!["factory-9".parse::<board_proto::TaskId>().unwrap()]
-        );
-
-        // Transition blocker from Open -> Dropped -> wakes proposal once.
-        blk.status = TaskStatus::Dropped;
-        review_detail(&e, &blk, vec![]);
-        e.daemon.reconcile(at() + minute * 2).await.unwrap();
-        assert_eq!(
-            worker_starts(&e.t3).len(),
-            2,
-            "open blocker transitioning to dropped must wake held proposal"
-        );
-
-        // Second judge also leaves pending while blocker is now already dropped -> stays held.
-        let n2 = task_note(
-            2,
-            &p,
-            &format!("t3:{J2}"),
-            "decision",
-            "No verdict yet; still pending.",
-        );
-        review_detail(&e, &p, vec![n1, n2]);
-        judges_at_work(&e, &[judge(J2, "verdict", &["factory-10"], false)]);
-        e.daemon.reconcile(at() + minute * 3).await.unwrap();
-        e.daemon.reconcile(at() + minute * 4).await.unwrap();
-        e.daemon
-            .reconcile(at() + minute * 3 + board::daemon::JUDGE_RETRY)
-            .await
-            .unwrap();
-        assert_eq!(
-            worker_starts(&e.t3).len(),
-            2,
-            "second judge leaving pending with now-dropped blocker must stay held"
-        );
-    }
+    assert!(wt3.join("base.txt").exists());
 }
 
 #[tokio::test]
@@ -13542,7 +7058,6 @@ async fn verdict_judge_brief_names_configured_fork_branch_and_default_origin_hea
                 .with_clock(std::sync::Arc::new(at));
             let mut daemon =
                 daemon_configured(dir.path(), &stub, &t3, None, config).with_runner(fake.clone());
-            daemon.set_dispatch_claim_supported(true);
 
             let board = daemon_board(None);
             let task = proposal("factory-55", None, 0);
@@ -13660,56 +7175,6 @@ async fn verdict_judge_brief_names_configured_fork_branch_and_default_origin_hea
             .contains("Working branch: `main` (fetch and read cited code at `origin/main`)."),
         "expected default branch `main` in pull verdict brief: {main_prompt}"
     );
-
-    // 3. Legacy push dispatch (`judges.rs::start_judge`) also resolves `[project_base_branches]`.
-    let dir = tempfile::tempdir().unwrap();
-    let repo = make_repo(dir.path(), "main");
-    let stub = Stub::start();
-    let t3 = FakeT3::default();
-    let mut config = Config {
-        server: Some(stub.url.clone()),
-        device: Some(DEVICE.parse().unwrap()),
-        projects: [(REPO.to_owned(), repo)].into(),
-        ..Config::default()
-    };
-    config
-        .project_base_branches
-        .insert(REPO.to_owned(), "fork".to_owned());
-    let daemon = daemon_configured(dir.path(), &stub, &t3, None, config);
-    let mut e = Env {
-        _dir: tempfile::tempdir().unwrap(),
-        stub,
-        t3,
-        daemon,
-    };
-    let task = proposal("factory-56", None, 0);
-    e.stub.on("GET /v1/boards", [daemon_board(None)]);
-    e.stub.on(
-        "POST /v1/boards/factory/coordinator",
-        daemon_board(Some(DISPATCH)),
-    );
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    e.stub.on("GET /v1/tasks", std::slice::from_ref(&task));
-    judges_at_work(&e, &[]);
-    e.t3.ids.lock().unwrap().push_back(J1.to_owned());
-    e.daemon.reconcile(at()).await.unwrap();
-    let starts = worker_starts(&e.t3);
-    assert_eq!(starts.len(), 1, "expected one push-mode verdict start");
-    assert!(
-        starts[0]
-            .1
-            .contains("Working branch: `fork` (fetch and read cited code at `origin/fork`)."),
-        "expected fork working branch in push verdict brief: {}",
-        starts[0].1
-    );
-    assert!(
-        !has_main_word(&starts[0].1),
-        "push fork verdict brief must not mention \"main\": {}",
-        starts[0].1
-    );
 }
 
 /// Appends `[memory_gate]\nenabled = false` to `$BOARD_HOME/config.toml` so CLI `board watch`
@@ -13718,143 +7183,4 @@ fn disable_memory_gate(home: &Path) {
     let path = home.join("config.toml");
     let config = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{config}\n[memory_gate]\nenabled = false\n")).unwrap();
-}
-
-#[tokio::test]
-async fn worker_wait_log_and_hold_record_name_memory_gate_capping() {
-    use board::daemon::memory_gate::{MemoryGatePlatform, MemoryProbe, OsMemoryReading};
-
-    struct FakeMemoryProbe(Mutex<Option<OsMemoryReading>>);
-
-    impl FakeMemoryProbe {
-        fn set(&self, reading: OsMemoryReading) {
-            *self.0.lock().unwrap() = Some(reading);
-        }
-    }
-
-    impl MemoryProbe for FakeMemoryProbe {
-        fn probe(
-            &self,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<OsMemoryReading>> + Send + '_>>
-        {
-            let val = self.0.lock().unwrap().clone();
-            Box::pin(async move { val })
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let stub = Stub::start();
-    let t3 = FakeT3::default();
-    let config = Config {
-        server: Some(stub.url.clone()),
-        device: Some(DEVICE.parse().unwrap()),
-        weight_units: Some(8),
-        reserve_runs: Some(1),
-        projects: [(REPO.to_owned(), src("agent-board"))].into(),
-        ..Config::default()
-    };
-    let probe = Arc::new(FakeMemoryProbe(Mutex::new(Some(OsMemoryReading {
-        platform: MemoryGatePlatform::MacOs,
-        total_gib: Some(16.0),
-        avail_gib: Some(3.5),
-        free_pct: Some(35.0),
-        pressure_level: Some(1),
-        swap_used_gib: Some(0.2),
-        psi_some_avg10: None,
-        psi_full_avg10: None,
-    }))));
-    let mut daemon =
-        daemon_configured(dir.path(), &stub, &t3, None, config).with_memory_probe(probe.clone());
-
-    let task = ready_task("factory-1", board_proto::Priority::P2, 0);
-    stub.on("GET /v1/boards", [autopilot(None, &[DEVICE])]);
-    stub.on(
-        "POST /v1/boards/factory/coordinator",
-        autopilot(Some(DISPATCH), &[DEVICE]),
-    );
-    stub.on(
-        "POST /v1/agents",
-        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
-    );
-    stub.on("GET /v1/tasks", std::slice::from_ref(&task));
-    stub.on("GET /v1/tasks/factory-1", task_detail_for(task.clone()));
-    stub.on("POST /v1/tasks/factory-1/notes", note(&task.id));
-
-    // 1. Not tripped, but avail=3.5GiB with 2.5GiB floor => mem_free_cap=1 < ledger 6 free, need 2.
-    assert!(!daemon.refresh_memory_gate(at()).await);
-    let logs = Logs::default();
-    {
-        let _guard = logs.capture_at(tracing::Level::INFO);
-        daemon.reconcile(at()).await.unwrap();
-    }
-    assert!(worker_starts(&t3).is_empty(), "worker held by mem_free_cap");
-    let log_cap = logs.text();
-    assert!(
-        log_cap.contains("factory: factory-1 waits for memory-gate headroom")
-            && log_cap.contains("capped by memory_gate")
-            && log_cap.contains("effective_free=1, mem_free_cap=1")
-            && log_cap.contains("avail=3.50GiB"),
-        "expected memory-gate cap details in worker wait log:\n{log_cap}"
-    );
-    let holds = std::fs::read_to_string(dir.path().join("home/state/device-holds.jsonl")).unwrap();
-    assert!(
-        holds.contains("capped by memory_gate")
-            && holds.contains("effective_free=1, mem_free_cap=1"),
-        "expected memory-gate cap details in device-holds.jsonl:\n{holds}"
-    );
-
-    // 2. Pressure spikes -> hard memory_gate trip clamps effective_free=0, mem_free_cap=0.
-    let dir2 = tempfile::tempdir().unwrap();
-    let t3_2 = FakeT3::default();
-    let config2 = Config {
-        server: Some(stub.url.clone()),
-        device: Some(DEVICE.parse().unwrap()),
-        weight_units: Some(8),
-        reserve_runs: Some(1),
-        projects: [(REPO.to_owned(), src("agent-board"))].into(),
-        ..Config::default()
-    };
-    let task2 = ready_task("factory-2", board_proto::Priority::P2, 0);
-    stub.on("GET /v1/tasks", std::slice::from_ref(&task2));
-    stub.on("GET /v1/tasks/factory-2", task_detail_for(task2.clone()));
-    stub.on("POST /v1/tasks/factory-2/notes", note(&task2.id));
-    probe.set(OsMemoryReading {
-        platform: MemoryGatePlatform::MacOs,
-        total_gib: Some(16.0),
-        avail_gib: Some(2.1),
-        free_pct: Some(17.0),
-        pressure_level: Some(2),
-        swap_used_gib: Some(1.4),
-        psi_some_avg10: None,
-        psi_full_avg10: None,
-    });
-    let mut daemon2 =
-        daemon_configured(dir2.path(), &stub, &t3_2, None, config2).with_memory_probe(probe);
-    assert!(daemon2.refresh_memory_gate(minute(1)).await);
-    let logs2 = Logs::default();
-    {
-        let _guard = logs2.capture_at(tracing::Level::INFO);
-        daemon2.reconcile(minute(1)).await.unwrap();
-    }
-    assert!(
-        worker_starts(&t3_2).is_empty(),
-        "worker held by tripped memory_gate"
-    );
-    let log_tripped = logs2.text();
-    assert!(
-        log_tripped.contains("factory: factory-2 waits for memory-gate headroom")
-            && log_tripped.contains("memory_gate tripped")
-            && log_tripped.contains("effective_free=0, mem_free_cap=0")
-            && log_tripped.contains("pressure_level=2"),
-        "expected tripped memory_gate details in worker wait log:\n{log_tripped}"
-    );
-    let holds2 =
-        std::fs::read_to_string(dir2.path().join("home/state/device-holds.jsonl")).unwrap();
-    assert!(
-        holds2.contains("factory-2")
-            && holds2.contains("memory_gate tripped")
-            && holds2.contains("effective_free=0, mem_free_cap=0")
-            && holds2.contains("pressure_level=2"),
-        "expected tripped memory_gate details in device-holds.jsonl:\n{holds2}"
-    );
 }

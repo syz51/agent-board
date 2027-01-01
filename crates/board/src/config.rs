@@ -732,20 +732,42 @@ impl ArchiveConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchMode {
-    /// Use capability-matched pull (`POST /v1/dispatch/claim`) whenever the server advertises
-    /// or accepts `dispatch-claim-v1`, falling back to legacy 45-minute board coordinator
-    /// leases on older servers returning 404/405.
+    /// Use capability-matched pull dispatch (`POST /v1/dispatch/claim`).
     #[default]
     Auto,
-    /// Always use capability-matched pull dispatch (`POST /v1/dispatch/claim`).
+    /// Use capability-matched pull dispatch (`POST /v1/dispatch/claim`).
     Pull,
-    /// Use legacy per-board coordinator-lease dispatch (`POST /v1/boards/{slug}/coordinator`).
+    /// Retired legacy per-board coordinator-lease push-dispatch mode. Parsed cleanly from
+    /// `config.toml` so CLI commands keep working, and rejected at `board watch` startup with
+    /// an actionable error pointing to `pull`/`auto`.
     Legacy,
 }
 
 impl DispatchMode {
     fn is_default(&self) -> bool {
         *self == Self::Auto
+    }
+
+    /// Rejects explicit `dispatch_mode = "legacy"` with an actionable error pointing to
+    /// `"pull"` or `"auto"`, while allowing `"auto"` and `"pull"`.
+    pub fn validate(&self, config_path: &Path) -> Result<()> {
+        if *self == Self::Legacy {
+            anyhow::bail!(
+                "dispatch_mode = \"legacy\" in {} is no longer supported: client-side legacy \
+                 board-lease push-dispatch has been retired; set dispatch_mode = \"pull\" or \
+                 dispatch_mode = \"auto\" (or remove dispatch_mode to use the default \"auto\")",
+                config_path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Config {
+    /// Rejects explicit `dispatch_mode = "legacy"` with an actionable error pointing to
+    /// `"pull"` or `"auto"`, while allowing `"auto"` and `"pull"`.
+    pub fn validate_dispatch_mode(&self, config_path: &Path) -> Result<()> {
+        self.dispatch_mode.validate(config_path)
     }
 }
 
@@ -3498,6 +3520,9 @@ slice = "agent-board-runs.slice"
     fn dispatch_mode_and_quota_bucket_parse_and_default_cleanly() {
         let default_cfg: Config = toml::from_str("").unwrap();
         assert_eq!(default_cfg.dispatch_mode, DispatchMode::Auto);
+        default_cfg
+            .validate_dispatch_mode(Path::new("/tmp/config.toml"))
+            .unwrap();
         assert_eq!(
             default_cfg.quota_bucket(),
             QuotaBucketRef {
@@ -3508,9 +3533,22 @@ slice = "agent-board-runs.slice"
 
         let pull_cfg: Config = toml::from_str("dispatch_mode = \"pull\"\n").unwrap();
         assert_eq!(pull_cfg.dispatch_mode, DispatchMode::Pull);
+        pull_cfg
+            .validate_dispatch_mode(Path::new("/tmp/config.toml"))
+            .unwrap();
 
         let legacy_cfg: Config = toml::from_str("dispatch_mode = \"legacy\"\n").unwrap();
         assert_eq!(legacy_cfg.dispatch_mode, DispatchMode::Legacy);
+        let legacy_err = legacy_cfg
+            .validate_dispatch_mode(Path::new("/tmp/config.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            legacy_err.contains("legacy")
+                && legacy_err.contains("pull")
+                && legacy_err.contains("auto"),
+            "unexpected legacy dispatch_mode error: {legacy_err}"
+        );
 
         let antigravity_cfg: Config = toml::from_str(
             r#"

@@ -849,14 +849,6 @@ impl RunnerAuthBackoff {
     }
 }
 
-pub(super) fn repo_keys_for_run(
-    repo_key: Option<&str>,
-    board: &Board,
-    task: Option<&Task>,
-) -> Vec<String> {
-    repo_keys_for_run_with_leases(repo_key, board, task, &[])
-}
-
 pub(super) fn repo_keys_for_run_with_leases(
     repo_key: Option<&str>,
     board: &Board,
@@ -996,34 +988,6 @@ impl Daemon {
                 self.state.holds.insert(key, now);
             }
             Err(err) => tracing::warn!("recording that the device limit holds {key}: {err:#}"),
-        }
-    }
-
-    /// Records on `task` that the device limit holds it, once until it starts, so that a
-    /// reader of the board sees why a ready task did not start and what ran instead. A
-    /// note that fails is logged and tried again; the hold is in the device's trail file
-    /// either way.
-    pub(super) async fn note_held(
-        &mut self,
-        task: &TaskId,
-        agent: &AgentId,
-        workers: usize,
-        load: &str,
-        now: Timestamp,
-    ) {
-        if self.state.hold_notes.contains_key(task) {
-            return;
-        }
-        self.state.hold_notes.insert(task.clone(), now);
-        let text = clip_note(format!(
-            "The device limit holds this task: {load}; workers may take {workers}. The \
-             dispatcher starts it when a slot is free, after the boards that waited longer. \
-             The device keeps each hold in state/device-holds.jsonl."
-        ));
-        let client = self.client().with_agent(Some(agent.clone()));
-        if let Err(err) = add_note(&client, task, agent, NoteKind::Note, text).await {
-            self.state.hold_notes.remove(task);
-            tracing::warn!("noting on {task} that the device limit holds it: {err:#}");
         }
     }
 

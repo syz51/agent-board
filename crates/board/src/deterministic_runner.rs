@@ -6164,6 +6164,241 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_merge_manual_deploy_mode_merges_and_finishes_without_after_merge_judge() {
+        struct StatefulMergeGh {
+            head_oid: String,
+            merge_commit: String,
+            merged_urls: Mutex<BTreeSet<String>>,
+            merge_calls: Mutex<Vec<(String, String)>>,
+        }
+
+        impl StatefulMergeGh {
+            fn new(head_oid: &str, merge_commit: &str) -> Self {
+                Self {
+                    head_oid: head_oid.to_owned(),
+                    merge_commit: merge_commit.to_owned(),
+                    merged_urls: Mutex::new(BTreeSet::new()),
+                    merge_calls: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl Gh for StatefulMergeGh {
+            fn view<'a>(&'a self, _: &'a Path, url: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
+                let is_merged = self.merged_urls.lock().unwrap().contains(url);
+                let pr = if is_merged {
+                    test_pr(
+                        url,
+                        PrState::Merged,
+                        &self.head_oid,
+                        Some(&self.merge_commit),
+                    )
+                } else {
+                    test_pr(url, PrState::Open, &self.head_oid, None)
+                };
+                Box::pin(async move { Ok(pr) })
+            }
+            fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _: &'a Path,
+                pr: &'a str,
+                head_oid: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::MergeSubmit>> {
+                self.merge_calls
+                    .lock()
+                    .unwrap()
+                    .push((pr.to_owned(), head_oid.to_owned()));
+                self.merged_urls.lock().unwrap().insert(pr.to_owned());
+                Box::pin(async { Ok(crate::gh::MergeSubmit::Submitted) })
+            }
+            fn commit_check_status<'a>(
+                &'a self,
+                _: &'a Path,
+                _: Option<&'a str>,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Checks>> {
+                Box::pin(async { Ok(Checks::Passed) })
+            }
+        }
+
+        let env = TestEnv::start(
+            "mac-air",
+            "factory",
+            "github.com/o/r",
+            "2026-11-25T12:00:00Z",
+        )
+        .await;
+        env.worker
+            .set_state(
+                &env.worker_id,
+                &AgentStateUpdate {
+                    state: AgentState::Idle,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut manual_board = env.board.clone();
+        manual_board.deploy_mode = board_proto::DeployMode::Manual;
+
+        let head_sha = "9c1e44d0a7b2c300000000000000000000000001";
+        let merge_sha = "abcdef1234567890abcdef1234567890abcdef12";
+        let pr_url = "https://github.com/o/r/pull/42";
+        let gh = StatefulMergeGh::new(head_sha, merge_sha);
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+        let project_for = |_: &Task| env.dir.path().to_path_buf();
+        let now = env.clock.now();
+
+        let task_id = env
+            .create_in_review("Manual deploy task", "deploy/upgrade.sh --yes")
+            .await;
+        env.add_review_pass(
+            &task_id,
+            &format!(
+                "decision: review: pass. Fixed the limit.\ncheck: cargo test --workspace => 0\nhead: {head_sha}\nafter merge: deploy/upgrade.sh --yes and check /healthz\npr: {pr_url}"
+            ),
+        )
+        .await;
+
+        let out = runner
+            .execute_merge(
+                &manual_board,
+                &task_id,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out,
+            MergeOutcome::MergedAndDone {
+                pr_url: Some(pr_url.to_owned()),
+                pr_head_sha: Some(head_sha.to_owned()),
+                merge_commit: Some(merge_sha.to_owned()),
+                skipped_hosts: Vec::new(),
+                catch_up_command: None,
+            }
+        );
+        assert_eq!(
+            *gh.merge_calls.lock().unwrap(),
+            vec![(pr_url.to_owned(), head_sha.to_owned())]
+        );
+
+        let detail = env.dispatch.task(&task_id).await.unwrap();
+        assert_eq!(
+            detail.task.status,
+            TaskStatus::Done,
+            "task should close immediately on merge in manual deploy mode"
+        );
+        assert!(
+            detail.notes.iter().any(|n| n
+                .text
+                .starts_with(crate::daemon::judges::MANUAL_DEPLOY_SKIP_NOTE_PREFIX)
+                && n.text
+                    .contains("deploy/upgrade.sh --yes and check /healthz")),
+            "expected Trail Rule manual-deploy skip note: {:?}",
+            detail.notes
+        );
+        assert!(
+            !detail
+                .notes
+                .iter()
+                .any(|n| n.text.starts_with(AFTER_MERGE_READY_NOTE)),
+            "must not write AFTER_MERGE_READY_NOTE in manual deploy mode: {:?}",
+            detail.notes
+        );
+
+        // Multi-task deploy train on a manual-deploy board also merges and closes each task
+        // individually without invoking the automated deployer or waiting for an after-merge judge.
+        let pr2 = "https://github.com/o/r/pull/43";
+        let pr3 = "https://github.com/o/r/pull/44";
+        let t2 = env
+            .create_in_review("Manual train task 2", "deploy/upgrade.sh --yes")
+            .await;
+        let t3 = env
+            .create_in_review("Manual train task 3", "deploy/upgrade.sh --yes")
+            .await;
+        env.add_review_pass(
+            &t2,
+            &format!(
+                "decision: review: pass. Ready.\ncheck: cargo test => 0\nhead: {head_sha}\nafter merge: deploy/upgrade.sh --yes\npr: {pr2}"
+            ),
+        )
+        .await;
+        env.add_review_pass(
+            &t3,
+            &format!(
+                "decision: review: pass. Ready.\ncheck: cargo test => 0\nhead: {head_sha}\nafter merge: deploy/upgrade.sh --yes\npr: {pr3}"
+            ),
+        )
+        .await;
+
+        let deployer = StubDeployer::new(0, "should not run");
+        let train_out = runner
+            .execute_deploy_train_with_deployer(
+                &manual_board,
+                &[t2.clone(), t3.clone()],
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh,
+                &deployer,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(train_out, MergeOutcome::MergedAndDone { .. }),
+            "expected MergedAndDone from manual deploy train, got {train_out:?}"
+        );
+        assert!(
+            deployer.calls.lock().unwrap().is_empty(),
+            "manual deploy mode must not invoke automated deployer: {:?}",
+            deployer.calls.lock().unwrap()
+        );
+        for tid in [&t2, &t3] {
+            let d = env.dispatch.task(tid).await.unwrap();
+            assert_eq!(d.task.status, TaskStatus::Done);
+            assert!(
+                d.notes.iter().any(|n| n
+                    .text
+                    .starts_with(crate::daemon::judges::MANUAL_DEPLOY_SKIP_NOTE_PREFIX)),
+                "expected manual-deploy skip note on {tid}: {:?}",
+                d.notes
+            );
+            assert!(
+                !d.notes
+                    .iter()
+                    .any(|n| n.text.starts_with(AFTER_MERGE_READY_NOTE)),
+                "must not write AFTER_MERGE_READY_NOTE on {tid}: {:?}",
+                d.notes
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn execute_housekeeping_release_away_owner_reopens_without_ask_and_blocks_with_open_ask()
     {
         let env =

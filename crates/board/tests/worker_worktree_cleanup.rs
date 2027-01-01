@@ -20,9 +20,9 @@ use board::ops::Ctx;
 use board::runner::{FakeRunner, Runner, RunnerRegistry, RunnerState, RunnerStatus, T3Runner};
 use board::t3::{ListedThread, NewWorktree, RecentMessages, T3, ThreadInfo};
 use board_proto::{
-    AgentId, AgentRole, AgentState, AgentStateUpdate, BoardSlug, CreateBoard, CreateTask,
-    DeviceName, DoneTask, EvidenceKind, NewEvidence, Priority, RegisterAgent, Runtime, TaskId,
-    TaskStatus, Timestamp, UpdateBoard, UpdateTask,
+    AgentId, AgentRole, BoardSlug, CreateBoard, CreateTask, DeviceName, DoneTask, EvidenceKind,
+    NewEvidence, Priority, RegisterAgent, Runtime, TaskId, TaskStatus, Timestamp, UpdateBoard,
+    UpdateTask,
 };
 use board_server::{AppState, Clock, Db, ManualClock, ServerConfig};
 use chrono::TimeDelta;
@@ -194,10 +194,6 @@ impl WorktreeFakeT3 {
         if let Some(info) = self.threads.lock().unwrap().get_mut(id) {
             info.busy = busy;
         }
-    }
-
-    fn insert_thread(&self, id: &str, info: ThreadInfo) {
-        self.threads.lock().unwrap().insert(id.to_owned(), info);
     }
 }
 
@@ -499,30 +495,6 @@ impl TestHarness {
         agent
     }
 
-    fn make_legacy_daemon(&self, t3: WorktreeFakeT3) -> Daemon {
-        let mut projects = BTreeMap::new();
-        projects.insert(REPO.to_owned(), self.repo.clone());
-        let config = Config {
-            server: Some(self.url.clone()),
-            device: Some("mac-test".parse().unwrap()),
-            dispatch_mode: DispatchMode::Legacy,
-            projects,
-            ..Config::default()
-        };
-        let ctx = Ctx {
-            home: self.home.clone(),
-            config,
-            client: self.device_client(None),
-            device: "mac-test".parse().unwrap(),
-            repo: RepoInfo::default(),
-            known: None,
-        };
-        let clock = self.clock.clone();
-        Daemon::new(ctx, t3)
-            .with_gh(NoopGh)
-            .with_clock(Arc::new(move || clock.now()))
-    }
-
     fn make_pull_daemon(
         &self,
         t3: WorktreeFakeT3,
@@ -554,420 +526,6 @@ impl TestHarness {
             .with_gh(NoopGh)
             .with_clock(Arc::new(move || clock.now()))
     }
-}
-
-#[tokio::test]
-async fn push_dispatch_followed_left_removes_clean_empty_worktree_and_reuses_branch_name() {
-    let h = TestHarness::start().await;
-    let task = h.create_task("Clean lease overlap worker").await;
-    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
-    let mut daemon = h.make_legacy_daemon(t3.clone());
-
-    // Tick 1: starts worker 1 on `task/<id>`.
-    daemon.reconcile(h.clock.now()).await.unwrap();
-    let started = t3.started();
-    assert_eq!(started.len(), 1);
-    let (thread1, wt1_spec, wt1_path) = started[0].clone();
-    let wt1_spec = wt1_spec.expect("worker worktree spec");
-    let wt1_path = wt1_path.expect("worker worktree dir");
-    assert_eq!(wt1_spec.branch, format!("task/{task}"));
-    assert!(wt1_path.exists());
-    assert!(has_local_branch(&h.repo, &wt1_spec.branch));
-
-    // Worker claims the task (so daemon observes `worker.claimed = true`), then releases it
-    // back to `open` without making any commits (`Followed::Left`).
-    let agent1 = h.register_and_claim(&format!("t3:{thread1}"), &task).await;
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    h.device_client(Some(agent1))
-        .task_action(&task, "release")
-        .await
-        .unwrap();
-
-    // Tick 3: worker thread is not running -> daemon removes worktree, deletes `task/<id>`,
-    // and records a board note naming the removed branch.
-    h.clock.advance(TimeDelta::seconds(5));
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    assert!(
-        !wt1_path.exists(),
-        "clean empty worker worktree must be removed after Followed::Left"
-    );
-    assert!(
-        !has_local_branch(&h.repo, &wt1_spec.branch),
-        "unused local branch {} must be deleted after Followed::Left",
-        wt1_spec.branch
-    );
-    let detail = h.user_client().task(&task).await.unwrap();
-    assert!(
-        detail
-            .notes
-            .iter()
-            .any(|n| n.text.contains("removed empty worker worktree")
-                && n.text.contains(&wt1_spec.branch)),
-        "expected board note naming removed branch, got: {:?}",
-        detail.notes
-    );
-
-    // Advance past WORKER_RETRY: next worker for the task gets `task/<id>` WITHOUT a
-    // `-YYYYMMDD-HHMMSS` timestamp suffix!
-    h.clock
-        .advance(board::daemon::WORKER_RETRY + TimeDelta::seconds(5));
-    daemon.reconcile(h.clock.now()).await.unwrap();
-    let started = t3.started();
-    assert_eq!(started.len(), 2, "expected second worker to start");
-    assert_eq!(
-        started[1].1.as_ref().unwrap().branch,
-        format!("task/{task}"),
-        "next worker must reuse task/<id> without timestamp suffix"
-    );
-}
-
-#[tokio::test]
-async fn push_dispatch_followed_left_waits_for_own_thread_to_stop_then_cleans_up() {
-    let h = TestHarness::start().await;
-    let task = h.create_task("Delayed stop worker").await;
-    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
-    let mut daemon = h.make_legacy_daemon(t3.clone());
-
-    daemon.reconcile(h.clock.now()).await.unwrap();
-    let (thread1, wt1_spec, wt1_path) = t3.started()[0].clone();
-    let branch = wt1_spec.unwrap().branch;
-    let wt1_path = wt1_path.unwrap();
-
-    let agent1 = h.register_and_claim(&format!("t3:{thread1}"), &task).await;
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    // Release task back to `open` while the worker's own T3 thread is STILL running.
-    t3.set_running(vec![&thread1]);
-    t3.set_thread_busy(&thread1, true);
-    h.device_client(Some(agent1))
-        .task_action(&task, "release")
-        .await
-        .unwrap();
-
-    h.clock.advance(TimeDelta::seconds(5));
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    // Kept while its own thread runs, with one board note explaining why.
-    assert!(wt1_path.exists());
-    assert!(has_local_branch(&h.repo, &branch));
-    assert_eq!(daemon.state.pending_empty_worktrees.len(), 1);
-    let kept_notes_1 = h
-        .user_client()
-        .task(&task)
-        .await
-        .unwrap()
-        .notes
-        .into_iter()
-        .filter(|n| n.text.contains("kept worker worktree"))
-        .count();
-    assert_eq!(kept_notes_1, 1);
-
-    // Another tick while still running does NOT spam a duplicate note.
-    h.clock.advance(TimeDelta::seconds(10));
-    daemon.reconcile(h.clock.now()).await.unwrap();
-    let kept_notes_2 = h
-        .user_client()
-        .task(&task)
-        .await
-        .unwrap()
-        .notes
-        .into_iter()
-        .filter(|n| n.text.contains("kept worker worktree"))
-        .count();
-    assert_eq!(kept_notes_2, 1);
-
-    // Now the worker thread finishes -> next reconcile cleans up the worktree and branch,
-    // freeing `task/<id>` for the retry worker.
-    t3.set_running(vec![]);
-    t3.set_thread_busy(&thread1, false);
-    h.clock
-        .advance(board::daemon::WORKER_RETRY + TimeDelta::seconds(5));
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    assert!(!wt1_path.exists());
-    assert!(daemon.state.pending_empty_worktrees.is_empty());
-    let detail = h.user_client().task(&task).await.unwrap();
-    assert!(
-        detail
-            .notes
-            .iter()
-            .any(|n| n.text.contains("removed empty worker worktree") && n.text.contains(&branch)),
-        "expected removal note after thread finished: {:?}",
-        detail.notes
-    );
-    let started = t3.started();
-    assert_eq!(started.len(), 2);
-    assert_eq!(
-        started[1].1.as_ref().unwrap().branch,
-        branch,
-        "next worker must reuse freed branch name"
-    );
-}
-
-#[tokio::test]
-async fn push_dispatch_worker_ended_without_claiming_cleans_up_empty_worktree() {
-    let h = TestHarness::start().await;
-    let task = h.create_task("Never claimed worker").await;
-    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
-    let mut daemon = h.make_legacy_daemon(t3.clone());
-
-    daemon.reconcile(h.clock.now()).await.unwrap();
-    let (thread1, wt1_spec, wt1_path) = t3.started()[0].clone();
-    let branch = wt1_spec.unwrap().branch;
-    let wt1_path = wt1_path.unwrap();
-
-    // Agent registers and immediately ends without ever claiming the task.
-    let agent1: AgentId = format!("t3:{thread1}").parse().unwrap();
-    let c = h.device_client(Some(agent1.clone()));
-    c.register(&RegisterAgent {
-        id: agent1.clone(),
-        runtime: Runtime::Claude,
-        device: "mac-test".parse().unwrap(),
-        role: AgentRole::Worker,
-        title: Some("worker".to_owned()),
-        repo: Some(REPO.to_owned()),
-        branch: Some(branch.clone()),
-        cwd: None,
-        native_ids: BTreeMap::new(),
-        forked_from: None,
-
-        parent_agent: None,
-        wakeable: None,
-    })
-    .await
-    .unwrap();
-    c.set_state(
-        &agent1,
-        &AgentStateUpdate {
-            state: AgentState::Ended,
-            paused_until: None,
-            said: None,
-            token_usage: None,
-            stop: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    h.clock.advance(TimeDelta::seconds(5));
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    assert!(!wt1_path.exists());
-    assert!(!has_local_branch(&h.repo, &branch));
-    let detail = h.user_client().task(&task).await.unwrap();
-    assert!(
-        detail
-            .notes
-            .iter()
-            .any(|n| n.text.contains("removed empty worker worktree") && n.text.contains(&branch)),
-        "expected removal note for unclaimed ended worker: {:?}",
-        detail.notes
-    );
-}
-
-#[tokio::test]
-async fn push_dispatch_keeps_dirty_worktree_with_board_note() {
-    let h = TestHarness::start().await;
-    let task = h.create_task("Dirty stopped worker").await;
-    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
-    let mut daemon = h.make_legacy_daemon(t3.clone());
-
-    daemon.reconcile(h.clock.now()).await.unwrap();
-    let (thread1, wt1_spec, wt1_path) = t3.started()[0].clone();
-    let branch = wt1_spec.unwrap().branch;
-    let wt1_path = wt1_path.unwrap();
-
-    let agent1 = h.register_and_claim(&format!("t3:{thread1}"), &task).await;
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    std::fs::write(wt1_path.join("wip.txt"), "uncommitted\n").unwrap();
-    h.device_client(Some(agent1))
-        .task_action(&task, "release")
-        .await
-        .unwrap();
-
-    h.clock.advance(TimeDelta::seconds(5));
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    assert!(wt1_path.exists(), "dirty worktree must be kept");
-    assert!(
-        has_local_branch(&h.repo, &branch),
-        "branch of dirty worktree must be kept"
-    );
-    let detail = h.user_client().task(&task).await.unwrap();
-    assert!(
-        detail.notes.iter().any(|n| {
-            n.text.contains("kept worker worktree")
-                && n.text.contains(&branch)
-                && n.text.contains("uncommitted")
-        }),
-        "expected board note explaining dirty worktree was kept: {:?}",
-        detail.notes
-    );
-}
-
-#[tokio::test]
-async fn push_dispatch_keeps_unpushed_commits_with_board_note() {
-    let h = TestHarness::start().await;
-    let task = h.create_task("Unpushed commit worker").await;
-    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
-    let mut daemon = h.make_legacy_daemon(t3.clone());
-
-    daemon.reconcile(h.clock.now()).await.unwrap();
-    let (thread1, wt1_spec, wt1_path) = t3.started()[0].clone();
-    let branch = wt1_spec.unwrap().branch;
-    let wt1_path = wt1_path.unwrap();
-
-    let agent1 = h.register_and_claim(&format!("t3:{thread1}"), &task).await;
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    // Clean working tree, but 1 local unpushed commit ahead of origin/main.
-    std::fs::write(wt1_path.join("local.txt"), "committed\n").unwrap();
-    git_ok(&wt1_path, &["add", "local.txt"]);
-    git_ok(&wt1_path, &["commit", "-m", "unpushed local work"]);
-
-    h.device_client(Some(agent1))
-        .task_action(&task, "release")
-        .await
-        .unwrap();
-
-    h.clock.advance(TimeDelta::seconds(5));
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    assert!(
-        wt1_path.exists(),
-        "worktree with unpushed commits must be kept"
-    );
-    assert!(
-        has_local_branch(&h.repo, &branch),
-        "branch with unpushed commits must be kept"
-    );
-    let detail = h.user_client().task(&task).await.unwrap();
-    assert!(
-        detail.notes.iter().any(|n| {
-            n.text.contains("kept worker worktree")
-                && n.text.contains(&branch)
-                && n.text.contains("unpushed commit")
-        }),
-        "expected board note explaining unpushed commits: {:?}",
-        detail.notes
-    );
-}
-
-#[tokio::test]
-async fn push_dispatch_keeps_worktree_used_by_another_live_t3_thread() {
-    let h = TestHarness::start().await;
-    let task = h.create_task("Shared worktree live thread").await;
-    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
-    let mut daemon = h.make_legacy_daemon(t3.clone());
-
-    daemon.reconcile(h.clock.now()).await.unwrap();
-    let (thread1, wt1_spec, wt1_path) = t3.started()[0].clone();
-    let branch = wt1_spec.unwrap().branch;
-    let wt1_path = wt1_path.unwrap();
-
-    let agent1 = h.register_and_claim(&format!("t3:{thread1}"), &task).await;
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    // Another live T3 thread is running in the same worktree.
-    let other_thread = "thread:project:p1:other-live";
-    t3.insert_thread(
-        other_thread,
-        ThreadInfo {
-            archived: false,
-            settled: false,
-            pending_requests: 0,
-            has_open_pr: false,
-            has_watched_pr: false,
-            runtime: Runtime::Claude,
-            worktree: Some(wt1_path.clone()),
-            runs: Some(1),
-            busy: true,
-        },
-    );
-    t3.set_running(vec![other_thread]);
-
-    h.device_client(Some(agent1))
-        .task_action(&task, "release")
-        .await
-        .unwrap();
-
-    h.clock.advance(TimeDelta::seconds(5));
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    assert!(
-        wt1_path.exists(),
-        "worktree used by live T3 thread must be kept"
-    );
-    assert!(has_local_branch(&h.repo, &branch));
-    let detail = h.user_client().task(&task).await.unwrap();
-    assert!(
-        detail.notes.iter().any(|n| {
-            n.text.contains("kept worker worktree")
-                && n.text.contains(&branch)
-                && n.text.contains(other_thread)
-        }),
-        "expected board note naming live T3 thread: {:?}",
-        detail.notes
-    );
-}
-
-#[tokio::test]
-async fn push_dispatch_failed_removal_is_recorded_and_does_not_stop_reconcile() {
-    let h = TestHarness::start().await;
-    let task1 = h.create_task("Broken worktree task").await;
-    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
-    let mut daemon = h.make_legacy_daemon(t3.clone());
-
-    daemon.reconcile(h.clock.now()).await.unwrap();
-    let (thread1, wt1_spec, wt1_path) = t3.started()[0].clone();
-    let branch = wt1_spec.unwrap().branch;
-    let wt1_path = wt1_path.unwrap();
-
-    let agent1 = h.register_and_claim(&format!("t3:{thread1}"), &task1).await;
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    // Corrupt `.git` so `git status` fails during removal, and create a second ready task.
-    std::fs::write(
-        wt1_path.join(".git"),
-        "gitdir: /nonexistent/broken/gitdir\n",
-    )
-    .unwrap();
-    let task2 = h.create_task("Second task must still dispatch").await;
-
-    h.device_client(Some(agent1))
-        .task_action(&task1, "release")
-        .await
-        .unwrap();
-
-    h.clock.advance(TimeDelta::seconds(5));
-    // Reconcile MUST succeed despite the failed worktree removal.
-    daemon.reconcile(h.clock.now()).await.unwrap();
-
-    let detail1 = h.user_client().task(&task1).await.unwrap();
-    assert!(
-        detail1.notes.iter().any(|n| {
-            n.text.contains("could not remove empty worker worktree") && n.text.contains(&branch)
-        }),
-        "expected failure board note on task1: {:?}",
-        detail1.notes
-    );
-    let events = std::fs::read_to_string(h.home.state_dir().join("worktree-events.jsonl")).unwrap();
-    assert!(events.contains("\"action\":\"empty_worker_cleanup_failed\""));
-
-    // Second ready task was dispatched in the same reconcile pass.
-    let started = t3.started();
-    assert_eq!(
-        started.len(),
-        2,
-        "reconcile must keep going and start task2"
-    );
-    assert_eq!(
-        started[1].1.as_ref().unwrap().branch,
-        format!("task/{task2}")
-    );
 }
 
 #[tokio::test]
@@ -1201,31 +759,34 @@ async fn pending_empty_worktree_survives_daemon_restart_via_local_db() {
     let h = TestHarness::start().await;
     let task = h.create_task("Restart persistence worker").await;
     let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
-    let mut daemon1 = h.make_legacy_daemon(t3.clone());
+    let t3_runner = Arc::new(T3Runner::new(Arc::new(t3.clone()), h.home.clone()));
+    let mut daemon1 = h.make_pull_daemon(t3.clone(), t3_runner as Arc<dyn Runner>, "t3");
 
+    // Reconcile 1: claims and spawns a T3 worker on `task/<id>`.
     daemon1.reconcile(h.clock.now()).await.unwrap();
     let (thread1, wt1_spec, wt1_path) = t3.started()[0].clone();
     let branch = wt1_spec.unwrap().branch;
     let wt1_path = wt1_path.unwrap();
 
+    // Mark the thread ended with 1 run, but keep another live session (running list) on its
+    // own thread so cleanup defers into `pending_empty_worktrees` in `daemon.db`.
     let agent1 = h.register_and_claim(&format!("t3:{thread1}"), &task).await;
-    daemon1.reconcile(h.clock.now()).await.unwrap();
-
-    // Release while own thread is still running -> queued into daemon.db `pending_empty_worktrees`.
-    t3.set_running(vec![&thread1]);
-    t3.set_thread_busy(&thread1, true);
     h.device_client(Some(agent1))
         .task_action(&task, "release")
         .await
         .unwrap();
+    t3.set_running(vec![&thread1]);
+    t3.set_thread_busy(&thread1, false);
     h.clock.advance(TimeDelta::seconds(5));
-    daemon1.reconcile(h.clock.now()).await.unwrap();
+    daemon1.renew_runs(h.clock.now()).await.unwrap();
+    daemon1.save().unwrap();
     assert_eq!(daemon1.state.pending_empty_worktrees.len(), 1);
     drop(daemon1);
 
     // Restart daemon from the same `Home` (`daemon.db`): pending cleanup is reloaded and
     // removes the empty worktree + branch once the thread stops.
-    let mut daemon2 = h.make_legacy_daemon(t3.clone());
+    let t3_runner2 = Arc::new(T3Runner::new(Arc::new(t3.clone()), h.home.clone()));
+    let mut daemon2 = h.make_pull_daemon(t3.clone(), t3_runner2 as Arc<dyn Runner>, "t3");
     assert_eq!(
         daemon2.state.pending_empty_worktrees.len(),
         1,

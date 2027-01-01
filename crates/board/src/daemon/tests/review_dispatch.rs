@@ -1457,7 +1457,7 @@ async fn pull_dispatch_patch_id_review_carryover_advances_clean_rebase_and_falls
 
 #[tokio::test]
 async fn review_dispatch_paths_ignore_unrelated_pr_urls_and_preserve_own_pr() {
-    use board_proto::{AddNote, EvidenceKind, NoteKind, UpdateTask};
+    use board_proto::{AddNote, EvidenceKind, NoteKind};
 
     let t0: Timestamp = "2026-11-27T10:00:00Z".parse().unwrap();
     let t_after_wait = t0 + TimeDelta::minutes(5);
@@ -1541,7 +1541,7 @@ async fn review_dispatch_paths_ignore_unrelated_pr_urls_and_preserve_own_pr() {
         .unwrap();
 
     let fake_runner = crate::runner::FakeRunner::new("t3");
-    let mut daemon = env.build_daemon(&repo_dir, Config::default(), fake_runner.clone());
+    let daemon = env.build_daemon(&repo_dir, Config::default(), fake_runner.clone());
     let detail_no_pr = env.admin.task(&t_no_pr).await.unwrap();
     let detail_own_pr = env.admin.task(&t_own_pr).await.unwrap();
 
@@ -1643,60 +1643,6 @@ async fn review_dispatch_paths_ignore_unrelated_pr_urls_and_preserve_own_pr() {
         .expect("worker worktree");
     assert_eq!(worker_wt.worktree.base, "origin/main");
     assert!(worker_wt.prior_work.is_none());
-
-    // Path 2: `judge_and_close` -> `start_judge` (legacy push-dispatch review path).
-    env.pr_map
-        .lock()
-        .unwrap()
-        .get_mut(pr_other_url)
-        .unwrap()
-        .merge_state = crate::gh::MergeState::Conflict;
-    let other_detail = env.admin.task(&t_other).await.unwrap();
-    env.admin
-        .update_task(
-            &t_other,
-            &UpdateTask {
-                agent: Some(env.dispatch_id.clone().into()),
-                version: other_detail.task.version,
-                status: Some(TaskStatus::Dropped),
-                ..UpdateTask::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    daemon
-        .judge_and_close(
-            &env.board,
-            &env.dispatch_id,
-            judges::Judging::All,
-            0,
-            t_after_wait,
-        )
-        .await
-        .unwrap();
-    let spawns = fake_runner.spawns();
-    assert_eq!(spawns.len(), 2);
-    let spawn_no_pr = spawns
-        .iter()
-        .find(|s| s.spec.title.contains(t_no_pr.as_str()))
-        .expect("spawn for t_no_pr");
-    let spawn_own_pr = spawns
-        .iter()
-        .find(|s| s.spec.title.contains(t_own_pr.as_str()))
-        .expect("spawn for t_own_pr");
-    assert_eq!(
-        spawn_no_pr.spec.worktree.as_ref().map(|w| w.base.as_str()),
-        Some("origin/main")
-    );
-    assert_eq!(
-        spawn_own_pr.spec.worktree.as_ref().map(|w| w.base.as_str()),
-        Some(format!("origin/{own_branch}").as_str())
-    );
-    assert_eq!(
-        env.admin.task(&t_no_pr).await.unwrap().task.status,
-        TaskStatus::Review
-    );
 }
 
 #[tokio::test]
@@ -2123,8 +2069,8 @@ async fn pull_dispatch_verifies_run_worktree_exists_before_spawning_worker_and_r
         spawns[0].workdir.display()
     );
 
-    // 4. Legacy `start_worker` fails cleanly if the non-git project dir disappears before spawn,
-    //    rolling back `state.workers` and `local_runs` without invoking `runner.spawn`.
+    // 4. `verify_run_workdir_before_spawn` fails cleanly if a non-git project dir disappears
+    //    before spawn, recording a Trail Rule drop without invoking `runner.spawn`.
     let gone_dir = dir.path().join("gone-non-git-project");
     std::fs::create_dir_all(&gone_dir).unwrap();
     let mut legacy_cfg = Config::default();

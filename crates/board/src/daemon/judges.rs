@@ -1,29 +1,11 @@
-//! The dispatcher's judges, merges and finishes on a daemon-dispatch board
-//! (`docs/DESIGN.md`, "Daemon dispatch", Judges, Merging and finishing).
-//!
-//! Each reconcile reads what the board needs judged, and starts a judge thread for each
-//! need while fewer than [`JUDGES_AT_ONCE`] run:
-//! - a task in `review` with no standing `review: pass` gets a review judge, in a worktree
-//!   on the head of its pull request (or on its base branch when already merged);
-//! - pending proposals get a verdict judge per parent task, at most
-//!   [`JUDGE_TASKS_AT_ONCE`] proposals each;
-//! - ready items on the feedback board get a triage judge;
-//! - a board with a goal gets a goal judge once a task was finished and nothing is ready,
-//!   in progress, in review or being judged.
-//!
-//! A home board that is not on autopilot gets the verdict judges alone ([`Judging`]).
-//!
-//! A task in `review` with a standing pass is closed in code: its pull request is read at
-//! most every [`PR_READ_EVERY`], updated when behind, merged once every check passed, and
-//! the task is finished with the judge's summary once the pull request is merged (or the
-//! task has none) and its worker no longer runs.
+//! Shared review/merge judgment helpers, PR advancement, shared-PR merge gates,
+//! deterministic Tier-0/patch-id review helpers, and after-merge worktree prep.
 
 use std::collections::{HashMap, HashSet};
 
 use board_proto::{
-    AskKind, AskStatus, CreateAsk, DeviceName, DeviceStatus, DoneTask, EvidenceKind, Judge,
-    JudgeKind, NewEvidence, Note, RegisterJudge, RunFilter, RunOrigin, SUMMARY_CHARS_MAX,
-    TaskDetail, TaskSize, UpdateTask,
+    AskKind, AskStatus, CreateAsk, DeviceName, EvidenceKind, JudgeKind, NewEvidence, Note,
+    RunFilter, RunOrigin, SUMMARY_CHARS_MAX, TaskDetail, TaskSize, UpdateTask,
 };
 use futures_util::future::join_all;
 
@@ -33,28 +15,6 @@ use crate::gh::{
     Checks, Gh, MergeState, MergeSubmit, PrState, PullRequest, ReviewDecision, Updated,
     pull_request_url, pull_request_url_in, pull_request_urls_in, repo_of,
 };
-
-/// The most judges of one board at work at once; the rest wait, the oldest need first.
-pub const JUDGES_AT_ONCE: usize = 2;
-
-/// The most verdict judges at work at once on all the boards off autopilot together
-/// ([`Judging::Verdicts`]). Such a board can hold hundreds of proposals that waited while
-/// nothing judged them; this keeps that backlog to a part of the device's runs and of the
-/// usage, and leaves the rest to the dispatched boards and the user's threads.
-pub const HOME_VERDICTS_AT_ONCE: usize = 2;
-
-/// The most proposals one verdict judge, or items one triage judge, is started for.
-pub const JUDGE_TASKS_AT_ONCE: usize = 5;
-
-/// How long a task whose judge ended waits for another judge of that kind, unless the task
-/// changed since: a judge that ended without its judgment is not started again at once.
-pub const JUDGE_RETRY: TimeDelta = TimeDelta::minutes(30);
-
-/// How long a judgment waits after a start that made no thread.
-pub const JUDGE_START_RETRY: TimeDelta = TimeDelta::minutes(5);
-
-/// How long a started judge may stay unregistered before the dispatcher gives it up.
-pub const JUDGE_REGISTER_WAIT: TimeDelta = TimeDelta::minutes(10);
 
 /// The shortest time between two reads of one task's pull request.
 pub const PR_READ_EVERY: TimeDelta = TimeDelta::minutes(2);
@@ -154,22 +114,6 @@ pub struct JudgeRun {
     /// `after merge:` acceptance checks after the PR merged (or `pr: none`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_merge: bool,
-}
-
-impl JudgeRun {
-    fn same(&self, other: &JudgeRun) -> bool {
-        self.board == other.board
-            && self.title == other.title
-            && self.started_at == other.started_at
-    }
-
-    fn names(&self) -> String {
-        if self.tasks.is_empty() {
-            return self.board.to_string();
-        }
-        let tasks: Vec<&str> = self.tasks.iter().map(TaskId::as_str).collect();
-        tasks.join(", ")
-    }
 }
 
 /// A task (or, for a goal review, a board) whose judge ended: no judge of that kind starts
@@ -401,124 +345,6 @@ pub(super) fn lenient_merges<'de, D: serde::Deserializer<'de>>(
     ))
 }
 
-/// What a reconcile does for a board's judgments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Judging {
-    /// Every judge the board needs, and its reviewed tasks closed: a board this device
-    /// dispatches.
-    All,
-    /// Verdict judges for the pending proposals, and nothing else: an active home board
-    /// that is not on autopilot (the user's choice, ask #171 of agent-board-491).
-    Verdicts,
-}
-
-/// Whether a review judge is running the initial pre-merge review or the post-merge
-/// check pass after the PR merged (or `pr: none`).
-#[derive(Debug, Clone)]
-enum ReviewMode {
-    PreMerge {
-        /// Candidate pull request URLs extracted from the task's notes and evidence, newest
-        /// first.
-        pr_candidates: Vec<NotedPrCandidate>,
-        /// Whether the current review attempt's notes explicitly declare `pr: none`.
-        no_code: bool,
-        /// The branch the dispatcher gave the worker (`task/<id>` or its time-suffixed
-        /// form), tried on `origin` when no PR is recorded yet.
-        worker_branch: Option<String>,
-        /// When the task last moved to `review`.
-        parked_at: Timestamp,
-        /// Whether this review round already has an in-place re-review void, so
-        /// `REVIEW_PR_WAIT` should be bypassed immediately.
-        skip_pr_wait: bool,
-    },
-    AfterMerge {
-        /// The pull request URL recorded on the task, if any.
-        pr: Option<String>,
-        /// Base branch recorded in the dispatcher's merged handoff note, if any.
-        base_ref: Option<String>,
-        /// Merge commit SHA recorded in the dispatcher's merged handoff note, if any.
-        merge_commit: Option<String>,
-    },
-}
-
-/// Extra context needed to choose the worktree base and brief for a review judge.
-#[derive(Debug, Clone)]
-struct ReviewWant {
-    mode: ReviewMode,
-}
-
-/// Information returned by `close_reviewed` when a merged (or `pr: none`) task still has
-/// `after merge:` checks that require an after-merge review judge.
-#[derive(Debug, Clone)]
-struct AfterMergeHandoff {
-    pr: Option<String>,
-    base_ref: Option<String>,
-    merge_commit: Option<String>,
-}
-
-/// Whether `start_judge` actually launched a judge thread, deferred it for a tick, or
-/// deterministically bounced a conflicting PR back to `open` without spawning a judge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StartOutcome {
-    Started,
-    Waited,
-    Bounced,
-}
-
-/// A judgment the board needs.
-#[derive(Debug, Clone)]
-struct Want {
-    kind: JudgeKind,
-    expedited: bool,
-    tasks: Vec<TaskId>,
-    title: String,
-    /// Since when it has waited: the oldest goes first.
-    since: Timestamp,
-    /// Effective target repository for multi-repo Verdict batches.
-    target_repo: Option<String>,
-    /// Present for [`JudgeKind::Review`].
-    review: Option<ReviewWant>,
-}
-
-/// The judges at work on a board.
-struct AtWork {
-    count: usize,
-    tasks: Vec<(JudgeKind, TaskId)>,
-}
-
-impl AtWork {
-    /// The server's running judges, and the runs it does not know yet.
-    fn of(listed: &[Judge], runs: &[JudgeRun], slug: &BoardSlug) -> Self {
-        let registered = listed.iter().filter(|j| j.running);
-        let starting = runs.iter().filter(|r| r.board == *slug && !r.registered);
-        let mut tasks: Vec<(JudgeKind, TaskId)> = registered
-            .clone()
-            .flat_map(|j| j.tasks.iter().map(|t| (j.kind, t.clone())))
-            .collect();
-        tasks.extend(
-            starting
-                .clone()
-                .flat_map(|r| r.tasks.iter().map(|t| (r.kind, t.clone()))),
-        );
-        Self {
-            count: registered.count() + starting.count(),
-            tasks,
-        }
-    }
-
-    fn judges(&self, kind: JudgeKind, task: &TaskId) -> bool {
-        self.tasks.iter().any(|(k, t)| *k == kind && t == task)
-    }
-
-    fn running_tasks(&self, kind: JudgeKind) -> BTreeSet<TaskId> {
-        self.tasks
-            .iter()
-            .filter(|(k, _)| *k == kind)
-            .map(|(_, t)| t.clone())
-            .collect()
-    }
-}
-
 /// What the review notes of a task say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReviewVerdict {
@@ -571,22 +397,6 @@ fn after_review(text: &str) -> Option<&str> {
         }
     }
     Some(text.strip_prefix("review:")?.trim_start())
-}
-
-/// Where the review of a task in `review` stands.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Reviewed<'a> {
-    /// A judge passed it, and nothing changed since: the dispatcher merges (if needed)
-    /// and finishes it, or hands off to an after-merge review judge if `after merge:`
-    /// checks are listed.
-    Passed(&'a Note),
-    /// A judge passed it with `after merge:` checks and the dispatcher already recorded
-    /// the merge (`AFTER_MERGE_READY_NOTE`): an after-merge review judge runs next.
-    NeedsAfterMerge(&'a Note),
-    /// The dispatcher withdrew its pass and has not set it `open` yet.
-    Withdrawn,
-    /// It waits for a review judge.
-    Waits,
 }
 
 /// The start of the note the dispatcher adds for the review judge it started.
@@ -760,48 +570,6 @@ pub(crate) struct AfterMergeReadyInfo {
     pub base_ref: Option<String>,
 }
 
-/// The standing review of `detail`'s task: its newest authoritative `review:` decision
-/// note. A pass stands only when a review judge that `dispatcher` started for the task
-/// wrote it, as the dispatcher's own note on the task names it, and the task has not
-/// moved to `review` again since. A `review: void` is accepted only from a dispatcher
-/// (`dispatch:<device>`).
-fn reviewed<'a>(detail: &'a TaskDetail, dispatcher: &AgentId) -> Reviewed<'a> {
-    let newest = detail
-        .notes
-        .iter()
-        .rev()
-        .find_map(|n| decision_review_verdict(n).map(|verdict| (n, verdict)));
-    let Some((note, verdict)) = newest else {
-        return Reviewed::Waits;
-    };
-    let parked_again = detail
-        .history
-        .iter()
-        .any(|e| invalidates_review_pass(e) && e.at > note.at);
-    if parked_again {
-        return Reviewed::Waits;
-    }
-    let judge = format!("(agent {})", note.agent);
-    let by_judge = detail.task.owner.as_ref() != Some(&note.agent)
-        && detail.notes.iter().any(|n| {
-            n.agent == *dispatcher && n.text.starts_with(JUDGE_NOTE) && n.text.ends_with(&judge)
-        });
-    match verdict {
-        ReviewVerdict::Pass if by_judge => {
-            if !after_merge_checks(&note.text).is_empty()
-                && has_after_merge_ready_note_after(detail, note.id)
-            {
-                Reviewed::NeedsAfterMerge(note)
-            } else {
-                Reviewed::Passed(note)
-            }
-        }
-        ReviewVerdict::Void if is_rereview_void_note(note) => Reviewed::Waits,
-        ReviewVerdict::Void => Reviewed::Withdrawn,
-        ReviewVerdict::Pass | ReviewVerdict::Fail => Reviewed::Waits,
-    }
-}
-
 /// A `<name>: <value>` line of a pass note, as `prompts/judges/review.md` asks for them.
 fn tagged<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let line = line.trim().trim_start_matches(['-', '*']).trim_start();
@@ -884,63 +652,6 @@ fn text_mentions_head_sha(text: &str, head_oid: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
         .filter_map(normalize_hex_sha)
         .any(|tok| same_head_sha(tok, target))
-}
-
-/// Classifies a substantive `verdict:` decision note into an accept (`true`) or decline
-/// (`false`) vote, ignoring non-decisive notes such as `"No verdict yet"` or
-/// `"verdict: pending"`.
-fn legacy_verdict_vote(note: &Note) -> Option<bool> {
-    if note.kind != NoteKind::Decision {
-        return None;
-    }
-    let mut s = note.text.trim_start();
-    if let Some(rest) = s.strip_prefix("decision:") {
-        s = rest.trim_start();
-    }
-    let lower = s.to_ascii_lowercase();
-    let rest = lower.strip_prefix("verdict:")?.trim_start();
-    if rest.starts_with("accept") {
-        Some(true)
-    } else if rest.starts_with("tentative decline")
-        || rest.starts_with("tentative cut")
-        || rest.starts_with("decline")
-        || rest.starts_with("merge")
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// Whether the ended verdict judge left `detail` awaiting a 2nd independent judge or a 3rd
-/// tie-breaking judge (so it must not be held indefinitely).
-fn legacy_verdict_needs_another_judge(
-    detail: &TaskDetail,
-    started_at: Timestamp,
-    run_agent: Option<&AgentId>,
-) -> bool {
-    let mut before: HashMap<&AgentId, bool> = HashMap::new();
-    let mut during: HashMap<&AgentId, bool> = HashMap::new();
-    for note in &detail.notes {
-        let Some(accept) = legacy_verdict_vote(note) else {
-            continue;
-        };
-        let in_run = note.at >= started_at && run_agent.is_none_or(|a| *a == note.agent);
-        if in_run {
-            during.insert(&note.agent, accept);
-        } else {
-            before.insert(&note.agent, accept);
-        }
-    }
-    if !during.keys().any(|a| !before.contains_key(a)) {
-        return false;
-    }
-    let mut combined = before;
-    combined.extend(during);
-    let total = combined.len();
-    let accepts = combined.values().filter(|&&a| a).count();
-    let declines = combined.values().filter(|&&a| !a).count();
-    total == 1 || (total == 2 && accepts == 1 && declines == 1)
 }
 
 /// Whether `note` is a verdict, triage, or goal-review decision note rather than work or
@@ -2434,1151 +2145,7 @@ pub(crate) fn passed_summary(pass: &str) -> String {
     cut
 }
 
-fn retry_key(kind: JudgeKind, task: &TaskId) -> String {
-    format!("{}:{task}", brief_kind(kind).as_str())
-}
-
-fn after_merge_retry_key(task: &TaskId) -> String {
-    format!("after-merge:{task}")
-}
-
-fn goal_key(slug: &BoardSlug) -> String {
-    format!("goal:{slug}")
-}
-
-fn brief_kind(kind: JudgeKind) -> crate::brief::JudgeKind {
-    match kind {
-        JudgeKind::Review => crate::brief::JudgeKind::Review,
-        JudgeKind::Verdict => crate::brief::JudgeKind::Verdict,
-        JudgeKind::Goal => crate::brief::JudgeKind::Goal,
-        JudgeKind::Triage => crate::brief::JudgeKind::Triage,
-    }
-}
-
 impl Daemon {
-    /// Follows the judges started on `board`, closes its reviewed tasks, and starts the
-    /// judges it needs. `in_progress` is how many tasks hold a slot. With
-    /// [`Judging::Verdicts`] it follows the judges, starts verdict judges, and reads and
-    /// changes nothing else of the board.
-    pub(super) async fn judge_and_close(
-        &mut self,
-        board: &Board,
-        agent: &AgentId,
-        judging: Judging,
-        in_progress: usize,
-        now: Timestamp,
-    ) -> Result<()> {
-        let slug = &board.slug;
-        let all = judging == Judging::All;
-        let (repo_key, project) = self.host_project(board)?;
-        let client = self.client().with_agent(Some(agent.clone()));
-        self.settle_judge_starts(board, &client, &project, now)
-            .await;
-        let listed = client
-            .judges(slug)
-            .await
-            .context("listing the board's judges")?;
-        self.end_judges(slug, &client, &listed, now).await;
-        // Off autopilot no lease gives the board to one device: the home device whose
-        // verdict judge is at work has its proposals, and the server refuses another's.
-        if !all && listed.iter().any(|j| j.registered_by != *agent) {
-            return self.save();
-        }
-        self.state
-            .judge_retry
-            .retain(|_, retry| retry.hold_until_changed || retry.until > now);
-        let at_work = AtWork::of(&listed, &self.state.judges, slug);
-        let mut wants = Vec::new();
-
-        let in_review: Vec<Task> = if all {
-            client
-                .tasks(&TaskQuery {
-                    board: Some(slug.clone()),
-                    status: Some(TaskStatus::Review),
-                    limit: Some(board_proto::TASKS_LIMIT_MAX),
-                    ..TaskQuery::default()
-                })
-                .await
-                .context("listing the tasks in review")?
-                .into_iter()
-                .filter(|t| t.status == TaskStatus::Review)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.state
-            .merges
-            .retain(|task, _| task.board() != *slug || in_review.iter().any(|t| t.id == *task));
-        let mut review_lease_repos: BTreeMap<TaskId, Vec<String>> = BTreeMap::new();
-        for task in &in_review {
-            if at_work.judges(JudgeKind::Review, &task.id) {
-                continue;
-            }
-            let detail = match client.task(&task.id).await {
-                Ok(detail) => detail,
-                Err(err) => {
-                    tracing::warn!("reading {} in review: {err:#}", task.id);
-                    continue;
-                }
-            };
-            let lease_repos = board_proto::lease_repos_from_history(&detail.history);
-            review_lease_repos.insert(task.id.clone(), lease_repos.clone());
-            match reviewed(&detail, agent) {
-                Reviewed::Passed(pass) => {
-                    let task_project = match self.host_project_for_run_with_leases(
-                        board,
-                        Some(&detail.task),
-                        &lease_repos,
-                    ) {
-                        Ok((_, p)) => p,
-                        Err(missing) => {
-                            let detail_msg = missing.detail().to_owned();
-                            self.record_drop(
-                                "review_close_missing_project",
-                                Some(slug),
-                                Some(&task.id),
-                                Some(agent),
-                                &detail_msg,
-                                serde_json::json!({
-                                    "task": task.id,
-                                    "error": detail_msg,
-                                }),
-                                now,
-                            );
-                            tracing::warn!(
-                                "{slug}: skipping close_reviewed for {}: {detail_msg}",
-                                task.id
-                            );
-                            continue;
-                        }
-                    };
-                    let running_reviews = at_work.running_tasks(JudgeKind::Review);
-                    match self
-                        .close_reviewed(
-                            board,
-                            agent,
-                            &client,
-                            &task_project,
-                            &detail,
-                            pass,
-                            &running_reviews,
-                            now,
-                        )
-                        .await
-                    {
-                        Ok(Some(handoff)) => {
-                            if !self.judge_waits(&after_merge_retry_key(&task.id), task) {
-                                wants.push(Want {
-                                    kind: JudgeKind::Review,
-                                    expedited: task.expedited,
-                                    tasks: vec![task.id.clone()],
-                                    title: format!("after-merge {} {}", task.id, task.title),
-                                    since: task.updated_at,
-                                    target_repo: None,
-                                    review: Some(ReviewWant {
-                                        mode: ReviewMode::AfterMerge {
-                                            pr: handoff.pr,
-                                            base_ref: handoff.base_ref,
-                                            merge_commit: handoff.merge_commit,
-                                        },
-                                    }),
-                                });
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            tracing::warn!("closing {}: {err:#}", task.id);
-                        }
-                    }
-                }
-                Reviewed::NeedsAfterMerge(pass) => {
-                    if board.deploy_mode == board_proto::DeployMode::Manual {
-                        let task_project = match self.host_project_for_run_with_leases(
-                            board,
-                            Some(&detail.task),
-                            &lease_repos,
-                        ) {
-                            Ok((_, p)) => p,
-                            Err(missing) => {
-                                let detail_msg = missing.detail().to_owned();
-                                self.record_drop(
-                                    "review_close_missing_project",
-                                    Some(slug),
-                                    Some(&task.id),
-                                    Some(agent),
-                                    &detail_msg,
-                                    serde_json::json!({
-                                        "task": task.id,
-                                        "error": detail_msg,
-                                    }),
-                                    now,
-                                );
-                                tracing::warn!(
-                                    "{slug}: skipping close_reviewed for {}: {detail_msg}",
-                                    task.id
-                                );
-                                continue;
-                            }
-                        };
-                        let running_reviews = at_work.running_tasks(JudgeKind::Review);
-                        if let Err(err) = self
-                            .close_reviewed(
-                                board,
-                                agent,
-                                &client,
-                                &task_project,
-                                &detail,
-                                pass,
-                                &running_reviews,
-                                now,
-                            )
-                            .await
-                        {
-                            tracing::warn!("closing {}: {err:#}", task.id);
-                        }
-                        continue;
-                    }
-                    if self.judge_waits(&after_merge_retry_key(&task.id), task) {
-                        continue;
-                    }
-                    let info = after_merge_ready_info(&detail, pass.id);
-                    let pr =
-                        info.as_ref().and_then(|i| i.pr_url.clone()).or_else(|| {
-                            match passed_pr(&detail, pass, &board.repos) {
-                                PassedPr::Url(url) => Some(url),
-                                _ => None,
-                            }
-                        });
-                    wants.push(Want {
-                        kind: JudgeKind::Review,
-                        expedited: task.expedited,
-                        tasks: vec![task.id.clone()],
-                        title: format!("after-merge {} {}", task.id, task.title),
-                        since: task.updated_at,
-                        target_repo: None,
-                        review: Some(ReviewWant {
-                            mode: ReviewMode::AfterMerge {
-                                pr,
-                                base_ref: info.as_ref().and_then(|i| i.base_ref.clone()),
-                                merge_commit: info.as_ref().and_then(|i| i.merge_commit.clone()),
-                            },
-                        }),
-                    });
-                }
-                Reviewed::Withdrawn => {
-                    if let Err(err) = client.task_action(&task.id, "release").await {
-                        tracing::warn!("setting {} open: {err:#}", task.id);
-                    }
-                }
-                Reviewed::Waits => {
-                    if self.judge_waits(&retry_key(JudgeKind::Review, &task.id), task) {
-                        continue;
-                    }
-                    let no_code = noted_pr_none(&detail, &board.repos);
-                    let pr_candidates = if no_code {
-                        Vec::new()
-                    } else {
-                        noted_pr_candidates(&detail, &board.repos)
-                    };
-                    let worker_branch = if !no_code {
-                        match noted_worker_branch(&detail) {
-                            Some(branch) => branch,
-                            None => match self.state.workers.get(&task.id) {
-                                Some(worker) => worker.branch.clone(),
-                                None => Some(crate::worktree::worker_branch(&task.id)),
-                            },
-                        }
-                    } else {
-                        None
-                    };
-                    wants.push(Want {
-                        kind: JudgeKind::Review,
-                        expedited: task.expedited,
-                        tasks: vec![task.id.clone()],
-                        title: format!("review {} {}", task.id, task.title),
-                        since: task.updated_at,
-                        target_repo: None,
-                        review: Some(ReviewWant {
-                            mode: ReviewMode::PreMerge {
-                                pr_candidates,
-                                no_code,
-                                worker_branch,
-                                parked_at: parked_in_review_at(&detail),
-                                skip_pr_wait: has_rereview_void_since(
-                                    &detail,
-                                    review_round_started_at(&detail),
-                                ),
-                            },
-                        }),
-                    });
-                }
-            }
-        }
-
-        // Neither list needs the other, so both are read at once. A failure of the first is
-        // the one reported, as when they were read in turn.
-        let proposals = TaskQuery {
-            board: Some(slug.clone()),
-            proposal: Some(true),
-            limit: Some(board_proto::TASKS_LIMIT_MAX),
-            ..TaskQuery::default()
-        };
-        let ready = TaskQuery {
-            board: Some(slug.clone()),
-            ready: Some(true),
-            proposal: Some(false),
-            limit: Some(board_proto::TASKS_LIMIT_MAX),
-            ..TaskQuery::default()
-        };
-        // The ready tasks serve the triage and the goal review alone.
-        let ready = async {
-            if all {
-                client.tasks(&ready).await
-            } else {
-                Ok(Vec::new())
-            }
-        };
-        let (proposals, ready) = tokio::join!(client.tasks(&proposals), ready);
-        let proposals = proposals.context("listing the pending proposals")?;
-        let ready = ready.context("listing the ready tasks")?;
-        self.refresh_verdict_holds(slug, &proposals, &client).await;
-        let pending_proposals: Vec<&Task> = proposals.iter().filter(|t| is_proposal(t)).collect();
-        let mut verdict_lease_repos: BTreeMap<TaskId, Vec<String>> = BTreeMap::new();
-        if board.repos.len() > 1 {
-            let need_leases: Vec<&TaskId> = pending_proposals
-                .iter()
-                .filter(|p| p.repo.is_none())
-                .map(|p| &p.id)
-                .collect();
-            let details = join_all(need_leases.iter().map(|tid| client.task(tid))).await;
-            for (tid, res) in need_leases.into_iter().zip(details) {
-                match res {
-                    Ok(detail) => {
-                        let repos = board_proto::lease_repos_from_history(&detail.history);
-                        if !repos.is_empty() {
-                            verdict_lease_repos.insert(tid.clone(), repos);
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!("reading proposal {tid} lease history: {err:#}");
-                    }
-                }
-            }
-        }
-        let mut by_parent_repo: BTreeMap<(Option<TaskId>, Option<String>), Vec<&Task>> =
-            BTreeMap::new();
-        for proposal in pending_proposals {
-            let repo_bucket = if board.repos.len() > 1 {
-                let lease_repos = verdict_lease_repos
-                    .get(&proposal.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                board_proto::resolve_task_repo(
-                    proposal.repo.as_deref(),
-                    &board.repos,
-                    &proposal.title,
-                    &proposal.body,
-                    &proposal.acceptance,
-                    lease_repos,
-                )
-                .map(std::borrow::Cow::into_owned)
-            } else {
-                None
-            };
-            by_parent_repo
-                .entry((proposal.parent.clone(), repo_bucket))
-                .or_default()
-                .push(proposal);
-        }
-        for ((parent, repo_bucket), group) in by_parent_repo {
-            // One judge per (parent task, effective target repo) at a time.
-            if group
-                .iter()
-                .any(|t| at_work.judges(JudgeKind::Verdict, &t.id))
-            {
-                continue;
-            }
-            let under = parent.map_or_else(|| "no parent".to_owned(), |p| format!("under {p}"));
-            let (mut exp_group, mut norm_group): (Vec<&Task>, Vec<&Task>) =
-                group.into_iter().partition(|t| t.expedited);
-            exp_group.sort_by_key(|t| t.created_at);
-            norm_group.sort_by_key(|t| t.created_at);
-            for (is_expedited, sub) in [(true, exp_group), (false, norm_group)] {
-                let batch: Vec<&Task> = sub
-                    .into_iter()
-                    .filter(|t| !self.judge_waits(&retry_key(JudgeKind::Verdict, &t.id), t))
-                    .take(JUDGE_TASKS_AT_ONCE)
-                    .collect();
-                let Some(first) = batch.first() else {
-                    continue;
-                };
-                wants.push(Want {
-                    kind: JudgeKind::Verdict,
-                    expedited: is_expedited,
-                    title: format!("verdict {} ({under})", first.id),
-                    since: first.created_at,
-                    tasks: batch.iter().map(|t| t.id.clone()).collect(),
-                    target_repo: repo_bucket.clone(),
-                    review: None,
-                });
-                break;
-            }
-        }
-
-        if all && self.triages(slug) {
-            let mut items: Vec<&Task> = ready
-                .iter()
-                .filter(|t| t.ready && t.feedback.is_some())
-                .filter(|t| !at_work.judges(JudgeKind::Triage, &t.id))
-                .collect();
-            items.sort_by_key(|t| t.created_at);
-            items.retain(|t| !self.judge_waits(&retry_key(JudgeKind::Triage, &t.id), t));
-            let (exp_items, norm_items): (Vec<&Task>, Vec<&Task>) =
-                items.into_iter().partition(|t| t.expedited);
-            for item in exp_items {
-                wants.push(Want {
-                    kind: JudgeKind::Triage,
-                    expedited: true,
-                    title: format!("triage {}", item.id),
-                    since: item.created_at,
-                    tasks: vec![item.id.clone()],
-                    target_repo: None,
-                    review: None,
-                });
-            }
-            for batch in norm_items.chunks(JUDGE_TASKS_AT_ONCE) {
-                wants.push(Want {
-                    kind: JudgeKind::Triage,
-                    expedited: false,
-                    title: format!("triage {}", batch[0].id),
-                    since: batch[0].created_at,
-                    tasks: batch.iter().map(|t| t.id.clone()).collect(),
-                    target_repo: None,
-                    review: None,
-                });
-            }
-        }
-
-        // The goal review comes last: once a task was finished and the board is at rest.
-        let work_left = ready
-            .iter()
-            .any(|t| t.ready && t.auto && t.feedback.is_none());
-        if all
-            && !board.goal.trim().is_empty()
-            && let Some(last_done) = self.state.goal_due.get(slug)
-            && in_progress == 0
-            && !work_left
-            && in_review.is_empty()
-            && wants.is_empty()
-            && at_work.count == 0
-            && !self.state.judge_retry.contains_key(&goal_key(slug))
-        {
-            wants.push(Want {
-                kind: JudgeKind::Goal,
-                expedited: false,
-                tasks: last_done.iter().cloned().collect(),
-                title: format!("goal review {slug}"),
-                since: now,
-                target_repo: None,
-                review: None,
-            });
-        }
-
-        // The board asks again below if it still wants one of the device's slots.
-        let mut waited = self.turns(judging).take(slug);
-        // Hard usage limits (usage_stop_at or weekly hard reserve) hold every judge; the
-        // soft daily pace limit (0) holds verdict/triage/goal judges while letting review
-        // judges finish already-completed work (ask #203 / agent-board-618).
-        if self.usage_holds_hard(slug, now) {
-            self.hold_ended("usage_hold", &format!("judge {slug}"));
-            let hold_key = format!("usage_hold judge_hard {slug}");
-            if !self.state.holds.contains_key(&hold_key) {
-                self.record_drop(
-                    "usage_hold",
-                    Some(slug),
-                    None,
-                    Some(agent),
-                    &format!(
-                        "usage hard limit holds judge dispatch on {slug} (usage_stop_at={})",
-                        board.usage_stop_at
-                    ),
-                    serde_json::json!({
-                        "kind": "judge_hard",
-                        "board": slug,
-                        "usage_stop_at": board.usage_stop_at,
-                    }),
-                    now,
-                );
-                self.state.holds.insert(hold_key, now);
-            }
-            return self.save_at(now);
-        }
-        self.hold_ended("usage_hold", &format!("judge_hard {slug}"));
-        if self.usage_holds(slug, now) {
-            let before = wants.len();
-            wants.retain(|w| {
-                w.kind == JudgeKind::Review
-                    || (all
-                        && w.expedited
-                        && matches!(w.kind, JudgeKind::Triage | JudgeKind::Verdict))
-            });
-            let held_non_review = wants.len() < before;
-            if held_non_review {
-                let hold_key = format!("usage_hold judge {slug}");
-                if !self.state.holds.contains_key(&hold_key) {
-                    self.record_drop(
-                        "usage_hold",
-                        Some(slug),
-                        None,
-                        Some(agent),
-                        &format!(
-                            "usage pace holds non-review judge dispatch on {slug} (usage_stop_at={})",
-                            board.usage_stop_at
-                        ),
-                        serde_json::json!({
-                            "kind": "judge",
-                            "board": slug,
-                            "usage_stop_at": board.usage_stop_at,
-                            "soft_pace_only": true,
-                        }),
-                        now,
-                    );
-                    self.state.holds.insert(hold_key, now);
-                }
-            }
-            if wants.is_empty() {
-                return self.save_at(now);
-            }
-        } else {
-            self.hold_ended("usage_hold", &format!("judge {slug}"));
-        }
-        wants.sort_by_key(|w| (!w.expedited, w.since));
-        let free = JUDGES_AT_ONCE.saturating_sub(at_work.count);
-        if wants.len() > free {
-            tracing::debug!(
-                "{slug}: {} judgments wait for one of the {JUDGES_AT_ONCE} judges at once",
-                wants.len() - free
-            );
-        }
-        // A start that fails leaves its slot to the next judgment that waits.
-        let mut started = 0;
-        for want in wants {
-            if started == free {
-                break;
-            }
-            // The device's limit holds across boards, and the board that waited longest
-            // for a slot gets the next one.
-            self.read_running().await;
-            self.sync_resource_ledger(now);
-            let flat_limit = self.daemon_run_limit();
-            let verdicts = self.home_verdict_runs();
-            let capped = !all && verdicts >= HOME_VERDICTS_AT_ONCE;
-            let needed_units = device::cost_units_for_judge(want.kind);
-            let weighted_mode = self.ctx.config.weight_units.is_some();
-            let weighted_held = self.weighted_full(needed_units);
-            let flat_held = !weighted_mode && self.runs() >= flat_limit;
-            let full = self.load_unknown().is_some() || flat_held || weighted_held;
-            if capped || full || self.turns(judging).another_first(slug, waited) {
-                // The limit that holds it, and that limit's numbers. Off autopilot, a
-                // board that waits its turn while the device has a free run waits for
-                // the boards that this cap held before it.
-                let (limit, of, cause) = if capped || (!all && !full) {
-                    let cause = format!(
-                        "{verdicts} verdict judges run on the boards that are not on autopilot"
-                    );
-                    let of = "verdict judges at once of the boards that are not on autopilot";
-                    (HOME_VERDICTS_AT_ONCE, of, cause)
-                } else if weighted_mode || (!flat_held && weighted_held) {
-                    let (max_units, cause) = self.weighted_load(needed_units);
-                    (max_units, "weight units of this device", cause)
-                } else {
-                    (flat_limit, "runs of this device", self.load())
-                };
-                if self.turns(judging).wait(slug, waited, now) {
-                    tracing::info!(
-                        "{slug}: `{}` waits for one of the {limit} {of}; {cause}",
-                        want.title
-                    );
-                }
-                // A held judge gets no note, since a note on an owned task wakes its
-                // owner: the device's trail file is its record.
-                self.record_hold("judge", slug, &want.title, limit, &cause, now);
-                break;
-            }
-            let names = want.title.clone();
-            let (judge_repo_key, judge_project) =
-                if matches!(want.kind, JudgeKind::Review | JudgeKind::Verdict)
-                    && let Some(tid) = want.tasks.first()
-                {
-                    let (target_task, lease_repos, kind_name) = match want.kind {
-                        JudgeKind::Review => (
-                            in_review.iter().find(|t| t.id == *tid),
-                            review_lease_repos
-                                .get(tid)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]),
-                            "review",
-                        ),
-                        JudgeKind::Verdict => (
-                            proposals.iter().find(|t| t.id == *tid),
-                            verdict_lease_repos
-                                .get(tid)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]),
-                            "verdict",
-                        ),
-                        _ => unreachable!(),
-                    };
-                    match self.host_project_for_run_target(
-                        board,
-                        want.target_repo.as_deref(),
-                        target_task,
-                        lease_repos,
-                    ) {
-                        Ok(found) => found,
-                        Err(missing) => {
-                            let detail_msg = missing.detail().to_owned();
-                            self.record_drop(
-                                "judge_missing_project",
-                                Some(slug),
-                                Some(tid),
-                                Some(agent),
-                                &detail_msg,
-                                serde_json::json!({
-                                    "kind": kind_name,
-                                    "task": tid,
-                                    "title": names,
-                                    "error": detail_msg,
-                                }),
-                                now,
-                            );
-                            tracing::warn!(
-                                "{slug}: skipping {kind_name} judge `{names}`: {detail_msg}"
-                            );
-                            continue;
-                        }
-                    }
-                } else {
-                    (repo_key.clone(), project.clone())
-                };
-            match self
-                .start_judge(
-                    board,
-                    &client,
-                    judge_repo_key.as_deref(),
-                    &judge_project,
-                    want,
-                    now,
-                )
-                .await
-            {
-                Ok(StartOutcome::Started) => {
-                    self.hold_ended("judge", &names);
-                    self.hold_ended("review_wait", &names);
-                    started += 1;
-                    // Served: a further judge of this board waits behind the others.
-                    waited = None;
-                }
-                Ok(StartOutcome::Waited) => {}
-                Ok(StartOutcome::Bounced) => {
-                    self.hold_ended("judge", &names);
-                    self.hold_ended("review_wait", &names);
-                }
-                Err(err) => {
-                    self.hold_ended("judge", &names);
-                    self.hold_ended("review_wait", &names);
-                    tracing::warn!("starting the judge `{names}`: {err:#}");
-                    if let Some(refusal) = crate::worktree::privacy_refusal(&err) {
-                        let repo_keys =
-                            super::repo_keys_for_run(judge_repo_key.as_deref(), board, None);
-                        self.record_tcc_repo_backoff(
-                            &board.slug,
-                            None,
-                            None,
-                            &repo_keys,
-                            &judge_project,
-                            &refusal.detail,
-                            now,
-                        );
-                        if judging == Judging::All {
-                            self.release(&board.slug).await;
-                            self.dispatch_renewed.remove(&board.slug);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        self.save()
-    }
-
-    /// The queue of the boards that wait for a judge's slot: the boards off autopilot
-    /// have their own.
-    fn turns(&mut self, judging: Judging) -> &mut device::Turns {
-        match judging {
-            Judging::All => &mut self.judge_turns,
-            Judging::Verdicts => &mut self.verdict_turns,
-        }
-    }
-
-    /// Whether `task` still waits out the retry of `key`: its judge ended less than
-    /// [`JUDGE_RETRY`] ago and the task has not changed since (or, for a held verdict
-    /// proposal, until the proposal or a blocker changes).
-    fn judge_waits(&self, key: &str, task: &Task) -> bool {
-        self.state.judge_retry.get(key).is_some_and(|retry| {
-            retry.updated_at.is_none_or(|at| at == task.updated_at)
-                && (!retry.hold_until_changed || retry.blockers == task.blockers)
-        })
-    }
-
-    /// Re-evaluates persistent verdict holds on `slug` against the current pending proposal
-    /// list, releasing any proposal that changed (body/fields, blockers, new note, or an
-    /// undone blocker becoming done/dropped) and pruning holds for proposals no longer pending.
-    async fn refresh_verdict_holds(
-        &mut self,
-        slug: &BoardSlug,
-        proposals: &[Task],
-        client: &Client,
-    ) {
-        let pending_ids: HashSet<&TaskId> = proposals
-            .iter()
-            .filter(|t| is_proposal(t))
-            .map(|t| &t.id)
-            .collect();
-        self.state.judge_retry.retain(|key, retry| {
-            if !retry.hold_until_changed {
-                return true;
-            }
-            let Some(raw) = key.strip_prefix("verdict:") else {
-                return true;
-            };
-            let Ok(tid) = raw.parse::<TaskId>() else {
-                return true;
-            };
-            if tid.board() != *slug {
-                return true;
-            }
-            pending_ids.contains(&tid)
-        });
-
-        let mut to_clear: Vec<String> = Vec::new();
-        for proposal in proposals.iter().filter(|t| is_proposal(t)) {
-            let key = retry_key(JudgeKind::Verdict, &proposal.id);
-            let Some(retry) = self.state.judge_retry.get(&key).cloned() else {
-                continue;
-            };
-            if !retry.hold_until_changed {
-                continue;
-            }
-            if retry.updated_at.is_some_and(|at| at != proposal.updated_at)
-                || retry.blockers != proposal.blockers
-            {
-                to_clear.push(key);
-                continue;
-            }
-            if let Ok(detail) = client.task(&proposal.id).await {
-                let newest_note = detail.notes.iter().map(|n| n.id).max();
-                if newest_note > retry.last_note_id
-                    || retry
-                        .updated_at
-                        .is_some_and(|at| at != detail.task.updated_at)
-                    || retry.blockers != detail.task.blockers
-                {
-                    to_clear.push(key);
-                    continue;
-                }
-            }
-            if !retry.undone_blockers.is_empty() {
-                let reads = join_all(retry.undone_blockers.iter().map(|b| client.task(b))).await;
-                if reads.into_iter().any(|res| {
-                    res.is_ok_and(|bd| {
-                        matches!(bd.task.status, TaskStatus::Done | TaskStatus::Dropped)
-                    })
-                }) {
-                    to_clear.push(key);
-                }
-            }
-        }
-        for key in to_clear {
-            self.state.judge_retry.remove(&key);
-        }
-    }
-
-    fn put_run(&mut self, run: &JudgeRun) {
-        match self.state.judges.iter_mut().find(|r| r.same(run)) {
-            Some(known) => *known = run.clone(),
-            None => self.state.judges.push(run.clone()),
-        }
-    }
-
-    /// Forgets `run`, cleans up its daemon-managed worktree when any, and keeps its tasks
-    /// from another judge of its kind for `wait` unless they change. For a verdict judge
-    /// that leaves a proposal pending without advancing a two-judge verdict, holds past
-    /// `wait` until the proposal or a blocker changes (recording a dispatcher note when the
-    /// judge left none, per the Trail Rule).
-    async fn end_run(&mut self, run: &JudgeRun, client: &Client, now: Timestamp, wait: TimeDelta) {
-        self.state.judges.retain(|r| !r.same(run));
-        if let Some(run_id) = run.run_id.as_deref() {
-            let _ = self
-                .db
-                .update_local_run_state(run_id, LocalRunState::Finished, None, now);
-        } else if let Some(thread) = run.thread.as_deref() {
-            let _ = self
-                .db
-                .finish_local_run_by_session(thread, LocalRunState::Finished, now);
-        }
-        self.sync_resource_ledger(now);
-        if let Some(wt_id) = run.worktree_id.as_deref() {
-            if run.kind == JudgeKind::Review {
-                let source_run_id = run.run_id.as_deref().unwrap_or(wt_id);
-                self.stash_build_cache_before_cleanup(
-                    wt_id,
-                    &run.tasks,
-                    run.kind_name(),
-                    source_run_id,
-                    now,
-                )
-                .await;
-            }
-            self.cleanup_worktree(wt_id, now).await;
-        }
-        let until = now + wait;
-        if run.kind == JudgeKind::Goal || run.tasks.is_empty() {
-            let retry = JudgeRetry::timed(until, None);
-            self.state.judge_retry.insert(goal_key(&run.board), retry);
-            return;
-        }
-        let run_agent = run.agent_id.clone().or_else(|| {
-            let runner_kind = run.runner.as_deref().unwrap_or("t3");
-            run.thread
-                .as_deref()
-                .and_then(|t| RunHandle::new(runner_kind, t).resolve_agent_id().ok())
-        });
-        // At most [`JUDGE_TASKS_AT_ONCE`] tasks, each read apart from the others.
-        let reads = futures_util::future::join_all(run.tasks.iter().map(|t| client.task(t))).await;
-        for (task, read) in run.tasks.iter().zip(reads) {
-            let retry = match read {
-                Ok(detail) => {
-                    if run.kind == JudgeKind::Verdict
-                        && is_proposal(&detail.task)
-                        && !legacy_verdict_needs_another_judge(
-                            &detail,
-                            run.started_at,
-                            run_agent.as_ref(),
-                        )
-                    {
-                        let judge_left_note = detail.notes.iter().any(|n| {
-                            n.at >= run.started_at
-                                && run_agent.as_ref().is_none_or(|a| *a == n.agent)
-                        });
-                        let mut last_note_id = detail.notes.iter().map(|n| n.id).max();
-                        let mut hold = true;
-                        if !judge_left_note {
-                            if let Some(agent) = client.agent() {
-                                let text = format!(
-                                    "note: holding verdict judges for {task}: verdict judge ended \
-                                     at {} leaving this proposal pending with no judge note; \
-                                     waiting for a change to the proposal or a blocker",
-                                    now.format("%Y-%m-%d %H:%MZ")
-                                );
-                                match client
-                                    .add_note(
-                                        task,
-                                        &board_proto::AddNote {
-                                            agent: agent.clone(),
-                                            kind: NoteKind::Note,
-                                            text,
-                                        },
-                                    )
-                                    .await
-                                {
-                                    Ok(note) => {
-                                        last_note_id = Some(note.id);
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            "noting verdict hold on {task}: {err:#}; falling back to timed retry"
-                                        );
-                                        hold = false;
-                                    }
-                                }
-                            } else {
-                                hold = false;
-                            }
-                        }
-                        if hold {
-                            let blocker_reads =
-                                join_all(detail.task.blockers.iter().map(|b| client.task(b))).await;
-                            let mut undone_blockers = Vec::new();
-                            for (blocker_id, b_read) in
-                                detail.task.blockers.iter().zip(blocker_reads)
-                            {
-                                let is_terminal = b_read.is_ok_and(|bd| {
-                                    matches!(bd.task.status, TaskStatus::Done | TaskStatus::Dropped)
-                                });
-                                if !is_terminal {
-                                    undone_blockers.push(blocker_id.clone());
-                                }
-                            }
-                            JudgeRetry {
-                                until,
-                                updated_at: Some(detail.task.updated_at),
-                                hold_until_changed: true,
-                                last_note_id,
-                                blockers: detail.task.blockers.clone(),
-                                undone_blockers,
-                            }
-                        } else {
-                            JudgeRetry::timed(until, Some(detail.task.updated_at))
-                        }
-                    } else {
-                        JudgeRetry::timed(until, Some(detail.task.updated_at))
-                    }
-                }
-                Err(err) => {
-                    tracing::debug!("reading {task} after its judge: {err:#}");
-                    JudgeRetry::timed(until, None)
-                }
-            };
-            self.state
-                .judge_retry
-                .insert(run.run_retry_key(task), retry);
-        }
-    }
-
-    /// Finishes the starts on `board` that did not: finds the thread of one that did not
-    /// record it, registers a judge the server does not have, and notes a review judge's
-    /// thread on its task.
-    async fn settle_judge_starts(
-        &mut self,
-        board: &Board,
-        client: &Client,
-        project: &Path,
-        now: Timestamp,
-    ) {
-        let unsettled: Vec<JudgeRun> = self
-            .state
-            .judges
-            .iter()
-            .filter(|r| r.board == board.slug)
-            .filter(|r| !r.registered || (r.kind == JudgeKind::Review && !r.noted))
-            .cloned()
-            .collect();
-        for mut run in unsettled {
-            if run.thread.is_none() {
-                match self.find_judge_thread(board, project, &run).await {
-                    Ok(Some(thread)) => {
-                        if let Some(run_id) = run.run_id.as_deref() {
-                            let _ = self.db.update_local_run_state(
-                                run_id,
-                                LocalRunState::Running,
-                                Some(&thread),
-                                now,
-                            );
-                        }
-                        run.thread = Some(thread);
-                    }
-                    // No judge ran: the start is tried again soon.
-                    Ok(None) => {
-                        self.end_run(&run, client, now, JUDGE_START_RETRY).await;
-                        continue;
-                    }
-                    Err(err) => {
-                        tracing::warn!("{} judge of {}: {err:#}", run.kind_name(), run.names());
-                        continue;
-                    }
-                }
-            }
-            if let Err(err) = self.register_run(client, &mut run).await {
-                tracing::warn!(
-                    "registering the {} judge of {}: {err:#}",
-                    run.kind_name(),
-                    run.names()
-                );
-                if now - run.started_at >= JUDGE_REGISTER_WAIT {
-                    self.end_run(&run, client, now, JUDGE_RETRY).await;
-                    continue;
-                }
-            }
-            self.put_run(&run);
-        }
-    }
-
-    /// The thread of a judge start that did not record it, as for a worker: the newest
-    /// thread with its title created since, briefed when its message never reached it.
-    async fn find_judge_thread(
-        &self,
-        board: &Board,
-        project: &Path,
-        run: &JudgeRun,
-    ) -> Result<Option<String>> {
-        let Some(host) = self.interactive_host.as_ref() else {
-            return Ok(None);
-        };
-        if run.runner.as_deref().unwrap_or("t3") != host.kind() {
-            return Ok(None);
-        }
-        let found = host
-            .sessions_titled(project, &run.title)
-            .await
-            .context("looking for the thread of an unfinished judge start")?
-            .into_iter()
-            .filter(|t| t.created_at >= run.started_at && thread_agent(&t.id).is_ok())
-            .max_by_key(|t| t.created_at);
-        let Some(found) = found else {
-            tracing::warn!(
-                "the start of the {} judge of {} at {} made no thread",
-                run.kind_name(),
-                run.names(),
-                run.started_at
-            );
-            return Ok(None);
-        };
-        if !found.ran {
-            let working_branch = (run.run_brief_kind() == crate::brief::JudgeKind::Verdict)
-                .then(|| {
-                    crate::brief::resolve_working_branch(
-                        &self.ctx.config,
-                        &board.slug,
-                        &board.repos,
-                        None,
-                        project,
-                    )
-                })
-                .flatten();
-            let mut brief = crate::brief::judge_brief_for_branch(
-                run.run_brief_kind(),
-                &board.slug,
-                &run.tasks,
-                run.worktree_note.as_deref(),
-                working_branch.as_deref(),
-                true,
-            );
-            if run.run_brief_kind() == crate::brief::JudgeKind::Review {
-                crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
-                crate::brief::append_review_board_repos_assignment(&mut brief, &board.repos);
-            }
-            crate::brief::append_judge_board_deploy_rules(
-                &mut brief,
-                self.ctx
-                    .config
-                    .judge_board_deploy_rules(&board.slug, &board.repos, run.run_brief_kind())
-                    .as_deref(),
-            );
-            let sent = if self.runner.kind() == host.kind() {
-                self.runner
-                    .send(
-                        &RunHandle::new(host.kind(), &found.id),
-                        &SteerMessage::new(&brief),
-                    )
-                    .await
-            } else {
-                host.send(&found.id, &brief, SendMode::Queue).await
-            };
-            if let Err(err) = sent {
-                tracing::warn!(
-                    "briefing judge thread {} left by an earlier start: {err:#}; archive it in {}",
-                    found.id,
-                    host.kind()
-                );
-                return Ok(None);
-            }
-        }
-        Ok(Some(found.id))
-    }
-
-    /// Registers the judge of `run` with the server, then notes a review judge's thread on
-    /// its task.
-    async fn register_run(&self, client: &Client, run: &mut JudgeRun) -> Result<()> {
-        let Some(thread) = run.thread.clone() else {
-            return Ok(());
-        };
-        let runner_kind = run.runner.as_deref().unwrap_or("t3");
-        let judge = match &run.agent_id {
-            Some(agent_id) => agent_id.clone(),
-            None => RunHandle::new(runner_kind, &thread).resolve_agent_id()?,
-        };
-        if !run.registered {
-            client
-                .register_judge(
-                    &run.board,
-                    &RegisterJudge {
-                        agent: judge.clone(),
-                        kind: run.kind,
-                        tasks: run.tasks.clone(),
-                    },
-                )
-                .await?;
-            run.registered = true;
-        }
-        if run.kind == JudgeKind::Review && !run.noted {
-            let link = if let Some(host) = self
-                .interactive_host
-                .as_ref()
-                .filter(|h| h.kind() == runner_kind)
-            {
-                match host.session_link(&thread).await {
-                    Ok(Some(link)) => link,
-                    _ => format!("thread {thread}"),
-                }
-            } else {
-                format!("{runner_kind} run {thread}")
-            };
-            let Some(agent) = client.agent() else {
-                return Ok(());
-            };
-            // `reviewed` reads the judge's agent id at the end of this note.
-            for task in &run.tasks {
-                let text = if run.after_merge {
-                    format!("{JUDGE_NOTE} {link} (after-merge) (agent {judge})")
-                } else {
-                    format!("{JUDGE_NOTE} {link} (agent {judge})")
-                };
-                match add_note(client, task, agent, NoteKind::Note, text).await {
-                    Ok(()) => run.noted = true,
-                    Err(err) => tracing::warn!("noting judge thread {thread} on {task}: {err:#}"),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Ends the runs on `slug` whose judge the server no longer lists as running.
-    async fn end_judges(
-        &mut self,
-        slug: &BoardSlug,
-        client: &Client,
-        listed: &[Judge],
-        now: Timestamp,
-    ) {
-        let ended: Vec<JudgeRun> = self
-            .state
-            .judges
-            .iter()
-            .filter(|r| r.board == *slug && r.registered)
-            .filter(|r| {
-                let runner_kind = r.runner.as_deref().unwrap_or("t3");
-                let judge = r.agent_id.clone().or_else(|| {
-                    r.thread
-                        .as_deref()
-                        .and_then(|t| RunHandle::new(runner_kind, t).resolve_agent_id().ok())
-                });
-                !listed
-                    .iter()
-                    .any(|j| j.running && Some(&j.agent) == judge.as_ref())
-            })
-            .cloned()
-            .collect();
-        for run in ended {
-            tracing::info!(
-                "the {} judge of {} on {slug} ended",
-                run.kind_name(),
-                run.names()
-            );
-            self.end_run(&run, client, now, JUDGE_RETRY).await;
-        }
-    }
-
     /// Prepares the worktree and brief worktree sentence for an after-merge review judge
     /// (shared by both legacy and pull dispatch), logging and surfacing any base-branch
     /// fetch fallback so the judge never silently checks or deploys from the wrong branch.
@@ -3655,1094 +2222,6 @@ impl Daemon {
                 (Some(prepared.worktree), Some(note))
             }
         })
-    }
-
-    /// Starts a judge thread for `want`: records it before the start, so a start the
-    /// daemon does not live to finish is found again, then registers its agent as a judge
-    /// of the board. The agent's id is known only once T3 made the thread, so the judge is
-    /// registered right after the start, before its session makes its first board call.
-    async fn start_judge(
-        &mut self,
-        board: &Board,
-        client: &Client,
-        repo_key: Option<&str>,
-        project: &Path,
-        want: Want,
-        now: Timestamp,
-    ) -> Result<StartOutcome> {
-        let after_merge = matches!(
-            want.review.as_ref().map(|r| &r.mode),
-            Some(ReviewMode::AfterMerge { .. })
-        );
-        let want_brief_kind = if want.kind == JudgeKind::Review && after_merge {
-            crate::brief::JudgeKind::AfterMerge
-        } else {
-            brief_kind(want.kind)
-        };
-        let (worktree, mut worktree_note) = match (want.kind, want.tasks.first(), &want.review) {
-            (
-                JudgeKind::Review,
-                Some(task),
-                Some(ReviewWant {
-                    mode:
-                        ReviewMode::AfterMerge {
-                            pr,
-                            base_ref,
-                            merge_commit,
-                        },
-                }),
-            ) => {
-                if let Ok(detail) = client.task(task).await {
-                    if let Some(ref wait_dev) = detail.task.wait_for_device {
-                        let cause = format!(
-                            "{task} is parked waiting for device {wait_dev}; deferring after-merge review"
-                        );
-                        self.record_hold("review_wait", &board.slug, &want.title, 0, &cause, now);
-                        tracing::info!("after-merge review of {task}: {cause}");
-                        return Ok(StartOutcome::Waited);
-                    }
-                    if let Ok(devices) = client.list_devices().await {
-                        let device_names: Vec<DeviceName> =
-                            devices.iter().map(|d| d.name.clone()).collect();
-                        let mut targeted: Vec<DeviceName> = Vec::new();
-                        if let StandingReview::Passed(pass) = standing_review(&detail, &[]) {
-                            let checks = after_merge_checks(&pass.text);
-                            let check_refs: Vec<&str> = checks.iter().map(String::as_str).collect();
-                            for dev in
-                                board_proto::targeted_devices_in_checks(&check_refs, &device_names)
-                            {
-                                if !targeted.contains(&dev) {
-                                    targeted.push(dev);
-                                }
-                            }
-                        }
-                        for req in board.requires.iter().chain(detail.task.requires.iter()) {
-                            if let Some(target_name) =
-                                req.strip_prefix(board_proto::DEVICE_CAPABILITY_PREFIX)
-                                && let Some(dev) = device_names
-                                    .iter()
-                                    .find(|d| d.as_str().eq_ignore_ascii_case(target_name))
-                                && !targeted.contains(dev)
-                            {
-                                targeted.push(dev.clone());
-                            }
-                        }
-                        let offline: Vec<String> = targeted
-                            .iter()
-                            .filter_map(|dev| {
-                                let status = devices
-                                    .iter()
-                                    .find(|d| &d.name == dev)
-                                    .map_or(DeviceStatus::Offline, |d| d.status);
-                                if status != DeviceStatus::Online {
-                                    let label = match status {
-                                        DeviceStatus::Stale => "stale/asleep",
-                                        _ => "offline",
-                                    };
-                                    Some(format!("{dev} ({label})"))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if !offline.is_empty() {
-                            let cause = format!(
-                                "after-merge review of {task} targets offline/asleep device(s): {}",
-                                offline.join(", ")
-                            );
-                            self.record_hold(
-                                "review_wait",
-                                &board.slug,
-                                &want.title,
-                                0,
-                                &cause,
-                                now,
-                            );
-                            tracing::info!("{cause}");
-                            return Ok(StartOutcome::Waited);
-                        }
-                    }
-                }
-                let default_base = self.ctx.config.base_branch(&board.slug, repo_key);
-                self.prepare_after_merge_worktree(
-                    task,
-                    project,
-                    pr.as_deref(),
-                    base_ref.as_deref(),
-                    merge_commit.as_deref(),
-                    default_base,
-                    now,
-                )
-                .await?
-            }
-            (
-                JudgeKind::Review,
-                Some(task),
-                Some(ReviewWant {
-                    mode:
-                        ReviewMode::PreMerge {
-                            pr_candidates,
-                            no_code,
-                            worker_branch,
-                            parked_at,
-                            skip_pr_wait,
-                        },
-                }),
-            ) => {
-                use crate::worktree::{ReviewBase, ReviewTarget};
-                let (has_pr, pr_ref, fallback_reason) = if *no_code {
-                    (false, None, Some("task notes declare pr: none".to_owned()))
-                } else {
-                    match resolve_task_pr(&*self.gh, project, task, pr_candidates).await {
-                        // Deterministic $0 pre-review gate on open PRs:
-                        // 1. Explicit CONFLICTING/DIRTY -> bounce to open for conflict rework.
-                        // 2. Explicit BEHIND -> call `gh pr update-branch` deterministically
-                        //    (bouncing on conflict, else deferring for fresh CI).
-                        // 3. Checks::Failed -> bounce to open with Trail Rule note naming failed
-                        //    checks and headRefOid.
-                        // 4. Checks::Pending within bounded CI wait cap -> defer without LLM.
-                        ResolvedTaskPr::Found { url: pr_url, pr } if pr.state == PrState::Open => {
-                            if pr.merge_state == MergeState::Conflict {
-                                let detail = client.task(task).await.with_context(|| {
-                                    format!(
-                                        "reading {task} before bouncing conflicting PR {pr_url}"
-                                    )
-                                })?;
-                                let dispatch_agent = self.dispatch_agent();
-                                if reopen_conflicting_review_task(
-                                    &dispatch_agent,
-                                    client,
-                                    &detail,
-                                    &pr_url,
-                                    &pr,
-                                    None,
-                                )
-                                .await?
-                                {
-                                    self.state.merges.remove(task);
-                                }
-                                return Ok(StartOutcome::Bounced);
-                            }
-                            if let Checks::Failed(ref names) = pr.checks {
-                                if pr.only_billing_refused_failures() {
-                                    let ci_wait_cap = self.ctx.config.review_ci_wait();
-                                    if within_ci_wait(*parked_at, now, ci_wait_cap) {
-                                        let until = *parked_at + ci_wait_cap;
-                                        let cause = format!(
-                                            "{task} PR {pr_url} checks ({}) were refused by GitHub Actions billing/budget limits; waiting for fallback CI until {until}",
-                                            pr.billing_refused_checks.join(", ")
-                                        );
-                                        self.record_hold(
-                                            "review_wait",
-                                            &board.slug,
-                                            &want.title,
-                                            0,
-                                            &cause,
-                                            now,
-                                        );
-                                        tracing::info!("review of {task}: {cause}");
-                                        return Ok(StartOutcome::Waited);
-                                    }
-                                } else {
-                                    let detail = client.task(task).await.with_context(|| {
-                                        format!(
-                                            "reading {task} before bouncing failed-CI PR {pr_url}"
-                                        )
-                                    })?;
-                                    let dispatch_agent = self.dispatch_agent();
-                                    if reopen_failed_checks_review_task(
-                                        &dispatch_agent,
-                                        client,
-                                        &detail,
-                                        &pr_url,
-                                        &pr,
-                                        names,
-                                        None,
-                                    )
-                                    .await?
-                                    {
-                                        self.state.merges.remove(task);
-                                    }
-                                    return Ok(StartOutcome::Bounced);
-                                }
-                            }
-                            if pr.merge_state == MergeState::Behind {
-                                match self.gh.update_branch(project, &pr_url).await {
-                                    Ok(Updated::Done) => {
-                                        let cause = format!(
-                                            "{REVIEW_BRANCH_UPDATED_REASON_PREFIX} {pr_url} from `{}` for {task}; deferring LLM review until fresh checks settle",
-                                            pr.base_ref
-                                        );
-                                        self.record_hold(
-                                            "review_wait",
-                                            &board.slug,
-                                            &want.title,
-                                            0,
-                                            &cause,
-                                            now,
-                                        );
-                                        tracing::info!("review of {task}: {cause}");
-                                        return Ok(StartOutcome::Waited);
-                                    }
-                                    Ok(Updated::Conflict) => {
-                                        let detail = client.task(task).await.with_context(|| {
-                                            format!(
-                                                "reading {task} before bouncing conflicting PR {pr_url} after update-branch"
-                                            )
-                                        })?;
-                                        let dispatch_agent = self.dispatch_agent();
-                                        if reopen_conflicting_review_task(
-                                            &dispatch_agent,
-                                            client,
-                                            &detail,
-                                            &pr_url,
-                                            &pr,
-                                            None,
-                                        )
-                                        .await?
-                                        {
-                                            self.state.merges.remove(task);
-                                        }
-                                        return Ok(StartOutcome::Bounced);
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            "review of {task}: gh pr update-branch failed for behind PR {pr_url}: {err:#}; continuing pre-review checks"
-                                        );
-                                    }
-                                }
-                            }
-                            if pr.checks == Checks::Pending {
-                                let ci_wait_cap = self.ctx.config.review_ci_wait();
-                                if within_ci_wait(*parked_at, now, ci_wait_cap) {
-                                    let until = *parked_at + ci_wait_cap;
-                                    let cause = format!(
-                                        "{task} PR {pr_url} has pending CI checks; waiting until {until} ({}s cap) before spawning LLM review",
-                                        ci_wait_cap.num_seconds()
-                                    );
-                                    self.record_hold(
-                                        "review_wait",
-                                        &board.slug,
-                                        &want.title,
-                                        0,
-                                        &cause,
-                                        now,
-                                    );
-                                    tracing::info!("review of {task}: {cause}");
-                                    return Ok(StartOutcome::Waited);
-                                }
-                            }
-                            if !pr.cross_repository {
-                                if !pr.head_ref.is_empty() {
-                                    (true, Some(pr.head_ref), None)
-                                } else {
-                                    (
-                                        true,
-                                        None,
-                                        Some(format!("pull request {pr_url} has no head branch")),
-                                    )
-                                }
-                            } else {
-                                (
-                                    true,
-                                    None,
-                                    Some(format!(
-                                        "pull request {pr_url} is from a fork and not on origin"
-                                    )),
-                                )
-                            }
-                        }
-                        // A merged pull request's head branch may be deleted or pre-squash:
-                        // review the landed code on its base branch instead.
-                        ResolvedTaskPr::Found { url: pr_url, pr }
-                            if pr.state == PrState::Merged =>
-                        {
-                            if !pr.base_ref.is_empty() {
-                                (true, Some(pr.base_ref), None)
-                            } else {
-                                (
-                                    true,
-                                    None,
-                                    Some(format!(
-                                        "merged pull request {pr_url} has no base branch"
-                                    )),
-                                )
-                            }
-                        }
-                        // A fork's branch is not on `origin`.
-                        ResolvedTaskPr::Found { url: pr_url, pr } if !pr.cross_repository => {
-                            if !pr.head_ref.is_empty() {
-                                (true, Some(pr.head_ref), None)
-                            } else {
-                                (
-                                    true,
-                                    None,
-                                    Some(format!("pull request {pr_url} has no head branch")),
-                                )
-                            }
-                        }
-                        ResolvedTaskPr::Found { url: pr_url, .. } => (
-                            true,
-                            None,
-                            Some(format!(
-                                "pull request {pr_url} is from a fork and not on origin"
-                            )),
-                        ),
-                        ResolvedTaskPr::ReadError { url, error } => {
-                            (true, None, Some(format!("reading {url}: {error}")))
-                        }
-                        ResolvedTaskPr::None => (false, None, None),
-                    }
-                };
-                let target = if let Some(branch) = pr_ref.as_deref() {
-                    ReviewTarget::PullRequest(branch)
-                } else if !has_pr && !*no_code {
-                    match worker_branch.as_deref() {
-                        Some(branch) => ReviewTarget::TaskBranch(branch),
-                        None => ReviewTarget::None,
-                    }
-                } else {
-                    ReviewTarget::None
-                };
-                let waiting_without_target = !has_pr
-                    && !*no_code
-                    && !*skip_pr_wait
-                    && matches!(target, ReviewTarget::None)
-                    && within_pr_wait(*parked_at, now);
-                if waiting_without_target
-                    && crate::worktree::is_repo_top(project)
-                        .await
-                        .context("checking the review judge's repository")?
-                {
-                    let until = *parked_at + REVIEW_PR_WAIT;
-                    let cause = format!(
-                        "{task} has no PR recorded yet and no worker branch; waiting until {until} ({}s from park) before starting on the default base",
-                        REVIEW_PR_WAIT.num_seconds()
-                    );
-                    self.record_hold("review_wait", &board.slug, &want.title, 0, &cause, now);
-                    tracing::info!("review of {task}: {cause}");
-                    return Ok(StartOutcome::Waited);
-                }
-                let default_base = self.ctx.config.base_branch(&board.slug, repo_key);
-                match crate::worktree::review_worktree_with_base(
-                    project,
-                    task,
-                    target,
-                    default_base,
-                    now,
-                )
-                .await
-                .context("preparing the review judge's worktree")?
-                {
-                    None => (None, None),
-                    Some(prepared) => match prepared.source {
-                        ReviewBase::PullRequest => (Some(prepared.worktree), None),
-                        ReviewBase::TaskBranch => {
-                            tracing::info!(
-                                "review of {task}: no PR recorded yet; starting on worker branch {}",
-                                prepared.worktree.base
-                            );
-                            let note =
-                                crate::brief::review_task_branch_note(&prepared.worktree.base);
-                            (Some(prepared.worktree), Some(note))
-                        }
-                        ReviewBase::DefaultBase => {
-                            if !has_pr
-                                && !*no_code
-                                && !*skip_pr_wait
-                                && within_pr_wait(*parked_at, now)
-                            {
-                                let until = *parked_at + REVIEW_PR_WAIT;
-                                let branch_desc = worker_branch
-                                    .as_deref()
-                                    .map(|b| format!("worker branch `{b}` is not on origin yet"))
-                                    .unwrap_or_else(|| "no worker branch is recorded".to_owned());
-                                let cause = format!(
-                                    "{task} has no PR recorded yet and {branch_desc}; waiting until {until} ({}s from park) before starting on {}",
-                                    REVIEW_PR_WAIT.num_seconds(),
-                                    prepared.worktree.base
-                                );
-                                self.record_hold(
-                                    "review_wait",
-                                    &board.slug,
-                                    &want.title,
-                                    0,
-                                    &cause,
-                                    now,
-                                );
-                                tracing::info!("review of {task}: {cause}");
-                                return Ok(StartOutcome::Waited);
-                            }
-                            let reason = prepared
-                                .fetch_error
-                                .or(fallback_reason)
-                                .unwrap_or_else(|| "no PR or worker branch resolved".to_owned());
-                            tracing::warn!(
-                                "review of {task}: {reason}; starting from {}",
-                                prepared.worktree.base
-                            );
-                            let note = crate::brief::review_default_base_note(
-                                &prepared.worktree.base,
-                                *no_code,
-                            );
-                            (Some(prepared.worktree), Some(note))
-                        }
-                    },
-                }
-            }
-            _ => (None, None),
-        };
-        if worktree.is_some() {
-            let repo_keys = super::repo_keys_for_run(repo_key, board, None);
-            self.clear_tcc_repo_backoff(&repo_keys, project);
-        }
-        if want.kind == JudgeKind::Review
-            && !self.daemon_worktrees
-            && worktree.is_some()
-            && let Some(cache_note) = self
-                .t3_review_build_cache_note(project, repo_key, &want.tasks, "")
-                .await
-        {
-            worktree_note = Some(super::append_worktree_note(worktree_note, &cache_note));
-        }
-        let working_branch = (want_brief_kind == crate::brief::JudgeKind::Verdict)
-            .then(|| {
-                crate::brief::resolve_working_branch(
-                    &self.ctx.config,
-                    &board.slug,
-                    &board.repos,
-                    repo_key,
-                    project,
-                )
-            })
-            .flatten();
-        let mut brief = crate::brief::judge_brief_for_branch(
-            want_brief_kind,
-            &board.slug,
-            &want.tasks,
-            worktree_note.as_deref(),
-            working_branch.as_deref(),
-            self.runner.kind() == "t3",
-        );
-        if want_brief_kind == crate::brief::JudgeKind::Review {
-            crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
-            crate::brief::append_review_board_repos_assignment(&mut brief, &board.repos);
-        }
-        crate::brief::append_judge_board_deploy_rules(
-            &mut brief,
-            self.ctx
-                .config
-                .judge_board_deploy_rules(&board.slug, &board.repos, want_brief_kind)
-                .as_deref(),
-        );
-        let run_label = want
-            .tasks
-            .first()
-            .map_or_else(|| board.slug.to_string(), ToString::to_string);
-        let run_id = format!(
-            "judge-{}-{run_label}-{}",
-            want_brief_kind.as_str(),
-            now.format("%Y%m%d-%H%M%S")
-        );
-        let cost_units = device::cost_units_for_judge(want.kind);
-        let intended_branch = worktree.as_ref().map(|w| w.branch.clone());
-
-        let preassigned_agent_id = (self.runner.kind() == "acp")
-            .then(|| format!("antigravity:{run_id}").parse::<AgentId>().ok())
-            .flatten();
-        // Write-before-act: commit `local_runs` intent and judge record into `daemon.db`
-        // BEFORE creating any git worktree or spawning the runner (agent-board-539).
-        let mut run = JudgeRun {
-            board: board.slug.clone(),
-            kind: want.kind,
-            tasks: want.tasks,
-            thread: None,
-            runner: Some(self.runner.kind().to_owned()),
-            agent_id: preassigned_agent_id.clone(),
-            worktree_id: None,
-            worktree_path: None,
-            run_id: Some(run_id.clone()),
-            title: want.title,
-            started_at: now,
-            registered: false,
-            noted: false,
-            worktree_note,
-            after_merge,
-        };
-        let mut local_run = LocalRunRecord {
-            run_id: run_id.clone(),
-            task_id: run.tasks.first().cloned(),
-            board: board.slug.clone(),
-            kind: run.kind_name().to_owned(),
-            runner: self.runner.kind().to_owned(),
-            session_id: None,
-            worktree_path: None,
-            branch: intended_branch,
-            cost_units,
-            pid: None,
-            process_identity: None,
-            state: LocalRunState::Intent,
-            lease_expires_at: None,
-            created_at: now,
-            updated_at: now,
-            meta_json: serde_json::to_string(&run).ok(),
-        };
-        self.db.upsert_local_run(&local_run)?;
-        self.put_run(&run);
-        if let Err(err) = self.save_at(now) {
-            self.state.judges.retain(|r| !r.same(&run));
-            let _ = self
-                .db
-                .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
-            return Err(err);
-        }
-        self.sync_resource_ledger(now);
-
-        let (workdir, spec_worktree) = if self.daemon_worktrees
-            && let Some(spec) = &worktree
-        {
-            match self
-                .worktrees
-                .create(
-                    project,
-                    repo_key,
-                    &run_id,
-                    spec,
-                    crate::worktree::WorktreePurpose::Review,
-                    now,
-                )
-                .await
-            {
-                Ok(managed) => {
-                    if run.kind == JudgeKind::Review {
-                        self.seed_review_worktree_build_cache(
-                            project,
-                            repo_key,
-                            &run.tasks,
-                            &run_id,
-                            &managed.path,
-                            now,
-                        )
-                        .await;
-                    }
-                    run.worktree_id = Some(managed.id);
-                    run.worktree_path = Some(managed.path.clone());
-                    local_run.branch = Some(managed.branch);
-                    local_run.worktree_path = Some(managed.path.clone());
-                    local_run.state = LocalRunState::Starting;
-                    local_run.updated_at = now;
-                    local_run.meta_json = serde_json::to_string(&run).ok();
-                    self.put_run(&run);
-                    let persisted = self
-                        .db
-                        .upsert_local_run(&local_run)
-                        .and_then(|()| self.save_at(now));
-                    if let Err(err) = persisted {
-                        self.state.judges.retain(|r| !r.same(&run));
-                        let _ = self.db.update_local_run_state(
-                            &run_id,
-                            LocalRunState::Failed,
-                            None,
-                            now,
-                        );
-                        self.sync_resource_ledger(now);
-                        if let Some(wt_id) = run.worktree_id.as_deref() {
-                            self.cleanup_worktree(wt_id, now).await;
-                        }
-                        return Err(err);
-                    }
-                    (managed.path, None)
-                }
-                Err(err) => {
-                    self.state.judges.retain(|r| !r.same(&run));
-                    let _ =
-                        self.db
-                            .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
-                    self.sync_resource_ledger(now);
-                    let _ = self.save_at(now);
-                    return Err(err.context("creating daemon-managed judge worktree"));
-                }
-            }
-        } else {
-            local_run.state = LocalRunState::Starting;
-            local_run.updated_at = now;
-            self.db.upsert_local_run(&local_run)?;
-            (project.to_path_buf(), worktree)
-        };
-        let model = if run.kind == JudgeKind::Review && run.after_merge {
-            self.ctx
-                .config
-                .model_for_review(crate::config::ReviewEffort::Medium, self.runner.kind())
-        } else {
-            self.ctx
-                .config
-                .model_for_judge_run(run.kind, self.runner.kind())
-        };
-        let mut metadata = BTreeMap::from([
-            ("board".to_owned(), board.slug.to_string()),
-            ("kind".to_owned(), format!("judge:{}", run.kind_name())),
-        ]);
-        if let Err(err) = self.verify_run_workdir_before_spawn(
-            &board.slug,
-            run.tasks.first(),
-            None,
-            run.kind_name(),
-            self.runner.kind(),
-            &workdir,
-            run.worktree_id.as_deref(),
-            local_run.branch.as_deref(),
-            "pre_register",
-            now,
-        ) {
-            self.state.judges.retain(|r| !r.same(&run));
-            let _ = self
-                .db
-                .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
-            self.sync_resource_ledger(now);
-            let _ = self.save_at(now);
-            if let Some(wt_id) = run.worktree_id.as_deref() {
-                self.cleanup_worktree(wt_id, now).await;
-            }
-            return Err(err);
-        }
-        if let Some(agent_id) = &preassigned_agent_id {
-            metadata.insert("agent_id".to_owned(), agent_id.to_string());
-            // Register pre-assigned ACP judge before spawning so Call #1 already holds judge
-            // rights even before `spawn()` returns; `register_run` retries if this fails.
-            if client
-                .register_judge(
-                    &run.board,
-                    &RegisterJudge {
-                        agent: agent_id.clone(),
-                        kind: run.kind,
-                        tasks: run.tasks.clone(),
-                    },
-                )
-                .await
-                .is_ok()
-            {
-                run.registered = true;
-            }
-        }
-        if preassigned_agent_id.is_some()
-            && let Err(err) = self.verify_run_workdir_before_spawn(
-                &board.slug,
-                run.tasks.first(),
-                None,
-                run.kind_name(),
-                self.runner.kind(),
-                &workdir,
-                run.worktree_id.as_deref(),
-                local_run.branch.as_deref(),
-                "pre_spawn",
-                now,
-            )
-        {
-            self.state.judges.retain(|r| !r.same(&run));
-            let _ = self
-                .db
-                .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
-            self.sync_resource_ledger(now);
-            let _ = self.save_at(now);
-            if let Some(wt_id) = run.worktree_id.as_deref() {
-                self.cleanup_worktree(wt_id, now).await;
-            }
-            if let Some(agent_id) = &preassigned_agent_id
-                && let Err(end_err) = client.end_judge(&run.board, agent_id).await
-            {
-                tracing::warn!(
-                    "ending pre-registered {} judge {agent_id} on {} after missing worktree: {end_err:#}",
-                    run.kind_name(),
-                    run.board
-                );
-            }
-            return Err(err);
-        }
-        let spec = RunSpec {
-            run_id: run_id.clone(),
-            title: run.title.clone(),
-            prompt: brief,
-            model,
-            worktree: spec_worktree,
-            metadata,
-        };
-        let handle = match self.runner.spawn(&spec, &workdir).await {
-            Ok(handle) => handle,
-            Err(err) => {
-                if let Some(wt_id) = run.worktree_id.as_deref() {
-                    self.cleanup_worktree(wt_id, now).await;
-                }
-                // T3 spawns can time out after the server already created the thread, so
-                // T3 keeps the pending `JudgeRun` in `state.judges` for `settle_judge_starts`
-                // (`find_judge_thread`) to reconcile on the next tick. Non-T3 runners (such
-                // as ACP) tear down locally on spawn failure and never have a T3 thread to
-                // discover, so roll back local state and any pre-registered server judge now.
-                if self.runner.kind() != "t3" {
-                    self.state.judges.retain(|r| !r.same(&run));
-                    let _ =
-                        self.db
-                            .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
-                    self.sync_resource_ledger(now);
-                    let _ = self.save_at(now);
-                    if let Some(agent_id) = &preassigned_agent_id
-                        && let Err(end_err) = client.end_judge(&run.board, agent_id).await
-                    {
-                        tracing::warn!(
-                            "ending pre-registered {} judge {agent_id} on {} after spawn failure: {end_err:#}",
-                            run.kind_name(),
-                            run.board
-                        );
-                    }
-                }
-                return Err(err);
-            }
-        };
-        let thread = handle.native_id.clone();
-        let resolved_agent = if self.runner.kind() == "t3" {
-            thread_agent(&thread)
-                .with_context(|| format!("t3 started thread {thread:?}; archive it in T3"))?
-        } else {
-            handle.resolve_agent_id()?
-        };
-        if handle.runner == "t3" {
-            tracing::info!(
-                "started {} judge thread {thread} for {} on {}",
-                run.kind_name(),
-                run.names(),
-                board.slug
-            );
-        } else {
-            tracing::info!(
-                "started {} judge {thread} ({}) for {} on {}",
-                run.kind_name(),
-                handle.runner,
-                run.names(),
-                board.slug
-            );
-        }
-        run.thread = Some(thread.clone());
-        run.runner = Some(handle.runner.clone());
-        run.agent_id = Some(resolved_agent);
-        local_run.session_id = Some(thread);
-        local_run.runner = handle.runner;
-        local_run.state = LocalRunState::Running;
-        local_run.updated_at = now;
-        local_run.meta_json = serde_json::to_string(&run).ok();
-        self.db.upsert_local_run(&local_run)?;
-        if run.kind == JudgeKind::Goal {
-            self.state.goal_due.remove(&board.slug);
-        }
-        self.put_run(&run);
-        self.sync_resource_ledger(now);
-        self.save_at(now)?;
-        // Tried again on the next reconcile.
-        if let Err(err) = self.register_run(client, &mut run).await {
-            tracing::warn!(
-                "registering the {} judge of {}: {err:#}",
-                run.kind_name(),
-                run.names()
-            );
-        }
-        self.put_run(&run);
-        let _ = self.save_at(now);
-        Ok(StartOutcome::Started)
-    }
-
-    /// Closes a task in `review` that a judge passed: merges its pull request once it can
-    /// be merged, then either records an after-merge handoff (returning `Some`) when the
-    /// pass listed `after merge:` checks or finishes the task once its worker no longer runs.
-    #[allow(clippy::too_many_arguments)]
-    async fn close_reviewed(
-        &mut self,
-        board: &Board,
-        agent: &AgentId,
-        client: &Client,
-        project: &Path,
-        detail: &TaskDetail,
-        pass: &Note,
-        running_reviews: &BTreeSet<TaskId>,
-        now: Timestamp,
-    ) -> Result<Option<AfterMergeHandoff>> {
-        let task = &detail.task;
-        // Its worker may still write its report, or push to the pull request: nothing is
-        // merged or finished while it runs.
-        if let Some(owner) = task.owner.as_ref().filter(|owner| *owner != agent) {
-            let running = match client.agent_info(owner).await {
-                Ok(info) => info.state == AgentState::Running,
-                Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => false,
-                Err(err) => return Err(err.context(format!("reading {owner}"))),
-            };
-            if running {
-                return Ok(None);
-            }
-        }
-        let manual_deploy = board.deploy_mode == board_proto::DeployMode::Manual;
-        let left_checks = after_merge_checks(&pass.text);
-        let mut merged = None;
-        let passed = passed_pr(detail, pass, &board.repos);
-        // Reject loop-capped after-merge passes BEFORE calling `advance_pr` so a capped
-        // follow-up PR is never merged before being voided and reopened.
-        if !manual_deploy && !left_checks.is_empty() {
-            let planned_pr = match &passed {
-                PassedPr::None => Some(None),
-                PassedPr::Url(url) => Some(Some(url.as_str())),
-                PassedPr::Unclear(_) => None,
-            };
-            if let Some(pr_opt) = planned_pr
-                && after_merge_loop_detected(detail, pass.id, pr_opt)
-            {
-                let text = clip_note(format!(
-                    "finding: the after-merge review pass still left post-merge checks unrun (`after merge:` lines remained after the merge): {}",
-                    left_checks.join("; ")
-                ));
-                add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
-                reopen_passed_task(
-                    agent,
-                    client,
-                    task,
-                    "its after-merge review pass left post-merge checks unrun",
-                )
-                .await?;
-                self.state.merges.remove(&task.id);
-                return Ok(None);
-            }
-        }
-        if passed != PassedPr::None {
-            let parked_at = parked_in_review_at(detail);
-            let mut merge = match self.state.merges.get(&task.id) {
-                // A clock set back, or a fresh review round, reads at once.
-                Some(merge)
-                    if merge.read_at >= parked_at
-                        && (TimeDelta::zero()..PR_READ_EVERY).contains(&(now - merge.read_at)) =>
-                {
-                    return Ok(None);
-                }
-                Some(merge) => {
-                    let mut m = merge.clone();
-                    m.reset_if_before(parked_at);
-                    m
-                }
-                None => Merge::new(now),
-            };
-            merge.read_at = now;
-            self.state.merges.insert(task.id.clone(), merge.clone());
-            let url = match passed {
-                PassedPr::Url(url) => url,
-                PassedPr::Unclear(why) => {
-                    let _ = handle_unclear_pr(board, agent, client, detail, pass, &why).await?;
-                    self.state.merges.remove(&task.id);
-                    return Ok(None);
-                }
-                PassedPr::None => unreachable!("checked above"),
-            };
-            let pr = self
-                .gh
-                .view(project, &url)
-                .await
-                .with_context(|| format!("reading {url}"))?;
-            if pr.state == PrState::Open {
-                match check_shared_pr_merge_gate(
-                    board,
-                    agent,
-                    client,
-                    detail,
-                    pass,
-                    &url,
-                    &pr,
-                    Some(project),
-                    running_reviews,
-                )
-                .await?
-                {
-                    SharedPrGateOutcome::Clear => {}
-                    SharedPrGateOutcome::Held(_) => {
-                        merge.clear_hold();
-                        self.state.merges.insert(task.id.clone(), merge);
-                        return Ok(None);
-                    }
-                    SharedPrGateOutcome::SelfReReviewRequested(_) => {
-                        self.state.merges.remove(&task.id);
-                        return Ok(None);
-                    }
-                }
-            }
-            match advance_pr(
-                agent,
-                client,
-                &*self.gh,
-                project,
-                detail,
-                &url,
-                pr,
-                &mut self.state.merges,
-                &mut merge,
-                now,
-            )
-            .await?
-            {
-                AdvanceOutcome::Merged(pr) => merged = Some(pr),
-                AdvanceOutcome::Reopened(_)
-                | AdvanceOutcome::BlockedForReview { .. }
-                | AdvanceOutcome::Deferred { .. } => return Ok(None),
-            }
-        }
-        if !left_checks.is_empty() {
-            if manual_deploy {
-                let already_noted = detail
-                    .notes
-                    .iter()
-                    .any(|n| n.id > pass.id && n.text.starts_with(MANUAL_DEPLOY_SKIP_NOTE_PREFIX));
-                if !already_noted {
-                    let note_text = clip_note(format!(
-                        "{MANUAL_DEPLOY_SKIP_NOTE_PREFIX} (pass #{}): {}; closing task on merge",
-                        pass.id,
-                        left_checks.join("; ")
-                    ));
-                    add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
-                }
-                tracing::info!(
-                    "{}: board deploy_mode=manual; skipped {} post-merge check(s) and finishing task on merge",
-                    task.id,
-                    left_checks.len()
-                );
-            } else {
-                let current_pr = merged.as_ref().map(|pr| pr.url.as_str());
-                if after_merge_loop_detected(detail, pass.id, current_pr) {
-                    let text = clip_note(format!(
-                        "finding: the after-merge review pass still left post-merge checks unrun (`after merge:` lines remained after the merge): {}",
-                        left_checks.join("; ")
-                    ));
-                    add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
-                    reopen_passed_task(
-                        agent,
-                        client,
-                        task,
-                        "its after-merge review pass left post-merge checks unrun",
-                    )
-                    .await?;
-                    self.state.merges.remove(&task.id);
-                    return Ok(None);
-                }
-                let note_text =
-                    format_after_merge_ready_note(pass.id, merged.as_ref(), &left_checks);
-                add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
-                self.state.merges.remove(&task.id);
-                tracing::info!(
-                    "{}: merged (or no PR); starting after-merge review judge for {} left check(s)",
-                    task.id,
-                    left_checks.len()
-                );
-                return Ok(Some(AfterMergeHandoff {
-                    pr: merged.as_ref().map(|pr| pr.url.clone()),
-                    base_ref: merged
-                        .as_ref()
-                        .and_then(|pr| (!pr.base_ref.is_empty()).then(|| pr.base_ref.clone())),
-                    merge_commit: merged.as_ref().and_then(|pr| pr.merge_commit.clone()),
-                }));
-            }
-        }
-        let mut evidence = Vec::new();
-        if let Some(pr) = &merged {
-            evidence.push(NewEvidence {
-                kind: EvidenceKind::Pr,
-                value: pr.url.clone(),
-                exit_code: None,
-            });
-            if let Some(commit) = &pr.merge_commit {
-                evidence.push(NewEvidence {
-                    kind: EvidenceKind::Commit,
-                    value: commit.clone(),
-                    exit_code: None,
-                });
-            }
-        }
-        evidence.extend(collect_pass_checks(detail, pass));
-        if evidence.is_empty() {
-            evidence.push(NewEvidence {
-                kind: EvidenceKind::Artifact,
-                value: format!("the review pass in note #{} of {}", pass.id, task.id),
-                exit_code: None,
-            });
-        }
-        let mut version = task.version;
-        if task.owner.as_ref() != Some(agent) {
-            let handed = client
-                .update_task(
-                    &task.id,
-                    &UpdateTask {
-                        agent: Some(agent.clone().into()),
-                        version,
-                        status: None,
-                        title: None,
-                        body: None,
-                        acceptance: None,
-                        priority: None,
-                        blockers: None,
-                        blocked_reason: None,
-                        auto: None,
-                        not_before: None,
-                        rank: None,
-                        owner: Some(agent.clone()),
-                        reason: None,
-                        repo: None,
-                        weight: None,
-                        resource_units: None,
-                        requires: None,
-                        tolerations: None,
-                        conflict_keys: None,
-                        affinity: None,
-                        preferred_runner: None,
-                        size: None,
-                        cooled: None,
-                        before: None,
-                        after: None,
-                        expedited: None,
-                        wait_for_device: None,
-                        proposal: None,
-                        parent: None,
-                    },
-                )
-                .await
-                .with_context(|| format!("handing {} to the dispatcher", task.id))?;
-            version = handed.version;
-        }
-        client
-            .done(
-                &task.id,
-                &DoneTask {
-                    agent: agent.clone(),
-                    version,
-                    evidence,
-                    summary: Some(passed_summary(&pass.text)),
-                    take: false,
-                },
-            )
-            .await
-            .with_context(|| format!("finishing {}", task.id))?;
-        self.state.merges.remove(&task.id);
-        let lease_repos = board_proto::lease_repos_from_history(&detail.history);
-        let slug = match self.host_project_for_run_with_leases(board, Some(task), &lease_repos) {
-            Ok((repo_key, host_project)) => {
-                crate::worktree::repo_slug(repo_key.as_deref(), &host_project)
-            }
-            Err(_) => crate::worktree::repo_slug(None, project),
-        };
-        let _ = self
-            .worktrees
-            .remove_task_build_cache(&slug, &task.id)
-            .await;
-        match &merged {
-            Some(pr) => tracing::info!(
-                "{}: finished after its review pass; {} is merged",
-                task.id,
-                pr.url
-            ),
-            None => tracing::info!(
-                "{}: finished after its review pass; no pull request",
-                task.id
-            ),
-        }
-        Ok(None)
     }
 }
 
@@ -6707,28 +4186,6 @@ pub(crate) async fn handle_dispatch_ask_answer(
     }
 }
 
-impl JudgeRun {
-    fn run_brief_kind(&self) -> crate::brief::JudgeKind {
-        if self.kind == JudgeKind::Review && self.after_merge {
-            crate::brief::JudgeKind::AfterMerge
-        } else {
-            brief_kind(self.kind)
-        }
-    }
-
-    fn run_retry_key(&self, task: &TaskId) -> String {
-        if self.kind == JudgeKind::Review && self.after_merge {
-            after_merge_retry_key(task)
-        } else {
-            retry_key(self.kind, task)
-        }
-    }
-
-    fn kind_name(&self) -> &'static str {
-        self.run_brief_kind().as_str()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6794,16 +4251,15 @@ mod tests {
             "review: pass",
             "2026-11-08T12:00:00Z",
         );
-        let me: AgentId = "dispatch:mac".parse().unwrap();
         let started = |by: &str| {
             let text = format!("{JUDGE_NOTE} thread j (agent t3:judge)");
             note(1, by, NoteKind::Note, &text, "2026-11-08T11:30:00Z")
         };
         let judge = started("dispatch:mac");
-        let reviewed = |detail: &TaskDetail| match reviewed(detail, &me) {
-            Reviewed::Passed(note) | Reviewed::NeedsAfterMerge(note) => Some(Some(note.id)),
-            Reviewed::Withdrawn => Some(None),
-            Reviewed::Waits => None,
+        let reviewed = |detail: &TaskDetail| match standing_review(detail, &[]) {
+            StandingReview::Passed(note) => Some(Some(note.id)),
+            StandingReview::Withdrawn => Some(None),
+            StandingReview::Waits => None,
         };
         let before = serde_json::json!([parked("2026-11-08T11:00:00Z")]);
         let passed = detail(vec![judge.clone(), pass.clone()], before.clone());
@@ -7337,7 +4793,6 @@ mod tests {
 
     #[test]
     fn after_merge_handoff_roundtrips_and_combines_pre_and_post_merge_checks() {
-        let me: AgentId = "dispatch:mac".parse().unwrap();
         let before = serde_json::json!([parked("2026-11-08T11:00:00Z")]);
         let start1 = note(
             1,
@@ -7353,9 +4808,10 @@ mod tests {
             "review: pass. Code verified.\ncheck: cargo test --workspace => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/o/r/pull/42",
             "2026-11-08T11:10:00Z",
         );
-        // Before the dispatcher writes AFTER_MERGE_READY_NOTE: Reviewed::Passed (to merge first).
+        // Before the dispatcher writes AFTER_MERGE_READY_NOTE: standing pass (to merge first).
         let d_pre = detail(vec![start1.clone(), pre_pass.clone()], before.clone());
-        assert!(matches!(reviewed(&d_pre, &me), Reviewed::Passed(n) if n.id == 2));
+        assert!(matches!(standing_review(&d_pre, &[]), StandingReview::Passed(n) if n.id == 2));
+        assert!(pending_after_merge_pass(&d_pre).is_none());
 
         let pr = PullRequest {
             url: "https://github.com/o/r/pull/42".to_owned(),
@@ -7384,12 +4840,12 @@ mod tests {
             ),
             "2026-11-08T11:15:00Z",
         );
-        // After AFTER_MERGE_READY_NOTE: Reviewed::NeedsAfterMerge.
+        // After AFTER_MERGE_READY_NOTE: pending_after_merge_pass returns the pass awaiting after-merge checks.
         let d_wait = detail(
             vec![start1.clone(), pre_pass.clone(), ready.clone()],
             before.clone(),
         );
-        assert!(matches!(reviewed(&d_wait, &me), Reviewed::NeedsAfterMerge(n) if n.id == 2));
+        assert!(matches!(pending_after_merge_pass(&d_wait), Some(n) if n.id == 2));
         let info = after_merge_ready_info(&d_wait, pre_pass.id).unwrap();
         assert_eq!(
             info.pr_url.as_deref(),
@@ -7417,7 +4873,8 @@ mod tests {
             vec![start1, pre_pass, ready, start2, post_pass.clone()],
             before,
         );
-        assert!(matches!(reviewed(&d_post, &me), Reviewed::Passed(n) if n.id == 5));
+        assert!(matches!(standing_review(&d_post, &[]), StandingReview::Passed(n) if n.id == 5));
+        assert!(pending_after_merge_pass(&d_post).is_none());
         let checks = collect_pass_checks(&d_post, &post_pass);
         assert_eq!(checks.len(), 2, "{checks:?}");
         assert_eq!(checks[0].value, "cargo test --workspace");
@@ -7570,7 +5027,6 @@ mod tests {
 
     #[test]
     fn dispatch_blocked_to_review_keeps_standing_pass_while_doing_or_other_invalidates() {
-        let me: AgentId = "dispatch:mac".parse().unwrap();
         let started = note(
             1,
             "dispatch:mac",
@@ -7599,7 +5055,7 @@ mod tests {
             },
         ]);
         let d = detail(vec![started.clone(), pass.clone()], dispatch_resume);
-        assert!(matches!(reviewed(&d, &me), Reviewed::Passed(n) if n.id == 2));
+        assert!(matches!(standing_review(&d, &[]), StandingReview::Passed(n) if n.id == 2));
 
         // Non-dispatch blocked -> review invalidates the standing pass.
         let worker_resume = serde_json::json!([
@@ -7611,7 +5067,7 @@ mod tests {
             },
         ]);
         let d = detail(vec![started.clone(), pass.clone()], worker_resume);
-        assert_eq!(reviewed(&d, &me), Reviewed::Waits);
+        assert!(matches!(standing_review(&d, &[]), StandingReview::Waits));
 
         // Moving to doing after pass invalidates it even if dispatch later moved blocked -> review.
         let via_doing = serde_json::json!([
@@ -7628,7 +5084,7 @@ mod tests {
             },
         ]);
         let d = detail(vec![started, pass], via_doing);
-        assert_eq!(reviewed(&d, &me), Reviewed::Waits);
+        assert!(matches!(standing_review(&d, &[]), StandingReview::Waits));
     }
 
     #[test]
@@ -8099,7 +5555,6 @@ mod tests {
 
     #[test]
     fn review_void_requires_dispatcher_provenance() {
-        let me: AgentId = "dispatch:mac".parse().unwrap();
         let before = serde_json::json!([{
             "seq": 9, "at": "2026-11-08T11:00:00Z", "board": "factory", "actor": "t3:worker",
             "type": "task_updated", "task": "factory-7",
@@ -8130,12 +5585,14 @@ mod tests {
                 "review: void. Unauthorized.",
                 "2026-11-08T12:30:00Z",
             );
-            assert_eq!(
-                reviewed(
-                    &detail(vec![judge.clone(), spoof_void.clone()], before.clone()),
-                    &me
+            assert!(
+                matches!(
+                    standing_review(
+                        &detail(vec![judge.clone(), spoof_void.clone()], before.clone()),
+                        &[]
+                    ),
+                    StandingReview::Waits
                 ),
-                Reviewed::Waits,
                 "non-dispatcher ({spoof_agent}) review: void without prior pass must stay Waits"
             );
 
@@ -8143,11 +5600,11 @@ mod tests {
             // nor shadow the standing pass.
             assert!(
                 matches!(
-                    reviewed(
+                    standing_review(
                         &detail(vec![judge.clone(), pass.clone(), spoof_void], before.clone()),
-                        &me
+                        &[]
                     ),
-                    Reviewed::Passed(n) if n.id == 2
+                    StandingReview::Passed(n) if n.id == 2
                 ),
                 "non-dispatcher ({spoof_agent}) review: void must not void a standing pass"
             );
@@ -8162,12 +5619,14 @@ mod tests {
                 "decision: review: void. Conflict.",
                 "2026-11-08T12:45:00Z",
             );
-            assert_eq!(
-                reviewed(
-                    &detail(vec![judge.clone(), pass.clone(), disp_void], before.clone()),
-                    &me
+            assert!(
+                matches!(
+                    standing_review(
+                        &detail(vec![judge.clone(), pass.clone(), disp_void], before.clone()),
+                        &[]
+                    ),
+                    StandingReview::Withdrawn
                 ),
-                Reviewed::Withdrawn,
                 "dispatcher ({dispatch_agent}) review: void must withdraw"
             );
         }
@@ -11169,7 +8628,6 @@ mod tests {
         }
 
         // End-to-end check on full notes assembled strictly from the prompt-extracted lines.
-        let dispatcher: AgentId = "dispatch:mac".parse().unwrap();
         let repos = ["github.com/o/r".to_owned()];
         let before = serde_json::json!([parked("2026-11-08T11:00:00Z")]);
         let worker_note = note(
@@ -11210,9 +8668,10 @@ mod tests {
                 "decision_review_verdict failed on `{full_pass_text}`"
             ));
         }
-        if !matches!(reviewed(&full_detail, &dispatcher), Reviewed::Passed(n) if n.id == 3) {
+        if !matches!(standing_review(&full_detail, &[]), StandingReview::Passed(n) if n.id == 3) {
             return Err(
-                "reviewed() did not return Reviewed::Passed for prompt-derived pass".into(),
+                "standing_review() did not return StandingReview::Passed for prompt-derived pass"
+                    .into(),
             );
         }
         let checks = passed_checks(&full_pass_text);
@@ -11315,7 +8774,7 @@ mod tests {
             vec![worker_note, judge_started, full_pass, fail_note],
             before,
         );
-        if reviewed(&failed_detail, &dispatcher) != Reviewed::Waits {
+        if !matches!(standing_review(&failed_detail, &[]), StandingReview::Waits) {
             return Err("prompt-derived review: fail did not clear standing pass".into());
         }
 
@@ -11329,8 +8788,7 @@ mod tests {
 
         // 2. Dispatcher-authored `review: void` emitters (never written by review judges)
         //    also parse with `review_verdict`, `decision_review_verdict`, `is_rereview_void_note`,
-        //    and `reviewed`.
-        let dispatcher: AgentId = "dispatch:mac".parse().unwrap();
+        //    and `standing_review`.
         let before = serde_json::json!([parked("2026-11-08T11:00:00Z")]);
         let judge_started = note(
             1,
@@ -11361,16 +8819,16 @@ mod tests {
             Some(ReviewVerdict::Void)
         );
         assert!(!is_rereview_void_note(&reopen_void_dispatch));
-        assert_eq!(
-            reviewed(
+        assert!(matches!(
+            standing_review(
                 &detail(
                     vec![judge_started.clone(), pass.clone(), reopen_void_dispatch],
                     before.clone(),
                 ),
-                &dispatcher,
+                &[],
             ),
-            Reviewed::Withdrawn
-        );
+            StandingReview::Withdrawn
+        ));
         // Non-dispatcher authorship of `review: void` is ignored.
         let reopen_void_judge = note(
             3,
@@ -11398,13 +8856,13 @@ mod tests {
             Some(ReviewVerdict::Void)
         );
         assert!(is_rereview_void_note(&rereview_void));
-        assert_eq!(
-            reviewed(
+        assert!(matches!(
+            standing_review(
                 &detail(vec![judge_started, pass, rereview_void], before),
-                &dispatcher,
+                &[],
             ),
-            Reviewed::Waits
-        );
+            StandingReview::Waits
+        ));
 
         // 3. Guard against vacuous passes: mutating any format in `REVIEW_PROMPT` must fail.
         for (old, broken) in [
@@ -11529,7 +8987,6 @@ mod tests {
                 &format!("{prefix} accept — verified"),
                 "2026-11-08T12:00:00Z",
             );
-            assert_eq!(legacy_verdict_vote(&accept_note), Some(true), "{name}");
             assert!(is_non_work_decision_note(&accept_note), "{name}");
             for negative in ["decline — duplicate", "merge factory-1"] {
                 let neg_note = note(
@@ -11538,11 +8995,6 @@ mod tests {
                     NoteKind::Decision,
                     &format!("{prefix} {negative}"),
                     "2026-11-08T12:01:00Z",
-                );
-                assert_eq!(
-                    legacy_verdict_vote(&neg_note),
-                    Some(false),
-                    "{name}: {negative}"
                 );
                 assert!(is_non_work_decision_note(&neg_note), "{name}: {negative}");
             }
@@ -11558,7 +9010,6 @@ mod tests {
             tentative_decline,
             "2026-11-08T12:02:00Z",
         );
-        assert_eq!(legacy_verdict_vote(&td_note), Some(false));
         assert!(is_non_work_decision_note(&td_note));
 
         let tentative_cut = prompt_backtick_spans(crate::brief::VERDICT_PROMPT)
@@ -11572,7 +9023,6 @@ mod tests {
             &format!("verdict: {tentative_cut}"),
             "2026-11-08T12:03:00Z",
         );
-        assert_eq!(legacy_verdict_vote(&tc_note), Some(false));
         assert!(is_non_work_decision_note(&tc_note));
 
         // 3. `GOAL_PROMPT` (`goal review:` is a non-work decision note and never a review verdict).
