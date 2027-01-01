@@ -92,12 +92,14 @@ Tailscale-only ephemeral **Secrets**), **Runs**, **Health**, **Schedules**, and 
 
 | Runtime / Harness | Interactive (`board mcp` + hooks) | Headless autopilot (`board watch`) | Notes |
 | --- | --- | --- | --- |
-| **Claude Code** | `board mcp` + `board install claude` | ACP / interactive host runner | Full hook suite (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`, `PreCompact`) |
+| **Claude Code** | `board mcp` + `board install claude` | ACP / interactive host runner | Full hook suite (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`, `PreCompact`) — **untested / community as-is** (see note below) |
 | **Codex** | `board mcp` + `board install codex` | ACP / interactive host runner | Hook suite (`hooks.json`) + MCP config snippet |
 | **Antigravity / ACP** | `board mcp` / `board mcp-http` | Native `[acp_runner]` (JSON-RPC over stdio) | Official unmodified ACP binaries; supports Linux `systemd-run` cgroup isolation and adaptive judge effort |
 | **OpenCode** | `board mcp` + `opencode:*` identity | ACP / custom runner | First-class `Runtime::Opencode` and `opencode:<id>` agent source |
 | **Interactive hosts** (Orca, Herdr, Pi, T3 Code) | Layer-3 `board host` (`[interactive_host]`) | Optional host runner + Layer-4 `board pr` watch reactor | Local or cross-device via `device_rpc`; surfaces asks or wakes sessions on CI/review/quota events |
 | **Generic MCP / CLI / Scripts** | `board mcp`, `board mcp-http`, or `board --agent script:<name> --register` | Built-in `deterministic` runner | Remote Streamable HTTP + OAuth 2.1 (`mcp-http`); zero-LLM PR merges and housekeeping |
+
+> **Note on Claude / Claude Code support:** Legacy `claude` hooks, `board install claude`, and `Runtime::Claude` compatibility remain in the codebase, but the maintainer does not use Claude and does not intend to test anything with Claude. External users and contributors may use or maintain Claude support as-is, as they see fit.
 
 ## How it fits together
 
@@ -108,7 +110,7 @@ One statically linked Rust binary, `board`:
 | `board serve` | Server: single-writer SQLite WAL, `/v1` HTTP API, SSE event stream, embedded Web UI, Telegram notifier, ephemeral secret broker |
 | `board mcp` | Stdio MCP server started by local agent runtimes |
 | `board mcp-http` | Remote Streamable HTTP fleet-ops MCP + OAuth 2.1 / DCR gateway sidecar |
-| `board hook <event>` | Hook handler for Claude Code and Codex (snapshots, file-touch overlaps, pause/closing-step guards) |
+| `board hook <event>` | Hook handler for Claude Code (untested / community as-is) and Codex (snapshots, file-touch overlaps, pause/closing-step guards) |
 | `board watch` | Device daemon: pull dispatch (`workers`, `judges`, `deterministic` merges), PR watch reactor, host telemetry & schedules, `device_rpc` |
 | `board host <cmd>` | Layer-3-agnostic interactive host facade (`info`, `projects`, `sessions`, `launch`, `send`, `read`, `interrupt`), local or remote via `--device` |
 | `board pr <cmd>` | Layer-4 PR watch reactor (`watch`, `unwatch`, `list`, `poll`, `notify`), waking interactive sessions on CI, reviews, conflicts, or merge |
