@@ -11,17 +11,18 @@ use board_proto::{
     ApprovedUsageReserve, Ask, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
     CancelSecretPrompt, ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard,
     CreateFeedback, CreateLeases, CreateRun, CreateSecretPrompt, CreateTask, CreatedAsk,
-    DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat,
-    DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
-    DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DoneTask, ErrorCode, ErrorLog,
-    EventType, EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen,
-    Note, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
-    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
-    RunId, SchedulerHoldsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
-    SecretPromptView, SecretWaitResponse, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
-    Stats, SteerRunRequest, SteerRunResponse, StickyWake, SubmitSecretPrompt, SurfaceTaskRequest,
-    SurfaceTaskResponse, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult,
-    Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
+    DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DEVICE_RPC_TIMEOUT_SECS_MAX, DeleteUsageBucketResponse,
+    DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
+    DeviceRpcResponse, DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DoneTask,
+    ErrorCode, ErrorLog, EventType, EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease,
+    LeaseResult, MarkSeen, Note, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket,
+    PutUsageBucketReserve, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
+    RunEventRecord, RunFilter, RunId, SchedulerHoldsResponse, SchedulerPolicy,
+    SchedulerPolicyResponse, SchedulerStats, SecretPromptView, SecretWaitResponse, SeenCursor,
+    Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake,
+    SubmitSecretPrompt, SurfaceTaskRequest, SurfaceTaskResponse, Task, TaskAction, TaskDetail,
+    TaskId, TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask,
+    Updates, Usage, UsageBucket, UsageReserve,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Serialize;
@@ -1631,6 +1632,18 @@ impl Client {
     /// Lists all per-(provider, account) usage buckets.
     pub async fn list_usage_buckets(&self) -> Result<Vec<UsageBucket>> {
         self.get("/v1/usage/buckets").await
+    }
+
+    /// Deletes a retired `(provider, account)` usage bucket along with its anchors and
+    /// samples (`DELETE /v1/usage/{provider}/{account}`, user tokens only).
+    pub async fn delete_usage_bucket(
+        &self,
+        provider: &str,
+        account: &str,
+    ) -> Result<DeleteUsageBucketResponse> {
+        let path = format!("/v1/usage/{}/{}", enc(provider), enc(account));
+        self.send(self.request(Method::DELETE, &path), Retry::Never)
+            .await
     }
 
     // Devices

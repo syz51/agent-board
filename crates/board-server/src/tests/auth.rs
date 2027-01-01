@@ -2304,3 +2304,93 @@ async fn non_user_device_tokens_never_record_user_actor_on_board_usage_and_coord
     assert_eq!(s.as_u16(), 200, "{v}");
     assert_eq!(latest_event_actor("usage_reserve_updated"), "user");
 }
+
+#[tokio::test]
+async fn delete_usage_bucket_rejects_device_and_approver_tokens_with_403_user_hint() {
+    let t = T::new();
+    let now = super::start();
+    let read_at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset =
+        (now + chrono::TimeDelta::days(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    t.ok(
+        "PUT",
+        "/v1/usage/anthropic/default",
+        None,
+        Some(json!({
+            "seven_day": { "percent": 33.0, "resets_at": reset },
+            "read_at": read_at,
+        })),
+    )
+    .await;
+
+    // Create a scoped approver device token.
+    let (s, created) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{created}");
+    let approver_bearer = format!("Bearer {}", created["token"].as_str().unwrap());
+
+    // Regular device token is refused with 403 forbidden and an actionable `--user` hint.
+    let (status, code, v) = t
+        .fail("DELETE", "/v1/usage/anthropic/default", None, None)
+        .await;
+    assert_eq!((status, code.as_str()), (403, "forbidden"), "{v}");
+    assert!(
+        v["next"].as_str().is_some_and(|n| n.contains("--user")),
+        "expected --user hint for device token refusal: {v}"
+    );
+
+    // Scoped approver token is refused with 403 forbidden and an actionable `--user` hint.
+    let (s, v) = t
+        .send(
+            "DELETE",
+            "/v1/usage/anthropic/default",
+            &[("authorization", approver_bearer.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+    assert!(
+        v["next"].as_str().is_some_and(|n| n.contains("--user")),
+        "expected --user hint for approver token refusal: {v}"
+    );
+
+    // Neither refused call deleted any rows or emitted `usage_bucket_deleted`.
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM usage_buckets \
+             WHERE provider = 'anthropic' AND account = 'default'"
+        ),
+        1
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM events WHERE type = 'usage_bucket_deleted'"),
+        0
+    );
+
+    // User token succeeds and records `actor = "user"`.
+    let (s, v) = t
+        .as_user("DELETE", "/v1/usage/anthropic/default", None)
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(v["provider"], "anthropic");
+    assert_eq!(v["account"], "default");
+    assert_eq!(v["deleted_anchors"], 1);
+    assert_eq!(v["deleted_samples"], 1);
+    let actor = t
+        .strings(
+            "SELECT actor FROM events WHERE type = 'usage_bucket_deleted' ORDER BY seq DESC LIMIT 1",
+        )
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(actor, "user");
+}
