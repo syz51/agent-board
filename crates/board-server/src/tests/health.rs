@@ -5108,3 +5108,518 @@ async fn lease_hygiene_counts_preempted_managed_run_on_idle_or_paused_agent_as_s
     assert!(stale_for(paused_agent));
     assert!(!stale_for(resumed_agent));
 }
+
+#[tokio::test]
+async fn stale_retired_t3_schedules_prune_after_active_host_lag_and_grace() {
+    let t = T::new();
+    let t0 = t.clock.now();
+
+    async fn push_launchd(t: &T, at: chrono::DateTime<chrono::Utc>, rc: u64) {
+        let body = json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.sync",
+                "name": "Sync",
+                "category": "sync",
+                "enabled": true,
+                "schedule_human": "Hourly",
+                "schedule_raw": "StartInterval=3600",
+                "expected_interval_secs": 3600,
+                "state": "ok",
+                "last_run_at": iso(at),
+                "next_run_at": iso(at + TimeDelta::hours(1)),
+                "last_exit_code": 0,
+                "run_count": rc
+            }]
+        });
+        let (st, v) = t
+            .as_user("POST", "/v1/hosts/laptop-air/schedules", Some(body))
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+    }
+
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/laptop-air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    push_launchd(&t, t0, 1).await;
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/laptop-air/schedules",
+            Some(json!({
+                "source": "t3",
+                "jobs": [
+                    {
+                        "id": "scheduled-task:legacy-retired-job",
+                        "name": "Settle idle subagents",
+                        "category": "agent_ops",
+                        "enabled": true,
+                        "schedule_human": "Every 6h",
+                        "schedule_raw": "{\"type\":\"interval\",\"everyMs\":21600000}",
+                        "expected_interval_secs": 21600,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::hours(5)),
+                        "next_run_at": iso(t0 + TimeDelta::hours(1)),
+                        "run_count": 152
+                    },
+                    {
+                        "id": "scheduled-task:disabled-legacy",
+                        "name": "Retired disabled job",
+                        "category": "maintenance",
+                        "enabled": false,
+                        "schedule_human": "Daily",
+                        "schedule_raw": "{\"type\":\"fixed_time\",\"timeOfDay\":\"10:00\"}",
+                        "expected_interval_secs": 86400,
+                        "state": "disabled",
+                        "run_count": 3
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Still under 6h lag: host reports launchd + health, but t3 must not prune yet.
+    t.advance(TimeDelta::minutes(359));
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/laptop-air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    push_launchd(&t, t.clock.now(), 2).await;
+    assert_eq!(t.prune_stale_schedules(), 0);
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_jobs WHERE source = 't3' AND stale_since IS NOT NULL"
+        ),
+        0
+    );
+
+    // Cross 6h lag while host is actively reporting launchd + health:
+    // the stale t3 job is currently showing overdue, and the first sweep marks `stale_since`
+    // without pruning until the 15m observation grace elapses.
+    t.advance(TimeDelta::minutes(2));
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/laptop-air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    push_launchd(&t, t.clock.now(), 3).await;
+    let before_prune = t
+        .ok("GET", "/v1/schedules?status=overdue", None, None)
+        .await;
+    assert_eq!(before_prune["summary"]["overdue"], 1);
+    assert_eq!(t.prune_stale_schedules(), 0);
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_jobs WHERE source = 't3' AND stale_since IS NOT NULL"
+        ),
+        2
+    );
+
+    // 10m into observation grace (< 15m): still retained.
+    t.advance(TimeDelta::minutes(10));
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/laptop-air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    push_launchd(&t, t.clock.now(), 4).await;
+    assert_eq!(t.prune_stale_schedules(), 0);
+
+    // 15m+ of continuous active observation without t3: prunes both t3 rows, cascades history,
+    // keeps launchd intact, clears overdue, and emits a durable `schedules_updated` audit event.
+    t.advance(TimeDelta::minutes(6));
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/laptop-air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    push_launchd(&t, t.clock.now(), 5).await;
+    assert_eq!(t.prune_stale_schedules(), 2);
+
+    let after = t.ok("GET", "/v1/schedules", None, None).await;
+    assert_eq!(after["summary"]["total"], 1);
+    assert_eq!(after["summary"]["overdue"], 0);
+    assert_eq!(after["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(after["jobs"][0]["source"], "launchd");
+
+    let overview = t.ok("GET", "/v1/health/overview", None, None).await;
+    assert_eq!(overview["incidents"]["overdue_jobs"], 0);
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_job_history \
+             WHERE job_key LIKE 'laptop-air:t3:%'"
+        ),
+        0
+    );
+
+    let events = t.ok("GET", "/v1/events?limit=20", None, None).await;
+    let prune_ev = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "schedules_updated" && e["payload"]["reason"] == "stale_source")
+        .expect("expected durable schedules_updated audit event for stale_source prune");
+    assert_eq!(prune_ev["actor"], "server");
+    assert_eq!(prune_ev["payload"]["host"], "laptop-air");
+    assert_eq!(prune_ev["payload"]["source"], "t3");
+    assert_eq!(prune_ev["payload"]["pruned"], 2);
+    assert!(prune_ev["payload"]["stale_secs"].as_i64().unwrap() >= 6 * 3600);
+    assert!(
+        prune_ev["payload"]["observed_missing_secs"]
+            .as_i64()
+            .unwrap()
+            >= 15 * 60
+    );
+    let keys: Vec<&str> = prune_ev["payload"]["job_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(keys.contains(&"laptop-air:t3:scheduled-task:legacy-retired-job"));
+}
+
+#[tokio::test]
+async fn stale_schedule_pruning_protects_sleep_wake_race_offline_hosts_and_external_collectors() {
+    let t = T::new();
+
+    let (st, v) = t
+        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "air" })))
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/air",
+            Some(json!({ "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let t0 = t.clock.now();
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/health",
+        Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+    )
+    .await;
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/schedules",
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.keep",
+                "name": "Keep",
+                "category": "sync",
+                "enabled": true,
+                "schedule_human": "Hourly",
+                "schedule_raw": "StartInterval=3600",
+                "expected_interval_secs": 3600,
+                "state": "ok",
+                "last_run_at": iso(t0),
+                "next_run_at": iso(t0 + TimeDelta::hours(1)),
+                "run_count": 1
+            }]
+        })),
+    )
+    .await;
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/schedules",
+        Some(json!({
+            "source": "t3",
+            "jobs": [{
+                "id": "scheduled-task:still-active",
+                "name": "Still active",
+                "category": "agent_ops",
+                "enabled": true,
+                "schedule_human": "Hourly",
+                "schedule_raw": "{\"type\":\"interval\",\"everyMs\":3600000}",
+                "expected_interval_secs": 3600,
+                "state": "ok",
+                "last_run_at": iso(t0),
+                "next_run_at": iso(t0 + TimeDelta::hours(1)),
+                "run_count": 10
+            }]
+        })),
+    )
+    .await;
+
+    // 1. Laptop sleeps for 10h; even an external `prometheus` collector reporting for `air`
+    //    must NOT count as `air`'s own daemon being awake or prune its schedules.
+    t.advance(TimeDelta::hours(10));
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/health",
+        Some(json!({ "collector": "prometheus", "ttl_secs": 300 })),
+    )
+    .await;
+    assert_eq!(t.prune_stale_schedules(), 0);
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'air' AND stale_since IS NOT NULL"
+        ),
+        0
+    );
+
+    // 2. Laptop wakes and posts `launchd` + `"host"` health moments before `t3` arrives.
+    //    A sweep in that gap marks `stale_since` without pruning, and `t3` arriving clears it.
+    let wake = t.clock.now();
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/health",
+        Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+    )
+    .await;
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/schedules",
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.keep",
+                "name": "Keep",
+                "category": "sync",
+                "enabled": true,
+                "schedule_human": "Hourly",
+                "schedule_raw": "StartInterval=3600",
+                "expected_interval_secs": 3600,
+                "state": "ok",
+                "last_run_at": iso(wake),
+                "next_run_at": iso(wake + TimeDelta::hours(1)),
+                "run_count": 2
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(t.prune_stale_schedules(), 0);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'air' AND source = 't3' AND stale_since IS NOT NULL"),
+        1
+    );
+
+    t.advance(TimeDelta::seconds(5));
+    let t3_arrive = t.clock.now();
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/schedules",
+        Some(json!({
+            "source": "t3",
+            "jobs": [{
+                "id": "scheduled-task:still-active",
+                "name": "Still active",
+                "category": "agent_ops",
+                "enabled": true,
+                "schedule_human": "Hourly",
+                "schedule_raw": "{\"type\":\"interval\",\"everyMs\":3600000}",
+                "expected_interval_secs": 3600,
+                "state": "ok",
+                "last_run_at": iso(t3_arrive),
+                "next_run_at": iso(t3_arrive + TimeDelta::hours(1)),
+                "run_count": 11
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'air' AND source = 't3' AND stale_since IS NOT NULL"),
+        0
+    );
+
+    // 3. Brief wake that misses `t3` followed by sleep clears `stale_since`, so waking again
+    //    hours later still requires a fresh 15m continuous active-host observation window.
+    t.advance(TimeDelta::hours(7));
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/health",
+        Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+    )
+    .await;
+    assert_eq!(t.prune_stale_schedules(), 0);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'air' AND source = 't3' AND stale_since IS NOT NULL"),
+        1
+    );
+    // Laptop sleeps past 300s TTL -> stale_since resets to NULL.
+    t.advance(TimeDelta::minutes(10));
+    assert_eq!(t.prune_stale_schedules(), 0);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'air' AND source = 't3' AND stale_since IS NOT NULL"),
+        0
+    );
+
+    // Waking again starts a fresh 15m grace window (health-only reporting without any schedule
+    // source still prunes after 15m continuous active observation).
+    t.advance(TimeDelta::minutes(10));
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/health",
+        Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+    )
+    .await;
+    assert_eq!(t.prune_stale_schedules(), 0);
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'air' AND stale_since IS NOT NULL"
+        ),
+        2
+    );
+    t.advance(TimeDelta::minutes(16));
+    t.as_user(
+        "POST",
+        "/v1/hosts/air/health",
+        Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+    )
+    .await;
+    // Both `launchd` and `t3` stopped reporting >7h ago while `"host"` health stayed active.
+    assert_eq!(t.prune_stale_schedules(), 2);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'air'"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn revoked_device_schedules_prune_immediately_and_sweep_once_avoids_stale_overdue_feedback() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.schedule_overdue_feedback = true;
+    });
+    let t0 = t.clock.now();
+
+    // 1. Revoked device's schedules prune immediately on the next sweep with an audit event.
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "old-mac" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    t.as_user(
+        "POST",
+        "/v1/hosts/old-mac/schedules",
+        Some(json!({
+            "source": "t3",
+            "jobs": [{
+                "id": "scheduled-task:retired-host",
+                "name": "Retired host job",
+                "category": "agent_ops",
+                "enabled": true,
+                "schedule_human": "Hourly",
+                "schedule_raw": "{\"type\":\"interval\",\"everyMs\":3600000}",
+                "expected_interval_secs": 3600,
+                "state": "ok",
+                "last_run_at": iso(t0),
+                "next_run_at": iso(t0 + TimeDelta::hours(1)),
+                "run_count": 2
+            }]
+        })),
+    )
+    .await;
+    let (st, v) = t.as_user("DELETE", "/v1/admin/devices/old-mac", None).await;
+    assert!(st.is_success(), "{st} {v}");
+    assert_eq!(t.prune_stale_schedules(), 1);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'old-mac'"),
+        0
+    );
+    let events = t.ok("GET", "/v1/events?limit=20", None, None).await;
+    assert!(
+        events["events"].as_array().unwrap().iter().any(|e| {
+            e["type"] == "schedules_updated"
+                && e["payload"]["host"] == "old-mac"
+                && e["payload"]["reason"] == "device_revoked"
+                && e["payload"]["pruned"] == 1
+        }),
+        "expected device_revoked schedules_updated event: {events}"
+    );
+
+    // 2. `sweep_once` runs `prune_stale_schedules` (Phase 3) before `sweep_health_feedback`
+    //    so a stale retired t3 source whose grace expires is pruned without filing overdue feedback.
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "t3",
+            "jobs": [{
+                "id": "scheduled-task:orphaned-feedback",
+                "name": "Orphaned T3 job",
+                "category": "agent_ops",
+                "enabled": true,
+                "schedule_human": "Every 6h",
+                "schedule_raw": "{\"type\":\"interval\",\"everyMs\":21600000}",
+                "expected_interval_secs": 21600,
+                "state": "ok",
+                "last_run_at": iso(t0),
+                "next_run_at": iso(t0 + TimeDelta::hours(6)),
+                "run_count": 5
+            }]
+        })),
+    )
+    .await;
+
+    // Advance 6h10m (past 6h lag, still inside 6h+1h overdue grace so no feedback filed yet),
+    // refresh host health, and mark `stale_since`.
+    t.advance(TimeDelta::minutes(370));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    crate::sweep_once(&t.state).await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'mac' AND stale_since IS NOT NULL"
+        ),
+        1
+    );
+
+    // Advance 60m (now both past 15m observation grace AND past overdue threshold);
+    // refresh host health and run `sweep_once` -> Phase 3 prunes it before health feedback runs.
+    t.advance(TimeDelta::minutes(60));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    crate::sweep_once(&t.state).await;
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'mac'"),
+        0
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+}

@@ -131,8 +131,9 @@ async fn shutdown_signal() {
 /// 2. Announces passed `not_before` times, quiet reviews, and owners away from their `doing`
 ///    tasks, sweeps Icebox, and ends sessions marked running but long unseen in one write
 ///    transaction (notices come first so a notice due as a session ends still goes out).
-/// 3. Prunes old run events, health samples, and API error records in a separate write
-///    transaction so pruning never holds the writer lock across expiry or notices.
+/// 3. Prunes old run events, health samples, stale unreported schedule sources, and API error
+///    records in a separate write transaction so pruning never holds the writer lock across
+///    expiry or notices.
 /// 4. Runs pathology detection, opt-in health feedback, read-then-write scheduler autotune,
 ///    per-board temporary board sweeps, and batched history pruning.
 ///
@@ -197,6 +198,7 @@ pub async fn sweep_once(state: &AppState) {
         .write(|cx| {
             ops::runs::prune_run_events(cx)?;
             ops::health::prune_samples(cx)?;
+            ops::health::prune_stale_schedules(cx)?;
             ops::feedback::prune_signals(cx)?;
             ops::stats::prune_operational_tables(cx)?;
             Ok(())

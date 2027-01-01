@@ -473,6 +473,18 @@ impl T {
             .unwrap()
     }
 
+    /// Runs the sweeper's stale unreported schedule source pruner.
+    pub fn prune_stale_schedules(&self) -> usize {
+        self.state
+            .db()
+            .write(
+                || self.state.now(),
+                self.state.settings(),
+                crate::ops::health::prune_stale_schedules,
+            )
+            .unwrap()
+    }
+
     /// Runs the sweeper's signal/hold retention pruner.
     pub fn prune_signals(&self) -> usize {
         self.state
