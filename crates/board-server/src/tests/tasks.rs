@@ -7756,7 +7756,7 @@ async fn approved_take_transfers_blocked_or_idle_task_and_guards_active_owners()
         (400, Some("invalid_transition"))
     );
 
-    // Live managed run on an open task blocks approved-take with 409 naming `board run cancel`.
+    // Live managed run on an open task blocks approved-take with 409 naming `board cancel`.
     let run_resp = t
         .ok(
             "POST",
@@ -7794,7 +7794,7 @@ async fn approved_take_transfers_blocked_or_idle_task_and_guards_active_owners()
         v["next"]
             .as_str()
             .unwrap_or("")
-            .contains("board run cancel"),
+            .contains(&format!("board cancel {run_id}")),
         "{v}"
     );
     // Cancel the queued run, then taking the unowned open task succeeds (from == null).
@@ -14171,7 +14171,7 @@ async fn claim_refused_while_managed_worker_run_is_active_and_allows_assigned_wo
         "{msg}"
     );
     assert!(
-        next.contains(&run_id) && next.contains("mac") && next.contains("board run cancel"),
+        next.contains(&format!("board cancel {run_id}")) && next.contains("mac"),
         "{next}"
     );
     assert_eq!(t.get_task(&task_id).await["status"], json!("open"));

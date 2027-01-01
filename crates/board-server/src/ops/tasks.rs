@@ -2917,7 +2917,7 @@ pub(crate) fn approved_take(
                 "approved take refused: managed run {run_id} ({who}) is still {run_state} on {id}"
             ),
             format!(
-                "wait for run {run_id} to finish or cancel it first (`board run cancel {run_id}`), \
+                "wait for run {run_id} to finish or cancel it first (`board cancel {run_id}`), \
                  then take {id}"
             ),
         ));
@@ -3770,7 +3770,7 @@ fn check_active_managed_worker_run(
             ),
             format!(
                 "pick another task from ready (task_list ready=true), or wait for {run_id} on \
-                 {device} to finish or cancel it (`board run cancel {run_id}`) before claiming \
+                 {device} to finish or cancel it (`board cancel {run_id}`) before claiming \
                  {id}"
             ),
         ));
