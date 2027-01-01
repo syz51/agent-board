@@ -3993,12 +3993,32 @@ async fn execute_claimed_run_with_deadline_tears_down_spawned_run_on_post_spawn_
 #[tokio::test]
 async fn execute_claimed_run_with_deadline_terminates_detached_pgid_on_mid_handshake_drop() {
     use crate::runner::{RunEvent, RunHandle, RunSpec, Runner, RunnerStatus, SteerMessage};
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::sync::Notify;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct ResumeClockOnDrop;
+    impl Drop for ResumeClockOnDrop {
+        fn drop(&mut self) {
+            tokio::time::resume();
+        }
+    }
 
     struct MidHandshakeDropRunner {
         local_db: LocalDb,
         clock_now: Timestamp,
         child_slot: Arc<Mutex<Option<std::process::Child>>>,
+        spawn_persisted: Arc<Notify>,
+        spawn_dropped: Arc<AtomicBool>,
     }
 
     impl Runner for MidHandshakeDropRunner {
@@ -4015,8 +4035,11 @@ async fn execute_claimed_run_with_deadline_terminates_detached_pgid_on_mid_hands
             let db = self.local_db.clone();
             let now = self.clock_now;
             let child_slot = Arc::clone(&self.child_slot);
+            let spawn_persisted = Arc::clone(&self.spawn_persisted);
+            let spawn_dropped = Arc::clone(&self.spawn_dropped);
             Box::pin(async move {
                 use std::os::unix::process::CommandExt as _;
+                let _drop_flag = DropFlag(spawn_dropped);
                 // Spawn `sleep` directly (without `/bin/sh -c`) so `capture_process_identity`
                 // cannot race with the shell `exec`ing into a different binary name.
                 let child = std::process::Command::new("/bin/sleep")
@@ -4036,6 +4059,7 @@ async fn execute_claimed_run_with_deadline_terminates_detached_pgid_on_mid_hands
                     false,
                     now,
                 )?;
+                spawn_persisted.notify_one();
                 // Hang after `persist_spawn_in_db` (simulating stalled `send_session_prompt`).
                 std::future::pending::<Result<RunHandle>>().await
             })
@@ -4134,10 +4158,14 @@ async fn execute_claimed_run_with_deadline_terminates_detached_pgid_on_mid_hands
         .make_daemon(&home, cfg, UsageSource::Server)
         .with_clock(Arc::new(move || t0));
     let child_slot = Arc::new(Mutex::new(None));
+    let spawn_persisted = Arc::new(Notify::new());
+    let spawn_dropped = Arc::new(AtomicBool::new(false));
     daemon.runners.register(Arc::new(MidHandshakeDropRunner {
         local_db: daemon.db.clone(),
         clock_now: t0,
         child_slot: Arc::clone(&child_slot),
+        spawn_persisted: Arc::clone(&spawn_persisted),
+        spawn_dropped: Arc::clone(&spawn_dropped),
     }));
 
     let claimed = ClaimedRun {
@@ -4178,12 +4206,45 @@ async fn execute_claimed_run_with_deadline_terminates_detached_pgid_on_mid_hands
         housekeeping_action: None,
     };
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(5_200);
+    // Give pre-spawn SQLite + localhost HTTP + `/bin/sleep` spawn ample real-time headroom
+    // above the 5s `SPAWN_CLEANUP_MARGIN`, then fast-forward Tokio's clock once the child PID
+    // and process identity are persisted so the timeout fires deterministically under load.
+    let cleanup_margin = Duration::from_secs(5);
+    let spawn_headroom = Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + cleanup_margin + spawn_headroom;
+    let advancer = tokio::spawn({
+        let spawn_persisted = Arc::clone(&spawn_persisted);
+        let spawn_dropped = Arc::clone(&spawn_dropped);
+        async move {
+            spawn_persisted.notified().await;
+            if spawn_dropped.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::time::pause();
+            let _resume = ResumeClockOnDrop;
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(cleanup_margin);
+            tokio::time::advance(remaining + Duration::from_millis(50)).await;
+            for _ in 0..20 {
+                if spawn_dropped.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::advance(Duration::from_millis(50)).await;
+            }
+        }
+    });
     let mut merge_deferred = BTreeMap::new();
     let exec = daemon
         .execute_claimed_run_with_deadline(claimed, t0, Some(deadline), &mut merge_deferred)
         .await;
+    advancer.abort();
+    let _ = advancer.await;
     assert!(exec.stop_pull_tick);
+    assert!(
+        spawn_dropped.load(Ordering::Acquire),
+        "mid-handshake spawn future should have been dropped by timeout"
+    );
 
     // The detached process group spawned during handshake must already be terminated.
     let mut child = child_slot
