@@ -1,26 +1,20 @@
-//! The device-wide limit on the runs the dispatcher has at once (`docs/DESIGN.md`, "Daemon
+//! The device-wide limit on the runs the daemon has at once (`docs/DESIGN.md`, "Daemon
 //! dispatch", Device limit).
 //!
-//! A board's own limits (`parallel_tasks` workers, [`super::judges::JUDGES_AT_ONCE`]
-//! judges) say nothing of the device: each run is an agent session of some hundred MiB,
-//! and its builds take more, so the boards a device dispatches together must share one
-//! limit. Workers and judges count alike. One slot is kept for judges, since a judge ends
-//! work already in progress, and a board that was refused a slot gets the next free one
-//! before a board that asked later ([`Turns`]).
+//! Each run is an agent session of some hundred MiB, and its builds take more, so the boards
+//! a device serves together share one device capacity limit.
 //!
 //! The device's memory is taken by every agent turn that runs on it, not only by the
-//! dispatcher's runs, so the turns of the other threads count too ([`running_threads`]).
-//! The dispatcher yields to them: it never stops a thread, and it starts none of its own
-//! while the device is full.
+//! daemon's runs, so the turns of the other threads count too ([`running_threads`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use board_proto::{
-    BoardSlug, DeviceCapacity, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, JudgeKind,
-    ResourceWeight, Task, Timestamp, normalize_repo,
+    DeviceCapacity, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, JudgeKind, ResourceWeight,
+    Task, Timestamp, normalize_repo,
 };
 use serde::Serialize;
 use tokio::time::Instant;
@@ -108,16 +102,6 @@ pub fn daemon_limit(limit: usize, reserve: usize) -> usize {
         usize::MAX
     } else {
         limit.saturating_sub(reserve)
-    }
-}
-
-/// How many of `limit` daemon runs workers may take: all but the judges' slot, or 0 when
-/// the daemon has no runs to start.
-pub fn worker_limit(limit: usize) -> usize {
-    if limit == 0 {
-        0
-    } else {
-        limit.saturating_sub(1).max(1)
     }
 }
 
@@ -1193,62 +1177,11 @@ pub async fn running_threads<T: T3>(t3: &T, config: &Config) -> Running {
     running
 }
 
-/// The boards that were refused a slot of one kind, oldest first served. Kept in memory:
-/// after a restart the boards ask again in the order they are read.
-#[derive(Debug, Default)]
-pub struct Turns {
-    waiting: BTreeMap<BoardSlug, Waiting>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Waiting {
-    since: Timestamp,
-    asked: Timestamp,
-}
-
-impl Turns {
-    /// Takes `slug` out of the queue and gives the time it has waited since, if it
-    /// waited. A board that still wants a slot and gets none goes back with [`Self::wait`].
-    pub fn take(&mut self, slug: &BoardSlug) -> Option<Timestamp> {
-        self.waiting.remove(slug).map(|w| w.since)
-    }
-
-    /// Whether a board other than `slug` has waited for a slot since before `since`,
-    /// `slug`'s own wait, if it waited.
-    pub fn another_first(&self, slug: &BoardSlug, since: Option<Timestamp>) -> bool {
-        self.waiting
-            .iter()
-            .any(|(other, w)| other != slug && since.is_none_or(|mine| w.since < mine))
-    }
-
-    /// Drops the boards that have not asked since `last`, the reconcile before this one:
-    /// a board that no longer wants a slot, or that the device no longer dispatches, must
-    /// not hold the others back.
-    pub fn keep_asked_since(&mut self, last: Timestamp) {
-        self.waiting.retain(|_, w| w.asked >= last);
-    }
-
-    /// Records that `slug` was refused a slot at `now`, having waited since `since` if it
-    /// waited before. True when its wait starts now.
-    pub fn wait(&mut self, slug: &BoardSlug, since: Option<Timestamp>, now: Timestamp) -> bool {
-        self.waiting.insert(
-            slug.clone(),
-            Waiting {
-                since: since.unwrap_or(now),
-                asked: now,
-            },
-        );
-        since.is_none()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
 
-    fn slug(s: &str) -> BoardSlug {
-        s.parse().unwrap()
-    }
+    use super::*;
 
     fn at(minute: i64) -> Timestamp {
         Timestamp::from_timestamp(1_800_000_000 + minute * 60, 0).unwrap()
@@ -1401,14 +1334,6 @@ mod tests {
     }
 
     #[test]
-    fn workers_leave_one_slot_to_the_judges() {
-        assert_eq!(worker_limit(4), 3);
-        assert_eq!(worker_limit(2), 1);
-        assert_eq!(worker_limit(1), 1);
-        assert_eq!(worker_limit(0), 0);
-    }
-
-    #[test]
     fn reserve_defaults_to_one_and_lowers_only_bounded_daemon_limits() {
         let mut config = Config::default();
         assert_eq!(reserve(&config), DEFAULT_RESERVE);
@@ -1431,57 +1356,6 @@ mod tests {
         let text = "MemTotal:       16303412 kB\nMemFree:          812340 kB\n";
         assert_eq!(mem_total(text), Some(16_303_412 * 1024));
         assert_eq!(mem_total("MemFree: 1 kB\n"), None);
-    }
-
-    #[test]
-    fn the_board_that_waited_longest_goes_first() {
-        let (a, b) = (slug("alpha"), slug("beta"));
-        let mut turns = Turns::default();
-        assert!(!turns.another_first(&a, None));
-        assert!(turns.wait(&b, None, at(0)));
-        // `a` never waited, so `b` goes first; `b` itself is held back by nobody.
-        assert!(turns.another_first(&a, None));
-        assert!(turns.wait(&a, None, at(1)));
-        let since = turns.take(&b);
-        assert_eq!(since, Some(at(0)));
-        assert!(!turns.another_first(&b, since));
-        // Refused again without a start, `b` keeps its place.
-        assert!(!turns.wait(&b, since, at(2)));
-        let since = turns.take(&a);
-        assert!(turns.another_first(&a, since));
-        // Once `b` is served, `a` is next.
-        turns.take(&b);
-        assert!(!turns.another_first(&a, since));
-    }
-
-    #[test]
-    fn a_board_that_was_served_waits_behind_the_boards_that_asked() {
-        let (a, b) = (slug("alpha"), slug("beta"));
-        let mut turns = Turns::default();
-        turns.wait(&a, None, at(0));
-        turns.wait(&b, None, at(1));
-        // `a` gets a slot, then is refused for its next task: its wait starts anew.
-        assert!(turns.take(&a).is_some());
-        assert!(turns.wait(&a, None, at(2)));
-        let since = turns.take(&b);
-        assert!(!turns.another_first(&b, since));
-        turns.wait(&b, since, at(3));
-        let since = turns.take(&a);
-        assert!(turns.another_first(&a, since));
-    }
-
-    #[test]
-    fn a_board_that_stopped_asking_loses_its_place() {
-        let (a, b) = (slug("alpha"), slug("beta"));
-        let mut turns = Turns::default();
-        turns.wait(&b, None, at(0));
-        // It asked in the last pass: kept.
-        turns.keep_asked_since(at(0));
-        assert!(turns.another_first(&a, None));
-        // It did not ask in the pass after: dropped, with its place.
-        turns.keep_asked_since(at(1));
-        assert!(!turns.another_first(&a, None));
-        assert_eq!(turns.take(&b), None);
     }
 
     use std::collections::VecDeque;

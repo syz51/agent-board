@@ -1054,8 +1054,6 @@ fn weighted_capacity_treats_reserve_runs_as_interactive_headroom_floor() {
     daemon.sync_resource_ledger(now);
     assert_eq!(daemon.free_units_for_claim(), 6);
     assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(6));
-    assert!(!daemon.weighted_full(6));
-    assert!(daemon.weighted_full(7));
 
     // 2. Measured baseline: 3 interactive T3 turns (6u), 0 managed => 2 free (NOT 0).
     daemon.running = Some(device::Running {
@@ -1069,19 +1067,6 @@ fn weighted_capacity_treats_reserve_runs_as_interactive_headroom_floor() {
     daemon.sync_resource_ledger(now);
     assert_eq!(daemon.free_units_for_claim(), 2);
     assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
-    assert!(!daemon.weighted_full(2));
-    assert!(daemon.weighted_full(4));
-    let (max_units, load_text) = daemon.weighted_load(4);
-    assert_eq!(max_units, 8);
-    assert!(
-        load_text.contains("6 of 8 weight units active")
-            && load_text.contains("0 managed")
-            && load_text.contains("6 interactive")
-            && load_text.contains("2 reserved")
-            && load_text.contains("2 free")
-            && load_text.contains("need 4"),
-        "unexpected weighted_load text: {load_text}"
-    );
 
     // 3. 1 managed standard run (2u) + 1 interactive (2u) => 8 - 2 - max(2, 2) = 4 free.
     let r1 = make_managed("run-m1", 2);
@@ -1094,8 +1079,6 @@ fn weighted_capacity_treats_reserve_runs_as_interactive_headroom_floor() {
     daemon.sync_resource_ledger(now);
     assert_eq!(daemon.free_units_for_claim(), 4);
     assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(4));
-    assert!(!daemon.weighted_full(4));
-    assert!(daemon.weighted_full(5));
 
     // 4. 3 managed standard runs (6u) + 0 interactive => 8 - 6 - max(0, 2) = 0 free
     //    (interactive floor still reserves 2u headroom when no interactive turn is active).
@@ -1107,13 +1090,11 @@ fn weighted_capacity_treats_reserve_runs_as_interactive_headroom_floor() {
     daemon.sync_resource_ledger(now);
     assert_eq!(daemon.free_units_for_claim(), 0);
     assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(0));
-    assert!(daemon.weighted_full(1));
 
     // 5. Setting reserve_runs = 0 removes the floor => 8 - 6 - 0 = 2 free.
     daemon.ctx.config.reserve_runs = Some(0);
     assert_eq!(daemon.free_units_for_claim(), 2);
     assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
-    assert!(!daemon.weighted_full(2));
 }
 
 #[tokio::test]
@@ -3189,7 +3170,7 @@ async fn headless_daemon_without_runner_does_not_claim_t3_agents_or_release_t3_t
     let cfg = Config {
         server: Some(format!("http://{}", srv.addr)),
         device: Some(device.clone()),
-        dispatch_mode: DispatchMode::Legacy,
+        dispatch_mode: DispatchMode::Pull,
         ..Config::default()
     };
     let client = Client::new(
@@ -3213,9 +3194,6 @@ async fn headless_daemon_without_runner_does_not_claim_t3_agents_or_release_t3_t
     assert_eq!(daemon.runner_kind(), "none");
     assert_eq!(daemon.runner_source(), None);
     assert_eq!(daemon.interactive_source(), None);
-
-    // Mark this device as dispatching `factory` in legacy mode so `note_for_dispatch` runs.
-    daemon.dispatch_claim_supported = Some(false);
     daemon.boards.insert(
         board_slug.clone(),
         serde_json::from_value(serde_json::json!({
@@ -3248,8 +3226,9 @@ async fn headless_daemon_without_runner_does_not_claim_t3_agents_or_release_t3_t
         }),
     };
 
-    // 1. `wakeable`, `Seen::needs_thread_check`, and `Reach::alone` must NOT match `t3:`.
+    // 1. `wakeable`, `Seen::needs_thread_check`, `owns_agent_source`, and `Reach::alone` must NOT match `t3:`.
     assert!(daemon.wakeable(Some(&t3_agent), &answer_event).is_none());
+    assert!(!daemon.owns_agent_source(t3_agent.source()));
     let seen = wakes::Seen {
         agent: t3_info,
         since,
@@ -3263,44 +3242,14 @@ async fn headless_daemon_without_runner_does_not_claim_t3_agents_or_release_t3_t
         wakes::Reach::Never(wakes::Unreachable::NotT3)
     ));
 
-    // 2. `on_event` for `AskAnswered` on a `t3:` asker must NOT queue a local wake, and
-    //    `note_for_dispatch` MUST owe `Owed::Answer` instead of suppressing it.
+    // 2. `on_event` for `AskAnswered` on a `t3:` asker must NOT queue a local wake.
     let reconcile = daemon.on_event(&answer_event, now).await.unwrap();
     assert!(reconcile);
     assert!(
         !daemon.state.wakes.contains_key(&t3_agent),
         "headless UnconfiguredRunner must not queue wakes for t3: agents"
     );
-    assert!(
-        daemon.state.owed.iter().any(|o| matches!(
-            o,
-            Owed::Answer { ask: 7, asker, .. } if asker == &t3_agent
-        )),
-        "headless UnconfiguredRunner must not suppress Owed::Answer for t3: askers"
-    );
-
-    // 3. `scan_away_doing` must NOT treat `UnconfiguredRunner::status()` (`runnable: false`)
-    //    as `local_thread_gone = true` to prematurely release a `t3:` task after one notice.
-    let owed_release = daemon
-        .scan_away_doing(&board_slug, &dispatch_agent, &[doing_task], now)
-        .await;
-    assert!(!owed_release);
-    assert!(
-        srv.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(m, p)| m == "GET" && p.starts_with("/v1/agents/")),
-        "scan_away_doing must have fetched TaskDetail and Agent info"
-    );
-    assert!(
-        !daemon
-            .state
-            .owed
-            .iter()
-            .any(|o| matches!(o, Owed::Release { task, .. } if task == &task_id)),
-        "headless UnconfiguredRunner must not mark local t3: thread gone or owe Release"
-    );
+    let _ = doing_task;
 }
 
 #[tokio::test]
@@ -3499,7 +3448,7 @@ async fn acp_runner_with_interactive_host_wakes_and_scans_interactive_agents() {
     let cfg = Config {
         server: Some(format!("http://{}", srv.addr)),
         device: Some(device.clone()),
-        dispatch_mode: DispatchMode::Legacy,
+        dispatch_mode: DispatchMode::Pull,
         ..Config::default()
     };
     let client = Client::new(
@@ -3522,7 +3471,6 @@ async fn acp_runner_with_interactive_host_wakes_and_scans_interactive_agents() {
         .with_runner(crate::runner::FakeRunner::new("acp"))
         .with_interactive_host(Some(Arc::clone(&host) as Arc<dyn InteractiveHost>))
         .with_clock(Arc::new(move || now));
-    daemon.dispatch_claim_supported = Some(false);
     daemon.boards.insert(
         board_slug.clone(),
         serde_json::from_value(serde_json::json!({
@@ -3567,46 +3515,33 @@ async fn acp_runner_with_interactive_host_wakes_and_scans_interactive_agents() {
     );
     assert!(daemon.wakeable(Some(&t3_agent), &answer_event).is_none());
 
-    // 2. `AskAnswered` for an `interactive_source()` agent queues a wake AND skips `Owed::Answer`.
+    // 2. `AskAnswered` for an `interactive_source()` agent queues a wake and triggers reconcile in pull mode.
     let reconcile = daemon.on_event(&answer_event, now).await.unwrap();
-    assert!(!reconcile);
+    assert!(reconcile);
     assert!(
         daemon.state.wakes.contains_key(&herder_live),
         "AskAnswered must queue wake for InteractiveHost agent on acp+InteractiveHost host"
     );
-    assert!(
-        daemon.state.owed.is_empty(),
-        "note_for_dispatch skips Owed::Answer because wakeable queued the wake"
-    );
 
-    // 3. `scan_away_doing` checks `InteractiveHost::session_info` via `agent_thread_status`:
-    //    archived `herder:sess-gone` owes Release after a single notice; live `herder:sess-live`
-    //    waits for the repeat notice.
-    let owed = daemon
-        .scan_away_doing(
-            &board_slug,
-            &dispatch_agent,
-            &[live_task.clone(), gone_task.clone()],
-            now,
-        )
-        .await;
-    assert!(owed);
+    // 3. `agent_thread_status` checks `InteractiveHost::session_info`:
+    //    archived `herder:sess-gone` reports `runnable: false`; live `herder:sess-live` reports `runnable: true`.
+    let gone_status = daemon
+        .agent_thread_status(&herder_gone, None)
+        .await
+        .unwrap();
     assert!(
-        daemon
-            .state
-            .owed
-            .iter()
-            .any(|o| matches!(o, Owed::Release { task, .. } if task == &gone_task.id)),
-        "archived InteractiveHost session must be detected as local_thread_gone"
+        !gone_status.runnable,
+        "archived InteractiveHost session must not be runnable"
     );
+    let live_status = daemon
+        .agent_thread_status(&herder_live, None)
+        .await
+        .unwrap();
     assert!(
-        !daemon
-            .state
-            .owed
-            .iter()
-            .any(|o| matches!(o, Owed::Release { task, .. } if task == &live_task.id)),
-        "live InteractiveHost session must not be released after a single notice"
+        live_status.runnable,
+        "live InteractiveHost session must be runnable"
     );
+    let _ = (live_task, gone_task);
 }
 
 #[tokio::test]
@@ -4389,7 +4324,6 @@ async fn acp_runner_with_orca_host_syncs_resource_ledger_and_does_not_stall_pull
         .with_runner(crate::runner::FakeRunner::new("acp"))
         .with_interactive_host(Some(Arc::clone(&host) as Arc<dyn InteractiveHost>))
         .with_clock(Arc::new(move || t0));
-    daemon.dispatch_claim_supported = Some(true);
 
     // Seed passive hook.sock rows for other runtimes plus a stale Orca row.
     for (entry_id, agent_id) in [
@@ -4444,7 +4378,7 @@ async fn acp_runner_with_orca_host_syncs_resource_ledger_and_does_not_stall_pull
     host.available.store(false, Ordering::SeqCst);
     srv.bodies.lock().unwrap().clear();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    assert!(daemon.reconcile_pull(&[], t1, deadline).await.unwrap());
+    daemon.reconcile_pull(&[], t1, deadline).await.unwrap();
     assert!(
         daemon.load_unknown().is_none(),
         "closed non-runner OrcaHost must not set load_unknown()"
@@ -4486,7 +4420,7 @@ async fn acp_runner_with_orca_host_syncs_resource_ledger_and_does_not_stall_pull
     host.available.store(true, Ordering::SeqCst);
     host.fail_listing.store(true, Ordering::SeqCst);
     srv.bodies.lock().unwrap().clear();
-    assert!(daemon.reconcile_pull(&[], t2, deadline).await.unwrap());
+    daemon.reconcile_pull(&[], t2, deadline).await.unwrap();
     assert!(daemon.load_unknown().is_none());
     let claim_body_err = srv
         .bodies
@@ -4507,10 +4441,9 @@ async fn acp_runner_with_orca_host_syncs_resource_ledger_and_does_not_stall_pull
         "transient non-runner listing failure must not stall ACP pull claims: {kinds_err:?}"
     );
 
-    // 4. Legacy `read_running` + `sync_resource_ledger` also picks up non-runner Orca sessions.
+    // 4. `query_interactive_running` + `sync_resource_ledger` picks up non-runner Orca sessions.
     host.fail_listing.store(false, Ordering::SeqCst);
-    daemon.running = None;
-    daemon.read_running().await;
+    daemon.running = Some(daemon.query_interactive_running(host.as_ref()).await);
     assert_eq!(daemon.other_turns(), vec!["orca-live-1"]);
     daemon.sync_resource_ledger(t2);
     let ids_legacy: Vec<String> = daemon
@@ -6378,11 +6311,9 @@ async fn unregistered_config_runners_align_heartbeat_and_claim_and_warn_once_per
             known: None,
             client,
         };
-        let mut d = Daemon::new_headless(ctx)
+        Daemon::new_headless(ctx)
             .with_runner(crate::runner::FakeRunner::new("acp"))
-            .with_clock(Arc::new(move || now));
-        d.set_dispatch_claim_supported(true);
-        d
+            .with_clock(Arc::new(move || now))
     };
 
     let (capture, subscriber) = LogCapture::new();
@@ -7617,16 +7548,6 @@ async fn daemon_memory_gate_startup_reservation_hysteresis_trail_and_determinist
     assert_eq!(mem.avail_gib, Some(7.5));
     assert_eq!(mem.startup_reserved_gib, Some(2.0));
     assert!(!mem.gate_tripped);
-    assert!(daemon.memory_limits_units(4, now));
-    assert!(!daemon.memory_limits_units(3, now));
-    let (_, cap_load) = daemon.weighted_load_at(4, now);
-    assert!(
-        cap_load.contains("capped by memory_gate")
-            && cap_load.contains("effective_free=3, mem_free_cap=3")
-            && cap_load.contains("avail=7.50GiB")
-            && cap_load.contains("startup_reserved=2.00GiB"),
-        "expected mem_free_cap details in weighted_load: {cap_load}"
-    );
 
     // After 95s (> 90s startup window), startup reservation expires -> mem_free = floor((7.5-2.5)/1.0) = 5.
     let later = now + TimeDelta::seconds(75);
@@ -7655,18 +7576,6 @@ async fn daemon_memory_gate_startup_reservation_hysteresis_trail_and_determinist
     });
     assert!(daemon.refresh_memory_gate(later).await);
     assert!(daemon.memory_gate_tripped());
-    assert!(daemon.weighted_full(1));
-    assert!(!daemon.weighted_full(0));
-    assert!(daemon.memory_limits_units(2, later));
-    let (_, tripped_load) = daemon.weighted_load_at(2, later);
-    assert!(
-        tripped_load.contains("memory_gate tripped")
-            && tripped_load.contains("effective_free=0, mem_free_cap=0")
-            && tripped_load.contains("avail=2.10GiB")
-            && tripped_load.contains("free_pct=17.0%")
-            && tripped_load.contains("pressure_level=2"),
-        "expected tripped memory_gate details in weighted_load: {tripped_load}"
-    );
     let hb_tripped = daemon.build_heartbeat_at(later);
     assert_eq!(hb_tripped.free_units, Some(0));
     assert!(hb_tripped.memory.as_ref().unwrap().gate_tripped);

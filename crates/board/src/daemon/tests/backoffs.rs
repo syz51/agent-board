@@ -451,7 +451,6 @@ async fn tcc_repo_backoff_records_trail_omits_repo_from_claims_and_cancels_prech
     let mut daemon = srv
         .make_daemon(&home, cfg, UsageSource::Server)
         .with_runner(FakeRunner::new("acp"));
-    daemon.set_dispatch_claim_supported(true);
 
     // Initially both repos are advertised in heartbeats.
     assert_eq!(
@@ -984,7 +983,6 @@ async fn runner_auth_backoff_omits_acp_device_wide_until_expiry_and_clears_on_su
     daemon.runners = RunnerRegistry::new()
         .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
         .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
-    daemon.set_dispatch_claim_supported(true);
     daemon.boards.insert(
         board_slug.clone(),
         serde_json::from_value(board_json.clone()).unwrap(),
@@ -1240,7 +1238,6 @@ async fn acp_auth_backoff_withholds_single_shot_judges_and_preserves_non_acp_fal
     daemon.runners = RunnerRegistry::new()
         .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
         .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
-    daemon.set_dispatch_claim_supported(true);
 
     // 1. Healthy dual (`t3` + `acp`) device advertises all kinds including single-shot judges.
     srv.bodies.lock().unwrap().clear();
@@ -1387,7 +1384,6 @@ async fn acp_auth_backoff_withholds_single_shot_judges_and_preserves_non_acp_fal
         srv.make_daemon_with_t3(&t3_only_home, cfg.clone(), UsageSource::Server, NoopT3);
     t3_only_daemon.runners =
         RunnerRegistry::new().with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>);
-    t3_only_daemon.set_dispatch_claim_supported(true);
     srv.bodies.lock().unwrap().clear();
     t3_only_daemon.reconcile(t0).await.unwrap();
     let t3_only_claim = last_claim();
@@ -1407,7 +1403,6 @@ async fn acp_auth_backoff_withholds_single_shot_judges_and_preserves_non_acp_fal
     no_acp_daemon.runners = RunnerRegistry::new()
         .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
         .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
-    no_acp_daemon.set_dispatch_claim_supported(true);
     let _ = no_acp_daemon.record_runner_auth_backoff(
         &board_slug,
         None,
@@ -2135,7 +2130,6 @@ async fn missing_local_project_cancels_run_records_trail_drop_holds_repo_and_nev
     let runner = Arc::new(FakeRunner::new("acp"));
     let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
     daemon.runners = RunnerRegistry::new().with_runner(Arc::clone(&runner) as Arc<dyn Runner>);
-    daemon.set_dispatch_claim_supported(true);
 
     // Heartbeat never advertises unimplemented `git:cloneable`, while initially listing
     // both configured repos before the missing folder is observed.
@@ -2343,173 +2337,6 @@ async fn missing_local_project_cancels_run_records_trail_drop_holds_repo_and_nev
 }
 
 #[tokio::test]
-async fn legacy_dispatch_missing_project_writes_trail_hold_and_warning_then_clears() {
-    let srv = UsageStubServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let home = Home::at(dir.path().join("home"));
-    std::fs::create_dir_all(home.root()).unwrap();
-    let t0: Timestamp = "2026-12-22T10:00:00Z".parse().unwrap();
-
-    let handbook: BoardSlug = "handbook".parse().unwrap();
-    let repo = "github.com/acme/handbook";
-    let board_json = serde_json::json!({
-        "slug": handbook,
-        "title": "Handbook",
-        "goal": "",
-        "repos": [repo],
-        "status": "active",
-        "autopilot": true,
-        "coordinator": null,
-        "home_devices": ["test-mac"],
-        "counts": {
-            "open": 1, "doing": 0, "blocked": 0, "review": 0,
-            "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
-        },
-        "open_asks": 0,
-        "created_at": t0.to_rfc3339(),
-        "updated_at": t0.to_rfc3339(),
-    });
-    {
-        let mut responses = srv.responses.lock().unwrap();
-        responses.insert(
-            ("GET".to_owned(), "/v1/boards".to_owned()),
-            (StatusCode::OK, serde_json::json!([board_json])),
-        );
-        responses.insert(
-            ("GET".to_owned(), "/v1/boards/handbook".to_owned()),
-            (StatusCode::OK, board_json.clone()),
-        );
-        responses.insert(
-            ("GET".to_owned(), "/v1/agents".to_owned()),
-            (StatusCode::OK, serde_json::json!([])),
-        );
-        responses.insert(
-            ("GET".to_owned(), "/v1/usage".to_owned()),
-            (
-                StatusCode::NOT_FOUND,
-                serde_json::json!({"code": "not_found", "message": "none", "next": "none"}),
-            ),
-        );
-        responses.insert(
-            ("POST".to_owned(), "/v1/agents".to_owned()),
-            (
-                StatusCode::OK,
-                serde_json::json!({
-                    "id": "dispatch:test-mac",
-                    "handle": "dispatch:test-mac",
-                    "device": "test-mac",
-                    "runtime": "claude",
-                    "role": "coordinator",
-                    "state": "running",
-                    "last_seen": t0.to_rfc3339(),
-                    "stale": false,
-                }),
-            ),
-        );
-        responses.insert(
-            (
-                "POST".to_owned(),
-                "/v1/boards/handbook/coordinator".to_owned(),
-            ),
-            (StatusCode::OK, board_json.clone()),
-        );
-        responses.insert(
-            ("GET".to_owned(), "/v1/boards/handbook/judges".to_owned()),
-            (StatusCode::OK, serde_json::json!([])),
-        );
-        responses.insert(
-            ("GET".to_owned(), "/v1/tasks".to_owned()),
-            (StatusCode::OK, serde_json::json!([])),
-        );
-    }
-
-    let cfg = Config {
-        server: Some(format!("http://{}", srv.addr)),
-        device: Some("test-mac".parse().unwrap()),
-        dispatch_mode: DispatchMode::Legacy,
-        ..Config::default()
-    };
-    cfg.save(&home).unwrap();
-    let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
-
-    // 1. First reconcile holds dispatch for `handbook`, writing a Trail Rule record and active warning.
-    daemon.reconcile(t0).await.unwrap();
-    let config_path = home.config_path().display().to_string();
-    let holds_path = home.state_dir().join("device-holds.jsonl");
-    let holds: Vec<serde_json::Value> = std::fs::read_to_string(&holds_path)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(holds.len(), 1, "expected 1 Trail Rule hold: {holds:?}");
-    assert_eq!(holds[0]["kind"], "missing_project");
-    assert_eq!(holds[0]["board"], "handbook");
-    assert_eq!(holds[0]["device"], "test-mac");
-    let cause = holds[0]["cause"].as_str().unwrap();
-    assert!(
-        cause.contains(repo) && cause.contains(&config_path),
-        "unexpected hold cause: {cause}"
-    );
-
-    let warnings = state::load_dispatcher_warnings(&home);
-    let warn = warnings
-        .boards
-        .get(&handbook)
-        .expect("active warning persisted for handbook");
-    assert_eq!(warn.kind, "missing_project");
-    assert_eq!(warn.trail_file.as_deref(), Some("state/device-holds.jsonl"));
-    assert!(warn.message.contains(repo) && warn.message.contains(&config_path));
-
-    // `board status --board handbook` surfaces that warning.
-    let status_out = crate::ops::status(&daemon.ctx, Some(handbook.clone()), false, t0)
-        .await
-        .unwrap();
-    assert!(
-        status_out.text.contains("dispatcher warning:")
-            && status_out.text.contains(repo)
-            && status_out.text.contains(&config_path)
-            && status_out.text.contains("state/device-holds.jsonl"),
-        "{}",
-        status_out.text
-    );
-
-    // 2. Second reconcile while still missing does not duplicate the Trail Rule line.
-    daemon.reconcile(t0 + TimeDelta::minutes(1)).await.unwrap();
-    let hold_lines = std::fs::read_to_string(&holds_path)
-        .unwrap()
-        .lines()
-        .count();
-    assert_eq!(hold_lines, 1, "hold must be recorded once per spell");
-
-    // 3. Adding `[projects]` to config.toml clears the hold and warning on next reconcile.
-    let proj_dir = dir.path().join("handbook-src");
-    std::fs::create_dir_all(&proj_dir).unwrap();
-    let mut updated_cfg = Config::load(&home).unwrap();
-    updated_cfg.projects.insert(repo.to_owned(), proj_dir);
-    updated_cfg.save(&home).unwrap();
-
-    daemon.reconcile(t0 + TimeDelta::minutes(2)).await.unwrap();
-    let warnings_after = state::load_dispatcher_warnings(&home);
-    assert!(
-        !warnings_after.boards.contains_key(&handbook),
-        "warning must clear once project path is configured: {warnings_after:?}"
-    );
-    let status_after = crate::ops::status(
-        &daemon.ctx,
-        Some(handbook),
-        false,
-        t0 + TimeDelta::minutes(2),
-    )
-    .await
-    .unwrap();
-    assert!(
-        !status_after.text.contains("dispatcher warning"),
-        "{}",
-        status_after.text
-    );
-}
-
-#[tokio::test]
 async fn pull_dispatch_missing_project_writes_trail_hold_and_warning_then_clears() {
     use crate::runner::FakeRunner;
 
@@ -2586,7 +2413,6 @@ async fn pull_dispatch_missing_project_writes_trail_hold_and_warning_then_clears
     let mut daemon = srv
         .make_daemon(&home, cfg, UsageSource::Server)
         .with_runner(runner);
-    daemon.set_dispatch_claim_supported(true);
 
     // 1. Pull reconcile returns 0 claims (server filtered unmapped repo), yet proactive
     //    check writes a Trail Rule hold and active warning for `handbook`.
@@ -3005,7 +2831,6 @@ async fn gh_auth_backoff_records_trail_withholds_merge_expires_and_clears_on_suc
     daemon.runners = RunnerRegistry::new()
         .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
         .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
-    daemon.set_dispatch_claim_supported(true);
     daemon.boards.insert(
         board_slug.clone(),
         serde_json::from_value(board_json.clone()).unwrap(),

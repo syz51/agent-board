@@ -328,17 +328,6 @@ pub(super) fn is_fresh(wake: &Wake, waited_until: Option<Timestamp>, now: Timest
     now - from < WAKE_TTL
 }
 
-/// Whether a wake-up about `about`, for `from`, goes to the dispatcher when `from` cannot
-/// be woken: an answer to `from`'s own ask, and, when no device can wake `from` (`idle`),
-/// the notice that `from` is away from its task.
-pub(super) fn passed_on(from: &AgentId, about: &WakeAbout, idle: bool) -> bool {
-    match about {
-        WakeAbout::Answered { asker, .. } => asker == from,
-        WakeAbout::Idle { away, .. } => idle && away == from,
-        _ => false,
-    }
-}
-
 /// The usage-limit reset `seen` waits for: a paused agent's, or that of one whose session
 /// ended while it waited, which the server keeps.
 pub(super) fn paused_until(seen: &Seen) -> Option<Timestamp> {
@@ -369,95 +358,6 @@ pub(super) fn back_off(queue: &mut WakeQueue, now: Timestamp, lookup: bool) -> T
         lookup,
     });
     delay
-}
-
-/// One `idle_doing` notice spell observed in a task's history.
-pub(super) struct IdleSpell {
-    pub(super) since: Timestamp,
-    pub(super) noticed: Timestamp,
-    pub(super) count: usize,
-}
-
-/// Finds the latest `idle_doing` notice spell for `owner` in `history` after the task last
-/// entered `doing` or changed owner (matching `ENTERED_DOING` on the server).
-pub(super) fn idle_spell_from_history(history: &[Event], owner: &AgentId) -> Option<IdleSpell> {
-    let entered_pos = history.iter().rposition(|ev| {
-        matches!(ev.event_type, EventType::TaskClaimed | EventType::TaskTaken)
-            || (ev.event_type == EventType::TaskUpdated
-                && (ev.payload.get("to").and_then(|v| v.as_str()) == Some("doing")
-                    || ev.payload.get("owner").is_some()))
-    });
-    let slice = match entered_pos {
-        Some(pos) => &history[pos + 1..],
-        None => history,
-    };
-    let mut latest: Option<IdleSpell> = None;
-    for ev in slice {
-        if ev.event_type != EventType::TaskUpdated {
-            continue;
-        }
-        if ev.payload.get("away").and_then(|v| v.as_str()) != Some(owner.as_str()) {
-            continue;
-        }
-        let Some(raw_since) = ev.payload.get("idle_doing") else {
-            continue;
-        };
-        let Ok(since) = serde_json::from_value::<Timestamp>(raw_since.clone()) else {
-            continue;
-        };
-        match &mut latest {
-            Some(spell) if spell.since == since => {
-                spell.count += 1;
-                spell.noticed = spell.noticed.max(ev.at);
-            }
-            _ => {
-                latest = Some(IdleSpell {
-                    since,
-                    noticed: ev.at,
-                    count: 1,
-                });
-            }
-        }
-    }
-    latest
-}
-
-/// The step the dispatcher owes for `wake`, which no device can wake `from` for.
-pub(super) fn owed_for(from: &AgentId, wake: &Wake, now: Timestamp) -> Option<Owed> {
-    match &wake.about {
-        WakeAbout::Answered { ask, asker } => Some(Owed::Answer {
-            board: wake.board.clone(),
-            ask: *ask,
-            asker: asker.clone(),
-            check_gone: false,
-            noted: false,
-            at: now,
-        }),
-        WakeAbout::Idle {
-            task,
-            away,
-            since,
-            noticed,
-        } if away == from => Some(Owed::Release {
-            board: wake.board.clone(),
-            task: task.clone(),
-            away: away.clone(),
-            since: *since,
-            noticed: *noticed,
-            noted: false,
-            at: now,
-        }),
-        _ => None,
-    }
-}
-
-/// Whether `agent` is gone: ended, or unknown to the server.
-pub(super) async fn gone(client: &Client, agent: &AgentId) -> Result<bool> {
-    match client.agent_info(agent).await {
-        Ok(info) => Ok(info.state == AgentState::Ended),
-        Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => Ok(true),
-        Err(err) => Err(err),
-    }
 }
 
 /// Names a wake-up message sent at `now` without keeping its text: the first 16 hex digits
@@ -1343,418 +1243,6 @@ impl Daemon {
         }
     }
 
-    /// Adds `step` unless the same one is owed already; true when added.
-    pub(super) fn owe(&mut self, step: Owed) -> bool {
-        if self.state.owed.iter().any(|o| o.same(&step)) {
-            return false;
-        }
-        self.state.owed.push(step);
-        true
-    }
-
-    /// Scans `doing` tasks on a dispatched board for away owners whose repeat (or late first)
-    /// `idle_doing` notice was never observed over SSE — for example, notices sent before the
-    /// dispatcher ran, a late first notice at twice `doing_idle_secs` with no separate repeat,
-    /// or an owner on another device — and owes [`Owed::Release`] for each qualifying task.
-    /// Returns true when at least one new release was owed.
-    pub(super) async fn scan_away_doing(
-        &mut self,
-        slug: &BoardSlug,
-        dispatcher: &AgentId,
-        doing: &[Task],
-        now: Timestamp,
-    ) -> bool {
-        let mut owed_any = false;
-        for task in doing {
-            if task.status != TaskStatus::Doing {
-                continue;
-            }
-            let Some(owner) = task.owner.as_ref() else {
-                continue;
-            };
-            if owner == dispatcher {
-                continue;
-            }
-            if self
-                .state
-                .owed
-                .iter()
-                .any(|o| matches!(o, Owed::Release { task: t, .. } if t == &task.id))
-            {
-                continue;
-            }
-            let detail = match self.client().task(&task.id).await {
-                Ok(detail) => detail,
-                Err(_) => continue,
-            };
-            let Some(spell) = idle_spell_from_history(&detail.history, owner) else {
-                continue;
-            };
-            let info = match self.client().agent_info(owner).await {
-                Ok(info) => Some(info),
-                Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => None,
-                Err(err) => {
-                    tracing::warn!("scanning away owner {owner} of {}: {err:#}", task.id);
-                    continue;
-                }
-            };
-            let late_first = spell.noticed - spell.since >= DOING_IDLE_TWICE;
-            let qualifies = match &info {
-                Some(info) => {
-                    let waits_for_reset =
-                        matches!(info.state, AgentState::Paused | AgentState::Ended)
-                            && info.paused_until.is_some_and(|p| p > now);
-                    let back = info.state != AgentState::Ended && info.last_seen > spell.noticed;
-                    if waits_for_reset || back {
-                        false
-                    } else {
-                        let local_thread_gone = if info.device == self.ctx.device
-                            && self.owns_agent_source(owner.source())
-                        {
-                            matches!(
-                                self.agent_thread_status(owner, None).await,
-                                Ok(status) if !status.runnable
-                            )
-                        } else {
-                            false
-                        };
-                        if local_thread_gone {
-                            true
-                        } else if info.last_seen > spell.noticed {
-                            // `detail.history` omits `agent_state_changed`, so even an ended owner
-                            // seen after `spell.noticed` (e.g. resumed and later ended) must not
-                            // be released from a potentially stale history spell unless its local
-                            // thread is gone.
-                            false
-                        } else {
-                            spell.count >= 2 || late_first
-                        }
-                    }
-                }
-                None => spell.count >= 2 || late_first,
-            };
-            if !qualifies {
-                continue;
-            }
-            self.state.idle_notices.remove(&task.id);
-            if self.owe(Owed::Release {
-                board: slug.clone(),
-                task: task.id.clone(),
-                away: owner.clone(),
-                since: spell.since,
-                noticed: spell.noticed,
-                noted: false,
-                at: now,
-            }) {
-                owed_any = true;
-            }
-        }
-        owed_any
-    }
-
-    /// Does the steps owed on `slug` as its dispatch agent `agent`. A step that waits, or
-    /// fails on a transient error, is tried again on the next reconcile, until [`WAKE_TTL`]
-    /// after it was owed. Each step stays in the state until it is done, so a reconcile cut
-    /// short loses none. Returns the tasks opened during this pass.
-    pub(super) async fn pay_owed(
-        &mut self,
-        slug: &BoardSlug,
-        agent: &AgentId,
-        now: Timestamp,
-    ) -> BTreeSet<TaskId> {
-        let mut opened = BTreeSet::new();
-        let steps: Vec<Owed> = (self.state.owed.iter())
-            .filter(|s| s.board() == slug)
-            .cloned()
-            .collect();
-        for mut step in steps {
-            let keep = if now - step.at() >= WAKE_TTL {
-                tracing::warn!("dispatcher of {slug}: {step:?} was not done in time; dropped");
-                self.record_drop(
-                    "owed_expired",
-                    Some(slug),
-                    match &step {
-                        Owed::Release { task, .. } => Some(task),
-                        Owed::Answer { .. } => None,
-                    },
-                    Some(agent),
-                    &format!(
-                        "owed step exceeded WAKE_TTL ({}s) before completion",
-                        WAKE_TTL.num_seconds()
-                    ),
-                    serde_json::to_value(&step).unwrap_or_default(),
-                    now,
-                );
-                false
-            } else {
-                match self.pay(&mut step, agent, now).await {
-                    Ok(Paid::Opened(task)) => {
-                        opened.insert(task.clone());
-                        // It starts again at once, with a new worker.
-                        if let Some(worker) = self.state.workers.remove(&task) {
-                            if let Some(run_id) = worker.run_id.as_deref() {
-                                let _ = self.db.update_local_run_state(
-                                    run_id,
-                                    LocalRunState::Finished,
-                                    None,
-                                    now,
-                                );
-                            } else {
-                                let _ = self.db.finish_local_runs_for_task(
-                                    "worker",
-                                    &task,
-                                    LocalRunState::Finished,
-                                    now,
-                                );
-                            }
-                            self.sync_resource_ledger(now);
-                            if let Some(wt_id) = worker.worktree_id.as_deref() {
-                                self.cleanup_worktree(wt_id, now).await;
-                            }
-                        }
-                        self.state.worker_skips.remove(&task);
-                        self.state.worker_retry.remove(&task);
-                        self.state.idle_notices.remove(&task);
-                        false
-                    }
-                    Ok(Paid::Nothing) => false,
-                    Ok(Paid::Later) => true,
-                    Err(err) if is_transient(&err) => {
-                        tracing::warn!("dispatcher of {slug}: {err:#}; trying again");
-                        true
-                    }
-                    Err(err) => {
-                        tracing::warn!("dispatcher of {slug}: {err:#}; dropped");
-                        self.record_drop(
-                            "owed_failed",
-                            Some(slug),
-                            match &step {
-                                Owed::Release { task, .. } => Some(task),
-                                Owed::Answer { .. } => None,
-                            },
-                            Some(agent),
-                            &format!("non-transient error paying owed step: {err:#}"),
-                            serde_json::to_value(&step).unwrap_or_default(),
-                            now,
-                        );
-                        false
-                    }
-                }
-            };
-            let Some(at) = self.state.owed.iter().position(|o| o.same(&step)) else {
-                continue;
-            };
-            if keep {
-                self.state.owed[at] = step;
-            } else {
-                self.state.owed.remove(at);
-            }
-            let _ = self.db.save_kv_json("owed", &self.state.owed, now);
-        }
-        opened
-    }
-
-    /// Persists an updated `step` in `self.state.owed` and `daemon.db` before taking the next
-    /// action so a crash between noting and releasing never duplicates the board note.
-    pub(super) fn persist_owed_step(&mut self, step: &Owed, now: Timestamp) {
-        if let Some(at) = self.state.owed.iter().position(|o| o.same(step)) {
-            self.state.owed[at] = step.clone();
-            if let Err(err) = self.db.save_kv_json("owed", &self.state.owed, now) {
-                tracing::warn!("persisting owed step before release: {err:#}");
-            }
-        }
-    }
-
-    /// Does one owed step, as of `now`.
-    pub(super) async fn pay(
-        &mut self,
-        step: &mut Owed,
-        agent: &AgentId,
-        now: Timestamp,
-    ) -> Result<Paid> {
-        let client = self.client().with_agent(Some(agent.clone()));
-        match step {
-            Owed::Answer {
-                ask,
-                asker,
-                check_gone,
-                noted,
-                ..
-            } => {
-                let ask_id = *ask;
-                let asker_id = asker.clone();
-                let check_gone_flag = *check_gone;
-                let already_noted = *noted;
-                let found = client
-                    .ask(ask_id)
-                    .await
-                    .with_context(|| format!("reading ask #{ask_id}"))?;
-                let (Some(task), Some(answer)) = (found.task, found.answer) else {
-                    return Ok(Paid::Nothing);
-                };
-                // An asker still present may read the answer, or end without it.
-                if check_gone_flag && !gone(&client, &asker_id).await? {
-                    return Ok(Paid::Later);
-                }
-                let detail = match client.task(&task).await {
-                    Ok(detail) => detail,
-                    Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
-                        return Ok(Paid::Nothing);
-                    }
-                    Err(err) => return Err(err),
-                };
-                let current = &detail.task;
-                if asker_id.source() == AgentSource::Dispatch {
-                    let mut was_noted = already_noted;
-                    let result = judges::handle_dispatch_ask_answer(
-                        &client,
-                        agent,
-                        current,
-                        ask_id,
-                        &asker_id,
-                        &answer,
-                        &mut was_noted,
-                    )
-                    .await;
-                    if was_noted && !already_noted {
-                        *noted = true;
-                        self.persist_owed_step(step, now);
-                    }
-                    return match result? {
-                        judges::DispatchAskOutcome::Reopened => Ok(Paid::Opened(task)),
-                        judges::DispatchAskOutcome::ResumedReview
-                        | judges::DispatchAskOutcome::Noop(_) => Ok(Paid::Nothing),
-                    };
-                }
-                if current.status == TaskStatus::Blocked {
-                    if (!current.auto && current.owner.is_some())
-                        || detail
-                            .asks
-                            .iter()
-                            .any(|a| a.status == board_proto::AskStatus::Open)
-                    {
-                        return Ok(Paid::Nothing);
-                    }
-                    if crate::deterministic_runner::blocked_from_review(&detail)
-                        && current.owner.as_ref() != Some(&asker_id)
-                    {
-                        let mut was_noted = already_noted;
-                        let result =
-                            crate::deterministic_runner::resume_review_after_gone_judge_ask(
-                                &client,
-                                agent,
-                                &detail,
-                                ask_id,
-                                &asker_id,
-                                &answer,
-                                &mut was_noted,
-                            )
-                            .await;
-                        if was_noted && !already_noted {
-                            *noted = true;
-                            self.persist_owed_step(step, now);
-                        }
-                        return match result? {
-                            judges::DispatchAskOutcome::Reopened => Ok(Paid::Opened(task)),
-                            judges::DispatchAskOutcome::ResumedReview
-                            | judges::DispatchAskOutcome::Noop(_) => Ok(Paid::Nothing),
-                        };
-                    }
-                }
-                if !already_noted {
-                    let text = clip_note(format!(
-                        "decision: the user answered ask #{ask_id} from {asker_id}, which cannot be woken: {answer}"
-                    ));
-                    add_note(&client, &task, agent, NoteKind::Decision, text).await?;
-                    *noted = true;
-                    self.persist_owed_step(step, now);
-                }
-                let held = matches!(
-                    current.status,
-                    TaskStatus::Doing | TaskStatus::Blocked | TaskStatus::Review
-                ) && current.owner.as_ref().is_none_or(|o| o == &asker_id);
-                if !held {
-                    return Ok(Paid::Nothing);
-                }
-                reopen_held_task(&client, agent, current)
-                    .await
-                    .with_context(|| format!("setting {task} open after ask #{ask_id}"))?;
-                tracing::info!("{task}: ask #{ask_id} answered for gone {asker_id}; set open");
-                Ok(Paid::Opened(task))
-            }
-            Owed::Release {
-                task,
-                away,
-                since,
-                noticed,
-                noted,
-                ..
-            } => {
-                let task_id = task.clone();
-                let away_id = away.clone();
-                let since_at = *since;
-                let noticed_at = *noticed;
-                let already_noted = *noted;
-                // The repeat notice also wakes the owner: it may still come back.
-                if now - noticed_at < RELEASE_GRACE {
-                    return Ok(Paid::Later);
-                }
-                let current = match client.task(&task_id).await {
-                    Ok(detail) => detail.task,
-                    Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
-                        return Ok(Paid::Nothing);
-                    }
-                    Err(err) => return Err(err),
-                };
-                if current.status != TaskStatus::Doing || current.owner.as_ref() != Some(&away_id) {
-                    return Ok(Paid::Nothing);
-                }
-                let info = match client.agent_info(&away_id).await {
-                    Ok(info) => Some(info),
-                    Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => None,
-                    Err(err) => return Err(err),
-                };
-                if let Some(info) = &info {
-                    let back = info.state != AgentState::Ended && info.last_seen > noticed_at;
-                    let waits_for_reset =
-                        matches!(info.state, AgentState::Paused | AgentState::Ended)
-                            && info.paused_until.is_some_and(|p| p > now);
-                    if back || waits_for_reset {
-                        return Ok(Paid::Nothing);
-                    }
-                }
-                if !already_noted {
-                    let thread = info
-                        .as_ref()
-                        .and_then(|i| i.native_ids.get("t3_link"))
-                        .map_or_else(|| away_id.to_string(), |link| format!("{away_id} ({link})"));
-                    let branch = self
-                        .state
-                        .workers
-                        .get(&task_id)
-                        .and_then(|w| w.branch.clone())
-                        .or_else(|| info.and_then(|i| i.branch))
-                        .map_or_else(|| "none recorded".to_owned(), |b| format!("`{b}`"));
-                    let text = clip_note(format!(
-                        "note: the owner was away from this task since {} and still was after the \
-                         server's repeat notice, or its thread is gone, so the dispatcher set it \
-                         open for a new worker. Old thread: {thread}. Branch: {branch}.",
-                        since_at.format("%Y-%m-%d %H:%MZ")
-                    ));
-                    add_note(&client, &task_id, agent, NoteKind::Note, text).await?;
-                    *noted = true;
-                    self.persist_owed_step(step, now);
-                }
-                client
-                    .task_action(&task_id, "release")
-                    .await
-                    .with_context(|| format!("setting {task_id} open from away {away_id}"))?;
-                tracing::info!("{task_id}: {away_id} away since {since_at}; set open");
-                Ok(Paid::Opened(task_id))
-            }
-        }
-    }
-
     /// Adds `wake` to `agent`'s queue unless the same one is already there.
     pub(super) fn queue(&mut self, agent: AgentId, wake: Wake) {
         add_wake(&mut self.state.wakes.entry(agent).or_default().wakes, wake);
@@ -1801,29 +1289,19 @@ impl Daemon {
         let Some(slug) = &event.board else {
             return Ok((targets_this_device, wakes));
         };
-        // On a daemon-dispatch board run here, a task that changes may become ready or free
-        // a slot: the reconcile it asks for starts the next worker. In pull mode, any active
-        // board's task/run/ask lifecycle change triggers a pull check.
-        let pull_active = self.dispatch_claim_supported == Some(true)
-            || self.ctx.config.dispatch_mode == DispatchMode::Pull;
+        // In pull mode, any active board's task/run/ask lifecycle change triggers a pull check.
         let mut reconcile = targets_this_device
-            || ((self.dispatches_here(slug) || pull_active)
-                && matches!(
-                    event.event_type,
-                    EventType::TaskCreated
-                        | EventType::TaskReleased
-                        | EventType::TaskUpdated
-                        | EventType::TaskDone
-                ));
-        if pull_active
-            && (matches!(
+            || matches!(
                 event.event_type,
-                EventType::RunOrphaned | EventType::AskAnswered
-            ) || (event.event_type == EventType::RunCreated
-                && event.payload.get("state").and_then(|v| v.as_str()) == Some("queued")))
-        {
-            reconcile = true;
-        }
+                EventType::TaskCreated
+                    | EventType::TaskReleased
+                    | EventType::TaskUpdated
+                    | EventType::TaskDone
+                    | EventType::RunOrphaned
+                    | EventType::AskAnswered
+            )
+            || (event.event_type == EventType::RunCreated
+                && event.payload.get("state").and_then(|v| v.as_str()) == Some("queued"));
         match event.event_type {
             EventType::BoardCreated => return Ok((true, wakes)),
             // A board paused and active again: the reconcile this asks for dispatches it.
@@ -1887,7 +1365,7 @@ impl Daemon {
                             continue;
                         };
                         if t.ready && t.auto {
-                            reconcile |= self.dispatches_here(&t.board);
+                            reconcile = true;
                         } else if unblocked && let Some(owner) = t.owner {
                             let about = WakeAbout::Unblocked {
                                 done: done.clone(),
@@ -1913,12 +1391,11 @@ impl Daemon {
                 };
                 // In pull mode, live managed runs receive their answered-ask wake via the
                 // server's `sticky_wakes` queue (`poll_sticky_wakes`), avoiding double delivery.
-                let handled_by_sticky = pull_active
-                    && self
-                        .state
-                        .managed_runs
-                        .values()
-                        .any(|r| r.agent_id.as_ref() == Some(&asker));
+                let handled_by_sticky = self
+                    .state
+                    .managed_runs
+                    .values()
+                    .any(|r| r.agent_id.as_ref() == Some(&asker));
                 if !handled_by_sticky && let Some(to) = self.wakeable(Some(&asker), event).cloned()
                 {
                     wakes.push((slug.clone(), to, WakeAbout::Answered { ask, asker }));
@@ -2040,10 +1517,7 @@ impl Daemon {
 
     pub async fn flush(&mut self, now: Timestamp) {
         self.prune_expired_unsure_wakes(now, false);
-        if (self.dispatch_claim_supported == Some(true)
-            || self.ctx.config.dispatch_mode == DispatchMode::Pull
-            || !self.state.managed_runs.is_empty())
-            && !self.wakes_unsupported
+        if !self.wakes_unsupported
             && self
                 .reachability
                 .should_attempt(ReachabilityLoop::StickyWakes, now)
@@ -2410,25 +1884,19 @@ impl Daemon {
                 self.requeue(agent.clone(), queue);
                 return None;
             }
-            // Unknown to the server: its answers and idle notices go to the dispatcher.
+            // Unknown to the server: drop queued wake-ups with a Trail Rule record.
             Checked::Unknown => {
-                let unheard = self.forward(agent, &mut queue.wakes, true, now);
-                if unheard > 0 {
-                    tracing::warn!(
-                        "waking {agent}: unknown to the server; {unheard} answers to its asks \
-                         or idle notices dropped: this device does not dispatch their boards"
-                    );
-                }
                 if !queue.wakes.is_empty() {
+                    tracing::warn!(
+                        "waking {agent}: unknown to the server; {} wake-up(s) dropped",
+                        queue.wakes.len()
+                    );
                     self.record_drop(
                         "wake_unknown_agent",
                         queue.wakes.first().map(|w| &w.board),
                         None,
                         Some(agent),
-                        &format!(
-                            "agent unknown to server ({} wake-ups, {unheard} unheard)",
-                            queue.wakes.len()
-                        ),
+                        &format!("agent unknown to server ({} wake-ups)", queue.wakes.len()),
                         serde_json::to_value(&queue.wakes).unwrap_or_default(),
                         now,
                     );
@@ -2516,38 +1984,20 @@ impl Daemon {
                 self.requeue(agent.clone(), queue);
                 return None;
             }
-            // Another device's, or not to be woken by the daemon: its answers go to the
-            // dispatcher, and so do its idle notices when no device can wake it; the rest
-            // is not ours to send.
+            // Another device's, or not to be woken by the daemon: drop queued wake-ups.
             Reach::Never(why) => {
-                let idle = matches!(why, Unreachable::NotT3 | Unreachable::ThreadGone);
-                let dropped = queue
-                    .wakes
-                    .iter()
-                    .filter(|w| !passed_on(agent, &w.about, idle))
-                    .count();
-                let unheard = self.forward(agent, &mut queue.wakes, idle, now);
-                if !why.expected() {
-                    if dropped > 0 {
-                        tracing::warn!("waking {agent}: {why}; {dropped} wake-ups dropped");
-                    }
-                    if unheard > 0 {
-                        tracing::warn!(
-                            "waking {agent}: {why}; {unheard} answers to its asks or idle \
-                             notices dropped: this device does not dispatch their boards"
-                        );
-                    }
-                    if dropped > 0 || unheard > 0 {
-                        self.record_drop(
-                            "wake_unreachable",
-                            queue.wakes.first().map(|w| &w.board),
-                            None,
-                            Some(agent),
-                            &format!("{why} ({dropped} dropped, {unheard} unheard)"),
-                            serde_json::to_value(&queue.wakes).unwrap_or_default(),
-                            now,
-                        );
-                    }
+                let dropped = queue.wakes.len();
+                if !why.expected() && dropped > 0 {
+                    tracing::warn!("waking {agent}: {why}; {dropped} wake-ups dropped");
+                    self.record_drop(
+                        "wake_unreachable",
+                        queue.wakes.first().map(|w| &w.board),
+                        None,
+                        Some(agent),
+                        &format!("{why} ({dropped} dropped)"),
+                        serde_json::to_value(&queue.wakes).unwrap_or_default(),
+                        now,
+                    );
                 }
                 return None;
             }
@@ -2654,37 +2104,6 @@ impl Daemon {
         {
             kept.backoff = Some(backoff);
         }
-    }
-
-    /// Owes the dispatcher the step of each wake-up [`passed_on`] names once no device can
-    /// wake `from` (`idle`), once each: an answer or an idle notice no one hears of would
-    /// stall its task (see [`Owed`]). Until then the wake-up waits for `from`. Returns how
-    /// many are on a board this device does not dispatch; a queue kept for later tries those
-    /// again.
-    pub(super) fn forward(
-        &mut self,
-        from: &AgentId,
-        wakes: &mut [Wake],
-        idle: bool,
-        now: Timestamp,
-    ) -> usize {
-        let mut unheard = 0;
-        for wake in wakes {
-            if !passed_on(from, &wake.about, idle) || wake.forwarded {
-                continue;
-            }
-            if !self.dispatching(&wake.board) {
-                unheard += 1;
-                continue;
-            }
-            if idle {
-                wake.forwarded = true;
-                if let Some(step) = owed_for(from, wake, now) {
-                    self.owe(step);
-                }
-            }
-        }
-        unheard
     }
 
     /// Sends `message` to `agent`'s run through the active [`Runner`] (or directly through
@@ -2857,20 +2276,13 @@ impl Daemon {
                 if let Some(queue) = self.state.wakes.remove(&agent) {
                     wakes.extend(queue.wakes);
                 }
-                let unheard = self.forward(&agent, &mut wakes, true, now);
-                if unheard > 0 {
-                    tracing::warn!(
-                        "waking {agent}: {unheard} answers to its asks or idle notices dropped: \
-                         this device does not dispatch their boards"
-                    );
-                }
                 self.record_drop(
                     "wake_thread_gone",
                     wakes.first().map(|w| &w.board),
                     None,
                     Some(&agent),
                     &format!(
-                        "thread gone while sending ({err:#}); {} wake-up(s) dropped ({unheard} unheard)",
+                        "thread gone while sending ({err:#}); {} wake-up(s) dropped",
                         wakes.len()
                     ),
                     serde_json::to_value(&wakes).unwrap_or_default(),

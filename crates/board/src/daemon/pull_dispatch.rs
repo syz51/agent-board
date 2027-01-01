@@ -366,18 +366,14 @@ impl Daemon {
         Ok(agent)
     }
 
-    /// Runs one capability-matched pull-dispatch reconcile pass. Returns `Ok(true)` when
-    /// handled in pull mode, or `Ok(false)` in `DispatchMode::Auto` when the server returns
-    /// 404/405 for `POST /v1/dispatch/claim` so the caller immediately falls back to legacy
-    /// board-lease dispatch.
+    /// Runs one capability-matched pull-dispatch reconcile pass (`POST /v1/dispatch/claim`).
+    /// Returns an actionable error if the server lacks `POST /v1/dispatch/claim` (404/405).
     pub(super) async fn reconcile_pull(
         &mut self,
         boards: &[Board],
         now: Timestamp,
         reconcile_deadline: tokio::time::Instant,
-    ) -> Result<bool> {
-        let pull_confirmed = self.dispatch_claim_supported == Some(true)
-            || self.ctx.config.dispatch_mode == DispatchMode::Pull;
+    ) -> Result<()> {
         if let Err(err) = self.renew_runs(now).await {
             tracing::warn!("renewing managed runs: {err:#}");
         }
@@ -389,23 +385,19 @@ impl Daemon {
             if let Err(err) = self.flush_run_events(now).await {
                 tracing::warn!("flushing live run events while draining: {err:#}");
             }
-            return Ok(true);
+            return Ok(());
         }
-        if pull_confirmed && (!self.state.workers.is_empty() || !self.state.judges.is_empty()) {
+        if !self.state.workers.is_empty() || !self.state.judges.is_empty() {
             self.retire_legacy_runs(now).await;
         }
-        let track_interactive_load = pull_confirmed
-            || device::run_limit(&self.ctx.config, self.default_run_limit) < usize::MAX
-            || self.ctx.config.weight_units.is_some();
-        if track_interactive_load
-            && let Some(host) = self
-                .interactive_host
-                .as_ref()
-                .filter(|h| h.kind() != "none")
-                .cloned()
+        if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| h.kind() != "none")
+            .cloned()
         {
             let running = self.query_interactive_running(host.as_ref()).await;
-            if pull_confirmed && let Some(unknown) = running.unknown() {
+            if let Some(unknown) = running.unknown() {
                 tracing::warn!(
                     "{unknown}; holding LLM pull claims in this pass to protect device memory"
                 );
@@ -455,9 +447,7 @@ impl Daemon {
             }
             let (free_units, _, memory_snapshot) = self.effective_free_units_and_memory(now);
             let memory_gate_tripped = self.memory_gate_tripped();
-            let needs_probe = self.dispatch_claim_supported.is_none()
-                && self.ctx.config.dispatch_mode == DispatchMode::Auto;
-            if free_units == 0 && !memory_gate_tripped && !needs_probe {
+            if free_units == 0 && !memory_gate_tripped {
                 break;
             }
             let configured_repos = device::configured_repos(&self.ctx.config);
@@ -563,10 +553,7 @@ impl Daemon {
                 supported_kinds.push(RunKind::Housekeeping);
             }
             if supported_kinds.is_empty() {
-                if !needs_probe {
-                    break;
-                }
-                supported_kinds.push(RunKind::Housekeeping);
+                break;
             }
 
             let repos_before = available_repos.clone();
@@ -574,7 +561,7 @@ impl Daemon {
                 device: self.ctx.device.clone(),
                 free_units: if memory_gate_tripped {
                     0
-                } else if t3_load_unknown && !needs_probe {
+                } else if t3_load_unknown {
                     free_units.min(1)
                 } else {
                     free_units
@@ -589,7 +576,6 @@ impl Daemon {
             };
             let resp = match self.client().dispatch_claim(&req).await {
                 Ok(resp) => {
-                    self.dispatch_claim_supported = Some(true);
                     let claim_draining = resp
                         .holds_summary
                         .iter()
@@ -597,15 +583,12 @@ impl Daemon {
                     self.set_server_device_draining(claim_draining);
                     resp
                 }
-                Err(err)
-                    if is_heartbeat_unsupported(&err)
-                        && self.ctx.config.dispatch_mode == DispatchMode::Auto =>
-                {
-                    self.dispatch_claim_supported = Some(false);
-                    tracing::info!(
-                        "server does not support POST /v1/dispatch/claim ({err:#}); falling back to legacy board-lease dispatch"
-                    );
-                    return Ok(false);
+                Err(err) if is_heartbeat_unsupported(&err) => {
+                    return Err(err.context(
+                        "server does not support POST /v1/dispatch/claim (dispatch-claim-v1); \
+                         client-side legacy board-lease push-dispatch has been retired — upgrade \
+                         board-server to a version supporting pull-dispatch",
+                    ));
                 }
                 Err(err) => {
                     return Err(err.context("claiming work via POST /v1/dispatch/claim"));
@@ -705,39 +688,18 @@ impl Daemon {
             }
         }
 
-        // Once pull mode is confirmed active, retire any carried-over legacy runs and release
-        // any stale legacy 45m board coordinator leases held by this device so no board remains
-        // pinned to one machine.
-        if self.dispatch_claim_supported == Some(true) {
-            if !pull_confirmed && (!self.state.workers.is_empty() || !self.state.judges.is_empty())
-            {
-                self.retire_legacy_runs(now).await;
+        // Release any stale legacy 45m board coordinator leases held by this device so no board
+        // remains pinned to one machine, and prune legacy carried-over owed/idle_notices state.
+        let dispatch_agent = self.dispatch_agent();
+        for board in boards {
+            if board.coordinator.as_ref() == Some(&dispatch_agent) {
+                self.release(&board.slug).await;
             }
-            if !pull_confirmed && let Some(unknown) = self.load_unknown() {
-                let hold_board = boards
-                    .first()
-                    .map(|b| b.slug.clone())
-                    .unwrap_or_else(|| self.ctx.config.feedback_board());
-                self.record_hold(
-                    "pull",
-                    &hold_board,
-                    "pull_dispatch",
-                    self.run_limit(),
-                    &unknown,
-                    now,
-                );
-            }
-            let dispatch_agent = self.dispatch_agent();
-            for board in boards {
-                if board.coordinator.as_ref() == Some(&dispatch_agent) {
-                    self.release(&board.slug).await;
-                }
-            }
-            self.state.owed.retain(|step| now - step.at() < WAKE_TTL);
-            self.state
-                .idle_notices
-                .retain(|_, n| now - n.noticed < USAGE_STOP_KEPT);
         }
+        self.state.owed.retain(|step| now - step.at() < WAKE_TTL);
+        self.state
+            .idle_notices
+            .retain(|_, n| now - n.noticed < USAGE_STOP_KEPT);
 
         if let Err(err) = self.poll_sticky_wakes(now).await {
             tracing::warn!("polling device sticky wakes: {err:#}");
@@ -772,7 +734,7 @@ impl Daemon {
         self.reconcile_pull_missing_project_holds(boards, now);
         self.sync_resource_ledger(now);
         self.save_at(now)?;
-        Ok(true)
+        Ok(())
     }
 
     /// Retires finished legacy `state.workers` and `state.judges` carried across an upgrade

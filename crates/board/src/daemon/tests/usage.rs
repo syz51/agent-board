@@ -919,14 +919,11 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         ("GET".to_owned(), "/v1/devices/test-mac/wakes".to_owned()),
         (StatusCode::OK, serde_json::json!([])),
     );
-    daemon.set_dispatch_claim_supported(true);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    assert!(
-        daemon
-            .reconcile_pull(&[], t0 + TimeDelta::minutes(22), deadline)
-            .await
-            .unwrap()
-    );
+    daemon
+        .reconcile_pull(&[], t0 + TimeDelta::minutes(22), deadline)
+        .await
+        .unwrap();
     assert!(daemon.server_device_draining);
     daemon.refresh_usage(t0 + TimeDelta::minutes(30)).await;
     assert_eq!(
@@ -946,12 +943,10 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             }),
         ),
     );
-    assert!(
-        daemon
-            .reconcile_pull(&[], t0 + TimeDelta::minutes(31), deadline)
-            .await
-            .unwrap()
-    );
+    daemon
+        .reconcile_pull(&[], t0 + TimeDelta::minutes(31), deadline)
+        .await
+        .unwrap();
     assert!(!daemon.server_device_draining);
 
     // 5. Local self-restart drain also skips local agy CLI probes.
@@ -1052,7 +1047,6 @@ async fn follow_learns_server_drain_from_initial_heartbeat_before_first_usage_pr
         },
         NoopT3,
     );
-    daemon.set_dispatch_claim_supported(true);
     daemon.timing = Timing {
         reconcile_every: Duration::from_secs(60),
         local_interactive_sync_every: Duration::from_secs(60),

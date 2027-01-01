@@ -45,11 +45,11 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use board_proto::{
     AddNote, Agent, AgentId, AgentRole, AgentSource, AgentState, Board, BoardSlug, BoardStatus,
-    ClaimCoordinator, ClaimedRun, DeviceHeartbeat, DeviceMemorySnapshot, DeviceName,
-    DispatchClaimRequest, ErrorCode, Event, EventType, JudgeKind, NewRunEvent, NoteKind,
-    PushRunEvents, RUN_EVENTS_BATCH_MAX, RUN_LEASE_TTL_SECS_DEFAULT, RegisterAgent,
-    RunEventKind as ProtoRunEventKind, RunId, RunKind, RunState, Runtime, StickyWake, T3ListHold,
-    Task, TaskId, TaskStatus, Timestamp, UpdateRun, UpdateTask, Usage, normalize_repo,
+    ClaimedRun, DeviceHeartbeat, DeviceMemorySnapshot, DeviceName, DispatchClaimRequest, ErrorCode,
+    Event, EventType, JudgeKind, NewRunEvent, NoteKind, PushRunEvents, RUN_EVENTS_BATCH_MAX,
+    RUN_LEASE_TTL_SECS_DEFAULT, RegisterAgent, RunEventKind as ProtoRunEventKind, RunId, RunKind,
+    RunState, Runtime, StickyWake, T3ListHold, Task, TaskId, TaskStatus, Timestamp, UpdateRun,
+    UpdateTask, Usage, normalize_repo,
 };
 use chrono::{TimeDelta, Utc};
 use futures_util::StreamExt as _;
@@ -128,7 +128,6 @@ pub use watch_state::{
 use reachability::{ReachabilityLoop, ServerReachability};
 
 pub use judges::{
-    JUDGE_REGISTER_WAIT, JUDGE_RETRY, JUDGE_START_RETRY, JUDGE_TASKS_AT_ONCE, JUDGES_AT_ONCE,
     JudgeRetry, JudgeRun, Merge, MergeHold, MergeHoldKind, PR_HOLD_WAIT, PR_READ_EVERY,
     REVIEW_PR_WAIT,
 };
@@ -151,8 +150,6 @@ const FLUSH_CHECKS_AT_ONCE: usize = 8;
 /// How many of the tasks that waited on a finished task are read at once. The client speaks
 /// HTTP/1.1, so each read at once holds a connection of its own.
 const BLOCKED_CHECKS_AT_ONCE: usize = 4;
-/// Renew the 45-minute coordinator lease of a dispatched board this often.
-pub const RENEW_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 /// The daemon reads the usage endpoint at most this often; between its own readings, each
 /// reconcile takes the newest reading any device reported.
 pub const USAGE_POLL_EVERY: TimeDelta = TimeDelta::minutes(5);
@@ -179,36 +176,14 @@ pub const THREAD_CHECKS_AT_ONCE: usize = 2;
 pub const WORKER_CLAIM_WAIT: TimeDelta = TimeDelta::minutes(20);
 /// Brief startup grace before an idle session with zero completed turns is considered failed.
 const RUN_START_GRACE: TimeDelta = TimeDelta::seconds(60);
-/// How long a task whose worker never claimed it, whose start failed, or that its worker
-/// gave back to `open` while no other task was in `doing` or `review`, waits before the
-/// dispatcher starts another worker for it, so a worker that stops at once (a failing
-/// session) is not started again on every reconcile. One given back while other tasks were
-/// in `doing` or `review`, as a lease overlap does, waits instead until one of those leaves
-/// `doing` and `review` ([`WatchState::worker_skips`]).
-pub const WORKER_RETRY: TimeDelta = TimeDelta::minutes(30);
-/// How long a usage-limit stop is remembered: it holds a further worker back only while a
-/// task in progress started before it.
+/// How long a usage-limit stop is remembered.
 pub const USAGE_STOP_KEPT: TimeDelta = TimeDelta::days(7);
 
 /// How long the daemon remembers that it recorded a hold by the device limit. A hold that
 /// lasts longer gets a new line in the trail file, and its task a new note.
 pub const HOLD_KEPT: TimeDelta = TimeDelta::days(7);
 
-/// How long after the server's repeat idle notice the dispatcher waits before it sets the
-/// task of an owner still away `open`: the notice also wakes the owner, which may come
-/// back.
-pub const RELEASE_GRACE: TimeDelta = TimeDelta::minutes(5);
-/// Twice the server's default `doing_idle_secs` (30 minutes): used only by legacy
-/// board-lease dispatch (against older servers that lack pull dispatch) to recognize a
-/// late first `idle_doing` notice for which the server sends no separate repeat. Pull
-/// dispatch on current servers uses the server's configured `2 * doing_idle_secs` directly.
-pub const DOING_IDLE_TWICE: TimeDelta = TimeDelta::minutes(60);
-/// How many tasks in `doing` the dispatcher reads per board to count its slots.
-const DOING_READ: u32 = 100;
 const STATE_NAME: &str = "watch";
-/// Delay before starting workers on a board again after one failed to start, doubled per failure up to the cap.
-pub const START_RETRY_FIRST: TimeDelta = TimeDelta::minutes(1);
-pub const START_RETRY_MAX: TimeDelta = TimeDelta::minutes(30);
 /// Initial backoff for a repository/project path after a macOS TCC privacy refusal on this
 /// device, doubled per consecutive refusal up to [`TCC_REPO_BACKOFF_MAX`] so peer runners
 /// handle its work cleanly instead of stalling reconcile (`agent-board-778`).
@@ -525,9 +500,6 @@ pub struct Daemon {
     drain: Arc<crate::relay::DrainControl>,
     /// Injectable clock for periodic ticks, lease renewals, and Trail Rule records.
     clock: Clock,
-    /// Whether the connected server supports `POST /v1/dispatch/claim` (`dispatch-claim-v1`):
-    /// `None` until detected via `/healthz` or the first claim call.
-    dispatch_claim_supported: Option<bool>,
     /// Set once the server answers 404/405 to `GET /v1/devices/{name}/wakes`.
     wakes_unsupported: bool,
     /// Set once the server answers 404/405 to `POST /v1/runs/{id}/events`.
@@ -606,8 +578,6 @@ pub struct Daemon {
     sticky_exhausted: BTreeSet<i64>,
     pub state: WatchState,
     boards: BTreeMap<BoardSlug, Board>,
-    /// Boards where a worker failed to start here, by board.
-    failures: BTreeMap<BoardSlug, StartFailure>,
     /// Agents with queued wake-ups, as last read or reported.
     agents: BTreeMap<AgentId, Seen>,
     /// Agents whose wake-up message is being sent. A flush cut short while sending leaves
@@ -641,8 +611,6 @@ pub struct Daemon {
     quota_watcher: crate::quota_resume::QuotaResetWatcher,
     /// Whether this device's dispatch agent is registered since the daemon started.
     dispatch_registered: bool,
-    /// When this daemon last claimed or renewed each board's lease as its dispatch agent.
-    dispatch_renewed: BTreeMap<BoardSlug, Timestamp>,
     /// The runs this device may have at once when `runs_at_once` is not set; `None`
     /// leaves the device without a limit of its own.
     default_run_limit: Option<usize>,
@@ -663,18 +631,9 @@ pub struct Daemon {
     /// synced from `PUT /v1/devices/{name}/heartbeat`, `POST /v1/dispatch/claim`, and
     /// `EventType::DeviceUpdated` events (`agent-board-1112`).
     server_device_draining: bool,
-    /// The boards that wait for one of the device's worker slots, and for a judge slot.
-    worker_turns: device::Turns,
-    judge_turns: device::Turns,
-    /// The boards off autopilot that wait for one of their verdict judges' slots
-    /// ([`judges::HOME_VERDICTS_AT_ONCE`]): a queue of their own, so that their backlog
-    /// never puts a dispatched board's judge behind them.
-    verdict_turns: device::Turns,
     /// Shared server-reachability state for backoff and WARN deduplication across all
     /// `board watch` background loops (`agent-board-981`).
     reachability: Arc<ServerReachability>,
-    /// The time of the last reconcile.
-    last_pass: Option<Timestamp>,
     /// Last time [`Self::evict_closed_task_build_caches`] polled the server for closed tasks.
     last_build_cache_closed_evict: Option<Timestamp>,
     /// The threads with a run in progress on this device, read from T3 at most once in a
@@ -813,7 +772,6 @@ impl Daemon {
             self_restart_triggered_at: None,
             drain: Arc::new(crate::relay::DrainControl::new()),
             clock: system_clock(),
-            dispatch_claim_supported: None,
             wakes_unsupported: false,
             run_events_unsupported: false,
             usage_buckets_unsupported: false,
@@ -847,7 +805,6 @@ impl Daemon {
             sticky_exhausted: BTreeSet::new(),
             state,
             boards: BTreeMap::new(),
-            failures: BTreeMap::new(),
             agents: BTreeMap::new(),
             sending: Vec::new(),
             config_text,
@@ -863,7 +820,6 @@ impl Daemon {
             usage_snapshot_at: None,
             quota_watcher: crate::quota_resume::QuotaResetWatcher::new(),
             dispatch_registered: false,
-            dispatch_renewed: BTreeMap::new(),
             default_run_limit: None,
             host_memory: None,
             memory_probe: None,
@@ -871,11 +827,7 @@ impl Daemon {
             upgrade_conf_override: None,
             heartbeat_unsupported: false,
             server_device_draining: false,
-            worker_turns: device::Turns::default(),
-            judge_turns: device::Turns::default(),
-            verdict_turns: device::Turns::default(),
             reachability: Arc::new(ServerReachability::new()),
-            last_pass: None,
             running: None,
             local_interactive_idle_non_owner_cursor: None,
             auto_surfaced_asks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -1171,19 +1123,9 @@ impl Daemon {
         Arc::clone(&self.reachability)
     }
 
-    /// Pre-populates whether the server advertises `dispatch-claim-v1` (e.g. from `/healthz`).
-    pub fn set_dispatch_claim_supported(&mut self, supported: bool) {
-        self.dispatch_claim_supported = Some(supported);
-    }
-
-    /// Whether this daemon currently uses capability-matched pull dispatch rather than legacy
-    /// 45-minute board coordinator leases.
+    /// Whether this daemon is configured for pull dispatch (`auto` or `pull`).
     pub fn is_pull_mode(&self) -> bool {
-        match self.ctx.config.dispatch_mode {
-            DispatchMode::Pull => true,
-            DispatchMode::Legacy => false,
-            DispatchMode::Auto => self.dispatch_claim_supported != Some(false),
-        }
+        self.ctx.config.dispatch_mode != DispatchMode::Legacy
     }
 
     /// Replaces the daemon's [`WorktreeManager`] (for custom persistence backends such as
@@ -1248,18 +1190,6 @@ impl Daemon {
         device::run_limit(&self.ctx.config, self.default_run_limit)
     }
 
-    /// How many turns this device leaves free for launches from threads the daemon did
-    /// not start.
-    fn reserve(&self) -> usize {
-        device::reserve(&self.ctx.config)
-    }
-
-    /// How many total runs on the device may be active while the daemon still starts a
-    /// new worker or judge: `run_limit` minus the owner-thread reserve.
-    fn daemon_run_limit(&self) -> usize {
-        device::daemon_limit(self.run_limit(), self.reserve())
-    }
-
     /// Whether the runs recorded for `slug` take slots of this device: it hosts the board.
     /// A paused board counts, since its threads still run. A run
     /// recorded for a board that left this device takes no slot: nothing here follows it
@@ -1275,22 +1205,9 @@ impl Daemon {
         board.is_some_and(|b| self.hosts(b) || self.judges_proposals(b))
     }
 
-    /// The workers this device has now, on every board.
-    fn worker_runs(&self) -> usize {
-        let workers = self.state.workers.keys();
-        workers.filter(|t| self.counts_runs(&t.board())).count()
-    }
-
-    /// The runs of the dispatcher on this device now, workers and judges, on every board.
-    fn own_runs(&self) -> usize {
-        let judges = self.state.judges.iter();
-        self.worker_runs() + judges.filter(|r| self.counts_judges(&r.board)).count()
-    }
-
-    /// The threads with a run in progress that are no run of the dispatcher counted in
-    /// [`Self::own_runs`]: the user's threads, the threads agents launched, and the
-    /// dispatcher's runs for a board this device no longer hosts. Empty until
-    /// [`Self::read_running`] read them in this reconcile.
+    /// The threads with a run in progress that are not managed runs of this daemon: the
+    /// user's threads, the threads agents launched, and any carried-over runs for a board
+    /// this device no longer hosts.
     fn other_turns(&self) -> Vec<&str> {
         let interactive_kind = self.interactive_kind();
         let workers = self.state.workers.iter().filter(|(task, worker)| {
@@ -1356,80 +1273,11 @@ impl Daemon {
         running
     }
 
-    /// What takes the device's slots now: the dispatcher's runs, and the turns of every
-    /// other thread that runs on the device.
-    fn runs(&self) -> usize {
-        self.own_runs() + self.other_turns().len()
-    }
-
-    /// Reads the active sessions that run on this device's attached interactive host, once in
-    /// a reconcile: before the first start it decides on. A device without a limit or without
-    /// an attached interactive host reads none.
-    async fn read_running(&mut self) {
-        if self.running.is_none()
-            && (self.run_limit() != usize::MAX || self.ctx.config.weight_units.is_some())
-        {
-            let Some(host) = self
-                .interactive_host
-                .as_ref()
-                .filter(|h| h.kind() != "none")
-                .cloned()
-            else {
-                self.running = Some(device::Running::default());
-                return;
-            };
-            let running = self.query_interactive_running(host.as_ref()).await;
-            if let Some(unknown) = running.unknown() {
-                tracing::warn!("{unknown}; the dispatcher starts nothing in this pass");
-            }
-            self.running = Some(running);
-            self.sync_t3_hold_warning((self.clock)());
-        }
-    }
-
     /// Why the device's load is unknown in this reconcile: T3 could not list the threads
-    /// of a project. The limit protects the device's memory, so the dispatcher starts
-    /// nothing while it cannot count (`docs/DESIGN.md`, "Daemon dispatch", Device limit).
+    /// of a project. The limit protects the device's memory, so the daemon holds LLM pull
+    /// claims while it cannot count (`docs/DESIGN.md`, "Daemon dispatch", Device limit).
     fn load_unknown(&self) -> Option<String> {
         self.running.as_ref().and_then(device::Running::unknown)
-    }
-
-    /// What takes the device's slots now, in words: for the log and for the note on a task
-    /// the limit holds.
-    fn load(&self) -> String {
-        let others = self.other_turns();
-        let limit = self.run_limit();
-        let reserve = self.reserve();
-        let daemon_limit = self.daemon_run_limit();
-        let reserved = if limit != usize::MAX && reserve > 0 {
-            format!(" (daemon limit {daemon_limit}, {reserve} reserved)")
-        } else {
-            String::new()
-        };
-        let mut text = format!(
-            "device {} has {} of {} runs{reserved}: {} of the dispatcher, {} turns of other threads",
-            self.ctx.device,
-            self.runs(),
-            limit,
-            self.own_runs(),
-            others.len()
-        );
-        if !others.is_empty() {
-            let shown = others.iter().take(device::THREADS_SHOWN);
-            let shown = shown.copied().collect::<Vec<_>>().join(", ");
-            text.push_str(&format!(" ({shown}"));
-            match others.len().saturating_sub(device::THREADS_SHOWN) {
-                0 => {}
-                more => text.push_str(&format!(" and {more} more")),
-            }
-            text.push(')');
-        }
-        if let Some(unknown) = self.load_unknown() {
-            text.push_str(&format!(
-                "; {unknown}, so the turns of other threads are not known and nothing starts"
-            ));
-        }
-        text
     }
 
     /// Reads, updates and merges pull requests through `gh` instead of the `gh` CLI.
@@ -1533,13 +1381,20 @@ impl Daemon {
             );
         }
         if new.dispatch_mode != current.dispatch_mode {
-            current.dispatch_mode = new.dispatch_mode;
-            self.dispatch_claim_supported = None;
-            tracing::info!(
-                "re-read {}: dispatch_mode updated to {:?}",
-                path.display(),
-                current.dispatch_mode
-            );
+            if let Err(err) = new.dispatch_mode.validate(&path) {
+                tracing::warn!(
+                    "re-read {}: ignoring unsupported dispatch_mode ({err:#}); keeping {:?}",
+                    path.display(),
+                    current.dispatch_mode
+                );
+            } else {
+                current.dispatch_mode = new.dispatch_mode;
+                tracing::info!(
+                    "re-read {}: dispatch_mode updated to {:?}",
+                    path.display(),
+                    current.dispatch_mode
+                );
+            }
         }
         if new.archive != current.archive {
             current.archive = new.archive;
@@ -1597,7 +1452,6 @@ impl Daemon {
             current.board_projects = new.board_projects;
             current.project_base_branches = new.project_base_branches;
             current.feedback_board = new.feedback_board;
-            self.failures.clear();
             self.tcc_repo_backoffs.clear();
             self.missing_project_backoffs.clear();
             self.clear_resolved_missing_project_warnings();
@@ -1756,20 +1610,6 @@ impl Daemon {
         }
     }
 
-    /// Maximum weighted capacity units when this device has a bounded limit (`weight_units`,
-    /// `runs_at_once`, or `default_run_limit`), or `None` when unlimited.
-    fn bounded_weight_units(&self) -> Option<u32> {
-        if self.ctx.config.weight_units.is_some() || self.run_limit() != usize::MAX {
-            Some(device::effective_weight_units(
-                &self.ctx.config,
-                self.default_run_limit,
-                self.host_memory,
-            ))
-        } else {
-            None
-        }
-    }
-
     /// Effective `[memory_gate]` settings resolved for the active probe platform (or current
     /// host OS before the first probe).
     pub(super) fn resolved_memory_gate_config(&self) -> memory_gate::ResolvedMemoryGateConfig {
@@ -1857,181 +1697,6 @@ impl Daemon {
         );
         let snapshot = self.memory_gate.snapshot(startup_reserved, cfg.enabled);
         (effective_free, mem_free_cap, snapshot)
-    }
-
-    /// Whether a run costing `needed_units` exceeds the weighted budget in `resource_ledger`
-    /// or the live OS memory gate/headroom.
-    /// Always checked on any bounded device (`weight_units`, `runs_at_once`, or
-    /// `default_run_limit`) so an active heavy run's 4 units cannot be over-committed by
-    /// subsequent default-weight workers or judges.
-    pub(super) fn weighted_full(&self, needed_units: u32) -> bool {
-        self.weighted_full_at(needed_units, (self.clock)())
-    }
-
-    /// Like [`Daemon::weighted_full`], evaluated at an explicit `now` timestamp so startup
-    /// memory reservations match the current reconcile tick.
-    pub(super) fn weighted_full_at(&self, needed_units: u32, now: Timestamp) -> bool {
-        if needed_units > 0 && self.memory_gate_tripped() {
-            return true;
-        }
-        let Some(max_units) = self.bounded_weight_units() else {
-            return false;
-        };
-        let reserve = device::reserve_units(&self.ctx.config);
-        match self.db.free_units(max_units, reserve) {
-            Ok(free) => {
-                let cfg = self.resolved_memory_gate_config();
-                let startup_reserved =
-                    memory_gate::startup_reserved_gib(&self.state.managed_runs, &cfg, now);
-                let avail_gib = self.memory_gate.last_reading().and_then(|r| r.avail_gib);
-                let (effective, _) = memory_gate::compute_effective_free_units(
-                    free,
-                    self.memory_gate.is_tripped(),
-                    avail_gib,
-                    startup_reserved,
-                    &cfg,
-                );
-                needed_units > effective
-            }
-            Err(err) => {
-                tracing::warn!("reading free_units from resource_ledger: {err:#}");
-                false
-            }
-        }
-    }
-
-    /// Whether live OS memory-gate tripping or `mem_free_cap` headroom capping currently
-    /// limits effective free weight units below what `needed_units` requires.
-    pub(super) fn memory_limits_units(&self, needed_units: u32, now: Timestamp) -> bool {
-        if needed_units == 0 {
-            return false;
-        }
-        let cfg = self.resolved_memory_gate_config();
-        if !cfg.enabled {
-            return false;
-        }
-        if self.memory_gate.is_tripped() {
-            return true;
-        }
-        let Some(max_units) = self.bounded_weight_units() else {
-            return false;
-        };
-        let reserve = device::reserve_units(&self.ctx.config);
-        let Ok(free) = self.db.free_units(max_units, reserve) else {
-            return false;
-        };
-        let startup_reserved =
-            memory_gate::startup_reserved_gib(&self.state.managed_runs, &cfg, now);
-        let avail_gib = self.memory_gate.last_reading().and_then(|r| r.avail_gib);
-        let (effective, _) = memory_gate::compute_effective_free_units(
-            free,
-            false,
-            avail_gib,
-            startup_reserved,
-            &cfg,
-        );
-        effective < free && needed_units > effective
-    }
-
-    /// Describes active OS memory-gate tripping or `mem_free_cap` headroom capping when it
-    /// reduces effective free weight units below `compute_free`, for wait logs, Trail Rule
-    /// hold records (`state/device-holds.jsonl`), and board hold notes.
-    pub(super) fn memory_cap_detail(&self, compute_free: u32, now: Timestamp) -> Option<String> {
-        let cfg = self.resolved_memory_gate_config();
-        if !cfg.enabled {
-            return None;
-        }
-        let startup_reserved =
-            memory_gate::startup_reserved_gib(&self.state.managed_runs, &cfg, now);
-        let reading = self.memory_gate.last_reading();
-        let avail_gib = reading.and_then(|r| r.avail_gib);
-        let gate_tripped = self.memory_gate.is_tripped();
-        let (effective, mem_free_cap) = memory_gate::compute_effective_free_units(
-            compute_free,
-            gate_tripped,
-            avail_gib,
-            startup_reserved,
-            &cfg,
-        );
-        if gate_tripped {
-            let mut details = vec![format!("effective_free={effective}, mem_free_cap=0")];
-            if let Some(r) = reading {
-                if let Some(avail) = r.avail_gib {
-                    details.push(format!("avail={avail:.2}GiB"));
-                }
-                if let Some(free_pct) = r.free_pct {
-                    details.push(format!("free_pct={free_pct:.1}%"));
-                }
-                if let Some(pressure) = r.pressure_level {
-                    details.push(format!("pressure_level={pressure}"));
-                }
-                if let Some(psi) = r.psi_full_avg10 {
-                    details.push(format!("psi_full={psi:.1}%"));
-                } else if let Some(psi) = r.psi_some_avg10 {
-                    details.push(format!("psi_some={psi:.1}%"));
-                }
-            }
-            Some(format!("memory_gate tripped ({})", details.join(", ")))
-        } else if let Some(cap) = mem_free_cap
-            && effective < compute_free
-        {
-            let mut details = vec![format!("effective_free={effective}, mem_free_cap={cap}")];
-            if let Some(avail) = avail_gib {
-                details.push(format!("avail={avail:.2}GiB"));
-            }
-            details.push(format!("floor={:.2}GiB", cfg.floor_gib));
-            if startup_reserved > 0.0 {
-                details.push(format!("startup_reserved={startup_reserved:.2}GiB"));
-            }
-            Some(format!("capped by memory_gate ({})", details.join(", ")))
-        } else {
-            None
-        }
-    }
-
-    /// Weighted device load description with exact unit numbers (`active`, `max`, `managed`,
-    /// `interactive`, `reserve`, `free`, `needed`) and any active memory-gate capping for
-    /// Trail Rule hold records and board notes whenever a weighted limit is configured or
-    /// triggers a hold.
-    pub(super) fn weighted_load(&self, needed_units: u32) -> (usize, String) {
-        self.weighted_load_at(needed_units, (self.clock)())
-    }
-
-    /// Like [`Daemon::weighted_load`], evaluated at an explicit `now` timestamp.
-    pub(super) fn weighted_load_at(&self, needed_units: u32, now: Timestamp) -> (usize, String) {
-        let max_units = self.bounded_weight_units().unwrap_or(0);
-        let reserve = device::reserve_units(&self.ctx.config);
-        let (managed, interactive) = self.db.active_units_by_origin().unwrap_or((0, 0));
-        let active = managed.saturating_add(interactive);
-        let free = crate::local_db::compute_free_units(max_units, reserve, managed, interactive);
-        let others = self.other_turns();
-        let mut text = format!(
-            "device {} has {active} of {max_units} weight units active ({managed} managed, \
-             {interactive} interactive, {reserve} reserved interactive floor, {free} free, \
-             need {needed_units}): {} managed runs, {} turns of other threads",
-            self.ctx.device,
-            self.own_runs(),
-            others.len()
-        );
-        if !others.is_empty() {
-            let shown = others.iter().take(device::THREADS_SHOWN);
-            let shown = shown.copied().collect::<Vec<_>>().join(", ");
-            text.push_str(&format!(" ({shown}"));
-            match others.len().saturating_sub(device::THREADS_SHOWN) {
-                0 => {}
-                more => text.push_str(&format!(" and {more} more")),
-            }
-            text.push(')');
-        }
-        if let Some(memory_cap) = self.memory_cap_detail(free, now) {
-            text.push_str(&format!("; {memory_cap}"));
-        }
-        if let Some(unknown) = self.load_unknown() {
-            text.push_str(&format!(
-                "; {unknown}, so the turns of other threads are not known and nothing starts"
-            ));
-        }
-        (max_units as usize, text)
     }
 
     /// Builds the [`DeviceHeartbeat`] payload for `PUT /v1/devices/{name}/heartbeat` from
@@ -2163,18 +1828,13 @@ impl Daemon {
         &self.ctx.client
     }
 
-    fn is_home(&self, board: &Board) -> bool {
-        self.hosts(board) && board.status == BoardStatus::Active
-    }
-
     /// An autopilot board with this device among its homes, whatever its status.
     fn hosts(&self, board: &Board) -> bool {
         board.autopilot && board.home_devices.contains(&self.ctx.device)
     }
 
     /// An active board with this device among its homes that is not on autopilot and has
-    /// automatic verdict judges enabled: its pending proposals get verdict judges, and the
-    /// board gets nothing else from this daemon (`docs/DESIGN.md`, "Daemon dispatch", Boards
+    /// automatic verdict judges enabled (`docs/DESIGN.md`, "Daemon dispatch", Boards
     /// off autopilot).
     fn judges_proposals(&self, board: &Board) -> bool {
         !board.autopilot
@@ -2183,26 +1843,20 @@ impl Daemon {
             && board.home_devices.contains(&self.ctx.device)
     }
 
-    /// Dispatches the boards this device runs: in pull mode (default when the server supports
-    /// `dispatch-claim-v1`), renews active managed run leases, pulls capability-matched work
-    /// via `POST /v1/dispatch/claim`, executes zero-LLM merges/housekeeping via
-    /// [`DeterministicRunner`], and delivers device sticky wakes. Falls back cleanly to
-    /// legacy 45-minute board-lease dispatch against older servers returning 404/405 (or when
-    /// `dispatch_mode = "legacy"`).
+    /// Dispatches the boards this device serves via capability-matched pull dispatch
+    /// (`POST /v1/dispatch/claim`), renewing active managed run leases, executing zero-LLM
+    /// merges/housekeeping via [`DeterministicRunner`], and delivering device sticky wakes.
     pub async fn reconcile(&mut self, now: Timestamp) -> Result<()> {
         let reconcile_deadline = tokio::time::Instant::now() + self.timing.reconcile_budget;
-        // A board that did not ask for a slot again in the last pass lost its place.
-        if let Some(last) = self.last_pass.replace(now) {
-            self.worker_turns.keep_asked_since(last);
-            self.judge_turns.keep_asked_since(last);
-            self.verdict_turns.keep_asked_since(last);
-        }
         self.running = None;
         // Before the boards are dispatched, so that a hold past this age is written anew
         // in this pass.
         self.state.holds.retain(|_, at| now - *at < HOLD_KEPT);
         self.state.hold_notes.retain(|_, at| now - *at < HOLD_KEPT);
         self.reload_config();
+        self.ctx
+            .config
+            .validate_dispatch_mode(&self.ctx.home.config_path())?;
         let boards = self.client().boards().await?;
         self.boards = boards.iter().map(|b| (b.slug.clone(), b.clone())).collect();
         self.reconcile_paused_boards(&boards, now).await;
@@ -2211,223 +1865,7 @@ impl Daemon {
             tracing::warn!("quota auto-resume check: {err:#}");
         }
 
-        if self.is_pull_mode()
-            && Box::pin(self.reconcile_pull(&boards, now, reconcile_deadline)).await?
-        {
-            return Ok(());
-        }
-
-        if self.self_restart_draining(now) {
-            return Ok(());
-        }
-
-        // Legacy board-lease dispatch path (used when `dispatch_mode = "legacy"` or when an
-        // older server returns 404/405 for `POST /v1/dispatch/claim`).
-        // The boards off autopilot come after the dispatched ones, which so get the
-        // device's free runs first.
-        let mut off_autopilot = Vec::new();
-        for board in &boards {
-            if !self.is_home(board) {
-                self.failures.remove(&board.slug);
-                self.dispatch_renewed.remove(&board.slug);
-                // A paused board keeps its dispatcher named and starts no worker.
-                if self.hosts(board) && board.status == BoardStatus::Paused {
-                    self.clear_board_missing_project_hold(&board.slug);
-                    continue;
-                }
-                if board.coordinator.as_ref() == Some(&self.dispatch_agent()) {
-                    self.release(&board.slug).await;
-                }
-                if self.judges_proposals(board) {
-                    off_autopilot.push(board);
-                } else {
-                    self.clear_board_missing_project_hold(&board.slug);
-                    if !board.autopilot && !board.verdict_judges {
-                        // Turning verdict judges off ends lease-less judge rights on the
-                        // server; drop tracked runs so they neither leak in daemon.db nor
-                        // trigger a spurious JUDGE_RETRY delay if re-enabled later.
-                        let dropped: Vec<JudgeRun> = self
-                            .state
-                            .judges
-                            .iter()
-                            .filter(|r| r.board == board.slug)
-                            .cloned()
-                            .collect();
-                        for run in &dropped {
-                            self.record_drop(
-                                "reconcile_dropped_judge",
-                                Some(&board.slug),
-                                run.tasks.first(),
-                                None,
-                                "autopilot and verdict_judges are both disabled on this board",
-                                serde_json::to_value(run).unwrap_or_default(),
-                                now,
-                            );
-                            if let Some(run_id) = run.run_id.as_deref() {
-                                let _ = self.db.update_local_run_state(
-                                    run_id,
-                                    LocalRunState::Cancelled,
-                                    None,
-                                    now,
-                                );
-                            } else if let Some(thread) = run.thread.as_deref() {
-                                let _ = self.db.finish_local_run_by_session(
-                                    thread,
-                                    LocalRunState::Cancelled,
-                                    now,
-                                );
-                            }
-                        }
-                        self.state.judges.retain(|r| r.board != board.slug);
-                        for run in dropped {
-                            if let Some(wt_id) = run.worktree_id.as_deref() {
-                                self.cleanup_worktree(wt_id, now).await;
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Err(err) = Box::pin(self.dispatch(board, now)).await {
-                tracing::warn!("dispatcher of {}: {err:#}", board.slug);
-            }
-        }
-        for board in off_autopilot {
-            // What keeps a board's proposals from their verdicts is written to the
-            // device's trail, once until it is over.
-            let subject = format!("the verdict judges of {}", board.slug);
-            match self.judge_proposals(board, now).await {
-                Ok(()) => self.hold_ended("verdicts", &subject),
-                Err(err) => {
-                    tracing::warn!("{subject}: {err:#}");
-                    let cause = format!("{err:#}");
-                    self.record_hold("verdicts", &board.slug, &subject, 0, &cause, now);
-                }
-            }
-        }
-        let boards = &self.boards;
-        self.failures.retain(|slug, _| boards.contains_key(slug));
-        let dropped_workers: Vec<(TaskId, Worker)> = self
-            .state
-            .workers
-            .iter()
-            .filter(|(task, _)| !boards.contains_key(&task.board()))
-            .map(|(task, w)| (task.clone(), w.clone()))
-            .collect();
-        let dropped_judges: Vec<JudgeRun> = self
-            .state
-            .judges
-            .iter()
-            .filter(|r| !boards.contains_key(&r.board))
-            .cloned()
-            .collect();
-        let dropped_owed: Vec<(Owed, &'static str)> = self
-            .state
-            .owed
-            .iter()
-            .filter_map(|step| {
-                if !boards.contains_key(step.board()) {
-                    Some((step.clone(), "board no longer present on server"))
-                } else if now - step.at() >= WAKE_TTL {
-                    Some((step.clone(), "owed step exceeded WAKE_TTL before reconcile"))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut dropped_worktrees: Vec<String> = Vec::new();
-        for (task, worker) in &dropped_workers {
-            let board_slug = task.board();
-            self.record_drop(
-                "reconcile_dropped_worker",
-                Some(&board_slug),
-                Some(task),
-                None,
-                "board no longer present on server",
-                serde_json::to_value(worker).unwrap_or_default(),
-                now,
-            );
-            let _ =
-                self.db
-                    .finish_local_runs_for_task("worker", task, LocalRunState::Cancelled, now);
-            if let Some(wt_id) = worker.worktree_id.clone() {
-                dropped_worktrees.push(wt_id);
-            }
-        }
-        for run in &dropped_judges {
-            self.record_drop(
-                "reconcile_dropped_judge",
-                Some(&run.board),
-                run.tasks.first(),
-                None,
-                "board no longer present on server",
-                serde_json::to_value(run).unwrap_or_default(),
-                now,
-            );
-            if let Some(run_id) = run.run_id.as_deref() {
-                let _ = self
-                    .db
-                    .update_local_run_state(run_id, LocalRunState::Cancelled, None, now);
-            } else if let Some(thread) = run.thread.as_deref() {
-                let _ = self
-                    .db
-                    .finish_local_run_by_session(thread, LocalRunState::Cancelled, now);
-            }
-            if let Some(wt_id) = run.worktree_id.clone() {
-                dropped_worktrees.push(wt_id);
-            }
-        }
-        for (step, cause) in &dropped_owed {
-            self.record_drop(
-                "reconcile_dropped_owed",
-                Some(step.board()),
-                match step {
-                    Owed::Release { task, .. } => Some(task),
-                    Owed::Answer { .. } => None,
-                },
-                None,
-                cause,
-                serde_json::to_value(step).unwrap_or_default(),
-                now,
-            );
-        }
-        let boards = &self.boards;
-        self.state
-            .workers
-            .retain(|task, _| boards.contains_key(&task.board()));
-        self.state.judges.retain(|r| boards.contains_key(&r.board));
-        for wt_id in dropped_worktrees {
-            self.cleanup_worktree(&wt_id, now).await;
-        }
-        self.cleanup_ended_worktrees(now).await;
-        let boards = &self.boards;
-        self.state
-            .worker_retry
-            .retain(|task, at| *at > now && boards.contains_key(&task.board()));
-        self.state
-            .worker_skips
-            .retain(|task, _| boards.contains_key(&task.board()));
-        self.state.idle_notices.retain(|task, n| {
-            boards.contains_key(&task.board()) && now - n.noticed < USAGE_STOP_KEPT
-        });
-        self.state
-            .owed
-            .retain(|step| boards.contains_key(step.board()) && now - step.at() < WAKE_TTL);
-        self.state
-            .usage_stops
-            .retain(|_, at| now - *at < USAGE_STOP_KEPT);
-        self.dispatch_renewed
-            .retain(|slug, _| boards.contains_key(slug));
-        self.retain_board_warnings();
-        self.reconcile_stale_local_runs(now).await;
-        self.reconcile_local_interactive_agents_budgeted(now, reconcile_deadline, true)
-            .await;
-        self.reconcile_local_antigravity_agents(now).await;
-        if let Err(err) = self.poll_pr_watches(now).await {
-            tracing::warn!("polling PR watches: {err:#}");
-        }
-        self.sync_resource_ledger(now);
-        self.save_at(now)
+        Box::pin(self.reconcile_pull(&boards, now, reconcile_deadline)).await
     }
 
     fn project_for_run_target(
@@ -2480,15 +1918,6 @@ impl Daemon {
         board: &Board,
     ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
         check_host_project_config(&self.ctx.config, &self.ctx.home, board)
-    }
-
-    fn host_project_for_run_with_leases(
-        &self,
-        board: &Board,
-        task: Option<&Task>,
-        lease_repos: &[String],
-    ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
-        self.host_project_for_run_target(board, None, task, lease_repos)
     }
 
     fn host_project_for_run_target(
@@ -2725,7 +2154,6 @@ impl Daemon {
         reconcile |= cleared_merge_backoff;
         reconcile |= cleared_review_wait;
         reconcile |= cleared_llm_spawn_backoff;
-        reconcile |= self.note_for_dispatch(event, now);
         for (board, agent, about) in wakes {
             let wake = Wake {
                 board,
@@ -2816,90 +2244,6 @@ impl Daemon {
             None,
         )
         .await
-    }
-
-    /// What the dispatcher of the event's board, when this device runs it now, takes from it:
-    /// an answer to an asker that is no T3 thread, which no daemon can wake, and the
-    /// server's idle notices, whose repeat for an owner still away releases the task.
-    /// Returns true when a step is owed.
-    fn note_for_dispatch(&mut self, event: &Event, now: Timestamp) -> bool {
-        // In pull mode, server-scheduled Housekeeping & Goal runs replace local owed steps
-        // and idle_notices tracking so state.owed/idle_notices never leak on home devices.
-        if self.dispatch_claim_supported == Some(true)
-            || self.ctx.config.dispatch_mode == DispatchMode::Pull
-        {
-            return false;
-        }
-        let Some(slug) = event.board.as_ref().filter(|s| self.dispatching(s)) else {
-            return false;
-        };
-        let dispatcher = self.dispatch_agent();
-        match event.event_type {
-            EventType::AskAnswered => {
-                let asker = event.payload["agent"]
-                    .as_str()
-                    .and_then(|a| a.parse::<AgentId>().ok());
-                let (Some(ask), Some(asker)) = (event.payload["id"].as_i64(), asker) else {
-                    return false;
-                };
-                if self.owns_agent_source(asker.source()) {
-                    return false;
-                }
-                let check_gone = asker.source() != AgentSource::Dispatch;
-                self.owe(Owed::Answer {
-                    board: slug.clone(),
-                    ask,
-                    asker,
-                    check_gone,
-                    noted: false,
-                    at: now,
-                })
-            }
-            EventType::TaskUpdated if event.payload.get("idle_doing").is_some() => {
-                let away = event.payload["away"]
-                    .as_str()
-                    .and_then(|a| a.parse::<AgentId>().ok());
-                let since =
-                    serde_json::from_value::<Timestamp>(event.payload["idle_doing"].clone());
-                let (Some(task), Some(away), Ok(since)) = (&event.task, away, since) else {
-                    return false;
-                };
-                if away == dispatcher {
-                    return false;
-                }
-                let repeat = self
-                    .state
-                    .idle_notices
-                    .get(task)
-                    .is_some_and(|n| n.away == away && n.since == since);
-                let late_first = event.at - since >= DOING_IDLE_TWICE;
-                if !repeat && !late_first {
-                    let notice = IdleNotice {
-                        away,
-                        since,
-                        noticed: event.at,
-                    };
-                    self.state.idle_notices.insert(task.clone(), notice);
-                    return false;
-                }
-                self.state.idle_notices.remove(task);
-                self.owe(Owed::Release {
-                    board: slug.clone(),
-                    task: task.clone(),
-                    away,
-                    since,
-                    noticed: event.at,
-                    noted: false,
-                    at: now,
-                })
-            }
-            // A finished task may complete the goal: its review is due once the board rests.
-            EventType::TaskDone => {
-                self.state.goal_due.insert(slug.clone(), event.task.clone());
-                false
-            }
-            _ => false,
-        }
     }
 
     /// Handles every event after `last_seq` through the paged events endpoint.
@@ -3221,6 +2565,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     // Listen first, so a stop during start-up is handled once the loop runs.
     let mut shutdown = Shutdown::listen()?;
     let ctx = Ctx::load(home, None, Some(crate::client::REQUEST_TIMEOUT))?;
+    ctx.config.validate_dispatch_mode(&ctx.home.config_path())?;
     let attached_t3 = crate::interactive_host::t3::resolve_t3_for_watch(&ctx.config);
     let interactive_host: Option<Arc<dyn InteractiveHost>> = attached_t3
         .as_ref()
@@ -3318,14 +2663,11 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     daemon.config_tx = config_tx;
     daemon.usage_source = usage_source;
     daemon.warn_unregistered_runners_once();
-    // Probe `/healthz` for initial cursor (when missing) and `dispatch-claim-v1` capability.
+    // Probe `/healthz` for initial cursor (when missing).
     match daemon.client().health().await {
         Ok(health) => {
             if daemon.state.last_seq.is_none() {
                 daemon.state.last_seq = health["seq"].as_i64();
-            }
-            if daemon.ctx.config.dispatch_mode == DispatchMode::Auto {
-                daemon.set_dispatch_claim_supported(health_supports_dispatch_claim(&health));
             }
         }
         Err(err) if daemon.state.last_seq.is_none() => {
@@ -3822,12 +3164,6 @@ impl Daemon {
             ),
         }
     }
-}
-
-fn health_supports_dispatch_claim(health: &serde_json::Value) -> bool {
-    health["features"]
-        .as_array()
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("dispatch-claim-v1")))
 }
 
 fn lookup_project_repo(config: &Config, repo: &str) -> Option<(Option<String>, PathBuf)> {

@@ -39,8 +39,7 @@ pub struct WatchState {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub workers: BTreeMap<TaskId, Worker>,
-    /// Tasks whose worker stopped without parking them, or whose start failed, and when
-    /// another worker may start (see [`WORKER_RETRY`]). Read leniently like `wakes`.
+    /// Legacy retry deadlines carried over in `daemon.db` / `watch.json`. Read leniently like `wakes`.
     #[serde(
         default,
         deserialize_with = "lenient_worker_retry",
@@ -334,24 +333,9 @@ pub enum Owed {
 }
 
 impl Owed {
-    pub(super) fn board(&self) -> &BoardSlug {
-        match self {
-            Owed::Answer { board, .. } | Owed::Release { board, .. } => board,
-        }
-    }
-
     pub(super) fn at(&self) -> Timestamp {
         match self {
             Owed::Answer { at, .. } | Owed::Release { at, .. } => *at,
-        }
-    }
-
-    /// Whether `other` is the same step: the same ask, or the same task.
-    pub(super) fn same(&self, other: &Owed) -> bool {
-        match (self, other) {
-            (Owed::Answer { ask: a, .. }, Owed::Answer { ask: b, .. }) => a == b,
-            (Owed::Release { task: a, .. }, Owed::Release { task: b, .. }) => a == b,
-            _ => false,
         }
     }
 }
@@ -405,15 +389,6 @@ pub struct Worker {
     pub noted: bool,
 }
 
-/// A task that holds one of a board's slots, as the dispatcher counts them.
-#[derive(Debug, Clone)]
-pub(super) struct InProgress {
-    /// `None` when it could not be read: nothing starts beside it then.
-    pub(super) task: Option<Task>,
-    /// When it started: its worker's start, else its last update.
-    pub(super) since: Timestamp,
-}
-
 /// An ended worker whose empty worktree and local `task/*` branch are waiting for its own
 /// thread to finish running before safe removal (`agent-board-668`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,43 +412,6 @@ pub struct PendingEmptyWorktreeCleanup {
     #[serde(default)]
     pub kept_noted: bool,
     pub queued_at: Timestamp,
-}
-
-/// What became of a worker the dispatcher follows.
-#[derive(Debug, Clone)]
-pub(super) enum Followed {
-    /// It holds its slot: it has its task in `doing`, or may still claim it. `task` is
-    /// `None` when the task could not be read.
-    Holds {
-        task: Option<Box<Task>>,
-        since: Timestamp,
-    },
-    /// It claimed its task and gave it back to `open`.
-    Left,
-    /// It stopped without claiming its task.
-    Unclaimed,
-    /// It claimed its task and moved it out of `doing` (for example `review`, `blocked`, or
-    /// `done`).
-    Freed,
-}
-
-/// Whether no task in progress waits on `task`. A ready task waits on none of them: the
-/// server counts a task ready only once its blockers are done.
-pub(super) fn independent(task: &Task, in_progress: &BTreeMap<TaskId, InProgress>) -> bool {
-    !in_progress
-        .values()
-        .filter_map(|p| p.task.as_ref())
-        .any(|p| p.blockers.contains(&task.id))
-}
-
-/// What one owed step came to.
-pub(super) enum Paid {
-    /// It set this task `open`.
-    Opened(TaskId),
-    /// It is done, or has nothing left to do.
-    Nothing,
-    /// It waits for a later reconcile.
-    Later,
 }
 
 /// The wake-up messages to one agent whose send timed out: T3 may or may not have
@@ -950,32 +888,4 @@ pub fn thread_agent(thread: &str) -> Result<AgentId> {
     format!("t3:{thread}")
         .parse::<AgentId>()
         .with_context(|| format!("thread id {thread:?} makes no agent id"))
-}
-
-/// The board settings that decide whether this device can start its workers.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct HostingConfig {
-    pub(super) repos: Vec<String>,
-    pub(super) autopilot: bool,
-    pub(super) status: BoardStatus,
-    pub(super) home_devices: Vec<DeviceName>,
-}
-
-impl HostingConfig {
-    pub(super) fn of(board: &Board) -> Self {
-        Self {
-            repos: board.repos.clone(),
-            autopilot: board.autopilot,
-            status: board.status,
-            home_devices: board.home_devices.clone(),
-        }
-    }
-}
-
-/// A failed worker start, retried at `retry_at` unless the board's settings change.
-#[derive(Debug, Clone)]
-pub(super) struct StartFailure {
-    pub(super) config: HostingConfig,
-    pub(super) delay: TimeDelta,
-    pub(super) retry_at: Timestamp,
 }

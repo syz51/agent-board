@@ -26,17 +26,6 @@ impl Daemon {
             || (!board.reserve_exempt && usage.hard_line_reached(now))
     }
 
-    /// How many of `board`'s slots the weekly pace leaves at `now`.
-    pub(super) fn pace_limit_for(&self, board: &Board, now: Timestamp) -> u32 {
-        let slots = board.parallel_tasks.max(1);
-        if board.reserve_exempt {
-            return slots;
-        }
-        self.usage
-            .as_ref()
-            .map_or(slots, |u| u.pace_limit(slots, now))
-    }
-
     /// How long after its last reading the daemon reads the usage endpoint again: every
     /// minute near a pace line or while waiting to anchor a newly crossed pace day, unless
     /// the endpoint refused a reading in the last 30 minutes; else every 5 minutes.

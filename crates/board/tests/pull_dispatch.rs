@@ -5352,7 +5352,6 @@ async fn pull_and_legacy_review_conflict_bounce_and_non_conflict_passthrough() {
     let pr_clean = format!("https://{REPO}/pull/8433");
     let pr_merged = format!("https://{REPO}/pull/8434");
     let pr_missing = format!("https://{REPO}/pull/8435");
-    let pr_legacy = format!("https://{REPO}/pull/8439");
 
     let shared_gh = FakeGh::default();
     let mut conflicting_pr = open_pr(
@@ -5390,17 +5389,7 @@ async fn pull_and_legacy_review_conflict_bounce_and_non_conflict_passthrough() {
     shared_gh.put(merged_pr);
     // `pr_missing` omitted so `gh.view` errors.
 
-    let mut legacy_pr = open_pr(
-        &pr_legacy,
-        "9999aaaa9999aaaa9999aaaa9999aaaa9999aaaa",
-        MergeState::Conflict,
-        Checks::Passed,
-    );
-    legacy_pr.draft = true;
-    legacy_pr.head_ref = "task/legacy-conflict".to_owned();
-    shared_gh.put(legacy_pr);
-
-    let mut mac_pro = spawn_device_node(&server, "mac-pro", 20, 4, Some(shared_gh.clone()));
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 20, 4, Some(shared_gh));
     assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
 
     let worker_agent: AgentId = "claude:worker-843".parse().unwrap();
@@ -5534,95 +5523,6 @@ async fn pull_and_legacy_review_conflict_bounce_and_non_conflict_passthrough() {
             .unwrap();
         assert_eq!((runs.len(), runs[0].state), (1, RunState::Running));
     }
-
-    // 3. Legacy board-lease dispatch mode also skips judge and reopens conflicting PR for rework.
-    let legacy_board = server.create_autopilot_board("legacy-rev", 2).await;
-    server
-        .user_client()
-        .update_board(
-            &legacy_board,
-            &UpdateBoard {
-                autopilot: Some(true),
-                home_devices: Some(vec!["mac-legacy".parse().unwrap()]),
-                ..UpdateBoard::default()
-            },
-        )
-        .await
-        .unwrap();
-    let legacy_dir = tempfile::tempdir().unwrap();
-    let legacy_project = legacy_dir.path().join("repo");
-    std::fs::create_dir_all(&legacy_project).unwrap();
-    let legacy_home = Home::at(legacy_dir.path().join("home"));
-    let legacy_token = server.create_device("mac-legacy");
-    let clock_ref = server.clock.clone();
-    let daemon_clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
-    let legacy_runner = FakeRunner::new("acp")
-        .with_home(legacy_home.clone())
-        .with_clock(Arc::clone(&daemon_clock));
-    let mut legacy_daemon = Daemon::new(
-        Ctx {
-            home: legacy_home,
-            device: "mac-legacy".parse().unwrap(),
-            client: Client::new(&server.url, legacy_token.clone(), None, None).unwrap(),
-            config: Config {
-                server: Some(server.url.clone()),
-                device: Some("mac-legacy".parse().unwrap()),
-                weight_units: Some(12),
-                reserve_runs: Some(2),
-                projects: BTreeMap::from([(REPO.to_owned(), legacy_project)]),
-                dispatch_mode: DispatchMode::Legacy,
-                ..Config::default()
-            },
-            repo: RepoInfo::default(),
-            known: None,
-        },
-        NoopT3,
-    )
-    .with_runner(legacy_runner.clone())
-    .with_gh(shared_gh)
-    .with_clock(daemon_clock);
-
-    let legacy_worker: AgentId = "claude:worker-legacy-843".parse().unwrap();
-    let legacy_wc = server
-        .register_worker(
-            &legacy_token,
-            "mac-legacy",
-            &legacy_worker,
-            Runtime::Claude,
-            Some("task/legacy-conflict"),
-            None,
-        )
-        .await;
-    let t_legacy = server
-        .park_review_task(
-            &legacy_board,
-            &legacy_wc,
-            &legacy_worker,
-            "Legacy conflicting review task",
-            &format!("pr: {pr_legacy}"),
-        )
-        .await;
-    server
-        .set_agent_state(&legacy_wc, &legacy_worker, AgentState::Ended, None)
-        .await;
-    legacy_daemon.reconcile(server.now()).await.unwrap();
-
-    let d_legacy = server.user_client().task(&t_legacy).await.unwrap();
-    assert_eq!(d_legacy.task.status, TaskStatus::Open);
-    assert!(d_legacy.notes.iter().any(|n| {
-        n.kind == NoteKind::Decision
-            && n.agent.as_str() == "dispatch:mac-legacy"
-            && n.text
-                .starts_with("decision: review: fail (conflict rework)")
-            && n.text.contains(&pr_legacy)
-            && n.text.contains("9999aaaa9999")
-    }));
-    assert!(
-        legacy_runner
-            .spawns()
-            .iter()
-            .all(|s| !s.spec.title.starts_with("review "))
-    );
 }
 
 #[cfg(unix)]
@@ -8709,4 +8609,151 @@ async fn reconcile_stale_local_runs_cancels_pre_running_acp_intent_without_orpha
             .state,
         LocalRunState::Orphaned
     );
+}
+
+#[tokio::test]
+async fn dispatch_mode_legacy_fails_startup_and_claim_404_405_errors_without_fallback() {
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let now: Timestamp = "2027-01-01T12:00:00Z".parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let token = "tok-legacy-check";
+    std::fs::write(home.root().join("token"), token).unwrap();
+
+    // 1. Explicit `dispatch_mode = "legacy"` fails `daemon::run` startup validation with an
+    //    actionable error pointing to `pull`/`auto` before making any server requests.
+    let legacy_cfg = Config {
+        server: Some("http://127.0.0.1:1".to_owned()),
+        device: Some("mac-check".parse().unwrap()),
+        dispatch_mode: DispatchMode::Legacy,
+        ..Config::default()
+    };
+    legacy_cfg.save(&home).unwrap();
+    let startup_err = board::daemon::run(home.clone(), true)
+        .await
+        .expect_err("dispatch_mode = legacy must fail daemon startup");
+    let startup_msg = format!("{startup_err:#}");
+    assert!(
+        startup_msg.contains("legacy")
+            && startup_msg.contains("pull")
+            && startup_msg.contains("auto"),
+        "expected actionable startup error naming legacy/pull/auto, got: {startup_msg}"
+    );
+
+    // 2. Direct `Daemon::reconcile` with `DispatchMode::Legacy` fails with the same error.
+    let legacy_ctx = Ctx {
+        home: home.clone(),
+        device: "mac-check".parse().unwrap(),
+        client: Client::new("http://127.0.0.1:1", token.to_owned(), None, None).unwrap(),
+        config: legacy_cfg,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let mut legacy_daemon = Daemon::new_headless(legacy_ctx);
+    let reconcile_err = legacy_daemon
+        .reconcile(now)
+        .await
+        .expect_err("reconcile with DispatchMode::Legacy must fail");
+    let reconcile_msg = format!("{reconcile_err:#}");
+    assert!(
+        reconcile_msg.contains("legacy")
+            && reconcile_msg.contains("pull")
+            && reconcile_msg.contains("auto"),
+        "expected actionable reconcile error naming legacy/pull/auto, got: {reconcile_msg}"
+    );
+
+    // 3. Server returning 404 or 405 for `POST /v1/dispatch/claim` returns an actionable error
+    //    under both `DispatchMode::Auto` and `DispatchMode::Pull` and never falls back to
+    //    `POST /v1/boards/{slug}/coordinator`.
+    for status in [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED] {
+        let coord_hits = Arc::new(AtomicUsize::new(0));
+        let coord_hits_clone = Arc::clone(&coord_hits);
+        let app = Router::new()
+            .route(
+                "/v1/boards",
+                get(move || async move { Json(Vec::<board_proto::Board>::new()) }),
+            )
+            .route(
+                "/v1/usage",
+                get(move || async move {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({"code": "not_found", "message": "none", "next": "none"})),
+                    )
+                }),
+            )
+            .route(
+                "/v1/dispatch/claim",
+                post(move || async move {
+                    (
+                        status,
+                        Json(serde_json::json!({
+                            "code": "not_found",
+                            "message": "unsupported endpoint",
+                            "next": "upgrade"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/boards/{slug}/coordinator",
+                post(move || {
+                    let hits = Arc::clone(&coord_hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        for mode in [DispatchMode::Auto, DispatchMode::Pull] {
+            let d = tempfile::tempdir().unwrap();
+            let h = Home::at(d.path().join("home"));
+            let cfg = Config {
+                server: Some(format!("http://{addr}")),
+                device: Some("mac-check".parse().unwrap()),
+                dispatch_mode: mode,
+                ..Config::default()
+            };
+            let ctx = Ctx {
+                home: h,
+                device: "mac-check".parse().unwrap(),
+                client: Client::new(&format!("http://{addr}"), token.to_owned(), None, None)
+                    .unwrap(),
+                config: cfg,
+                repo: RepoInfo::default(),
+                known: None,
+            };
+            let mut daemon = Daemon::new_headless(ctx)
+                .with_runner(FakeRunner::new("acp"))
+                .with_clock(Arc::new(move || now));
+            let err = daemon
+                .reconcile(now)
+                .await
+                .expect_err("404/405 on POST /v1/dispatch/claim must fail");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("POST /v1/dispatch/claim") && msg.contains("upgrade board-server"),
+                "expected actionable error for {status} in {mode:?}, got: {msg}"
+            );
+        }
+        assert_eq!(
+            coord_hits.load(Ordering::SeqCst),
+            0,
+            "daemon must never fall back to POST /v1/boards/{{slug}}/coordinator on {status}"
+        );
+        server_task.abort();
+    }
 }

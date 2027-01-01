@@ -1238,17 +1238,11 @@ impl Daemon {
             reconciled += 1;
         }
 
-        // Pass 2: in pull mode, query active managed runs on the server owned by this device so
+        // Pass 2: query active managed runs on the server owned by this device so
         // runs that never wrote an active `local_runs` row (e.g. a `POST /v1/dispatch/claim`
         // cancelled by `reconcile_budget` mid-response, or an already-terminal local row whose
         // server PATCH was lost) are transitioned to terminal immediately with a Trail Rule drop
         // record instead of lingering until the 3-minute orphan sweeper (`agent-board-822`).
-        if !self.is_pull_mode() {
-            if reconciled > 0 {
-                self.cleanup_ended_worktrees(now).await;
-            }
-            return reconciled;
-        }
         let server_active_runs = match self
             .client()
             .list_runs(&board_proto::RunFilter {
