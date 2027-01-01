@@ -2659,13 +2659,13 @@ fn is_llm_pull_kind(kind: RunKind) -> bool {
     )
 }
 
-pub(crate) fn effective_device_taints(device: &DeviceEntry) -> Vec<Taint> {
-    let mut taints = device.taints.clone();
+pub(crate) fn effective_device_taints_for(role: DeviceRole, device_taints: &[Taint]) -> Vec<Taint> {
+    let mut taints = device_taints.to_vec();
     let has_role_no_schedule = taints
         .iter()
         .any(|t| t.key == "role" && t.effect == TaintEffect::NoSchedule);
     if !has_role_no_schedule {
-        match device.role {
+        match role {
             DeviceRole::Control => taints.push(Taint {
                 key: "role".to_owned(),
                 value: Some("control".to_owned()),
@@ -2680,6 +2680,10 @@ pub(crate) fn effective_device_taints(device: &DeviceEntry) -> Vec<Taint> {
         }
     }
     taints
+}
+
+pub(crate) fn effective_device_taints(device: &DeviceEntry) -> Vec<Taint> {
+    effective_device_taints_for(device.role, &device.taints)
 }
 
 fn load_active_managed_runs(cx: &Ctx<'_>) -> Result<Vec<Run>> {

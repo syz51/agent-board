@@ -452,3 +452,171 @@ fn admin_backup_serializes_across_processes_and_releases_lock_on_exit() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(std::fs::metadata(&after_fail).unwrap().len() > 0);
 }
+
+#[test]
+fn board_add_and_update_reject_control_and_no_schedule_device_requires() {
+    use std::io::{Read as _, Write as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("board.db");
+    let db_arg = db.to_str().unwrap();
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let home = dir.path().join("board-home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = board(
+        &home,
+        &cwd,
+        &[],
+        &["admin", "device", DEVICE, "--db", db_arg],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let token = stdout(&out).trim().to_owned();
+
+    let out = board(
+        &home,
+        &cwd,
+        &[],
+        &["admin", "device", "board-host", "--db", db_arg],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = board(
+        &home,
+        &cwd,
+        &[],
+        &["admin", "device", "phone", "--user", "--db", db_arg],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let user_token = stdout(&out).trim().to_owned();
+
+    let port = free_port();
+    let config = dir.path().join("server.toml");
+    std::fs::write(
+        &config,
+        format!("db = {db_arg:?}\nlisten = \"127.0.0.1:{port}\"\n"),
+    )
+    .unwrap();
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_board"))
+            .args(["serve", "--config", config.to_str().unwrap()])
+            .env("BOARD_LOG", "warn")
+            .env_remove("BOARD_TELEGRAM_TOKEN")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_port(port);
+    let url = format!("http://127.0.0.1:{port}");
+
+    // Mark `board-host` as a control device with `role=control:no_schedule`.
+    let patch_body =
+        r#"{"role":"control","taints":[{"key":"role","value":"control","effect":"no_schedule"}]}"#;
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        conn,
+        "PATCH /v1/admin/devices/board-host HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {user_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch_body}",
+        patch_body.len()
+    )
+    .unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+    let mut login = Command::new(env!("CARGO_BIN_EXE_board"));
+    login
+        .args(["login", "--server", &url, "--device", DEVICE])
+        .env("BOARD_HOME", &home)
+        .env("BOARD_KEYCHAIN", "0")
+        .env_remove("BOARD_TOKEN");
+    let out = run_with_stdin(login, &format!("{token}\n"));
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let client = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_board"));
+        command
+            .args(args)
+            .current_dir(&cwd)
+            .env("BOARD_HOME", &home)
+            .env("BOARD_KEYCHAIN", "0")
+            .env_remove("BOARD_TOKEN")
+            .env_remove("ORCA_AGENT_SESSION_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("OPENCODE_SESSION_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("BOARD_AGENT")
+            .env("T3CODE_THREAD_ID", "thread-e2e");
+        detached(&command, "")
+    };
+
+    let out = client(&["board", "create", "ops", "--title", "Ops", "--autopilot"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // `board add` rejects requires device:board-host on an auto task.
+    let out = client(&[
+        "add",
+        "Clean board-host db",
+        "--board",
+        "ops",
+        "--requires",
+        "device:board-host",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("control device board-host (role=control:no_schedule)")
+            && stderr(&out).contains("omit device:board-host"),
+        "{}",
+        stderr(&out)
+    );
+
+    // `board add` allows requires device:board-host when --auto false.
+    let out = client(&[
+        "add",
+        "Manual control-host check",
+        "--board",
+        "ops",
+        "--auto",
+        "false",
+        "--requires",
+        "device:board-host",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // `board update --auto true` rejects while requires device:board-host is still set.
+    let out = client(&["update", "ops-1", "--auto", "true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("control device board-host (role=control:no_schedule)"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Clearing requires alongside --auto true succeeds.
+    let out = client(&["update", "ops-1", "--clear-requires", "--auto", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // `board update --requires device:board-host` rejects on an auto task.
+    let out = client(&["update", "ops-1", "--requires", "device:board-host"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("control device board-host (role=control:no_schedule)"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Targeting a normal runner device succeeds on an auto task.
+    let out = client(&[
+        "add",
+        "Run on runner",
+        "--board",
+        "ops",
+        "--requires",
+        &format!("device:{DEVICE}"),
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}

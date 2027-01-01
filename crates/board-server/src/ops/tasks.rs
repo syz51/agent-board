@@ -3,8 +3,8 @@ use std::collections::{HashSet, VecDeque};
 use board_proto::{
     AddNote, AgentId, AgentState, ApprovedProposalAccept, ApprovedTaskDrop, ApprovedTaskExpedite,
     ApprovedTaskTake, Board, BoardSlug, BoardStatus, ConflictKeySpec, CreateTask, DeviceName,
-    DoneTask, EVIDENCE_ITEMS_MAX, ErrorCode, EventType, EvidenceKind, Note, NoteKind, Priority,
-    RankTasks, RankedTasks, ResourceWeight, SUMMARY_CHARS_MAX, TASKS_Q_CHARS_MAX,
+    DeviceRole, DoneTask, EVIDENCE_ITEMS_MAX, ErrorCode, EventType, EvidenceKind, Note, NoteKind,
+    Priority, RankTasks, RankedTasks, ResourceWeight, SUMMARY_CHARS_MAX, TASKS_Q_CHARS_MAX,
     TASKS_Q_WORDS_MAX, TaintEffect, TaintToleration, Task, TaskAffinity, TaskChange, TaskId,
     TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateTask,
 };
@@ -872,6 +872,10 @@ pub(crate) fn create(cx: &mut Ctx<'_>, mut req: CreateTask, by_user: bool) -> Re
             "file it without claim; another agent records a verdict, and an accept sets auto",
         ));
     }
+    let auto = !proposal && req.auto.unwrap_or(board.autopilot);
+    if auto {
+        check_auto_device_requires(cx, &req.requires, &req.tolerations)?;
+    }
     let blockers = check_blockers(cx, None, &req.blockers)?;
     let claim_held = if req.claim {
         check_claimable_new(cx, &board, &req, &blockers, expedited)?
@@ -945,7 +949,7 @@ pub(crate) fn create(cx: &mut Ctx<'_>, mut req: CreateTask, by_user: bool) -> Re
             req.body,
             req.acceptance,
             priority_str(req.priority),
-            !proposal && req.auto.unwrap_or(board.autopilot),
+            auto,
             req.agent.as_str(),
             now,
             not_before,
@@ -1462,6 +1466,66 @@ fn check_wait_for_device_exists(cx: &Ctx<'_>, device: &DeviceName) -> Result<()>
             format!("wait_for_device names unknown or revoked device {device}"),
             "GET /v1/devices lists the active devices",
         ));
+    }
+    Ok(())
+}
+
+/// Rejects `requires` entries of the form `device:<name>` on an `auto` task when `<name>` is an
+/// active registered device with an untolerated `NoSchedule` taint (including the implicit
+/// `role=control:no_schedule` and `role=service-host:no_schedule` taints of `control` and
+/// `service_host` devices).
+fn check_auto_device_requires(
+    cx: &Ctx<'_>,
+    requires: &[String],
+    tolerations: &[TaintToleration],
+) -> Result<()> {
+    for req in requires {
+        let Some(raw_name) = req.strip_prefix(board_proto::DEVICE_CAPABILITY_PREFIX) else {
+            continue;
+        };
+        let Ok(dev_name) = raw_name.parse::<DeviceName>() else {
+            continue;
+        };
+        let Some((role, raw_taints)) =
+            crate::ops::devices::active_device_role_and_taints(cx, &dev_name)?
+        else {
+            continue;
+        };
+        let taints = crate::ops::dispatch::effective_device_taints_for(role, &raw_taints);
+        let untolerated: Vec<String> = taints
+            .iter()
+            .filter(|t| {
+                t.effect == TaintEffect::NoSchedule
+                    && !crate::ops::dispatch::is_tolerated(t, tolerations)
+            })
+            .map(|t| match &t.value {
+                Some(v) => format!("{}={v}:no_schedule", t.key),
+                None => format!("{}:no_schedule", t.key),
+            })
+            .collect();
+        if !untolerated.is_empty() {
+            let taint_list = untolerated.join(", ");
+            let detail = match role {
+                DeviceRole::Control => format!("control device {dev_name} ({taint_list})"),
+                DeviceRole::ServiceHost => {
+                    format!("service_host device {dev_name} ({taint_list})")
+                }
+                DeviceRole::Runner | DeviceRole::Unknown => {
+                    format!("device {dev_name} with no_schedule taint {taint_list}")
+                }
+            };
+            return Err(invalid(
+                format!(
+                    "requires {req:?} on an auto task targets {detail}, which cannot schedule auto \
+                     tasks"
+                ),
+                format!(
+                    "omit {req} from requires so an online runner can execute it (e.g. over \
+                     SSH/API), target a schedulable runner device from `board devices`, or set \
+                     auto=false if the task should not be auto-dispatched"
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -3124,6 +3188,11 @@ pub(crate) fn approved_accept(
         }
     }
 
+    let already_accepted = task.auto;
+    if !already_accepted {
+        check_auto_device_requires(cx, &task.requires, &task.tolerations)?;
+    }
+
     let priority = req.priority.unwrap_or(task.priority);
     let rank = if req.rank_top {
         let occupied_by_other: bool = cx.db.query_row(
@@ -3145,7 +3214,6 @@ pub(crate) fn approved_accept(
         task.rank
     };
 
-    let already_accepted = task.auto;
     let now = cx.now_ms();
     let previous_owner = task.owner.clone();
     let mut fields = Vec::new();
@@ -5031,6 +5099,7 @@ fn update_inner(
     if resource_units != task.resource_units {
         fields.push("resource_units");
     }
+    let sent_requires = req.requires.is_some();
     let requires = match req.requires {
         Some(new) => new,
         None => task.requires.clone(),
@@ -5038,12 +5107,19 @@ fn update_inner(
     if requires != task.requires {
         fields.push("requires");
     }
+    let sent_tolerations = req.tolerations.is_some();
     let tolerations = match req.tolerations {
         Some(new) => new,
         None => task.tolerations.clone(),
     };
     if tolerations != task.tolerations {
         fields.push("tolerations");
+    }
+    if auto
+        && !to.is_closed()
+        && (sent_requires || req.auto == Some(true) || sent_tolerations || from.is_closed())
+    {
+        check_auto_device_requires(cx, &requires, &tolerations)?;
     }
     let conflict_keys = match req.conflict_keys {
         Some(new) => new,
