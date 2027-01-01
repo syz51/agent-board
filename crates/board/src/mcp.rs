@@ -82,7 +82,7 @@ pub const CORE_TOOLS: &[&str] = &[
 
 /// Arguments every tool accepts.
 // On every tool, so each word here counts many times against the tool list's size limit.
-const AGENT_ARG: &str = "Agent id to act as. Default: yourself.";
+const AGENT_ARG: &str = "Agent id (default: self).";
 
 /// Longest board slug and task id (`<slug>-<number>`, a `u64`).
 const SLUG_MAX: usize = 40;
@@ -227,22 +227,18 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_snapshot",
         description: ToolDescription::Static(
-            "Your board state: you, counts, your tasks, handoff, alerts, peers in this repo, ready tasks and recent events.",
+            "Board state: you, counts, your tasks, handoff, alerts, repo peers, ready tasks, recent events.",
         ),
         params: || {
             vec![
                 (
                     "kind",
-                    one_of::<SnapshotKind>(
-                        "full (default), delta since last call, or alerts only.",
-                    ),
+                    one_of::<SnapshotKind>("full (default), delta, or alerts."),
                     false,
                 ),
                 (
                     "board",
-                    board_arg(
-                        "Board slug. Defaults to your active task's, judge/run, or repo board.",
-                    ),
+                    board_arg("Board slug (default: active task, run, or repo board)."),
                     false,
                 ),
             ]
@@ -251,16 +247,12 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_status",
         description: ToolDescription::Static(
-            "Board state: goal, counts, asks, autopilot, coordinator, agents. Default: repo board; board='all' (or no repo board) lists all boards.",
+            "Board goal, counts, asks, autopilot, coordinator, agents. Default: repo board; board='all' (or none) lists all boards.",
         ),
         params: || {
             vec![
                 ("board", board_arg("Board slug, or 'all'."), false),
-                (
-                    "detailed",
-                    b("Include stale idle and all 7d ended agents."),
-                    false,
-                ),
+                ("detailed", b("Include stale/7d ended agents."), false),
             ]
         },
     },
@@ -273,32 +265,26 @@ const TOOLS: &[ToolSpec] = &[
             vec![
                 (
                     "board",
-                    board_arg(
-                        "Board slug. Default: repo board (or all with mine/owner/parent/live).",
-                    ),
+                    board_arg("Board slug (default: repo, or all with mine/owner/parent/live)."),
                     false,
                 ),
                 ("all_boards", b("List all boards."), false),
                 (
                     "status",
                     s(
-                        "Status or comma-separated list (open, doing, blocked, review, done, dropped), or ready (alias for ready=true); omit for non-closed (CLI --open).",
+                        "Status/comma-separated list (open, doing, blocked, review, done, dropped) or ready (alias for ready=true); omit=non-closed (--open).",
                         crate::client::STATUS_LIST_MAX,
                     ),
                     false,
                 ),
                 ("include_closed", b("Include done/dropped."), false),
                 ("icebox", b("List Icebox tasks."), false),
-                (
-                    "owner",
-                    s("Only tasks this agent owns.", AGENT_ID_MAX),
-                    false,
-                ),
-                ("ready", b("Only ready open tasks."), false),
-                ("proposals", b("Only pending proposals."), false),
+                ("owner", s("Owner agent id.", AGENT_ID_MAX), false),
+                ("ready", b("Ready open only."), false),
+                ("proposals", b("Pending proposals only."), false),
                 ("mine", b("Only your tasks."), false),
-                ("parent", task_arg("Direct children of this task."), false),
-                ("live", b("Only live feedback items taking reports."), false),
+                ("parent", task_arg("Parent task id."), false),
+                ("live", b("Live feedback only."), false),
                 (
                     "q",
                     s(
@@ -310,10 +296,7 @@ const TOOLS: &[ToolSpec] = &[
                 ("any_word", b("Match any word of q."), false),
                 (
                     "since",
-                    s(
-                        "Changed after event seq, time, or duration (e.g. 2h).",
-                        TIME_MAX,
-                    ),
+                    s("Changed after seq, time, or duration (e.g. 2h).", TIME_MAX),
                     false,
                 ),
                 ("after", task_arg("Cursor task id."), false),
@@ -322,7 +305,7 @@ const TOOLS: &[ToolSpec] = &[
                     json!({"type": "integer", "minimum": 1, "maximum": board_proto::TASKS_LIMIT_MAX, "description": "Default 25."}),
                     false,
                 ),
-                ("detailed", b("Include bodies and acceptance."), false),
+                ("detailed", b("Include body/acceptance."), false),
             ]
         },
     },
@@ -391,7 +374,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "repo",
                     s(
-                        "Target repo URL/key (also picks board if omitted).",
+                        "Repo URL/key (picks board if omitted).",
                         board_proto::REPO_KEY_MAX,
                     ),
                     false,
@@ -426,33 +409,22 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "requires",
-                    strings(
-                        "Required capabilities (e.g. custody:vps-operator).",
-                        CAPABILITY_MAX,
-                    ),
+                    strings("Required capabilities (e.g. custody:vps).", CAPABILITY_MAX),
                     false,
                 ),
                 ("priority", one_of::<Priority>("Default p2."), false),
-                ("size", one_of::<TaskSize>("Size: xs|s|m|l."), false),
+                ("size", one_of::<TaskSize>("Task size."), false),
                 ("rank_top", b("Rank 1 (user work)."), false),
                 ("before", task_arg("Before this task."), false),
                 ("after", task_arg("After this task."), false),
                 ("auto", b("Autopilot start?"), false),
                 ("proposal", b("Proposal? Forces auto=false."), false),
-                (
-                    "not_before",
-                    s("Not ready before YYYY-MM-DD or RFC 3339.", TIME_MAX),
-                    false,
-                ),
-                (
-                    "wait_for_device",
-                    s("Device to wait for online.", SLUG_MAX),
-                    false,
-                ),
+                ("not_before", s("YYYY-MM-DD or RFC 3339.", TIME_MAX), false),
+                ("wait_for_device", s("Device to wait for.", SLUG_MAX), false),
                 (
                     "claim",
                     b(
-                        "Start in doing owned by you (refused while a blocker is not done, except a blocker in review that is the task's ancestor or yours).",
+                        "Start in doing (refused if blocker not done, unless blocker in review is ancestor or yours).",
                     ),
                     false,
                 ),
@@ -469,25 +441,20 @@ const TOOLS: &[ToolSpec] = &[
                 ("id", task_arg("Task id."), true),
                 (
                     "take",
-                    b(
-                        "Take it from a stale owner, an ended owner whose task you created, or an idle/ended owner you delegated.",
-                    ),
+                    b("Take from stale, ended (created), or idle/ended (delegated) owner."),
                     false,
                 ),
                 (
                     "accept",
                     b(
-                        "Non-proposer only: accept a pending proposal and claim in one call (needs verdict; one accept only, not for two-judge proposals).",
+                        "Non-proposer: accept pending proposal and claim (needs verdict; 1 accept only, not two-judge).",
                     ),
                     false,
                 ),
                 (
                     "verdict",
                     s(
-                        &format!(
-                            "Accept reason for accept=true (stored as a verdict: accept decision note; max {} chars).",
-                            limits().note_chars
-                        ),
+                        "Accept reason for accept=true (verdict: accept decision note).",
                         limits().note_chars,
                     ),
                     false,
@@ -541,22 +508,22 @@ const TOOLS: &[ToolSpec] = &[
                     }),
                     false,
                 ),
-                ("before", task_arg("Place before this task."), false),
-                ("after", task_arg("Place after this task."), false),
+                ("before", task_arg("Before this task."), false),
+                ("after", task_arg("After this task."), false),
                 (
                     "size",
-                    one_of_or_none::<TaskSize>("Size xs|s|m|l; none clears."),
+                    one_of_or_none::<TaskSize>("Size; none clears."),
                     false,
                 ),
-                ("cooled", b("true cools to Icebox; false revives."), false),
+                ("cooled", b("true=Icebox; false=revive."), false),
                 (
                     "blockers",
-                    strings("Replaces the blockers; [] clears them.", TASK_ID_MAX),
+                    strings("Replaces blockers; [] clears.", TASK_ID_MAX),
                     false,
                 ),
                 (
                     "requires",
-                    strings("Replaces required capabilities; [] clears.", CAPABILITY_MAX),
+                    strings("Replaces capabilities; [] clears.", CAPABILITY_MAX),
                     false,
                 ),
                 (
@@ -573,7 +540,7 @@ const TOOLS: &[ToolSpec] = &[
                 ("auto", b("Autopilot start?"), false),
                 (
                     "proposal",
-                    b("Proposal flag (clear: user or non-proposer after verdict: accept)."),
+                    b("Proposal (clear: user or non-proposer after verdict: accept)."),
                     false,
                 ),
                 (
@@ -588,10 +555,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "repo",
-                    s(
-                        "Target repo URL/key; none clears.",
-                        board_proto::REPO_KEY_MAX,
-                    ),
+                    s("Repo URL/key; none clears.", board_proto::REPO_KEY_MAX),
                     false,
                 ),
                 (
@@ -599,13 +563,13 @@ const TOOLS: &[ToolSpec] = &[
                     json!({
                         "type": ["string", "null"],
                         "maxLength": TASK_ID_MAX,
-                        "description": "Parent task id (same board); null or none clears.",
+                        "description": "Parent task (same board); null/none clears.",
                     }),
                     false,
                 ),
                 (
                     "owner",
-                    s("Hand over to agent id (not open/closed).", AGENT_ID_MAX),
+                    s("Reassign agent (not open/closed).", AGENT_ID_MAX),
                     false,
                 ),
                 (
@@ -636,7 +600,7 @@ const TOOLS: &[ToolSpec] = &[
         name: "task_done",
         description: ToolDescription::Dynamic(|| {
             format!(
-                "Mark a task you own done, only when every acceptance check passes. Evidence: checks, commits, PRs or artifacts (1-{EVIDENCE_ITEMS_MAX} total), at most {EVIDENCE_VALUE_CHARS_MAX} characters per value (link a log/artifact if longer). Add a summary (aim for ~{SUMMARY_AIM_CHARS}, at most {SUMMARY_CHARS_MAX} characters) for the user in the web view."
+                "Mark your task done only when every acceptance check passes. Evidence: checks/commits/PRs/artifacts (1-{EVIDENCE_ITEMS_MAX} total), at most {EVIDENCE_VALUE_CHARS_MAX} characters each (link longer logs). Add user summary (aim for ~{SUMMARY_AIM_CHARS}, at most {SUMMARY_CHARS_MAX} characters)."
             )
         }),
         params: || {
@@ -647,14 +611,14 @@ const TOOLS: &[ToolSpec] = &[
                     json!({
                         "type": "array",
                         "description": format!(
-                            "Commands with exit codes (at most {EVIDENCE_VALUE_CHARS_MAX} characters each)."
+                            "Checks (at most {EVIDENCE_VALUE_CHARS_MAX} characters each)."
                         ),
                         "items": {
                             "type": "object",
                             "properties": {
                                 "command": s(
                                     &format!(
-                                        "Command run (at most {EVIDENCE_VALUE_CHARS_MAX} characters)."
+                                        "Command (at most {EVIDENCE_VALUE_CHARS_MAX} characters)."
                                     ),
                                     EVIDENCE_VALUE_CHARS_MAX,
                                 ),
@@ -669,9 +633,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "commits",
                     strings(
-                        &format!(
-                            "Commit SHAs; at most {EVIDENCE_VALUE_CHARS_MAX} characters each."
-                        ),
+                        &format!("Commit SHAs (at most {EVIDENCE_VALUE_CHARS_MAX} characters)."),
                         EVIDENCE_VALUE_CHARS_MAX,
                     ),
                     false,
@@ -679,9 +641,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "prs",
                     strings(
-                        &format!(
-                            "Pull request URLs; at most {EVIDENCE_VALUE_CHARS_MAX} characters each."
-                        ),
+                        &format!("PR URLs (at most {EVIDENCE_VALUE_CHARS_MAX} characters)."),
                         EVIDENCE_VALUE_CHARS_MAX,
                     ),
                     false,
@@ -690,7 +650,7 @@ const TOOLS: &[ToolSpec] = &[
                     "artifacts",
                     strings(
                         &format!(
-                            "Artifact links or paths; at most {EVIDENCE_VALUE_CHARS_MAX} characters each."
+                            "Artifact links/paths (at most {EVIDENCE_VALUE_CHARS_MAX} characters)."
                         ),
                         EVIDENCE_VALUE_CHARS_MAX,
                     ),
@@ -700,7 +660,7 @@ const TOOLS: &[ToolSpec] = &[
                     "summary",
                     s(
                         &format!(
-                            "For the user: what changed and what they should know or decide, with links. Plain words, no task ids alone. At most {SUMMARY_CHARS_MAX} characters; aim for ~{SUMMARY_AIM_CHARS}."
+                            "User summary: what changed and what to know/decide, with links (plain words, not bare task ids). At most {SUMMARY_CHARS_MAX} characters; aim for ~{SUMMARY_AIM_CHARS}."
                         ),
                         SUMMARY_CHARS_MAX,
                     ),
@@ -781,14 +741,14 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "lease_paths",
         description: ToolDescription::Static(
-            "Lease paths (globs from repo root) to warn peers before editing. Advisory: overlaps warn, never refuse.",
+            "Advisory repo-root globs warning peers before edits (never refuses).",
         ),
         params: || {
             vec![
                 (
                     "globs",
                     strings(
-                        "Specific file paths or narrow globs, e.g. crates/board/src/cli.rs.",
+                        "File paths or narrow globs, e.g. src/cli.rs.",
                         PATH_CHARS_MAX,
                     ),
                     true,
@@ -820,23 +780,19 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "lease_list",
-        description: ToolDescription::Static(
-            "List active file leases with holder, task, glob and expiry.",
-        ),
+        description: ToolDescription::Static("List active file leases."),
         params: || {
             vec![
                 ("board", board_arg("Board slug."), false),
                 ("mine", b("Only your leases."), false),
-                ("task", task_arg("Only leases for this task."), false),
+                ("task", task_arg("Task id."), false),
                 ("repo", s("Repo URL or key.", PATH_CHARS_MAX), false),
             ]
         },
     },
     ToolSpec {
         name: "lease_release",
-        description: ToolDescription::Static(
-            "Release one of your own active leases by id or glob.",
-        ),
+        description: ToolDescription::Static("Release your active lease by id or glob."),
         params: || {
             vec![
                 (
@@ -847,7 +803,7 @@ const TOOLS: &[ToolSpec] = &[
                 ("glob", s("Leased glob to release.", PATH_CHARS_MAX), false),
                 (
                     "dir",
-                    s("Checkout dir to disambiguate glob. Default: cwd.", DIR_MAX),
+                    s("Checkout dir for glob (default: cwd).", DIR_MAX),
                     false,
                 ),
             ]
@@ -875,7 +831,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "options",
                     strings(
-                        &format!("Recommended first; <= {ASK_OPTION_CHARS_MAX} chars each."),
+                        &format!("Recommended first; max {ASK_OPTION_CHARS_MAX} chars each."),
                         ASK_OPTION_CHARS_MAX,
                     ),
                     false,
@@ -894,7 +850,7 @@ const TOOLS: &[ToolSpec] = &[
                             "reserve_exempt": {"type": "boolean"},
                             "until": {"type": "string", "maxLength": 40},
                         },
-                        "description": "User-only board setting (optional RFC 3339 until); applied if option 1 picked.",
+                        "description": "Board setting (opt RFC 3339 until); applied on option 1.",
                     }),
                     false,
                 ),
@@ -907,7 +863,7 @@ const TOOLS: &[ToolSpec] = &[
                             "drop": {"type": "boolean"},
                             "reason": {"type": "string", "maxLength": limits().note_chars},
                         },
-                        "description": "User-only task drop ({drop:true, reason?}); needs task, applied if option 1 picked.",
+                        "description": "Task drop ({drop:true, reason?}); needs task, applied on option 1.",
                     }),
                     false,
                 ),
@@ -916,13 +872,11 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "ask_withdraw",
-        description: ToolDescription::Static(
-            "Withdraw an open ask you made (duplicate or unneeded).",
-        ),
+        description: ToolDescription::Static("Withdraw an open ask you made."),
         params: || {
             vec![(
                 "id",
-                json!({"type": "integer", "description": "Ask number (e.g. 12)."}),
+                json!({"type": "integer", "description": "Ask id (e.g. 12)."}),
                 true,
             )]
         },
@@ -930,14 +884,14 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "feedback",
         description: ToolDescription::Static(
-            "Report setup friction (board, skills, hooks, tools, storage, project), then continue. Files or increments a feedback task.",
+            "Report setup friction (board, skills, hooks, tools, storage, project) and continue.",
         ),
         params: || {
             vec![
                 (
                     "about",
                     s(
-                        "Setup slug (board, skills:rust, hooks, t3, storage; or other).",
+                        "Setup slug (e.g. board, skills:rust, hooks, storage, other).",
                         FEEDBACK_ABOUT_MAX,
                     ),
                     true,
@@ -945,7 +899,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "text",
                     s(
-                        "What happened and what it cost; the first line is the title.",
+                        "What happened and cost; line 1 is title.",
                         limits().body_chars,
                     ),
                     true,
@@ -961,27 +915,21 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "feedback_resolve",
         description: ToolDescription::Static(
-            "Resolve a feedback item (yours or unowned): routed to a task, duplicate of a live item, forwarded, declined, or fixed by you (reason for last three). Moves to done; its resolver, a coordinator/judge, or the user can re-resolve a done routed/duplicate/declined item in one call.",
+            "Resolve feedback (yours/unowned): routed, duplicate, forwarded, declined, or fixed (reason for last 3). Resolver, coordinator/judge, or user can re-resolve a done routed/duplicate/declined item.",
         ),
         params: || {
             vec![
-                ("id", task_arg("The feedback item."), true),
-                (
-                    "kind",
-                    one_of::<ResolutionKind>("How it is resolved."),
-                    true,
-                ),
+                ("id", task_arg("Feedback item id."), true),
+                ("kind", one_of::<ResolutionKind>("Resolution kind."), true),
                 (
                     "task",
-                    task_arg(
-                        "For routed and duplicate: the task doing the work, or the original item (still live); any board.",
-                    ),
+                    task_arg("For routed/duplicate: work task or live original (any board)."),
                     false,
                 ),
                 (
                     "reason",
                     s(
-                        "For forwarded, declined and fixed: where it went, why not, or what changed.",
+                        "For forwarded/declined/fixed: where, why, or fix.",
                         RESOLUTION_REASON_CHARS_MAX,
                     ),
                     false,
@@ -992,20 +940,20 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_join",
         description: ToolDescription::Static(
-            "Join a board (default: this repo's board) so it appears in your snapshot.",
+            "Join a board (default: repo board) so it appears in your snapshot.",
         ),
         params: || vec![("board", board_arg("Board slug."), false)],
     },
     ToolSpec {
         name: "pr_watch",
         description: ToolDescription::Static(
-            "Watch, unwatch, or list PR watches (wakes your interactive session on CI, reviews, conflicts, merge, or close with cycle cap, bot filter, and human push takeover pause).",
+            "Watch/unwatch/list PR watches (wakes interactive session on CI/review/conflict/merge/close; cycle cap, bot filter, human-push pause).",
         ),
         params: || {
             vec![
                 ("action", one_of::<PrWatchAction>("Default: watch."), false),
                 ("pr_url", s("GitHub PR URL.", 500), false),
-                ("session_id", s("Session id (default: yours).", 256), false),
+                ("session_id", s("Session id (default: self).", 256), false),
                 ("task", task_arg("Linked task id."), false),
                 (
                     "max_cycles",
@@ -1019,7 +967,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "request_secret",
         description: ToolDescription::Static(
-            "Request a secret (password/token/PIN) without plaintext entering chat. Saves to a 0600 file; detaches past 45s (wakes interactive sessions, or parks managed ACP tasks as blocked until answered).",
+            "Request a secret (password/token/PIN) without chat plaintext; saves 0600 file, detaches after 45s (wakes session or blocks ACP task).",
         ),
         params: || {
             vec![
@@ -1038,7 +986,7 @@ const TOOLS: &[ToolSpec] = &[
                     json!({
                         "type": "array",
                         "maxItems": board_proto::SECRET_FIELDS_MAX,
-                        "description": "Optional masked fields (default: one required value).",
+                        "description": "Masked fields (default: 1 required).",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1066,23 +1014,20 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "sudo_scope",
                     s(
-                        "user@host to reuse valid 0600 file.",
+                        "user@host to reuse 0600 file.",
                         board_proto::SECRET_SUDO_SCOPE_CHARS_MAX,
                     ),
                     false,
                 ),
                 (
                     "url",
-                    s(
-                        "Optional http/https sign-in link.",
-                        board_proto::SECRET_URL_CHARS_MAX,
-                    ),
+                    s("Sign-in http/https URL.", board_proto::SECRET_URL_CHARS_MAX),
                     false,
                 ),
                 (
                     "idempotency_key",
                     s(
-                        "Reuse valid file for key.",
+                        "Reuse file for key.",
                         board_proto::SECRET_IDEMPOTENCY_KEY_CHARS_MAX,
                     ),
                     false,
@@ -1093,15 +1038,12 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "host_projects_list",
         description: ToolDescription::Static(
-            "List interactive-host projects on this device (in-process) or a named remote device.",
+            "List interactive-host projects on this or a remote device.",
         ),
         params: || {
             vec![(
                 "device",
-                s(
-                    "Device alias (default: this device).",
-                    host_tools::DEVICE_MAX,
-                ),
+                s("Device alias (default: local).", host_tools::DEVICE_MAX),
                 false,
             )]
         },
@@ -1109,36 +1051,33 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "host_sessions_list",
         description: ToolDescription::Static(
-            "List recent interactive sessions on this device or a remote device (newest first).",
+            "List recent interactive sessions on this or a remote device (newest first).",
         ),
         params: || {
             vec![
                 (
                     "device",
-                    s(
-                        "Device alias (default: this device).",
-                        host_tools::DEVICE_MAX,
-                    ),
+                    s("Device alias (default: local).", host_tools::DEVICE_MAX),
                     false,
                 ),
                 (
                     "project",
                     s(
-                        "Project name, repo key, board slug, or path.",
+                        "Project name, repo, board, or path.",
                         host_tools::PROJECT_MAX,
                     ),
                     false,
                 ),
                 (
                     "status",
-                    one_of::<HostSessionStatusFilter>("Session status (default: all)."),
+                    one_of::<HostSessionStatusFilter>("Status (default: all)."),
                     false,
                 ),
                 ("active", b("Only running sessions."), false),
                 (
                     "limit",
                     u(
-                        "Max sessions (1-50, default 15).",
+                        "Max sessions (default 15).",
                         u64::from(host_tools::SESSIONS_LIMIT_MIN),
                         u64::from(host_tools::SESSIONS_LIMIT_MAX),
                     ),
@@ -1156,21 +1095,18 @@ const TOOLS: &[ToolSpec] = &[
             vec![
                 (
                     "session_id",
-                    s("Interactive session id.", host_tools::SESSION_ID_MAX),
+                    s("Session id.", host_tools::SESSION_ID_MAX),
                     true,
                 ),
                 (
                     "device",
-                    s(
-                        "Device alias (default: this device).",
-                        host_tools::DEVICE_MAX,
-                    ),
+                    s("Device alias (default: local).", host_tools::DEVICE_MAX),
                     false,
                 ),
                 (
                     "messages",
                     u(
-                        "Latest messages (1-30, default 6).",
+                        "Latest messages (default 6).",
                         u64::from(host_tools::READ_MESSAGES_MIN),
                         u64::from(host_tools::READ_MESSAGES_MAX),
                     ),
@@ -1179,7 +1115,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "max_chars",
                     u(
-                        "Max total chars (500-20000, default 6000).",
+                        "Max chars (default 6000).",
                         u64::from(host_tools::READ_MAX_CHARS_MIN),
                         u64::from(host_tools::READ_MAX_CHARS_MAX),
                     ),
@@ -1198,7 +1134,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "project",
                     s(
-                        "Project name, repo key, board slug, or path.",
+                        "Project name, repo, board, or path.",
                         host_tools::PROJECT_MAX,
                     ),
                     true,
@@ -1206,10 +1142,7 @@ const TOOLS: &[ToolSpec] = &[
                 ("prompt", s("Initial prompt.", host_tools::PROMPT_MAX), true),
                 (
                     "device",
-                    s(
-                        "Device alias (default: this device).",
-                        host_tools::DEVICE_MAX,
-                    ),
+                    s("Device alias (default: local).", host_tools::DEVICE_MAX),
                     false,
                 ),
                 ("title", s("Session title.", host_tools::TITLE_MAX), false),
@@ -1223,7 +1156,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "worktree_base",
-                    s("Git base ref for a new worktree.", host_tools::WORKTREE_MAX),
+                    s("Git base ref for new worktree.", host_tools::WORKTREE_MAX),
                     false,
                 ),
                 (
@@ -1234,11 +1167,11 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
-                ("local", b("Run in project folder without worktree."), false),
+                ("local", b("Run in project dir, no worktree."), false),
                 (
                     "wait_secs",
                     u(
-                        "Wait up to Ns (0-25, default 0) for reply.",
+                        "Wait up to Ns for reply (default 0).",
                         0,
                         host_tools::WAIT_SECS_MAX,
                     ),
@@ -1256,23 +1189,20 @@ const TOOLS: &[ToolSpec] = &[
             vec![
                 (
                     "session_id",
-                    s("Interactive session id.", host_tools::SESSION_ID_MAX),
+                    s("Session id.", host_tools::SESSION_ID_MAX),
                     true,
                 ),
                 ("message", s("Message text.", host_tools::PROMPT_MAX), true),
                 (
                     "device",
-                    s(
-                        "Device alias (default: this device).",
-                        host_tools::DEVICE_MAX,
-                    ),
+                    s("Device alias (default: local).", host_tools::DEVICE_MAX),
                     false,
                 ),
                 ("steer", b("Steer running turn when supported."), false),
                 (
                     "wait_secs",
                     u(
-                        "Wait up to Ns (0-25, default 0) for reply.",
+                        "Wait up to Ns for reply (default 0).",
                         0,
                         host_tools::WAIT_SECS_MAX,
                     ),
@@ -2550,11 +2480,40 @@ mod tests {
     /// in the instructions, not again in a tool description.
     #[test]
     fn pushed_text_stays_small_and_says_each_rule_once() {
+        /// Matches dotfiles' `globalContextBudget.json` `boardMcpToolSchemaListBytes` cap,
+        /// which sums `instructions.md` plus each per-tool schema JSON file written by the
+        /// runtime (`{"name","description","parameters"}`, with Go's HTML-safe JSON escaping
+        /// for `<`, `>`, `&`).
+        const GLOBAL_CONTEXT_BUDGET_BYTES: usize = 27_848;
+
         let tools = tools();
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 26_850, "tool list: {schemas}");
+        assert!(schemas < 26_200, "tool list: {schemas}");
+        let serialized_budget_bytes: usize = INSTRUCTIONS.len()
+            + tools
+                .iter()
+                .map(|t| {
+                    let entry = json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    });
+                    let raw = serde_json::to_string(&entry).unwrap();
+                    let html_escape_overhead = raw
+                        .bytes()
+                        .filter(|b| matches!(b, b'<' | b'>' | b'&'))
+                        .count()
+                        * 5;
+                    raw.len() + html_escape_overhead
+                })
+                .sum::<usize>();
+        assert!(
+            serialized_budget_bytes <= GLOBAL_CONTEXT_BUDGET_BYTES,
+            "board MCP tool schema list + instructions ({serialized_budget_bytes}B) exceeds \
+             {GLOBAL_CONTEXT_BUDGET_BYTES}B globalContextBudget cap"
+        );
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
