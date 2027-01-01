@@ -10939,3 +10939,171 @@ fn log_reports_when_older_server_caps_latest_without_before_support() {
         "expected stderr note naming cap, asked limit, and --since workaround: {err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_usage_delete_cli_and_client_delete_bucket_and_print_summary() {
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let cwd = dir.path().join("work");
+    let dev_home = dir.path().join("dev-home");
+    let user_home = dir.path().join("user-home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&dev_home).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+
+    let run_stored = |home: &std::path::Path,
+                      env: &[(&str, &str)],
+                      args: &[&str],
+                      stdin: &str|
+     -> std::process::Output {
+        use std::io::Write as _;
+        let mut cmd = board_command(home, &cwd, env, args);
+        cmd.env_remove("BOARD_TOKEN");
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Provision a regular device (`mac`) and a `--user` device (`mac-user`).
+    let out = run_stored(
+        &dev_home,
+        &[],
+        &["admin", "device", "mac", "--db", db_path.to_str().unwrap()],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mac_token = stdout(&out).trim().to_owned();
+
+    let out = run_stored(
+        &user_home,
+        &[],
+        &[
+            "admin",
+            "device",
+            "mac-user",
+            "--user",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let user_token = stdout(&out).trim().to_owned();
+
+    let db = board_server::Db::open(&db_path).unwrap();
+    let config = board_server::ServerConfig::new(db_path.clone());
+    let state = board_server::AppState::new(db, &config, Arc::new(board_server::SystemClock));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_state = state.clone();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(server_state)).await;
+    });
+
+    for (h, dev, tok) in [
+        (&dev_home, "mac", mac_token.as_str()),
+        (&user_home, "mac-user", user_token.as_str()),
+    ] {
+        let out = run_stored(h, &[], &["login", "--server", &url, "--device", dev], tok);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+
+    // Report usage for three buckets (`anthropic/default`, `openai/default`, `antigravity/default`).
+    let dev_client = board::client::Client::new(&url, mac_token, None, None).unwrap();
+    let user_client = board::client::Client::new(&url, user_token, None, None).unwrap();
+    let now = chrono::Utc::now();
+    let reset = now + chrono::Duration::days(3);
+    for provider in ["anthropic", "openai", "antigravity"] {
+        dev_client
+            .put_usage_bucket(
+                provider,
+                "default",
+                &board_proto::PutUsageBucket {
+                    five_hour: Some(board_proto::UsageWindow {
+                        percent: 20.0,
+                        resets_at: Some(now + chrono::Duration::hours(2)),
+                    }),
+                    seven_day: Some(board_proto::UsageWindow {
+                        percent: 45.0,
+                        resets_at: Some(reset),
+                    }),
+                    read_at: now,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Non-user device login is refused with an actionable `--user` hint.
+    let out = run_stored(
+        &dev_home,
+        &[],
+        &["admin", "usage-delete", "anthropic", "default"],
+        "",
+    );
+    assert!(!out.status.success(), "device login must be refused");
+    let err = stderr(&out);
+    assert!(
+        err.contains("only the user may do this") && err.contains("--user"),
+        "expected user-only refusal with --user hint: {err}"
+    );
+
+    // 2. User login deletes `anthropic/default` and prints the deletion summary.
+    let out = run_stored(
+        &user_home,
+        &[],
+        &["admin", "usage-delete", "anthropic", "default"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(
+        text.trim(),
+        "deleted usage bucket anthropic/default (1 anchors, 1 samples)",
+        "{text}"
+    );
+
+    // 3. `--json` returns the structured `DeleteUsageBucketResponse`.
+    let out = run_stored(
+        &user_home,
+        &[],
+        &["admin", "usage-delete", "openai", "default", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let deleted: board_proto::DeleteUsageBucketResponse =
+        serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(deleted.provider, "openai");
+    assert_eq!(deleted.account, "default");
+    assert_eq!(deleted.deleted_anchors, 1);
+    assert_eq!(deleted.deleted_samples, 1);
+
+    // 4. `Client::delete_usage_bucket` deletes `antigravity/default` directly.
+    let direct = user_client
+        .delete_usage_bucket("antigravity", "default")
+        .await
+        .unwrap();
+    assert_eq!(direct.provider, "antigravity");
+    assert_eq!(direct.account, "default");
+    assert_eq!(direct.deleted_anchors, 1);
+    assert_eq!(direct.deleted_samples, 1);
+
+    // All three buckets are gone and three `usage_bucket_deleted` audit events exist.
+    assert!(dev_client.list_usage_buckets().await.unwrap().is_empty());
+    let events = user_client
+        .events_filtered(Some(0), None, &[EventType::UsageBucketDeleted], None)
+        .await
+        .unwrap();
+    assert_eq!(events.events.len(), 3);
+
+    state.shutdown();
+    handle.abort();
+}

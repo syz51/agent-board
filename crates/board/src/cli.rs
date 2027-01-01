@@ -140,6 +140,10 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "the device object {name, role, status, ...}",
     ),
     (
+        "admin usage-delete",
+        "{provider, account, deleted_anchors, deleted_samples}",
+    ),
+    (
         "admin replay-schedule",
         "{since, until, days, historical_tasks, historical_runs, baseline, candidate?}",
     ),
@@ -2450,6 +2454,13 @@ pub enum AdminCommand {
         #[arg(long)]
         clear_taints: bool,
     },
+    /// Delete a retired `(provider, account)` usage bucket over HTTP (requires a --user token).
+    UsageDelete {
+        /// Usage provider key (e.g. `anthropic`, `antigravity`, `openai`).
+        provider: String,
+        /// Usage account key (e.g. `default`).
+        account: String,
+    },
     /// Deterministically replay historical tasks/runs from a read-only SQLite database
     /// under the active baseline policy and an optional candidate policy file (TOML or JSON).
     ReplaySchedule {
@@ -2675,7 +2686,7 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                 }
             }
         }
-        AdminCommand::DeviceUpdate { .. } => {
+        AdminCommand::DeviceUpdate { .. } | AdminCommand::UsageDelete { .. } => {
             unreachable!("handled over HTTP in dispatch")
         }
     }
@@ -2916,7 +2927,12 @@ pub async fn run(cli: Cli) -> i32 {
         Command::McpHttp { config } => {
             return report(crate::mcp_http::serve(&config).await);
         }
-        Command::Admin(cmd) if !matches!(cmd, AdminCommand::DeviceUpdate { .. }) => {
+        Command::Admin(cmd)
+            if !matches!(
+                cmd,
+                AdminCommand::DeviceUpdate { .. } | AdminCommand::UsageDelete { .. }
+            ) =>
+        {
             return report(admin(cmd, cli.json));
         }
         Command::Host(args) => {
@@ -3146,6 +3162,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 sleepable,
             };
             ops::admin_update_device(&ctx()?, &name, &req).await?
+        }
+        Command::Admin(AdminCommand::UsageDelete { provider, account }) => {
+            ops::admin_usage_delete(&ctx()?, &provider, &account).await?
         }
         Command::Status { board, detailed } => {
             ops::status(&ctx()?, board, detailed, chrono::Utc::now()).await?
@@ -4362,6 +4381,22 @@ mod tests {
         ] {
             assert!(parse_taint(bad).is_err(), "{bad}");
         }
+
+        let cli = Cli::try_parse_from([
+            "board",
+            "admin",
+            "usage-delete",
+            "anthropic",
+            "default",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        let Command::Admin(AdminCommand::UsageDelete { provider, account }) = cli.command else {
+            panic!("expected admin usage-delete");
+        };
+        assert_eq!(provider, "anthropic");
+        assert_eq!(account, "default");
     }
 
     #[test]

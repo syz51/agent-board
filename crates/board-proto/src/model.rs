@@ -2284,6 +2284,8 @@ pub enum EventType {
     SchedulerPolicyUpdated,
     /// The account or bucket weekly usage reserve changed or expired back to its earlier value.
     UsageReserveUpdated,
+    /// A user deleted a usage bucket (`DELETE /v1/usage/{provider}/{account}`).
+    UsageBucketDeleted,
     /// A host's reported health posture, alert count, or service/version state changed.
     HostHealthUpdated,
     /// A host's scheduled jobs changed state, recorded a new run, or added/removed jobs.

@@ -19,21 +19,22 @@ use board_proto::{
     ApprovedTaskTake, ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest,
     CancelRunResponse, CancelSecretPrompt, ClaimCoordinator, ClaimTask, ClientError, CreateAsk,
     CreateBoard, CreateDevice, CreateFeedback, CreateLeases, CreateRun, CreateSecretPrompt,
-    CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_MAX, DeviceEntry, DeviceHeartbeat, DeviceInfo,
-    DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DeviceToken,
-    DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType,
-    FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse,
-    HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, Lease, LeaseResult, MarkSeen, Note,
-    PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket,
-    PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks,
-    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
-    RunId, Said, ScheduleCategory, ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource,
-    ScheduleState, SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerHoldsResponse,
-    SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SecretPromptView, SecretWaitResponse,
-    SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
-    StickyWake, SubmitSecretPrompt, SurfaceTaskRequest, SurfaceTaskResponse, Task, TaskAction,
-    TaskDetail, TaskId, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask,
-    Updates, Usage, UsageBucket, UsageReserve,
+    CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_MAX, DeleteUsageBucketResponse, DeviceEntry,
+    DeviceHeartbeat, DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
+    DeviceRpcResponse, DeviceToken, DispatchClaimRequest, DispatchClaimResponse, DoneTask,
+    ErrorCode, ErrorLog, EventType, FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure,
+    HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, Lease,
+    LeaseResult, MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy,
+    PutUsageBucket, PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX,
+    RankTasks, RankedTasks, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
+    RunEventRecord, RunFilter, RunId, Said, ScheduleCategory, ScheduleHistoryResponse,
+    ScheduleListResponse, ScheduleSource, ScheduleState, SchedulerEvaluation,
+    SchedulerEvaluationsResponse, SchedulerHoldsResponse, SchedulerPolicy, SchedulerPolicyResponse,
+    SchedulerStats, SecretPromptView, SecretWaitResponse, SeenCursor, Snapshot, SnapshotFormat,
+    SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake, SubmitSecretPrompt,
+    SurfaceTaskRequest, SurfaceTaskResponse, Task, TaskAction, TaskDetail, TaskId, Timestamp,
+    TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket,
+    UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -129,7 +130,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/usage/reserve", get(show_reserve).put(set_reserve))
         .route("/usage/approved", post(approved_usage_reserve))
         .route("/usage/buckets", get(list_usage_buckets))
-        .route("/usage/{provider}/{account}", put(put_usage_bucket))
+        .route(
+            "/usage/{provider}/{account}",
+            put(put_usage_bucket).delete(delete_usage_bucket),
+        )
         .route(
             "/usage/{provider}/{account}/reserve",
             put(put_usage_bucket_reserve),
@@ -913,6 +917,25 @@ async fn put_usage_bucket(
                 let req = usage::validate_bucket_report(req, cx.now)?;
                 usage::report_bucket(cx, &provider, &account, &device, req)
             })
+            .await?,
+    ))
+}
+
+/// `DELETE /v1/usage/{provider}/{account}`: deletes a retired `(provider, account)` usage
+/// bucket along with its anchors and samples, recording a Trail Rule `usage_bucket_deleted`
+/// event. User tokens and Tailscale user sessions only.
+async fn delete_usage_bucket(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((provider, account)): Path<(String, String)>,
+) -> Result<Json<DeleteUsageBucketResponse>> {
+    caller.require_user()?;
+    let provider = usage::validate_bucket_key("provider", &provider)?;
+    let account = usage::validate_bucket_key("account", &account)?;
+    let actor = caller.actor();
+    Ok(Json(
+        state
+            .write(move |cx| usage::delete_bucket(cx, &provider, &account, &actor))
             .await?,
     ))
 }

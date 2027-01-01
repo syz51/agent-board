@@ -2674,3 +2674,245 @@ async fn burn_rate_projection_isolates_samples_across_resets_at_windows() {
         "new-window burn rate must use only new-window samples (~1.16%), got {new_proj}: {new_next}"
     );
 }
+
+#[tokio::test]
+async fn delete_usage_bucket_removes_rows_atomically_emits_trail_event_and_returns_404_when_absent()
+{
+    let t = T::new();
+
+    // Populate `anthropic/default` across 2 pace days (producing multiple anchors + samples)
+    // and attach a timed reserve override, plus a sibling bucket `antigravity/default`.
+    let reset = start() + TimeDelta::days(5);
+    t.ok(
+        "PUT",
+        "/v1/usage/anthropic/default",
+        None,
+        Some(json!({
+            "five_hour": { "percent": 18.0, "resets_at": at(120) },
+            "seven_day": {
+                "percent": 40.0,
+                "resets_at": reset.to_rfc3339_opts(SecondsFormat::Secs, true),
+            },
+            "read_at": at(0),
+        })),
+    )
+    .await;
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(json!({
+            "five_hour": { "percent": 10.0, "resets_at": at(120) },
+            "seven_day": {
+                "percent": 22.0,
+                "resets_at": reset.to_rfc3339_opts(SecondsFormat::Secs, true),
+            },
+            "read_at": at(0),
+        })),
+    )
+    .await;
+
+    // Advance 25 hours to start a second pace day for `anthropic/default`.
+    t.advance(TimeDelta::hours(25));
+    t.ok(
+        "PUT",
+        "/v1/usage/anthropic/default",
+        None,
+        Some(json!({
+            "five_hour": { "percent": 25.5, "resets_at": at(25 * 60 + 120) },
+            "seven_day": {
+                "percent": 52.5,
+                "resets_at": reset.to_rfc3339_opts(SecondsFormat::Secs, true),
+            },
+            "read_at": at(25 * 60),
+        })),
+    )
+    .await;
+    let (s, v) = t
+        .as_user(
+            "PUT",
+            "/v1/usage/anthropic/default/reserve",
+            Some(json!({ "reserve": 15.0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let until = (start() + TimeDelta::hours(30)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let (s, v) = t
+        .as_user(
+            "PUT",
+            "/v1/usage/anthropic/default/reserve",
+            Some(json!({ "reserve": 5.0, "until": until })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let anth_anchors_before = t.count(
+        "SELECT COUNT(*) FROM usage_bucket_anchors \
+         WHERE provider = 'anthropic' AND account = 'default'",
+    );
+    let anth_samples_before = t.count(
+        "SELECT COUNT(*) FROM usage_bucket_samples \
+         WHERE provider = 'anthropic' AND account = 'default'",
+    );
+    let agy_anchors_before = t.count(
+        "SELECT COUNT(*) FROM usage_bucket_anchors \
+         WHERE provider = 'antigravity' AND account = 'default'",
+    );
+    let agy_samples_before = t.count(
+        "SELECT COUNT(*) FROM usage_bucket_samples \
+         WHERE provider = 'antigravity' AND account = 'default'",
+    );
+    assert_eq!(anth_anchors_before, 2);
+    assert_eq!(anth_samples_before, 2);
+    assert_eq!(agy_anchors_before, 1);
+    assert_eq!(agy_samples_before, 1);
+
+    // Invalid bucket key is refused with 400 invalid and an actionable next hint.
+    let (s, v) = t.as_user("DELETE", "/v1/usage/BAD!/default", None).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    assert!(
+        v["next"].as_str().is_some_and(|n| !n.is_empty()),
+        "expected actionable next hint: {v}"
+    );
+
+    // Deleting `anthropic/default` with a user token removes all three tables' rows atomically.
+    let (s, deleted) = t
+        .as_user("DELETE", "/v1/usage/anthropic/default", None)
+        .await;
+    assert_eq!(s.as_u16(), 200, "{deleted}");
+    assert_eq!(deleted["provider"], "anthropic");
+    assert_eq!(deleted["account"], "default");
+    assert_eq!(deleted["deleted_anchors"], anth_anchors_before);
+    assert_eq!(deleted["deleted_samples"], anth_samples_before);
+
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM usage_buckets \
+             WHERE provider = 'anthropic' AND account = 'default'"
+        ),
+        0
+    );
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM usage_bucket_anchors \
+             WHERE provider = 'anthropic' AND account = 'default'"
+        ),
+        0
+    );
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM usage_bucket_samples \
+             WHERE provider = 'anthropic' AND account = 'default'"
+        ),
+        0
+    );
+
+    // Sibling bucket rows are untouched.
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM usage_buckets \
+             WHERE provider = 'antigravity' AND account = 'default'"
+        ),
+        1
+    );
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM usage_bucket_anchors \
+             WHERE provider = 'antigravity' AND account = 'default'"
+        ),
+        agy_anchors_before
+    );
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM usage_bucket_samples \
+             WHERE provider = 'antigravity' AND account = 'default'"
+        ),
+        agy_samples_before
+    );
+
+    // Legacy `/v1/usage`, `/v1/usage/buckets`, and `/v1/health/overview` no longer show it.
+    assert_eq!(t.ok("GET", "/v1/usage", None, None).await, Value::Null);
+    let buckets = t.ok("GET", "/v1/usage/buckets", None, None).await;
+    let bucket_list = buckets.as_array().unwrap();
+    assert_eq!(bucket_list.len(), 1, "{buckets}");
+    assert_eq!(bucket_list[0]["provider"], "antigravity");
+    let health = t.ok("GET", "/v1/health/overview", None, None).await;
+    assert_eq!(health["usage_buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(health["usage_buckets"][0]["provider"], "antigravity");
+
+    // Trail Rule: `usage_bucket_deleted` event recorded with removed metadata and row counts.
+    let page = t
+        .ok(
+            "GET",
+            "/v1/events?since=0&limit=1000&type=usage_bucket_deleted",
+            None,
+            None,
+        )
+        .await;
+    let del_events = page["events"].as_array().unwrap();
+    assert_eq!(del_events.len(), 1, "{page}");
+    let ev = &del_events[0];
+    assert_eq!(ev["actor"], "user");
+    assert_eq!(ev["type"], "usage_bucket_deleted");
+    assert_eq!(ev["payload"]["provider"], "anthropic");
+    assert_eq!(ev["payload"]["account"], "default");
+    assert_eq!(ev["payload"]["deleted_anchors"], anth_anchors_before);
+    assert_eq!(ev["payload"]["deleted_samples"], anth_samples_before);
+    assert_eq!(ev["payload"]["device"], "mac");
+    assert_eq!(ev["payload"]["five_hour_pct"], 25.5);
+    assert_eq!(ev["payload"]["seven_day_pct"], 52.5);
+    assert_eq!(ev["payload"]["reserve"], 5.0);
+    assert_eq!(ev["payload"]["reserve_prev"], 15.0);
+    assert_eq!(ev["payload"]["reserve_until"], until);
+    assert!(ev["payload"]["read_at"].is_string(), "{ev}");
+
+    // Repeating delete returns 404 not_found with actionable next hint and emits no new event.
+    let (s, v) = t
+        .as_user("DELETE", "/v1/usage/anthropic/default", None)
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (404, Some("not_found")),
+        "{v}"
+    );
+    assert!(
+        v["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("/v1/usage/buckets")),
+        "expected actionable next hint: {v}"
+    );
+    let page2 = t
+        .ok(
+            "GET",
+            "/v1/events?since=0&limit=1000&type=usage_bucket_deleted",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(page2["events"].as_array().unwrap().len(), 1);
+
+    // Tailscale browser user can also delete `antigravity/default`.
+    let (s, deleted_agy) = t
+        .send(
+            "DELETE",
+            "/v1/usage/antigravity/default",
+            &[("tailscale-user-login", super::USER)],
+            None,
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{deleted_agy}");
+    assert_eq!(deleted_agy["provider"], "antigravity");
+    assert_eq!(deleted_agy["deleted_anchors"], 1);
+    assert_eq!(deleted_agy["deleted_samples"], 1);
+    assert!(
+        t.ok("GET", "/v1/usage/buckets", None, None)
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
