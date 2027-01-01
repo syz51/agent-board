@@ -15943,10 +15943,14 @@ async fn hot_file_reservation_and_lease_overlap_age_out() {
     .await;
 
     let top_r1 = t.task_with(WORKER, json!({ "board": "hres", "title": "Top ranked daemon", "body": "Update `crates/board/src/daemon.rs` and `crates/board/tests/daemon.rs`", "priority": "p2", "rank": 1 })).await;
-    let low_hot = t.task_with(WORKER, json!({ "board": "hres", "title": "Lower hot test", "body": "Update `crates/board/tests/daemon.rs`", "priority": "p2", "rank": 5 })).await;
+    // Rank 2 is age-out eligible (`rank <= 3`) so Step 2 proves its t=0 reservation hold does not
+    // prematurely age it out against `top_r1`'s brand-new active lease on `tests/daemon.rs`.
+    let low_hot = t.task_with(WORKER, json!({ "board": "hres", "title": "Rank 2 hot test", "body": "Update `crates/board/tests/daemon.rs`", "priority": "p2", "rank": 2 })).await;
+    // Rank 5 directly overlaps `active`'s `daemon.rs` lease from t=0 and must NEVER age out.
+    let low_direct = t.task_with(WORKER, json!({ "board": "hres", "title": "Rank 5 direct daemon", "body": "Edit `crates/board/src/daemon.rs`", "priority": "p2", "rank": 5 })).await;
     let low_disjoint = t.task_with(WORKER, json!({ "board": "hres", "title": "Disjoint render", "body": "Update `crates/board/src/render.rs`", "priority": "p2", "rank": 6 })).await;
 
-    let (s, r) = claim_as(&t, &tok, claim_w(3)).await;
+    let (s, r) = claim_as(&t, &tok, claim_w(4)).await;
     assert_eq!(s, 200, "{r}");
     assert_eq!(
         (
@@ -15960,7 +15964,7 @@ async fn hot_file_reservation_and_lease_overlap_age_out() {
             r["holds_summary"][0]["reason"].as_str(),
             r["holds_summary"][0]["count"].as_u64()
         ),
-        (Some("lease_overlap"), Some(2))
+        (Some("lease_overlap"), Some(3))
     );
     assert_eq!(t.count(&format!("SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{low_hot}' AND reason = 'lease_overlap' AND detail LIKE '%reserved for higher-ranked waiting task%'")), 1);
     patch_run(
@@ -15982,18 +15986,19 @@ async fn hot_file_reservation_and_lease_overlap_age_out() {
         200
     );
 
-    // 2. Age-out after 30m: rank 1 ages out at +31m with Trail Rule `lease_overlap_aged_out`,
-    //    `low_hot` stays held and its earlier reservation hold does NOT prematurely age it out
+    // 2. Age-out after 30m: rank 1 ages out at +31m with Trail Rule `lease_overlap_aged_out`;
+    //    `low_direct` (rank 5 direct active-lease waiter) does NOT age out, and `low_hot` (rank 2)
+    //    stays held in the same burst and its t=0 reservation hold does NOT prematurely age it out
     //    against `top_r1`'s new active lease!
     t.advance(TimeDelta::minutes(15));
     assert!(
-        claim_as(&t, &tok, claim_w(2)).await.1["claimed"]
+        claim_as(&t, &tok, claim_w(3)).await.1["claimed"]
             .as_array()
             .unwrap()
             .is_empty()
     );
     t.advance(TimeDelta::minutes(16));
-    let (s, r31) = claim_as(&t, &tok, claim_w(2)).await;
+    let (s, r31) = claim_as(&t, &tok, claim_w(3)).await;
     assert_eq!(s, 200, "{r31}");
     let claimed31 = r31["claimed"].as_array().unwrap();
     assert_eq!(
@@ -16028,15 +16033,16 @@ async fn hot_file_reservation_and_lease_overlap_age_out() {
     .await;
     t.advance(TimeDelta::minutes(1));
     assert!(
-        claim_as(&t, &tok, claim_w(2)).await.1["claimed"]
+        claim_as(&t, &tok, claim_w(3)).await.1["claimed"]
             .as_array()
             .unwrap()
             .is_empty(),
-        "low_hot reservation hold must not prematurely age out against top_r1's active lease"
+        "low_hot (rank 2) reservation hold must not prematurely age out against top_r1's active lease, and low_direct (rank 5) must stay held"
     );
 
     // 3. After `top_r1`'s run fails (>30s, no spawn backoff) and returns to open while `active` still
-    //    holds `daemon.rs`, `top_r1` starts a fresh 30m hold window (no spin-loop, fresh hold row).
+    //    holds `daemon.rs`, `top_r1` starts a fresh 30m hold window (no spin-loop, fresh hold row),
+    //    `low_direct` (rank 5) remains held (no age-out), and `low_hot` remains held by reservation.
     t.advance(TimeDelta::minutes(2));
     patch_run(&t, &tok, &r1_run_id, json!({ "state": "running" })).await;
     t.advance(TimeDelta::minutes(2));
@@ -16047,29 +16053,19 @@ async fn hot_file_reservation_and_lease_overlap_age_out() {
             .0,
         200
     );
-    assert_eq!(
-        t.patch(
-            WORKER,
-            &low_hot,
-            json!({ "status": "dropped", "reason": "done" })
-        )
-        .await
-        .0
-        .as_u16(),
-        200
-    );
     t.advance(TimeDelta::minutes(1));
     assert!(
-        claim_as(&t, &tok, claim_w(2)).await.1["claimed"]
+        claim_as(&t, &tok, claim_w(3)).await.1["claimed"]
             .as_array()
             .unwrap()
             .is_empty()
     );
     assert_eq!(t.count(&format!("SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{top_r1}' AND reason = 'lease_overlap'")), 2);
 
-    // Once `active` finishes, `top_r1` claims immediately.
+    // Once `active` finishes, `top_r1` claims immediately over open competing waiters `low_hot`
+    // (`tests/daemon.rs`) and `low_direct` (`daemon.rs`) without claiming them in the same burst.
     assert_eq!(t.done(WORKER, &active, check(0)).await.0, 200);
-    let (s, r_done) = claim_as(&t, &tok, claim_w(2)).await;
+    let (s, r_done) = claim_as(&t, &tok, claim_w(3)).await;
     assert_eq!(
         (
             s,
@@ -16078,6 +16074,7 @@ async fn hot_file_reservation_and_lease_overlap_age_out() {
         ),
         (200, 1, Some(top_r1.as_str()))
     );
+    assert_ne!(low_direct, top_r1);
 }
 
 #[tokio::test]

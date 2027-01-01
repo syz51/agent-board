@@ -5387,11 +5387,8 @@ mod tests {
             run_git(&work, &["rev-parse", "HEAD"])
         };
         let sha1 = commit_ci(scheduled_ci, "c1.txt");
-        let sha2 = commit_ci(manual_ci, "c2.txt");
-        let sha3 = commit_ci(manual_ci, "c3.txt");
-        // Check out older `sha1` locally (which still had `schedule:`) so this also verifies
-        // `detect_main_ci_trigger_mode` reads `origin/main:.github/workflows/ci.yml`.
-        run_git(&work, &["checkout", "--quiet", &sha1]);
+        let sha2 = commit_ci(scheduled_ci, "c2.txt");
+        let sha3 = commit_ci(scheduled_ci, "c3.txt");
 
         let runner = DeterministicRunner::new();
         let mut merges = BTreeMap::new();
@@ -5474,7 +5471,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(out2, MergeOutcome::Deferred { .. }));
+        assert!(
+            matches!(out2, MergeOutcome::Deferred { ref reason, .. } if !reason.contains("waiting passively")),
+            "Step 2 must exercise Automatic-mode <90m deferral, not ManualOnly passive wait: {out2:?}"
+        );
         assert!(dep2.calls().is_empty());
 
         let out3 = runner
@@ -5540,8 +5540,13 @@ mod tests {
             MergeOutcome::FallbackToAfterMergeJudge { .. }
         ));
 
-        // 4. Manual-only repo: past 90m DEPLOY_IMAGE_WAIT defers passively with ONE Trail Rule note
-        //    and zero LLM fallback; lock contention +6h later defers cleanly and closes when satisfied.
+        // 4. Manual-only repo: push `manual_ci` to `origin/main` while keeping local HEAD on
+        //    older `sha1` (which still had `schedule:`) so this also verifies
+        //    `detect_main_ci_trigger_mode` reads `origin/main:.github/workflows/ci.yml`.
+        //    Past 90m DEPLOY_IMAGE_WAIT defers passively with ONE Trail Rule note and zero LLM
+        //    fallback; lock contention +6h later defers cleanly and closes when satisfied.
+        let _sha4 = commit_ci(manual_ci, "c4.txt");
+        run_git(&work, &["checkout", "--quiet", &sha1]);
         let gh_pending = StubGh::for_deploy_checks(BTreeMap::new(), Vec::new(), unexpected_view);
         let dep_sat = StubDeployer::new(
             0,
@@ -5800,7 +5805,8 @@ mod tests {
             TaskStatus::Review
         );
 
-        // 7. Automatic `ci.yml` repo (`schedule:`): past 90m STILL falls back to LLM judge.
+        // 7. Automatic `ci.yml` repo (`schedule:`): defers at +45m (< 90m DEPLOY_IMAGE_WAIT) and
+        //    past 90m STILL falls back to LLM judge.
         let auto_dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(auto_dir.path().join(".github/workflows")).unwrap();
         std::fs::write(
@@ -5816,8 +5822,27 @@ mod tests {
                 false,
             )
             .await;
+        env.clock.advance(chrono::TimeDelta::minutes(45));
+        let out_auto_wait = runner
+            .execute_merge_with_deployer(
+                &env.board,
+                &t_auto,
+                &env.dispatch_id,
+                &env.dispatch,
+                &gh_pending,
+                &dep_sat,
+                |_| auto_dir.path().to_path_buf(),
+                &mut merges,
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_auto_wait, MergeOutcome::Deferred { ref reason, .. } if !reason.contains("waiting passively")),
+            "expected Automatic-mode <90m deferral, got {out_auto_wait:?}"
+        );
         env.clock
-            .advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(5));
+            .advance(DEPLOY_IMAGE_WAIT - chrono::TimeDelta::minutes(40));
         let out_auto = runner
             .execute_merge_with_deployer(
                 &env.board,
