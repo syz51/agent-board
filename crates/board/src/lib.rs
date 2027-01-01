@@ -5,6 +5,7 @@
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+pub mod acp_replay;
 pub mod acp_runner;
 pub mod brief;
 pub mod cli;
