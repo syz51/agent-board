@@ -777,6 +777,25 @@ pub fn parse_workflow_run_shas(value: &Value) -> Vec<String> {
     out
 }
 
+/// Whether a GitHub REST `check_runs` entry has reached a terminal state.
+///
+/// GitHub occasionally leaves a finished check run with `status: "in_progress"` (or
+/// `"queued"`) even after recording a final `conclusion` (and `completed_at`). Treat a
+/// check run as finished when `status == "completed"` or when `conclusion` is non-empty
+/// and not a pending placeholder (`"pending"` / `"expected"`).
+fn rest_check_run_finished(run: &Value) -> bool {
+    if run["status"].as_str() == Some("completed") {
+        return true;
+    }
+    !matches!(
+        run["conclusion"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default(),
+        "" | "pending" | "expected"
+    )
+}
+
 /// Parses GitHub REST `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` JSON (either a
 /// single page object or a `gh api --paginate --slurp` array of page objects) for the latest
 /// attempt of `check_name` (case-insensitive).
@@ -832,10 +851,13 @@ pub fn parse_commit_check_runs(value: &Value, check_name: &str) -> Checks {
         latest_other
             .into_values()
             .filter_map(|(_, run)| {
-                if run["status"].as_str() != Some("completed") {
+                if !rest_check_run_finished(run) {
                     return None;
                 }
-                let conc = run["conclusion"].as_str().unwrap_or_default();
+                let conc = run["conclusion"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default();
                 if matches!(
                     conc,
                     "failure" | "timed_out" | "cancelled" | "action_required" | "stale"
@@ -855,19 +877,22 @@ pub fn parse_commit_check_runs(value: &Value, check_name: &str) -> Checks {
         }
         return Checks::Pending;
     };
-    let status = run["status"].as_str().unwrap_or_default();
-    if status != "completed" {
+    if !rest_check_run_finished(run) {
         return Checks::Pending;
     }
-    match run["conclusion"].as_str().unwrap_or_default() {
+    match run["conclusion"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default()
+    {
         "success" => Checks::Passed,
         "skipped" => {
             let previously_passed = runs.iter().any(|r| {
                 r["name"]
                     .as_str()
                     .is_some_and(|n| n.eq_ignore_ascii_case(check_name))
-                    && r["status"].as_str() == Some("completed")
-                    && r["conclusion"].as_str() == Some("success")
+                    && rest_check_run_finished(r)
+                    && r["conclusion"].as_str().map(str::trim) == Some("success")
             });
             if previously_passed {
                 Checks::Passed
@@ -1187,7 +1212,7 @@ fn latest_checks<'a>(rollup: &'a [Value], pr_repo: Option<&str>) -> Vec<&'a Valu
             Some(ts) if !ts.is_empty() && !ts.starts_with("0001-") => ts,
             // An unstarted non-completed re-run attempt sorts after started attempts; a
             // completed run without a valid start timestamp sorts before started attempts.
-            _ if check["status"].as_str() != Some("COMPLETED") => "9999",
+            _ if !check_run_finished(check) => "9999",
             _ => "",
         };
         (ts, job_id.parse::<u64>().unwrap_or(0))
@@ -1253,12 +1278,31 @@ fn is_fallback_for(other: &Value, job_name: &str, pr_repo: Option<&str>) -> bool
     !context.is_empty() && fallback_job == job_name
 }
 
+/// Whether a GraphQL `CheckRun` has reached a terminal state.
+///
+/// GitHub occasionally leaves a finished check run with `status: "IN_PROGRESS"` (or
+/// `"QUEUED"`) even after recording a final `conclusion` (and `completedAt`). Treat a
+/// check run as finished when `status == "COMPLETED"` or when `conclusion` is non-empty
+/// and not a pending placeholder (`"PENDING"` / `"EXPECTED"`).
+fn check_run_finished(check: &Value) -> bool {
+    if check["status"].as_str() == Some("COMPLETED") {
+        return true;
+    }
+    !matches!(
+        check["conclusion"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default(),
+        "" | "PENDING" | "EXPECTED"
+    )
+}
+
 fn check_passed(check: &Value) -> bool {
     match check["state"].as_str() {
         Some(state) => state == "SUCCESS",
         None => {
-            check["status"].as_str() == Some("COMPLETED")
-                && check["conclusion"].as_str() == Some("SUCCESS")
+            check_run_finished(check)
+                && check["conclusion"].as_str().map(str::trim) == Some("SUCCESS")
         }
     }
 }
@@ -1267,9 +1311,12 @@ fn check_running(check: &Value) -> bool {
     match check["state"].as_str() {
         Some(state) => matches!(state, "PENDING" | "EXPECTED" | ""),
         None => {
-            check["status"].as_str() != Some("COMPLETED")
+            !check_run_finished(check)
                 || matches!(
-                    check["conclusion"].as_str().unwrap_or_default(),
+                    check["conclusion"]
+                        .as_str()
+                        .map(str::trim)
+                        .unwrap_or_default(),
                     "PENDING" | "EXPECTED" | ""
                 )
         }
@@ -1359,8 +1406,8 @@ fn classify_checks(
     let checks = latest_checks(rollup.as_array().map(Vec::as_slice).unwrap_or(&[]), pr_repo);
     let is_skipped = |check: &Value| -> bool {
         check["state"].as_str().is_none()
-            && check["status"].as_str() == Some("COMPLETED")
-            && check["conclusion"].as_str() == Some("FAILURE")
+            && check_run_finished(check)
+            && check["conclusion"].as_str().map(str::trim) == Some("FAILURE")
             && actions_job(check, pr_repo).is_some_and(|job| billing_skipped.contains(job))
     };
     let mut workflows_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -1399,7 +1446,7 @@ fn classify_checks(
             }
             continue;
         }
-        if check["status"].as_str() != Some("COMPLETED") {
+        if !check_run_finished(check) {
             pending = true;
             continue;
         }
@@ -1440,7 +1487,10 @@ fn classify_checks(
             }
             continue;
         }
-        let outcome = check["conclusion"].as_str().unwrap_or_default();
+        let outcome = check["conclusion"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
         match outcome {
             "SUCCESS" => {
                 if !passed_checks.iter().any(|existing| existing == name) {
@@ -1707,6 +1757,165 @@ mod tests {
                 {"__typename": "StatusContext", "context": "deploy", "state": "ERROR"},
             ])),
             Checks::Failed(vec!["rust".into(), "deploy".into()])
+        );
+    }
+
+    #[test]
+    fn stuck_non_completed_check_runs_with_final_conclusions_are_classified_by_conclusion() {
+        let pr = parse_pull_request(&view(json!({
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "rust-controllers",
+                    "workflowName": "Infrastructure checks",
+                    "status": "IN_PROGRESS",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2027-01-01T12:02:49Z",
+                    "completedAt": "2027-01-01T12:02:56Z",
+                    "detailsUrl": "https://github.com/o/r/actions/runs/53135676374/job/164541843271",
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "validate",
+                    "workflowName": "Infrastructure checks",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2027-01-01T12:02:49Z",
+                    "completedAt": "2027-01-01T12:06:38Z",
+                    "detailsUrl": "https://github.com/o/r/actions/runs/53135676374/job/164541843061",
+                },
+            ]
+        })))
+        .unwrap();
+        assert_eq!(pr.checks, Checks::Passed);
+        assert_eq!(
+            pr.passed_checks,
+            vec!["rust-controllers".to_owned(), "validate".to_owned()]
+        );
+
+        // Non-COMPLETED with FAILURE fails (and still participates in billing-skipped fallback).
+        let stuck_fail_rollup = json!([
+            {
+                "__typename": "CheckRun",
+                "name": "rust-controllers",
+                "workflowName": "Infrastructure checks",
+                "status": "IN_PROGRESS",
+                "conclusion": "FAILURE",
+                "completedAt": "2027-01-01T12:02:56Z",
+                "detailsUrl": "https://github.com/o/r/actions/runs/10/job/101",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "CircleCI: rust-controllers",
+                "status": "IN_PROGRESS",
+                "conclusion": "SUCCESS",
+                "completedAt": "2027-01-01T12:04:00Z",
+                "detailsUrl": "https://app.circleci.com/pipelines/1",
+            },
+        ]);
+        let (unwaived, all_actions) = parse_pull_request_classified(
+            &view(json!({"statusCheckRollup": stuck_fail_rollup})),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            unwaived.checks,
+            Checks::Failed(vec!["rust-controllers".into()])
+        );
+        assert!(all_actions);
+
+        let skipped: BTreeSet<String> = ["101".into()].into_iter().collect();
+        let waived = parse_pull_request_with_billing_skipped(
+            &view(json!({"statusCheckRollup": stuck_fail_rollup})),
+            &skipped,
+        )
+        .unwrap();
+        assert_eq!(waived.checks, Checks::Passed);
+
+        // Non-COMPLETED with SKIPPED/NEUTRAL does not block a passing PR.
+        let stuck_skipped = parse_pull_request(&view(json!({
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "rust", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "CheckRun", "name": "optional", "status": "IN_PROGRESS", "conclusion": "SKIPPED"},
+                {"__typename": "CheckRun", "name": "info", "status": "QUEUED", "conclusion": "NEUTRAL"},
+            ]
+        })))
+        .unwrap();
+        assert_eq!(stuck_skipped.checks, Checks::Passed);
+
+        // Non-COMPLETED with null, empty, whitespace, or PENDING/EXPECTED stays Pending.
+        for bad_conclusion in [
+            json!(null),
+            json!(""),
+            json!("   "),
+            json!("PENDING"),
+            json!("EXPECTED"),
+        ] {
+            let pending = parse_pull_request(&view(json!({
+                "statusCheckRollup": [
+                    {"__typename": "CheckRun", "name": "rust", "status": "IN_PROGRESS", "conclusion": bad_conclusion},
+                ]
+            })))
+            .unwrap();
+            assert_eq!(pending.checks, Checks::Pending);
+        }
+
+        // check_passed / check_running agree on stuck IN_PROGRESS CheckRuns.
+        let stuck_pass = json!({
+            "__typename": "CheckRun",
+            "name": "rust-controllers",
+            "status": "IN_PROGRESS",
+            "conclusion": "SUCCESS",
+            "completedAt": "2027-01-01T12:02:56Z",
+        });
+        assert!(check_passed(&stuck_pass));
+        assert!(!check_running(&stuck_pass));
+
+        let stuck_fail = json!({
+            "__typename": "CheckRun",
+            "name": "rust-controllers",
+            "status": "IN_PROGRESS",
+            "conclusion": "FAILURE",
+            "completedAt": "2027-01-01T12:02:56Z",
+        });
+        assert!(!check_passed(&stuck_fail));
+        assert!(!check_running(&stuck_fail));
+
+        let truly_running = json!({
+            "__typename": "CheckRun",
+            "name": "rust-controllers",
+            "status": "IN_PROGRESS",
+            "conclusion": "",
+        });
+        assert!(!check_passed(&truly_running));
+        assert!(check_running(&truly_running));
+
+        // Stuck non-COMPLETED attempt without a valid startedAt still yields to a later started attempt.
+        let rerun_over_stuck = json!([
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "rust",
+                "status": "IN_PROGRESS",
+                "conclusion": "FAILURE",
+                "startedAt": "0001-01-01T00:00:00Z",
+                "detailsUrl": "https://github.com/o/r/actions/runs/58/job/801",
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "rust",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2027-01-01T12:05:00Z",
+                "detailsUrl": "https://github.com/o/r/actions/runs/58/job/802",
+            },
+        ]);
+        assert_eq!(
+            parse_pull_request(&view(json!({"statusCheckRollup": rerun_over_stuck})))
+                .unwrap()
+                .checks,
+            Checks::Passed
         );
     }
 
@@ -3922,6 +4131,47 @@ exit 1
                 "image"
             ),
             Checks::Passed
+        );
+        // Stuck `in_progress` check runs with terminal conclusions (and completed_at) are
+        // classified by their conclusion rather than remaining Pending forever.
+        assert_eq!(
+            parse_commit_check_runs(
+                &json!({"check_runs": [
+                    {
+                        "id": 300,
+                        "name": "image",
+                        "status": "in_progress",
+                        "conclusion": "success",
+                        "completed_at": "2027-01-01T12:02:56Z"
+                    }
+                ]}),
+                "image"
+            ),
+            Checks::Passed
+        );
+        assert_eq!(
+            parse_commit_check_runs(
+                &json!({"check_runs": [
+                    {
+                        "id": 301,
+                        "name": "rust",
+                        "status": "in_progress",
+                        "conclusion": "failure",
+                        "completed_at": "2027-01-01T12:02:56Z"
+                    },
+                    {
+                        "id": 302,
+                        "name": "image",
+                        "status": "completed",
+                        "conclusion": "skipped"
+                    }
+                ]}),
+                "image"
+            ),
+            Checks::Failed(vec![
+                "image (skipped)".to_owned(),
+                "rust (failure)".to_owned()
+            ])
         );
     }
 
