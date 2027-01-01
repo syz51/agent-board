@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use board::acp_replay::{ReplayAcpTransport, SanitizeOptions, sanitize_transcript_jsonl};
 use board::acp_runner::{
-    AGENT_BOARD_HOOKS_ENV, AcpRunner, BOARD_AGENT_ENV, BOARD_MANAGED_ENV, BOARD_TASK_ENV,
-    read_acp_transcript_token_usage,
+    AGENT_BOARD_HOOKS_ENV, AcpRunner, AcpSpawnRequest, AcpTransport, BOARD_AGENT_ENV,
+    BOARD_MANAGED_ENV, BOARD_TASK_ENV, read_acp_transcript_token_usage,
 };
 use board::client::Client;
 use board::config::{AcpPermissionPolicy, AcpRunnerConfig, Config, Home, ThreadModel};
@@ -38,8 +38,9 @@ use chrono::TimeDelta;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Barrier, Notify};
 
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1293,5 +1294,213 @@ async fn mid_turn_crash_and_session_load_fallback_replay_preserve_trail_and_fail
             std::fs::read_to_string(home.state_dir().join("acp-fallbacks.jsonl")).unwrap();
         assert!(fallback_trail.contains("session_load_unsupported"));
         assert!(fallback_trail.contains("sess-fb-1"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_ready_wakes_deterministically_on_multi_thread_when_notified_polled_late() {
+    // Case A: `ready_fut` is pinned before `runner.spawn()` without calling `enable()`, and is
+    // only polled after `WaitForCancel` has already fired on a worker thread.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let db = LocalDb::open_for_home(&home).unwrap();
+
+        let cancel_ready = Arc::new(Notify::new());
+        let transport = Arc::new(
+            ReplayAcpTransport::from_file(&fixture_path("cancel_live_mid_turn.jsonl"))
+                .unwrap()
+                .with_cancel_ready(Arc::clone(&cancel_ready)),
+        );
+        let runner = AcpRunner::new(AcpRunnerConfig::default(), home, db)
+            .with_clock(fixed_clock("2026-12-28T12:30:00Z"))
+            .with_cancel_grace(Duration::from_millis(50))
+            .with_transport(Arc::clone(&transport) as _);
+
+        let ready_fut = cancel_ready.notified();
+        tokio::pin!(ready_fut);
+        let handle = runner
+            .spawn(
+                &RunSpec {
+                    run_id: "run-mt-pinned-late".to_owned(),
+                    title: "Multi-thread late-polled pinned cancel_ready".to_owned(),
+                    prompt: "Long running verification sweep.".to_owned(),
+                    model: None,
+                    worktree: None,
+                    metadata: BTreeMap::new(),
+                },
+                &workdir,
+            )
+            .await
+            .unwrap();
+
+        // Wait until the final pre-cancel `usage_update` step has been flushed and processed, then
+        // yield briefly so `drive_replay_spawn` reaches `WaitForCancel` before `ready_fut` is
+        // polled.
+        wait_for(Duration::from_secs(5), || async {
+            runner.collect_token_usage(&handle).await.is_some()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        tokio::time::timeout(Duration::from_secs(2), ready_fut)
+            .await
+            .expect("pinned notified() must wake from stored permit even when polled late");
+
+        runner
+            .cancel(&handle, "multi-thread late-polled cancel")
+            .await
+            .unwrap();
+        assert!(transport.saw_method("session/cancel"));
+        assert!(transport.observations()[0].cancel_received);
+        assert_eq!(
+            runner.status(&handle).await.unwrap().state,
+            RunnerState::Cancelled
+        );
+    }
+
+    // Case B: `cancel_ready.notified().await` is created strictly after `WaitForCancel` fires.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let db = LocalDb::open_for_home(&home).unwrap();
+
+        let cancel_ready = Arc::new(Notify::new());
+        let transport = Arc::new(
+            ReplayAcpTransport::from_file(&fixture_path("cancel_live_mid_turn.jsonl"))
+                .unwrap()
+                .with_cancel_ready(Arc::clone(&cancel_ready)),
+        );
+        let runner = AcpRunner::new(AcpRunnerConfig::default(), home, db)
+            .with_clock(fixed_clock("2026-12-28T12:30:00Z"))
+            .with_cancel_grace(Duration::from_millis(50))
+            .with_transport(Arc::clone(&transport) as _);
+
+        let handle = runner
+            .spawn(
+                &RunSpec {
+                    run_id: "run-mt-post-fire".to_owned(),
+                    title: "Multi-thread post-fire cancel_ready".to_owned(),
+                    prompt: "Long running verification sweep.".to_owned(),
+                    model: None,
+                    worktree: None,
+                    metadata: BTreeMap::new(),
+                },
+                &workdir,
+            )
+            .await
+            .unwrap();
+
+        wait_for(Duration::from_secs(5), || async {
+            runner.collect_token_usage(&handle).await.is_some()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        tokio::time::timeout(Duration::from_secs(2), cancel_ready.notified())
+            .await
+            .expect("notified().await created after WaitForCancel must wake from stored permit");
+
+        runner
+            .cancel(&handle, "multi-thread post-fire cancel")
+            .await
+            .unwrap();
+        assert!(transport.saw_method("session/cancel"));
+        assert!(transport.observations()[0].cancel_received);
+        assert_eq!(
+            runner.status(&handle).await.unwrap().state,
+            RunnerState::Cancelled
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_spawns_keep_spawn_index_aligned_with_observations() {
+    const SPAWN_COUNT: usize = 16;
+
+    let mut lines = Vec::with_capacity(SPAWN_COUNT * 2);
+    for i in 0..SPAWN_COUNT {
+        lines.push(format!(
+            r#"{{"at":"2026-12-28T17:00:{i:02}Z","dir":"client","run_id":"run-c-{i}","session_id":null,"payload":{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":1}}}}}}"#
+        ));
+        lines.push(format!(
+            r#"{{"at":"2026-12-28T17:00:{i:02}Z","dir":"agent","run_id":"run-c-{i}","session_id":null,"payload":{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}}}"#
+        ));
+    }
+    let transport = Arc::new(ReplayAcpTransport::from_jsonl(&lines.join("\n")).unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = Arc::new(dir.path().to_path_buf());
+    let config = Arc::new(AcpRunnerConfig::default());
+    let barrier = Arc::new(Barrier::new(SPAWN_COUNT));
+
+    let mut handles = Vec::with_capacity(SPAWN_COUNT);
+    for i in 0..SPAWN_COUNT {
+        let transport = Arc::clone(&transport);
+        let workdir = Arc::clone(&workdir);
+        let config = Arc::clone(&config);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let run_id = format!("concurrent-run-{i}");
+            let env = BTreeMap::new();
+            barrier.wait().await;
+            let mut streams = transport
+                .spawn(AcpSpawnRequest {
+                    workdir: workdir.as_path(),
+                    run_id: &run_id,
+                    env: &env,
+                    board_agent: None,
+                    board_task: None,
+                    config: &config,
+                })
+                .unwrap();
+            let cancel_msg = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{{\"tag\":\"{run_id}\"}}}}\n"
+            );
+            streams.stdin.write_all(cancel_msg.as_bytes()).await.unwrap();
+            streams.stdin.flush().await.unwrap();
+            streams.stdin.shutdown().await.unwrap();
+            let _ = streams.control.teardown(Duration::from_millis(50)).await;
+        }));
+    }
+
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    // Exhausted spawn fails without mutating spawn_count or observations.
+    let extra_env = BTreeMap::new();
+    assert!(
+        transport
+            .spawn(AcpSpawnRequest {
+                workdir: workdir.as_path(),
+                run_id: "overflow-run",
+                env: &extra_env,
+                board_agent: None,
+                board_task: None,
+                config: &config,
+            })
+            .is_err()
+    );
+
+    let observations = transport.observations();
+    assert_eq!(transport.spawn_count(), SPAWN_COUNT);
+    assert_eq!(observations.len(), SPAWN_COUNT);
+    for (idx, obs) in observations.iter().enumerate() {
+        assert_eq!(obs.spawn_index, idx);
+        assert!(obs.teardown_called);
+        assert!(obs.cancel_received);
+        assert!(
+            obs.client_messages.iter().any(|msg| {
+                msg.pointer("/params/tag").and_then(Value::as_str) == Some(obs.run_id.as_str())
+            }),
+            "observation #{idx} for {} missing its own tagged cancel message: {:?}",
+            obs.run_id,
+            obs.client_messages
+        );
     }
 }

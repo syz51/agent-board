@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -235,8 +234,9 @@ pub struct ReplayOptions {
     pub exit_after_last_turn: bool,
     /// Optional explicit exit code overriding the recorded spawn's exit code.
     pub exit_code_override: Option<i32>,
-    /// Optional notifier signaled when a `WaitForCancel` pause point is reached and all
-    /// preceding updates have been flushed to stdout/stderr.
+    /// Optional notifier signaled via [`Notify::notify_one`] when a `WaitForCancel` pause point
+    /// is reached and all preceding updates have been flushed to stdout/stderr (storing a permit
+    /// so waiters polled after `WaitForCancel` still wake deterministically).
     pub cancel_ready: Option<Arc<Notify>>,
     /// Capacity in bytes for each `tokio::io::duplex` stdio pipe.
     pub duplex_buffer_bytes: usize,
@@ -273,7 +273,6 @@ pub struct RecordedSpawnObservation {
 pub struct ReplayAcpTransport {
     transcript: Arc<RecordedTranscript>,
     options: ReplayOptions,
-    next_spawn: Arc<AtomicUsize>,
     observations: Arc<Mutex<Vec<RecordedSpawnObservation>>>,
 }
 
@@ -283,7 +282,6 @@ impl ReplayAcpTransport {
         Self {
             transcript: Arc::new(transcript),
             options: ReplayOptions::default(),
-            next_spawn: Arc::new(AtomicUsize::new(0)),
             observations: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -312,8 +310,8 @@ impl ReplayAcpTransport {
         self
     }
 
-    /// Registers a [`Notify`] triggered when a `WaitForCancel` step has flushed all prior
-    /// pre-cancel updates to stdout/stderr.
+    /// Registers a [`Notify`] triggered via [`Notify::notify_one`] when a `WaitForCancel` step
+    /// has flushed all prior pre-cancel updates to stdout/stderr.
     #[must_use]
     pub fn with_cancel_ready(mut self, notify: Arc<Notify>) -> Self {
         self.options.cancel_ready = Some(notify);
@@ -329,7 +327,10 @@ impl ReplayAcpTransport {
 
     /// Number of spawns invoked by [`crate::acp_runner::AcpRunner`] so far.
     pub fn spawn_count(&self) -> usize {
-        self.next_spawn.load(Ordering::SeqCst)
+        self.observations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// Snapshot of all recorded spawn observations (env, workdir, and JSON-RPC messages).
@@ -442,26 +443,19 @@ impl AcpProcessControl for ReplayProcessControl {
 
 impl AcpTransport for ReplayAcpTransport {
     fn spawn(&self, req: AcpSpawnRequest<'_>) -> Result<AcpTransportStreams> {
-        let spawn_index = self.next_spawn.fetch_add(1, Ordering::SeqCst);
-        let Some(spawn_plan) = self.transcript.spawns.get(spawn_index).cloned() else {
-            bail!(
-                "ACP replay transcript exhausted: requested spawn #{}, but transcript only has {} spawn(s)",
-                spawn_index + 1,
-                self.transcript.spawns.len()
-            );
-        };
-        let has_next_spawn = spawn_index + 1 < self.transcript.spawns.len();
-        let exit_code = self
-            .options
-            .exit_code_override
-            .unwrap_or(spawn_plan.exit_code);
-        let exit_after_plan = has_next_spawn || self.options.exit_after_last_turn;
-
-        {
+        let (spawn_index, spawn_plan) = {
             let mut guard = self
                 .observations
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let spawn_index = guard.len();
+            let Some(spawn_plan) = self.transcript.spawns.get(spawn_index).cloned() else {
+                bail!(
+                    "ACP replay transcript exhausted: requested spawn #{}, but transcript only has {} spawn(s)",
+                    spawn_index + 1,
+                    self.transcript.spawns.len()
+                );
+            };
             guard.push(RecordedSpawnObservation {
                 spawn_index,
                 run_id: req.run_id.to_owned(),
@@ -473,7 +467,14 @@ impl AcpTransport for ReplayAcpTransport {
                 cancel_received: false,
                 teardown_called: false,
             });
-        }
+            (spawn_index, spawn_plan)
+        };
+        let has_next_spawn = spawn_index + 1 < self.transcript.spawns.len();
+        let exit_code = self
+            .options
+            .exit_code_override
+            .unwrap_or(spawn_plan.exit_code);
+        let exit_after_plan = has_next_spawn || self.options.exit_after_last_turn;
 
         let buf = self.options.duplex_buffer_bytes.max(8 * 1024);
         let (stdin_client, stdin_server) = tokio::io::duplex(buf);
@@ -769,7 +770,7 @@ async fn drive_replay_spawn(driver: ReplaySpawnDriver) {
                 }
                 ReplayStep::WaitForCancel => {
                     if let Some(notify) = &cancel_ready {
-                        notify.notify_waiters();
+                        notify.notify_one();
                     }
                     loop {
                         let cancel_line = tokio::select! {
