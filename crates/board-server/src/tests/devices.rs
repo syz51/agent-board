@@ -3607,3 +3607,333 @@ async fn revoking_device_clears_wait_for_device_and_parks_waiting_tasks_as_block
     assert_eq!(s.as_u16(), 200, "{dropped_wait}");
     assert_eq!(dropped_wait["status"], "dropped");
 }
+
+#[tokio::test]
+async fn auto_task_rejects_requires_for_control_service_host_and_no_schedule_devices() {
+    let t = T::new();
+    const OTHER: &str = "t3:other";
+    t.register(ME, Some(REPO), None).await;
+    t.register(OTHER, Some(REPO), None).await;
+    t.ok(
+        "POST",
+        "/v1/boards",
+        Some(ME),
+        Some(json!({
+            "slug": "ops",
+            "title": "Ops",
+            "repos": [REPO],
+            "autopilot": true
+        })),
+    )
+    .await;
+
+    // Register devices covering each role/taint combination:
+    // - `board-host`: control with explicit `role=control:no_schedule`
+    // - `approver-box`: control with implicit role taint (empty explicit taints)
+    // - `worker-host`: service_host with implicit role taint
+    // - `maint-runner`: runner with explicit `maintenance=true:no_schedule`
+    // - `air-runner`: runner with soft `weight=heavy:prefer_no_schedule` (schedulable)
+    // - `pro-runner`: untainted runner (schedulable)
+    for (name, patch) in [
+        (
+            "board-host",
+            json!({
+                "role": "control",
+                "taints": [{ "key": "role", "value": "control", "effect": "no_schedule" }]
+            }),
+        ),
+        ("approver-box", json!({ "role": "control" })),
+        ("worker-host", json!({ "role": "service_host" })),
+        (
+            "maint-runner",
+            json!({
+                "role": "runner",
+                "taints": [{ "key": "maintenance", "value": "true", "effect": "no_schedule" }]
+            }),
+        ),
+        (
+            "air-runner",
+            json!({
+                "role": "runner",
+                "taints": [{ "key": "weight", "value": "heavy", "effect": "prefer_no_schedule" }]
+            }),
+        ),
+        ("pro-runner", json!({ "role": "runner" })),
+    ] {
+        let (s, created) = t
+            .as_user("POST", "/v1/admin/devices", Some(json!({ "name": name })))
+            .await;
+        assert_eq!(s.as_u16(), 200, "{name}: {created}");
+        let (s, patched) = t
+            .as_user("PATCH", &format!("/v1/admin/devices/{name}"), Some(patch))
+            .await;
+        assert_eq!(s.as_u16(), 200, "{name}: {patched}");
+    }
+
+    // 1. POST /v1/tasks on an autopilot board rejects device:<host> for control, service_host,
+    //    and no_schedule runner devices without matching tolerations.
+    for (dev, want_substr) in [
+        (
+            "board-host",
+            "control device board-host (role=control:no_schedule)",
+        ),
+        (
+            "approver-box",
+            "control device approver-box (role=control:no_schedule)",
+        ),
+        (
+            "worker-host",
+            "service_host device worker-host (role=service-host:no_schedule)",
+        ),
+        (
+            "maint-runner",
+            "device maint-runner with no_schedule taint maintenance=true:no_schedule",
+        ),
+    ] {
+        let cap = format!("device:{dev}");
+        let (code, err, v) = t
+            .fail(
+                "POST",
+                "/v1/tasks",
+                Some(ME),
+                Some(json!({
+                    "board": "ops",
+                    "agent": ME,
+                    "title": format!("Run on {dev}"),
+                    "requires": [cap]
+                })),
+            )
+            .await;
+        assert_eq!((code, err.as_str()), (400, "invalid"), "{dev}: {v}");
+        let msg = v["message"].as_str().unwrap_or("");
+        let next = v["next"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(want_substr),
+            "{dev}: expected {want_substr:?} in error {msg:?}"
+        );
+        assert!(
+            next.contains(&format!("omit {cap}")) && next.contains("auto=false"),
+            "{dev}: expected actionable next hint, got {next:?}"
+        );
+    }
+
+    // 2. Schedulable runners (untainted or PreferNoSchedule-only), unregistered device tags, and
+    //    explicitly tolerated NoSchedule devices remain allowed on auto tasks.
+    for (title, body) in [
+        (
+            "Untainted runner",
+            json!({
+                "board": "ops",
+                "agent": ME,
+                "title": "Untainted runner",
+                "requires": ["device:pro-runner"]
+            }),
+        ),
+        (
+            "PreferNoSchedule runner",
+            json!({
+                "board": "ops",
+                "agent": ME,
+                "title": "PreferNoSchedule runner",
+                "requires": ["device:air-runner"]
+            }),
+        ),
+        (
+            "Unregistered device",
+            json!({
+                "board": "ops",
+                "agent": ME,
+                "title": "Unregistered device",
+                "requires": ["device:future-runner"]
+            }),
+        ),
+        (
+            "Explicitly tolerated control device",
+            json!({
+                "board": "ops",
+                "agent": ME,
+                "title": "Explicitly tolerated control device",
+                "requires": ["device:board-host"],
+                "tolerations": [{ "key": "role", "value": "control", "effect": "no_schedule" }]
+            }),
+        ),
+    ] {
+        let created = t.ok("POST", "/v1/tasks", Some(ME), Some(body)).await;
+        assert_eq!(created["auto"], true, "{title}: {created}");
+    }
+
+    // Removing the matching toleration on an auto task with device:board-host is rejected.
+    let tolerated_id = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "ops",
+                "agent": ME,
+                "title": "Drop toleration check",
+                "requires": ["device:board-host"],
+                "tolerations": [{ "key": "role", "value": "control", "effect": "no_schedule" }]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, v) = t
+        .patch(ME, &tolerated_id, json!({ "tolerations": [] }))
+        .await;
+    assert_eq!(s.as_u16(), 400, "{v}");
+    assert_eq!(v["code"], "invalid", "{v}");
+
+    // 3. Non-auto tasks and pending proposals may still carry requires device:board-host,
+    //    but enabling auto=true later (via PATCH or approved-accept) is rejected until cleared.
+    let manual_id = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "ops",
+                "agent": ME,
+                "title": "Manual control-host task",
+                "auto": false,
+                "requires": ["device:board-host"]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, v) = t.patch(ME, &manual_id, json!({ "auto": true })).await;
+    assert_eq!(s.as_u16(), 400, "{v}");
+    assert_eq!(v["code"], "invalid", "{v}");
+
+    // Clearing requires alongside auto=true succeeds.
+    let (s, fixed) = t
+        .patch(ME, &manual_id, json!({ "auto": true, "requires": [] }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{fixed}");
+    assert_eq!(fixed["auto"], true);
+    assert!(fixed.get("requires").is_none(), "{fixed}");
+
+    // Setting requires device:board-host on an existing auto task via PATCH is rejected.
+    let (s, v) = t
+        .patch(ME, &manual_id, json!({ "requires": ["device:board-host"] }))
+        .await;
+    assert_eq!(s.as_u16(), 400, "{v}");
+    assert_eq!(v["code"], "invalid", "{v}");
+
+    // Pending proposal accepted by another agent: setting auto=true + requires=device:board-host
+    // together is rejected cleanly.
+    let prop_id = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "ops",
+                "agent": ME,
+                "title": "Proposal: clean board-host db",
+                "proposal": true
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop_id}/notes"),
+        Some(OTHER),
+        Some(json!({
+            "agent": OTHER,
+            "kind": "decision",
+            "text": "verdict: accept — valid cleanup"
+        })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(
+            OTHER,
+            &prop_id,
+            json!({ "auto": true, "requires": ["device:board-host"] }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 400, "{v}");
+    assert_eq!(v["code"], "invalid", "{v}");
+
+    // Pending proposal that already carries requires=device:board-host is also rejected on
+    // approved-accept before mutating auto or ranks.
+    let prop_ctrl_id = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "ops",
+                "agent": ME,
+                "title": "Proposal: control host pre-tagged",
+                "proposal": true,
+                "requires": ["device:board-host"]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/tasks/{prop_ctrl_id}/approved-accept"),
+            Some(ME),
+            Some(json!({ "agent": ME, "said": "accept it" })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid"), "{v}");
+
+    // 4. Legacy pre-existing auto task with requires=device:board-host can still be edited for
+    //    unrelated fields, cleared, turned manual, or dropped, but cannot be reopened as auto
+    //    while still requiring device:board-host.
+    let legacy_id = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "ops",
+                "agent": ME,
+                "title": "Legacy broken task",
+                "auto": false,
+                "requires": ["device:board-host"]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.exec(&format!(
+        "UPDATE tasks SET auto = 1 WHERE id = '{legacy_id}'"
+    ));
+
+    let (s, renamed) = t
+        .patch(ME, &legacy_id, json!({ "title": "Legacy renamed" }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{renamed}");
+    let (s, dropped) = t
+        .patch(
+            ME,
+            &legacy_id,
+            json!({ "status": "dropped", "reason": "obsolete" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{dropped}");
+    let (s, reopen_bad) = t.patch(ME, &legacy_id, json!({ "status": "open" })).await;
+    assert_eq!(s.as_u16(), 400, "{reopen_bad}");
+    assert_eq!(reopen_bad["code"], "invalid", "{reopen_bad}");
+    let (s, reopen_ok) = t
+        .patch(ME, &legacy_id, json!({ "status": "open", "requires": [] }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{reopen_ok}");
+    assert!(reopen_ok.get("requires").is_none(), "{reopen_ok}");
+}

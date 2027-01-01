@@ -233,6 +233,24 @@ pub(crate) fn get_active_entry(cx: &Ctx<'_>, name: &DeviceName) -> Result<Device
         })
 }
 
+/// Loads `(role, taints)` for an active (non-revoked) registered device, if one exists.
+pub(crate) fn active_device_role_and_taints(
+    cx: &Ctx<'_>,
+    name: &DeviceName,
+) -> Result<Option<(DeviceRole, Vec<Taint>)>> {
+    cx.db
+        .prepare_cached(
+            "SELECT role, taints_json FROM devices WHERE name = ?1 AND revoked_at IS NULL",
+        )?
+        .query_row([name.as_str()], |r| {
+            let role: DeviceRole = parse_enum(&r.get::<_, String>(0)?)?;
+            let taints: Vec<Taint> = parse_json(&r.get::<_, String>(1)?)?;
+            Ok((role, taints))
+        })
+        .optional()
+        .map_err(Into::into)
+}
+
 /// Checks a compact single-token label (no whitespace or control chars, 1..=`max` chars).
 pub(crate) fn check_token(field: &str, value: &str, max: usize) -> Result<String> {
     let trimmed = value.trim();
