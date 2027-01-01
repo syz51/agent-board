@@ -1367,7 +1367,13 @@ pub(crate) fn revoke(cx: &mut Ctx<'_>, actor: &str, name: &DeviceName) -> Result
     }
     crate::ops::judges::end_registered_by(cx, &AgentId::dispatch(name))?;
 
-    // 4. Trail Rule audit event for the revocation itself.
+    // 4. Park non-closed tasks waiting on this revoked device as `blocked` so they are never
+    //    silently stranded once the device's token can no longer heartbeat.
+    let (blocked_waiting_tasks, released_task_leases) =
+        block_tasks_waiting_for_revoked_device(cx, actor, name)?;
+    released_leases += released_task_leases;
+
+    // 5. Trail Rule audit event for the revocation itself.
     cx.emit(
         None,
         actor,
@@ -1381,7 +1387,146 @@ pub(crate) fn revoke(cx: &mut Ctx<'_>, actor: &str, name: &DeviceName) -> Result
             "released_leases": released_leases,
             "released_coordinators": released_coordinators,
             "orphaned_runs": orphaned_runs,
+            "blocked_waiting_tasks": blocked_waiting_tasks,
         }),
     )?;
     Ok(())
+}
+
+/// Clears `wait_for_device` and `wait_resume_status` on every non-closed (`open`, `blocked`,
+/// `review`) task waiting on a revoked `device` and parks it in `status = 'blocked'`:
+/// - Clears `ready_at` and `doing_since`, bumps `version` and `updated_at`, and leaves `auto`,
+///   open asks, and any existing non-empty `blocked_reason` untouched (setting
+///   `blocked_reason = "waited on device <device>, which was revoked"` when empty).
+/// - Releases any task file leases still held on the task and cancels waiting merge runs when
+///   leaving `review`.
+/// - Emits a durable Trail Rule `task_updated` event carrying `cause: "device_revoked"`,
+///   `previous_wait_for_device`, and `wait_for_device: null`.
+///
+/// Returns `(blocked_waiting_tasks, released_task_leases)`.
+fn block_tasks_waiting_for_revoked_device(
+    cx: &mut Ctx<'_>,
+    actor: &str,
+    device: &DeviceName,
+) -> Result<(usize, usize)> {
+    struct WaitingRow {
+        id: TaskId,
+        board: BoardSlug,
+        status: TaskStatus,
+        blocked_reason: Option<String>,
+        auto: bool,
+    }
+
+    let rows: Vec<WaitingRow> = cx
+        .db
+        .prepare_cached(
+            "SELECT t.id, t.board, t.status, t.blocked_reason, t.auto \
+             FROM tasks t \
+             WHERE t.wait_for_device = ?1 AND t.status IN ('open', 'blocked', 'review') \
+             ORDER BY t.board, t.number",
+        )?
+        .query_map([device.as_str()], |r| {
+            Ok(WaitingRow {
+                id: parse_id(&r.get::<_, String>(0)?)?,
+                board: parse_id(&r.get::<_, String>(1)?)?,
+                status: parse_enum(&r.get::<_, String>(2)?)?,
+                blocked_reason: r.get(3)?,
+                auto: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    if rows.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let now = cx.now_ms();
+    let default_reason = format!("waited on device {device}, which was revoked");
+    let mut blocked_count = 0usize;
+    let mut released_leases = 0usize;
+
+    for row in rows {
+        let has_existing_reason = row
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty());
+        let (final_reason, set_reason) = if has_existing_reason {
+            (row.blocked_reason.as_deref().unwrap_or(""), None)
+        } else {
+            (default_reason.as_str(), Some(default_reason.as_str()))
+        };
+
+        let mut fields: Vec<&str> = Vec::new();
+        if row.status != TaskStatus::Blocked {
+            fields.push("status");
+        }
+        if set_reason.is_some() {
+            fields.push("blocked_reason");
+        }
+        fields.push("wait_for_device");
+
+        let updated = cx.db.execute(
+            "UPDATE tasks SET \
+                 status = 'blocked', \
+                 blocked_reason = ?2, \
+                 wait_for_device = NULL, \
+                 wait_resume_status = NULL, \
+                 ready_at = NULL, \
+                 doing_since = NULL, \
+                 version = version + 1, \
+                 updated_at = ?3 \
+             WHERE id = ?1 AND wait_for_device = ?4",
+            params![row.id.as_str(), final_reason, now, device.as_str()],
+        )?;
+        if updated == 0 {
+            continue;
+        }
+
+        let lease_count: i64 = cx.db.query_row(
+            "SELECT COUNT(*) FROM leases WHERE task = ?1",
+            [row.id.as_str()],
+            |r| r.get(0),
+        )?;
+        if lease_count > 0 {
+            released_leases += usize::try_from(lease_count).unwrap_or(0);
+            crate::ops::leases::release_for_task(cx, &row.id, &row.board, actor)?;
+        }
+
+        if row.status == TaskStatus::Review {
+            crate::ops::runs::cancel_waiting_merge_runs_for_task(
+                cx,
+                &row.id,
+                actor,
+                &format!(
+                    "task {} moved from review to blocked because device {device} was revoked",
+                    row.id
+                ),
+            )?;
+        }
+
+        let mut payload = serde_json::json!({
+            "fields": fields,
+            "wait_for_device": null,
+            "previous_wait_for_device": device,
+            "cause": "device_revoked",
+            "auto": row.auto,
+        });
+        if row.status != TaskStatus::Blocked {
+            payload["from"] = serde_json::json!(row.status);
+            payload["to"] = serde_json::json!(TaskStatus::Blocked);
+        }
+        if let Some(reason) = set_reason {
+            payload["blocked_reason"] = serde_json::json!(reason);
+        }
+        cx.emit(
+            Some(&row.board),
+            actor,
+            EventType::TaskUpdated,
+            Some(&row.id),
+            payload,
+        )?;
+        blocked_count += 1;
+    }
+
+    Ok((blocked_count, released_leases))
 }

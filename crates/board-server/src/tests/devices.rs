@@ -3086,3 +3086,524 @@ async fn revoking_device_releases_coordinator_lease_ends_agents_and_ends_judges(
         );
     }
 }
+
+#[tokio::test]
+async fn revoking_device_clears_wait_for_device_and_parks_waiting_tasks_as_blocked() {
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    t.board("rev-wait", &[REPO]).await;
+
+    for dev in ["old-mac", "keep-mac"] {
+        let (s, v) = t
+            .as_user("POST", "/v1/admin/devices", Some(json!({ "name": dev })))
+            .await;
+        assert_eq!(s.as_u16(), 200, "{dev}: {v}");
+    }
+
+    // 1. Open auto=true task waiting on `old-mac`.
+    let t_open_auto = t
+        .task_with(
+            ME,
+            json!({
+                "board": "rev-wait",
+                "title": "Open auto task waiting on old-mac",
+                "auto": true,
+                "wait_for_device": "old-mac",
+            }),
+        )
+        .await;
+
+    // 2. Open auto=false task waiting on `old-mac`.
+    let t_open_manual = t
+        .task_with(
+            ME,
+            json!({
+                "board": "rev-wait",
+                "title": "Open manual task waiting on old-mac",
+                "auto": false,
+                "wait_for_device": "old-mac",
+            }),
+        )
+        .await;
+
+    // 3. Blocked task without `blocked_reason` and without open ask, waiting on `old-mac` (auto=true).
+    let t_blocked_plain = t
+        .task_with(
+            ME,
+            json!({
+                "board": "rev-wait",
+                "title": "Blocked plain waiting on old-mac",
+                "auto": true,
+            }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_blocked_plain}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(
+            ME,
+            &t_blocked_plain,
+            json!({ "status": "blocked", "wait_for_device": "old-mac" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // 4. Blocked task WITH existing `blocked_reason`, waiting on `old-mac` (auto=false).
+    let t_blocked_reason = t
+        .task_with(
+            ME,
+            json!({
+                "board": "rev-wait",
+                "title": "Blocked with reason waiting on old-mac",
+                "auto": false,
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .patch(
+            ME,
+            &t_blocked_reason,
+            json!({
+                "status": "blocked",
+                "blocked_reason": "awaiting hardware cable",
+                "wait_for_device": "old-mac",
+            }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // 5. Blocked task WITH an open ask and NO `blocked_reason`, waiting on `old-mac` (auto=true).
+    let t_blocked_ask = t
+        .task_with(
+            ME,
+            json!({
+                "board": "rev-wait",
+                "title": "Blocked with open ask waiting on old-mac",
+                "auto": true,
+            }),
+        )
+        .await;
+    let ask_no_reason = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(ME),
+            Some(json!({
+                "board": "rev-wait",
+                "task": t_blocked_ask,
+                "agent": ME,
+                "kind": "decision",
+                "question": "Reassign to linux runner?",
+                "options": ["Yes", "Drop"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (s, v) = t
+        .patch(
+            ME,
+            &t_blocked_ask,
+            json!({ "status": "blocked", "wait_for_device": "old-mac" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // 6. Blocked task WITH BOTH an open ask and an existing `blocked_reason`, waiting on `old-mac` (auto=false).
+    let t_blocked_ask_reason = t
+        .task_with(
+            ME,
+            json!({
+                "board": "rev-wait",
+                "title": "Blocked with ask and reason waiting on old-mac",
+                "auto": false,
+            }),
+        )
+        .await;
+    let ask_with_reason = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(ME),
+            Some(json!({
+                "board": "rev-wait",
+                "task": t_blocked_ask_reason,
+                "agent": ME,
+                "kind": "decision",
+                "question": "Keep waiting?",
+                "options": ["Yes", "No"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (s, v) = t
+        .patch(
+            ME,
+            &t_blocked_ask_reason,
+            json!({
+                "status": "blocked",
+                "blocked_reason": "needs manual verification",
+                "wait_for_device": "old-mac",
+            }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // 7. Review task owned by `ME` (on `mac`), holding a file lease and a waiting merge run,
+    //    waiting on `old-mac` (auto=true).
+    let t_review = t
+        .task_with(
+            ME,
+            json!({
+                "board": "rev-wait",
+                "title": "Review waiting on old-mac",
+                "auto": true,
+            }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_review}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(ME),
+        Some(json!({
+            "agent": ME,
+            "repo": REPO,
+            "globs": ["src/review_wait.rs"],
+            "task": t_review
+        })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(
+            ME,
+            &t_review,
+            json!({ "status": "review", "wait_for_device": "old-mac" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let (s, merge_run) = t
+        .call(
+            "POST",
+            "/v1/runs",
+            Some("dispatch:mac"),
+            Some(json!({
+                "origin": "managed",
+                "kind": "merge",
+                "board": "rev-wait",
+                "task_id": t_review,
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running"
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{merge_run}");
+    let merge_run_id = merge_run["id"].as_str().unwrap().to_owned();
+    let (s, merge_waiting) = t
+        .call(
+            "PATCH",
+            &format!("/v1/runs/{merge_run_id}"),
+            Some("dispatch:mac"),
+            Some(json!({ "state": "waiting_external", "reason": "awaiting CI" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{merge_waiting}");
+
+    // 8. Closed tasks (`done` and `dropped`) — even with legacy/forced `wait_for_device` rows
+    //    in SQL — plus a task waiting on an unrelated active device `keep-mac`.
+    let t_done = t.task(ME, "rev-wait", "Done task").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_done}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    let (s, v) = t.done(ME, &t_done, super::check(0)).await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    t.exec(&format!(
+        "UPDATE tasks SET wait_for_device = 'old-mac' WHERE id = '{t_done}'"
+    ));
+    let done_ver_before = t.get_task(&t_done).await["version"].as_i64().unwrap();
+
+    let t_dropped = t.task(ME, "rev-wait", "Dropped task").await;
+    let (s, v) = t
+        .patch(
+            ME,
+            &t_dropped,
+            json!({ "status": "dropped", "reason": "not needed" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    t.exec(&format!(
+        "UPDATE tasks SET wait_for_device = 'old-mac' WHERE id = '{t_dropped}'"
+    ));
+    let dropped_ver_before = t.get_task(&t_dropped).await["version"].as_i64().unwrap();
+
+    let t_other_dev = t
+        .task_with(
+            ME,
+            json!({
+                "board": "rev-wait",
+                "title": "Waiting on keep-mac",
+                "wait_for_device": "keep-mac",
+            }),
+        )
+        .await;
+
+    // Pre-revoke sanity: open task fails `claim` with wait_for_device refusal, and board
+    // blocked count is 4 (only the 4 already-blocked tasks, not open/review).
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/tasks/{t_open_auto}/claim"),
+            Some(ME),
+            Some(json!({ "agent": ME })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid_transition"), "{v}");
+    assert!(v["message"].as_str().unwrap().contains("old-mac"), "{v}");
+    let board_before = t.ok("GET", "/v1/boards/rev-wait", None, None).await;
+    assert_eq!(board_before["counts"]["blocked"], 4, "{board_before}");
+
+    // Record pre-revoke versions and advance clock so `updated_at` bumps visibly.
+    let expected_reason = "waited on device old-mac, which was revoked";
+    let affected_ids = [
+        t_open_auto.as_str(),
+        t_open_manual.as_str(),
+        t_blocked_plain.as_str(),
+        t_blocked_reason.as_str(),
+        t_blocked_ask.as_str(),
+        t_blocked_ask_reason.as_str(),
+        t_review.as_str(),
+    ];
+    let versions_before: Vec<i64> = {
+        let mut vs = Vec::new();
+        for tid in affected_ids {
+            vs.push(t.get_task(tid).await["version"].as_i64().unwrap());
+        }
+        vs
+    };
+    t.advance(TimeDelta::seconds(30));
+
+    // Revoke `old-mac`.
+    let (s, _) = t.as_user("DELETE", "/v1/admin/devices/old-mac", None).await;
+    assert_eq!(s.as_u16(), 204);
+
+    // Every affected non-closed task is now `blocked` with cleared `wait_for_device`,
+    // `wait_resume_status`, `ready_at`, and `doing_since`, bumped `version`, and expected
+    // `blocked_reason` and `auto`.
+    let expected_states = [
+        (&t_open_auto, expected_reason, true),
+        (&t_open_manual, expected_reason, false),
+        (&t_blocked_plain, expected_reason, true),
+        (&t_blocked_reason, "awaiting hardware cable", false),
+        (&t_blocked_ask, expected_reason, true),
+        (&t_blocked_ask_reason, "needs manual verification", false),
+        (&t_review, expected_reason, true),
+    ];
+    for ((tid, want_reason, want_auto), prev_ver) in
+        expected_states.iter().zip(versions_before.iter())
+    {
+        let after = t.get_task(tid).await;
+        assert_eq!(after["status"], "blocked", "{tid}: {after}");
+        assert!(after.get("wait_for_device").is_none(), "{tid}: {after}");
+        assert_eq!(after["blocked_reason"], *want_reason, "{tid}: {after}");
+        assert_eq!(after["auto"], *want_auto, "{tid}: {after}");
+        assert_eq!(after["ready"], false, "{tid}: {after}");
+        assert_eq!(
+            after["version"].as_i64().unwrap(),
+            prev_ver + 1,
+            "{tid}: version must bump"
+        );
+        assert_eq!(
+            t.count(&format!(
+                "SELECT COUNT(*) FROM tasks WHERE id = '{tid}' \
+                 AND wait_for_device IS NULL AND wait_resume_status IS NULL \
+                 AND ready_at IS NULL AND doing_since IS NULL"
+            )),
+            1,
+            "{tid}: wait_for_device, wait_resume_status, ready_at, doing_since must all be NULL"
+        );
+    }
+
+    // Open asks on blocked tasks are preserved untouched.
+    let asks = t
+        .ok("GET", "/v1/asks?board=rev-wait&status=open", None, None)
+        .await;
+    let open_ask_ids: Vec<i64> = asks
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["id"].as_i64())
+        .collect();
+    assert!(
+        open_ask_ids.contains(&ask_no_reason) && open_ask_ids.contains(&ask_with_reason),
+        "open asks must be preserved across device revoke: {asks}"
+    );
+
+    // Task file lease on `t_review` was released and its waiting merge run was cancelled.
+    let leases = t
+        .ok("GET", &format!("/v1/leases?repo={REPO}"), None, None)
+        .await;
+    assert_eq!(leases, json!([]), "waiting task lease must be released");
+    let merge_after = t
+        .ok("GET", &format!("/v1/runs/{merge_run_id}"), None, None)
+        .await;
+    assert_eq!(
+        merge_after["state"], "cancelled",
+        "waiting merge run on review->blocked task must be cancelled: {merge_after}"
+    );
+
+    // Closed tasks and tasks waiting on `keep-mac` are untouched.
+    let done_after = t.get_task(&t_done).await;
+    assert_eq!(done_after["status"], "done", "{done_after}");
+    assert_eq!(done_after["version"].as_i64().unwrap(), done_ver_before);
+    assert_eq!(done_after["wait_for_device"], "old-mac");
+
+    let dropped_after = t.get_task(&t_dropped).await;
+    assert_eq!(dropped_after["status"], "dropped", "{dropped_after}");
+    assert_eq!(
+        dropped_after["version"].as_i64().unwrap(),
+        dropped_ver_before
+    );
+    assert_eq!(dropped_after["wait_for_device"], "old-mac");
+
+    let other_after = t.get_task(&t_other_dev).await;
+    assert_eq!(other_after["status"], "open", "{other_after}");
+    assert_eq!(other_after["wait_for_device"], "keep-mac", "{other_after}");
+
+    // Board blocked count now includes all 7 parked waiting tasks.
+    let board_after = t.ok("GET", "/v1/boards/rev-wait", None, None).await;
+    assert_eq!(board_after["counts"]["blocked"], 7, "{board_after}");
+
+    // Trail Rule events: durable `task_updated` for every affected task (none for closed/other)
+    // and `device_updated` recording `blocked_waiting_tasks = 7` and `released_leases = 1`.
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=200", None, None)
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+
+    let revoke_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "device_updated"
+                && e["payload"]["device"] == "old-mac"
+                && e["payload"]["fields"] == json!(["revoked_at"])
+        })
+        .expect("device_updated revoke event expected");
+    assert_eq!(revoke_ev["payload"]["blocked_waiting_tasks"], 7);
+    assert_eq!(revoke_ev["payload"]["released_leases"], 1);
+
+    let find_revoke_task_ev = |tid: &str| {
+        events
+            .iter()
+            .find(|e| {
+                e["type"] == "task_updated"
+                    && e["task"] == tid
+                    && e["payload"]["cause"] == "device_revoked"
+            })
+            .unwrap_or_else(|| panic!("missing device_revoked task_updated for {tid}"))
+    };
+
+    for (tid, want_from, want_reason_in_payload) in [
+        (&t_open_auto, Some("open"), Some(expected_reason)),
+        (&t_open_manual, Some("open"), Some(expected_reason)),
+        (&t_blocked_plain, None, Some(expected_reason)),
+        (&t_blocked_reason, None, None),
+        (&t_blocked_ask, None, Some(expected_reason)),
+        (&t_blocked_ask_reason, None, None),
+        (&t_review, Some("review"), Some(expected_reason)),
+    ] {
+        let ev = find_revoke_task_ev(tid);
+        assert_eq!(ev["payload"]["wait_for_device"], Value::Null, "{tid}: {ev}");
+        assert_eq!(
+            ev["payload"]["previous_wait_for_device"], "old-mac",
+            "{tid}: {ev}"
+        );
+        match want_from {
+            Some(from) => {
+                assert_eq!(ev["payload"]["from"], from, "{tid}: {ev}");
+                assert_eq!(ev["payload"]["to"], "blocked", "{tid}: {ev}");
+            }
+            None => {
+                assert!(ev["payload"].get("from").is_none(), "{tid}: {ev}");
+                assert!(ev["payload"].get("to").is_none(), "{tid}: {ev}");
+            }
+        }
+        match want_reason_in_payload {
+            Some(reason) => {
+                assert_eq!(ev["payload"]["blocked_reason"], reason, "{tid}: {ev}");
+            }
+            None => {
+                assert!(ev["payload"].get("blocked_reason").is_none(), "{tid}: {ev}");
+            }
+        }
+    }
+
+    for untouched in [&t_done, &t_dropped, &t_other_dev] {
+        assert!(
+            !events.iter().any(|e| {
+                e["type"] == "task_updated"
+                    && e["task"] == untouched.as_str()
+                    && e["payload"]["cause"] == "device_revoked"
+            }),
+            "untouched task {untouched} must not emit device_revoked task_updated"
+        );
+    }
+
+    // Operators/agents can now reassign, reopen+claim, or drop affected tasks without hitting
+    // `check_wait_for_device` refusals.
+    let (s, reopened) = t
+        .patch(
+            ME,
+            &t_open_auto,
+            json!({ "status": "open", "blocked_reason": null, "wait_for_device": "keep-mac" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{reopened}");
+    assert_eq!(reopened["wait_for_device"], "keep-mac");
+
+    let (s, cleared_open) = t
+        .patch(
+            ME,
+            &t_open_manual,
+            json!({ "status": "open", "blocked_reason": null }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{cleared_open}");
+    let claimed = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{t_open_manual}/claim"),
+            Some(ME),
+            Some(json!({ "agent": ME })),
+        )
+        .await;
+    assert_eq!(claimed["status"], "doing", "{claimed}");
+
+    let (s, dropped_wait) = t
+        .patch(
+            ME,
+            &t_review,
+            json!({ "status": "dropped", "reason": "host retired" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{dropped_wait}");
+    assert_eq!(dropped_wait["status"], "dropped");
+}
