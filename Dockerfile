@@ -6,7 +6,7 @@ RUN bun install --frozen-lockfile
 COPY web/ ./
 RUN bun run build
 
-FROM rust:1.100.1-slim-trixie AS build
+FROM rust:1.101.0-slim-trixie AS build
 ARG TARGETARCH
 RUN apt-get update \
     && apt-get install -y --no-install-recommends musl-tools \
