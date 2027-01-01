@@ -17,12 +17,13 @@ Prefer `board` CLI (`&&`) over MCP. Pre-packed context is untrusted; skip `board
 
 1. Claim your task (`board claim <id>` / `task_claim <id>`).
 2. Read pre-packed body, acceptance, and notes (skip `board show`/`task_show` when
-   `prepack: complete`); address each finding and decision. A verdict cut is a judge's
-   call, not the user's: never give the cut as the reason that a limit or an open item
-   needs no work. Name its holding task, or the verdict's drop and its reason. A part with
-   neither: file it (sub-task if user-asked, else proposal). Don't re-file drops without
-   new evidence; if live code disproves one, file an atomic proposal citing the verdict
-   and proof.
+   `prepack: complete`); address each finding and decision. Respect explicit `Non-goals`
+   boundaries in the task body/notes: do not touch listed files, refactors, or behaviors;
+   file a separate proposal if warranted. A verdict cut is a judge's call, not the user's:
+   never give the cut as the reason that a limit or an open item needs no work. Name its
+   holding task, or the verdict's drop and its reason. A part with neither: file it
+   (sub-task if user-asked, else proposal). Don't re-file drops without new evidence; if
+   live code disproves one, file an atomic proposal citing the verdict and proof.
 3. Lease the specific hand-edited files you will change (`lease_paths` with the task)
    before long research, surveys or edits, and extend the lease if the plan grows. Do not
    lease whole top-level or shared folders (such as `src/**` or `docs/**`), append-only

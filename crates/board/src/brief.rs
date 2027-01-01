@@ -2243,4 +2243,36 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn worker_brief_respects_non_goals_boundaries_within_char_cap() {
+        for include_t3_settle in [true, false] {
+            let worker_raw = worker_brief_with_options(
+                &board(),
+                &task(1000),
+                WORKER_CLOSER,
+                WorkerBriefOptions {
+                    include_climbs: false,
+                    include_revisits: false,
+                    include_t3_settle,
+                },
+            );
+            let worker_chars = worker_raw.chars().count();
+            assert!(
+                worker_chars <= WORKER_BRIEF_CHARS_MAX,
+                "worker brief (t3={include_t3_settle}) has {worker_chars} chars > {WORKER_BRIEF_CHARS_MAX}"
+            );
+            let worker = flat(&worker_raw);
+            for rule in [
+                "Respect explicit `Non-goals` boundaries in the task body/notes",
+                "do not touch listed files, refactors, or behaviors",
+                "file a separate proposal if warranted",
+            ] {
+                assert!(
+                    worker.contains(rule),
+                    "worker brief (t3={include_t3_settle}) missing {rule:?}: {worker}"
+                );
+            }
+        }
+    }
 }
