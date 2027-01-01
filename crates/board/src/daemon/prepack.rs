@@ -360,15 +360,12 @@ pub(crate) fn format_goal_context_with_dropped(
         {
             let _ = writeln!(section, "Summary: {}", one_line(summary, 300));
         }
-        let notes_budget = GOAL_LAST_DONE_BUDGET
-            .saturating_sub(section.chars().count())
-            .max(300);
-        write_notes_preserving_key_kinds(
+        let notes_budget = GOAL_LAST_DONE_BUDGET.saturating_sub(section.chars().count());
+        write_goal_last_done_notes(
             &mut section,
             &task.id,
             &detail.notes,
             &detail.handles,
-            MAX_PLAIN_NOTES_BATCH,
             notes_budget,
         );
         out.push_str(&section);
@@ -473,8 +470,8 @@ pub(crate) fn format_goal_context_with_dropped(
         .filter(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Dropped))
         .collect();
     open_sorted.sort_by(|a, b| {
-        status_rank(a.status)
-            .cmp(&status_rank(b.status))
+        goal_status_rank(a.status)
+            .cmp(&goal_status_rank(b.status))
             .then_with(|| a.priority.cmp(&b.priority))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -2359,6 +2356,356 @@ fn write_notes_preserving_key_kinds(
     false
 }
 
+fn is_goal_review_note(note: &Note) -> bool {
+    let trimmed = note.text.trim_start();
+    trimmed
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("goal review:"))
+}
+
+fn is_cut_dropped_note(note: &Note) -> bool {
+    !board_proto::extract_dropped_verdict_cuts(&note.text).is_empty()
+        || note.text.to_ascii_lowercase().contains("cut: dropped")
+}
+
+/// Clips a `cut: dropped` note to `max_chars` while keeping dropped `cut:` lines visible
+/// even when they appear after a long `verdict:` preamble.
+fn clip_cut_dropped_note_text(text: &str, max_chars: usize) -> (String, bool) {
+    if text.chars().count() <= max_chars {
+        return (text.to_owned(), false);
+    }
+    let mut cut_lines = board_proto::extract_dropped_verdict_cuts(text);
+    if cut_lines.is_empty() {
+        cut_lines = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.to_ascii_lowercase().contains("cut: dropped"))
+            .map(str::to_owned)
+            .collect();
+    }
+    if cut_lines.is_empty() {
+        return truncate_chars_flag(text, max_chars);
+    }
+    let (plain_clip, _) = truncate_chars_flag(text, max_chars);
+    if cut_lines.iter().all(|line| plain_clip.contains(line)) {
+        return (plain_clip, true);
+    }
+
+    let cuts_joined = cut_lines.join("\n");
+    let cuts_len = cuts_joined.chars().count();
+    let sep = " … ";
+    let sep_len = sep.chars().count();
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if !first_line.is_empty() && first_line != cut_lines[0] && cuts_len + sep_len + 16 <= max_chars
+    {
+        let head_budget = max_chars - cuts_len - sep_len;
+        let head: String = first_line.chars().take(head_budget).collect();
+        let head = head.trim_end();
+        return (format!("{head}{sep}{cuts_joined}"), true);
+    }
+    (truncate_chars_flag(&cuts_joined, max_chars).0, true)
+}
+
+/// Writes `Last finished task` notes for `RunKind::Goal` strictly within `budget` chars.
+///
+/// Unlike `write_notes_preserving_key_kinds` (used by Worker, Review, Verdict, and Triage
+/// prepack where every decision/finding must remain visible), Goal prepack shares a strict
+/// total budget across five sections (`GOAL_LAST_DONE_BUDGET` = 1,500 chars). When all
+/// candidate notes fit unmodified within `budget`, they are rendered in chronological order.
+/// Otherwise notes are prioritized for Goal review:
+/// 0. `goal review:` notes (Step 2 idempotency)
+/// 1. `cut: dropped` / dropped-cut verdict notes (Step 3 audit)
+/// 2. Newest remaining `decision` note (e.g. final `review: pass`)
+/// 3. Other `decision` / `finding` notes (newest first)
+/// 4. Plain notes (newest first, up to `MAX_PLAIN_NOTES_BATCH`)
+///
+/// Essential notes (tiers 0–2) share the budget via water-filling so no single long note
+/// can starve `goal review:` or `cut: dropped`; any clipped or omitted note emits an
+/// explicit `board show <id> --detailed` pointer.
+fn write_goal_last_done_notes(
+    out: &mut String,
+    task_id: &TaskId,
+    notes: &[Note],
+    handles: &BTreeMap<String, String>,
+    budget: usize,
+) {
+    if notes.is_empty() || budget == 0 {
+        return;
+    }
+
+    const MIN_NOTE_TEXT_CHARS: usize = 40;
+    let is_key = |k: NoteKind| matches!(k, NoteKind::Decision | NoteKind::Finding);
+    let key_count = notes.iter().filter(|n| is_key(n.kind)).count();
+
+    struct GoalNote {
+        idx: usize,
+        tier: u8,
+        key: bool,
+        cut_dropped: bool,
+        prefix: String,
+        prefix_chars: usize,
+        trimmed_text: String,
+        capped_text: String,
+        capped_clipped: bool,
+        full_line_chars: usize,
+        min_line_chars: usize,
+    }
+
+    // Identify the newest `Decision` note that is not already a `goal review:` or
+    // `cut: dropped` note (typically the final `review: pass` or closing decision).
+    let newest_decision_idx = notes
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, n)| {
+            n.kind == NoteKind::Decision && !is_goal_review_note(n) && !is_cut_dropped_note(n)
+        })
+        .map(|(idx, _)| idx);
+
+    // Keep all key notes, all `goal review:`/`cut: dropped` notes, plus the newest
+    // `MAX_PLAIN_NOTES_BATCH` plain notes as candidates.
+    let mut keep_candidate = vec![false; notes.len()];
+    for (idx, note) in notes.iter().enumerate() {
+        if is_key(note.kind) || is_goal_review_note(note) || is_cut_dropped_note(note) {
+            keep_candidate[idx] = true;
+        }
+    }
+    let mut plain_kept = 0usize;
+    for idx in (0..notes.len()).rev() {
+        if !keep_candidate[idx] && plain_kept < MAX_PLAIN_NOTES_BATCH {
+            keep_candidate[idx] = true;
+            plain_kept += 1;
+        }
+    }
+
+    let mut candidates: Vec<GoalNote> = Vec::new();
+    for (idx, note) in notes.iter().enumerate() {
+        if !keep_candidate[idx] {
+            continue;
+        }
+        let goal_review = is_goal_review_note(note);
+        let cut_dropped = is_cut_dropped_note(note);
+        let key = is_key(note.kind);
+        let tier = if goal_review {
+            0
+        } else if cut_dropped {
+            1
+        } else if newest_decision_idx == Some(idx) {
+            2
+        } else if key {
+            3
+        } else {
+            4
+        };
+        let by = resolve_handle(handles, note.agent.as_str());
+        let date = note.at.format("%Y-%m-%d %H:%MZ");
+        let prefix = format!("- [{date} {} {by}] ", note_kind_str(note.kind));
+        let prefix_chars = prefix.chars().count();
+        let trimmed_text = note.text.trim().to_owned();
+        let cap = if key || goal_review || cut_dropped {
+            MAX_KEY_NOTE_CHARS
+        } else {
+            MAX_PLAIN_NOTE_CHARS
+        };
+        let (capped_text, capped_clipped) = if cut_dropped && tier == 1 {
+            clip_cut_dropped_note_text(&trimmed_text, cap)
+        } else {
+            truncate_chars_flag(&trimmed_text, cap)
+        };
+        let full_line_chars = prefix_chars + capped_text.chars().count() + 1;
+        let min_line_chars = full_line_chars.min(prefix_chars + MIN_NOTE_TEXT_CHARS + 1);
+        candidates.push(GoalNote {
+            idx,
+            tier,
+            key,
+            cut_dropped,
+            prefix,
+            prefix_chars,
+            trimmed_text,
+            capped_text,
+            capped_clipped,
+            full_line_chars,
+            min_line_chars,
+        });
+    }
+
+    let format_header = |shown: usize, key_shown: usize| -> String {
+        if key_shown == key_count {
+            format!(
+                "Notes ({shown} shown of {}, all {key_count} decision/finding included):\n",
+                notes.len()
+            )
+        } else {
+            format!(
+                "Notes ({shown} shown of {}, {key_shown}/{key_count} decision/finding included):\n",
+                notes.len()
+            )
+        }
+    };
+    let format_footer = |omitted: usize| -> String {
+        if omitted > 0 {
+            format!(
+                "(truncated: {omitted} note(s) omitted; run `board show {task_id} --detailed` if needed)\n"
+            )
+        } else {
+            format!(
+                "(truncated: note(s) clipped; run `board show {task_id} --detailed` if needed)\n"
+            )
+        }
+    };
+
+    // Fast path: all candidates fit unmodified within `budget`.
+    let all_key_shown = candidates.iter().filter(|c| c.key).count();
+    let all_omitted = notes.len().saturating_sub(candidates.len());
+    let all_any_clipped = candidates.iter().any(|c| c.capped_clipped);
+    let fast_header = format_header(candidates.len(), all_key_shown);
+    let fast_footer = if all_omitted > 0 || all_any_clipped {
+        format_footer(all_omitted)
+    } else {
+        String::new()
+    };
+    let fast_total = fast_header.chars().count()
+        + candidates.iter().map(|c| c.full_line_chars).sum::<usize>()
+        + fast_footer.chars().count();
+    if fast_total <= budget {
+        out.push_str(&fast_header);
+        for c in &candidates {
+            out.push_str(&c.prefix);
+            out.push_str(&c.capped_text);
+            out.push('\n');
+        }
+        out.push_str(&fast_footer);
+        return;
+    }
+
+    // Bounded path: reserve exact upper-bound space for header and truncation footer.
+    let n = notes.len();
+    let max_header_chars =
+        format!("Notes ({n} shown of {n}, all {key_count} decision/finding included):\n")
+            .chars()
+            .count()
+            .max(
+                format!(
+                    "Notes ({n} shown of {n}, {key_count}/{key_count} decision/finding included):\n"
+                )
+                .chars()
+                .count(),
+            );
+    let max_footer_chars = format_footer(n)
+        .chars()
+        .count()
+        .max(format_footer(0).chars().count());
+    let overhead = max_header_chars + max_footer_chars;
+    if budget <= overhead {
+        let header = format_header(0, 0);
+        let footer = format_footer(n);
+        if header.chars().count() + footer.chars().count() <= budget {
+            out.push_str(&header);
+            out.push_str(&footer);
+        }
+        return;
+    }
+    let body_budget = budget - overhead;
+
+    // Priority order: lower tier first, then newer note (higher `idx`) first.
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| {
+        candidates[a]
+            .tier
+            .cmp(&candidates[b].tier)
+            .then_with(|| candidates[b].idx.cmp(&candidates[a].idx))
+    });
+
+    // 1. Reserve minimum space for essential notes (tiers 0..=2) so a single long note
+    //    never starves `goal review:`, `cut: dropped`, or the newest decision.
+    let mut alloc = vec![0usize; candidates.len()];
+    let mut essential: Vec<usize> = Vec::new();
+    let mut used = 0usize;
+    for &pos in &order {
+        if candidates[pos].tier > 2 {
+            continue;
+        }
+        let min_len = candidates[pos].min_line_chars;
+        if used + min_len <= body_budget {
+            alloc[pos] = min_len;
+            used += min_len;
+            essential.push(pos);
+        }
+    }
+
+    // 2. Water-fill remaining budget across essential notes that still want more chars.
+    let mut remaining = body_budget.saturating_sub(used);
+    while remaining > 0 {
+        let hungry: Vec<usize> = essential
+            .iter()
+            .copied()
+            .filter(|&pos| alloc[pos] < candidates[pos].full_line_chars)
+            .collect();
+        if hungry.is_empty() {
+            break;
+        }
+        let share = (remaining / hungry.len()).max(1);
+        for pos in hungry {
+            if remaining == 0 {
+                break;
+            }
+            let need = candidates[pos].full_line_chars - alloc[pos];
+            let give = need.min(share).min(remaining);
+            alloc[pos] += give;
+            remaining -= give;
+        }
+    }
+
+    // 3. Spend any leftover budget on remaining key notes (tier 3) and plain notes (tier 4).
+    for &pos in &order {
+        if candidates[pos].tier <= 2 || remaining == 0 {
+            continue;
+        }
+        let c = &candidates[pos];
+        if c.full_line_chars <= remaining {
+            alloc[pos] = c.full_line_chars;
+            remaining -= c.full_line_chars;
+        } else if (c.tier == 3 || alloc.iter().all(|&a| a == 0)) && remaining >= c.min_line_chars {
+            alloc[pos] = remaining;
+            break;
+        }
+    }
+
+    // Emit selected notes in chronological order (candidates are already sorted by `idx`).
+    let mut lines: Vec<String> = Vec::new();
+    let mut key_shown = 0usize;
+    let mut any_clipped = false;
+    for (pos, c) in candidates.iter().enumerate() {
+        let limit = alloc[pos];
+        if limit == 0 {
+            continue;
+        }
+        if c.key {
+            key_shown += 1;
+        }
+        let text_budget = limit.saturating_sub(c.prefix_chars + 1);
+        let (text, clipped) = if limit >= c.full_line_chars {
+            (c.capped_text.clone(), c.capped_clipped)
+        } else if c.cut_dropped && c.tier == 1 {
+            clip_cut_dropped_note_text(&c.trimmed_text, text_budget)
+        } else {
+            truncate_chars_flag(&c.trimmed_text, text_budget)
+        };
+        any_clipped |= clipped;
+        lines.push(format!("{}{text}\n", c.prefix));
+    }
+
+    let shown = lines.len();
+    let omitted = notes.len().saturating_sub(shown);
+    out.push_str(&format_header(shown, key_shown));
+    for line in lines {
+        out.push_str(&line);
+    }
+    if omitted > 0 || any_clipped {
+        out.push_str(&format_footer(omitted));
+    }
+}
+
 fn resolve_handle<'a>(handles: &'a BTreeMap<String, String>, agent: &'a str) -> &'a str {
     handles.get(agent).map(String::as_str).unwrap_or(agent)
 }
@@ -2381,6 +2728,16 @@ fn status_rank(status: TaskStatus) -> u8 {
         TaskStatus::Review => 1,
         TaskStatus::Open => 2,
         TaskStatus::Blocked => 3,
+        TaskStatus::Done | TaskStatus::Dropped => 4,
+    }
+}
+
+fn goal_status_rank(status: TaskStatus) -> u8 {
+    match status {
+        TaskStatus::Doing => 0,
+        TaskStatus::Review => 1,
+        TaskStatus::Blocked => 2,
+        TaskStatus::Open => 3,
         TaskStatus::Done | TaskStatus::Dropped => 4,
     }
 }
@@ -4943,7 +5300,8 @@ channel = "board"
             "open task parked on device must show wait_for_device: {text}"
         );
         assert!(
-            text.contains("- suite-4 [open p2] Regular open task\n"),
+            text.contains("- suite-4 [open p2] Regular open task\n")
+                || text.ends_with("- suite-4 [open p2] Regular open task"),
             "task without wait_for_device must omit device tag: {text}"
         );
 
@@ -5080,6 +5438,323 @@ channel = "board"
         assert!(
             !wrapped_review.contains("... [truncated]"),
             "review context with maxed requires must fit within REVIEW_PREPACKED_CONTEXT_CHARS_MAX"
+        );
+    }
+
+    #[test]
+    fn goal_context_bounds_last_done_notes_and_prioritizes_goal_review_cut_and_newest_decision() {
+        let now = ts("2026-12-31T12:00:00Z");
+        let mut board = make_board(vec!["github.com/o/r".to_owned()], now);
+        board.goal = "Goal sentence with concrete milestone details. ".repeat(60);
+
+        let big_done: Vec<Task> = (1..=25)
+            .map(|n| {
+                let mut t = make_task(
+                    &format!("factory-{n}"),
+                    &format!("Completed task {n} {}", "detail ".repeat(15)),
+                    TaskStatus::Done,
+                );
+                t.summary = Some("Merged pull request with detailed verification. ".repeat(5));
+                t
+            })
+            .collect();
+        let big_dropped: Vec<Task> = (26..=45)
+            .map(|n| {
+                let mut t = make_task(
+                    &format!("factory-{n}"),
+                    &format!("Dropped proposal {n} {}", "context ".repeat(15)),
+                    TaskStatus::Dropped,
+                );
+                t.updated_at = now - TimeDelta::days(1);
+                t
+            })
+            .collect();
+        let big_open: Vec<Task> = (46..=70)
+            .map(|n| {
+                let mut t = make_task(
+                    &format!("factory-{n}"),
+                    &format!("Open task {n} {}", "scope ".repeat(15)),
+                    if n == 70 {
+                        TaskStatus::Blocked
+                    } else {
+                        TaskStatus::Open
+                    },
+                );
+                if n == 70 {
+                    t.blocked_reason = Some("Waiting for external credential rotation".to_owned());
+                }
+                t
+            })
+            .collect();
+
+        // 1. Six large decision/finding notes on `last_done`, including a long `verdict:` note
+        //    with a trailing `cut: ..., dropped:` line, three large findings, a final
+        //    `review: pass` decision, and a `goal review:` decision.
+        let last_id = big_done[0].id.clone();
+        let notes_with_goal_review = vec![
+            Note {
+                id: 1,
+                task: last_id.clone(),
+                agent: "t3:verdict".parse().unwrap(),
+                kind: NoteKind::Decision,
+                text: format!(
+                    "verdict: accept — detailed rationale {}\ncut: legacy fan-out, dropped: low ROI",
+                    "r".repeat(1_000)
+                ),
+                at: now - TimeDelta::hours(6),
+            },
+            Note {
+                id: 2,
+                task: last_id.clone(),
+                agent: "t3:worker".parse().unwrap(),
+                kind: NoteKind::Finding,
+                text: format!("finding-alpha: {}", "a".repeat(1_200)),
+                at: now - TimeDelta::hours(5),
+            },
+            Note {
+                id: 3,
+                task: last_id.clone(),
+                agent: "t3:worker".parse().unwrap(),
+                kind: NoteKind::Finding,
+                text: format!("finding-beta: {}", "b".repeat(1_200)),
+                at: now - TimeDelta::hours(4),
+            },
+            Note {
+                id: 4,
+                task: last_id.clone(),
+                agent: "t3:worker".parse().unwrap(),
+                kind: NoteKind::Finding,
+                text: format!("finding-gamma: {}", "g".repeat(1_200)),
+                at: now - TimeDelta::hours(3),
+            },
+            Note {
+                id: 5,
+                task: last_id.clone(),
+                agent: "t3:reviewer".parse().unwrap(),
+                kind: NoteKind::Decision,
+                text: format!("review: pass — verified PR #999 {}", "p".repeat(1_100)),
+                at: now - TimeDelta::hours(2),
+            },
+            Note {
+                id: 6,
+                task: last_id.clone(),
+                agent: "t3:goal".parse().unwrap(),
+                kind: NoteKind::Decision,
+                text: format!("goal review: filed factory-100 {}", "z".repeat(900)),
+                at: now - TimeDelta::hours(1),
+            },
+        ];
+        let big_last = make_detail(big_done[0].clone(), notes_with_goal_review.clone(), vec![]);
+        let bounded = format_goal_context_with_dropped(
+            &board,
+            Some(&big_last),
+            &big_done,
+            &big_dropped,
+            Some(now - TimeDelta::days(14)),
+            &big_open,
+        );
+
+        let last_start = bounded
+            .find("\n### Last finished task (")
+            .expect("missing Last finished task section");
+        let last_end = bounded[last_start + 1..]
+            .find("\n### ")
+            .map(|rel| last_start + 1 + rel)
+            .unwrap_or(bounded.len());
+        let last_section = &bounded[last_start..last_end];
+        assert!(
+            last_section.chars().count() <= GOAL_LAST_DONE_BUDGET,
+            "Last finished task section exceeded GOAL_LAST_DONE_BUDGET ({} > {GOAL_LAST_DONE_BUDGET}):\n{last_section}",
+            last_section.chars().count()
+        );
+        assert!(
+            bounded.chars().count() <= SOFT_TOTAL_BUDGET,
+            "goal prepack with 6 large last_done notes exceeded SOFT_TOTAL_BUDGET ({} > {SOFT_TOTAL_BUDGET})",
+            bounded.chars().count()
+        );
+        let wrapped = crate::brief::append_prepacked_context(String::new(), &bounded);
+        assert!(
+            !wrapped.contains("... [truncated]"),
+            "goal prepack with 6 large last_done notes must not tail-truncate under PREPACKED_CONTEXT_CHARS_MAX"
+        );
+        assert!(
+            last_section.contains("goal review: filed factory-100"),
+            "goal review: note must survive bounding: {last_section}"
+        );
+        assert!(
+            last_section.contains("cut: legacy fan-out, dropped: low ROI"),
+            "cut: dropped verdict line must survive bounding: {last_section}"
+        );
+        assert!(
+            last_section.contains("review: pass — verified PR #999"),
+            "newest decision note must survive bounding: {last_section}"
+        );
+        assert!(
+            last_section.contains("board show factory-1 --detailed"),
+            "truncated last_done notes must emit --detailed pointer: {last_section}"
+        );
+        assert!(
+            !last_section.contains("finding-alpha:"),
+            "older non-essential findings must be omitted to stay within GOAL_LAST_DONE_BUDGET: {last_section}"
+        );
+        assert!(
+            wrapped.contains("factory-70 [blocked p2]")
+                && wrapped.contains("Waiting for external credential rotation"),
+            "blocked task in trailing Open/active section must survive intact: {wrapped}"
+        );
+
+        // 2. Live pre-goal-review case (no `goal review:` yet) with a standalone `cut: dropped`
+        //    note plus 5 large decision/finding notes still stays bounded and keeps both
+        //    `cut: dropped` and the newest `review: pass` decision.
+        let mut pre_goal_notes = notes_with_goal_review[1..5].to_vec();
+        pre_goal_notes.insert(
+            0,
+            Note {
+                id: 10,
+                task: last_id.clone(),
+                agent: "t3:verdict".parse().unwrap(),
+                kind: NoteKind::Decision,
+                text: format!(
+                    "cut: dropped redundant telemetry task — {}",
+                    "c".repeat(1_000)
+                ),
+                at: now - TimeDelta::hours(6),
+            },
+        );
+        let pre_goal_last = make_detail(big_done[0].clone(), pre_goal_notes, vec![]);
+        let pre_goal_ctx = format_goal_context_with_dropped(
+            &board,
+            Some(&pre_goal_last),
+            &big_done,
+            &big_dropped,
+            Some(now - TimeDelta::days(14)),
+            &big_open,
+        );
+        let pg_start = pre_goal_ctx
+            .find("\n### Last finished task (")
+            .expect("missing Last finished task section");
+        let pg_end = pre_goal_ctx[pg_start + 1..]
+            .find("\n### ")
+            .map(|rel| pg_start + 1 + rel)
+            .unwrap_or(pre_goal_ctx.len());
+        let pg_section = &pre_goal_ctx[pg_start..pg_end];
+        assert!(
+            pg_section.chars().count() <= GOAL_LAST_DONE_BUDGET,
+            "pre-goal Last finished task exceeded GOAL_LAST_DONE_BUDGET ({} > {GOAL_LAST_DONE_BUDGET})",
+            pg_section.chars().count()
+        );
+        assert!(
+            pg_section.contains("cut: dropped redundant telemetry task"),
+            "standalone cut: dropped note must survive bounding: {pg_section}"
+        );
+        assert!(
+            pg_section.contains("review: pass — verified PR #999"),
+            "newest decision note must survive bounding: {pg_section}"
+        );
+        assert!(
+            pg_section.contains("board show factory-1 --detailed"),
+            "truncated pre-goal notes must emit --detailed pointer: {pg_section}"
+        );
+        assert!(
+            !crate::brief::append_prepacked_context(String::new(), &pre_goal_ctx)
+                .contains("... [truncated]"),
+            "pre-goal context with 5 large notes must not tail-truncate"
+        );
+
+        // 3. Non-goal check: `write_notes_preserving_key_kinds` (used by Worker/Review/Verdict/
+        //    Triage) still includes every decision/finding note intact.
+        let mut preserved = String::new();
+        write_notes_preserving_key_kinds(
+            &mut preserved,
+            &last_id,
+            &notes_with_goal_review,
+            &BTreeMap::new(),
+            MAX_PLAIN_NOTES_BATCH,
+            GOAL_LAST_DONE_BUDGET,
+        );
+        for needle in [
+            "cut: legacy fan-out, dropped: low ROI",
+            "finding-alpha:",
+            "finding-beta:",
+            "finding-gamma:",
+            "review: pass — verified PR #999",
+            "goal review: filed factory-100",
+        ] {
+            assert!(
+                preserved.contains(needle),
+                "write_notes_preserving_key_kinds must keep `{needle}` for non-Goal prepack: {preserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn goal_context_ranks_blocked_ahead_of_open_even_with_twenty_plus_open_tasks() {
+        let now = ts("2026-12-31T12:00:00Z");
+        let board = make_board(vec!["github.com/o/r".to_owned()], now);
+
+        let mut tasks: Vec<Task> = (1..=25)
+            .map(|n| {
+                let mut t = make_task(
+                    &format!("factory-{n}"),
+                    &format!("Plain open backlog task {n}"),
+                    TaskStatus::Open,
+                );
+                if n <= 5 {
+                    t.priority = Priority::P1;
+                }
+                t
+            })
+            .collect();
+
+        let doing = make_task("factory-90", "Active worker task", TaskStatus::Doing);
+        let review = make_task("factory-91", "PR awaiting review", TaskStatus::Review);
+
+        let mut blocked_p3 = make_task("factory-92", "Low-prio blocked task", TaskStatus::Blocked);
+        blocked_p3.priority = Priority::P3;
+        blocked_p3.blocked_reason = Some("Waiting on user design choice".to_owned());
+
+        let mut blocked_p1 = make_task("factory-93", "Urgent blocked task", TaskStatus::Blocked);
+        blocked_p1.priority = Priority::P1;
+        blocked_p1.blocked_reason = Some("Missing production secret".to_owned());
+
+        tasks.push(blocked_p3);
+        tasks.push(blocked_p1);
+        tasks.push(review);
+        tasks.push(doing);
+
+        let text = format_goal_context_with_dropped(&board, None, &[], &[], None, &tasks);
+
+        let pos_doing = text
+            .find("factory-90 [doing p2] Active worker task")
+            .expect("doing task missing");
+        let pos_review = text
+            .find("factory-91 [review p2] PR awaiting review")
+            .expect("review task missing");
+        let pos_blocked_p1 = text
+            .find("factory-93 [blocked p1] Urgent blocked task — Missing production secret")
+            .expect("blocked p1 task with reason missing");
+        let pos_blocked_p3 = text
+            .find("factory-92 [blocked p3] Low-prio blocked task — Waiting on user design choice")
+            .expect("blocked p3 task with reason missing");
+        let pos_open_p1 = text
+            .find("factory-1 [open p1] Plain open backlog task 1")
+            .expect("open p1 task missing");
+
+        assert!(
+            pos_doing < pos_review
+                && pos_review < pos_blocked_p1
+                && pos_blocked_p1 < pos_blocked_p3
+                && pos_blocked_p3 < pos_open_p1,
+            "expected Doing -> Review -> Blocked (by priority) -> Open ordering:\n{text}"
+        );
+        assert!(
+            text.chars().count() <= SOFT_TOTAL_BUDGET,
+            "goal prepack exceeded SOFT_TOTAL_BUDGET"
+        );
+        assert!(
+            !crate::brief::append_prepacked_context(String::new(), &text)
+                .contains("... [truncated]"),
+            "goal prepack with 25+ open/blocked tasks must not tail-truncate"
         );
     }
 }
