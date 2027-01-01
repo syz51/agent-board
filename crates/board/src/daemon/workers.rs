@@ -156,17 +156,4 @@ impl Daemon {
             .await?;
         Ok(())
     }
-
-    /// [`host_folder`] on this device, paired with the matched repo key when any.
-    #[allow(dead_code)]
-    pub(super) fn host_project(&self, board: &Board) -> Result<(Option<String>, PathBuf)> {
-        self.check_host_project(board)
-            .map_err(|missing| anyhow::anyhow!("{}", missing.detail()))
-    }
-
-    /// [`host_folder`] on this device.
-    #[allow(dead_code)]
-    pub(super) fn host_folder(&self, board: &Board) -> Result<PathBuf> {
-        self.host_project(board).map(|(_, project)| project)
-    }
 }

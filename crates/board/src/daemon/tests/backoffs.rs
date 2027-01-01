@@ -2463,6 +2463,216 @@ async fn pull_dispatch_missing_project_writes_trail_hold_and_warning_then_clears
     );
 }
 
+#[tokio::test]
+async fn pull_dispatch_hold_persists_across_restart_dedups_per_cause_and_reemits_after_hold_kept() {
+    use crate::interactive_host::{InteractiveHost, RunningBatch, SessionInfo};
+    use crate::runner::FakeRunner;
+    use futures_util::future::BoxFuture;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleT3Host {
+        fail_listing: AtomicBool,
+    }
+
+    impl InteractiveHost for ToggleT3Host {
+        fn kind(&self) -> &'static str {
+            "t3"
+        }
+        fn agent_source(&self) -> AgentSource {
+            AgentSource::T3
+        }
+        fn native_id_key(&self) -> &'static str {
+            "t3_thread_id"
+        }
+        fn session_info<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<crate::interactive_host::RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn running_sessions_batch<'a>(
+            &'a self,
+            _: &'a [&'a Path],
+        ) -> BoxFuture<'a, Option<RunningBatch>> {
+            let fail = self.fail_listing.load(Ordering::SeqCst);
+            Box::pin(async move {
+                Some(RunningBatch {
+                    sessions: BTreeSet::new(),
+                    unread: if fail {
+                        vec!["t3 list failed: connection refused".to_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                    holds: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let t0: Timestamp = "2026-12-22T11:00:00Z".parse().unwrap();
+
+    let handbook: BoardSlug = "handbook".parse().unwrap();
+    let repo = "github.com/acme/handbook";
+    let board_json = serde_json::json!({
+        "slug": handbook,
+        "title": "Handbook",
+        "goal": "",
+        "repos": [repo],
+        "status": "active",
+        "autopilot": true,
+        "coordinator": null,
+        "home_devices": ["test-mac"],
+        "counts": {
+            "open": 1, "doing": 0, "blocked": 0, "review": 0,
+            "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+        },
+        "open_asks": 0,
+        "created_at": t0.to_rfc3339(),
+        "updated_at": t0.to_rfc3339(),
+    });
+    {
+        let mut responses = srv.responses.lock().unwrap();
+        responses.insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([board_json])),
+        );
+        responses.insert(
+            ("GET".to_owned(), "/v1/usage".to_owned()),
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"code": "not_found", "message": "none", "next": "none"}),
+            ),
+        );
+        responses.insert(
+            ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "claimed": [],
+                    "holds_summary": [{
+                        "reason": "repo",
+                        "count": 1,
+                        "detail": "device lacks repo \"github.com/acme/handbook\""
+                    }]
+                }),
+            ),
+        );
+        responses.insert(
+            ("GET".to_owned(), "/v1/devices/test-mac/wakes".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        responses.insert(
+            ("GET".to_owned(), "/v1/agents".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+    }
+
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let mut cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some("test-mac".parse().unwrap()),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    cfg.projects
+        .insert("github.com/acme/other".to_owned(), other_dir);
+    cfg.save(&home).unwrap();
+
+    let host = Arc::new(ToggleT3Host {
+        fail_listing: AtomicBool::new(false),
+    });
+    let build_daemon = || {
+        srv.make_daemon(&home, cfg.clone(), UsageSource::Server)
+            .with_runner(FakeRunner::new("t3"))
+            .with_interactive_host(Some(Arc::clone(&host) as Arc<dyn InteractiveHost>))
+    };
+
+    let holds_path = home.state_dir().join("device-holds.jsonl");
+    let read_missing_project_holds = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&holds_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["kind"] == "missing_project")
+            .collect()
+    };
+
+    // 1. Initial reconcile writes 1 Trail Rule hold line and persists `state.holds` to daemon.db.
+    let mut daemon = build_daemon();
+    daemon.reconcile(t0).await.unwrap();
+    let held = read_missing_project_holds();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["unread"], serde_json::json!([]));
+
+    // Same-process reconcile 1m later writes no duplicate.
+    daemon.reconcile(t0 + TimeDelta::minutes(1)).await.unwrap();
+    assert_eq!(read_missing_project_holds().len(), 1);
+
+    // 2. Restarting the daemon reloads persisted `state.holds` and writes no second record.
+    drop(daemon);
+    let mut restarted = build_daemon();
+    restarted
+        .reconcile(t0 + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_missing_project_holds().len(),
+        1,
+        "restarted daemon must deduplicate persisted state.holds"
+    );
+
+    // 3. When the interactive host fails listing (`unread` non-empty), the hold gets a distinct
+    //    per-cause line (`unread` populated) and deduplicates repeats under that cause.
+    host.fail_listing.store(true, Ordering::SeqCst);
+    let t_unread = t0 + TimeDelta::minutes(3);
+    restarted.reconcile(t_unread).await.unwrap();
+    restarted
+        .reconcile(t_unread + TimeDelta::minutes(1))
+        .await
+        .unwrap();
+    let held = read_missing_project_holds();
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert_eq!(held[0]["unread"], serde_json::json!([]));
+    assert_eq!(held[1]["unread"].as_array().unwrap().len(), 1);
+
+    // 4. Once `HOLD_KEPT` (7 days) elapses, `Daemon::reconcile` prunes expired `state.holds`
+    //    entries and writes a fresh Trail Rule record.
+    host.fail_listing.store(false, Ordering::SeqCst);
+    let after_week = t0 + HOLD_KEPT + TimeDelta::minutes(5);
+    restarted.reconcile(after_week).await.unwrap();
+    let held = read_missing_project_holds();
+    assert_eq!(
+        held.len(),
+        3,
+        "expected fresh hold line after HOLD_KEPT expiry: {held:?}"
+    );
+    assert_eq!(held[2]["unread"], serde_json::json!([]));
+
+    // A restart right after the post-HOLD_KEPT re-emission deduplicates the new entry too.
+    drop(restarted);
+    let mut restarted_after_week = build_daemon();
+    restarted_after_week
+        .reconcile(after_week + TimeDelta::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(read_missing_project_holds().len(), 3);
+}
+
 #[test]
 fn is_gh_auth_error_classifies_auth_failures_and_excludes_non_auth_errors() {
     // Positive: device-wide GitHub CLI auth errors.
