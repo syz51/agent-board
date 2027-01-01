@@ -6862,3 +6862,627 @@ async fn sleepable_host_stalled_while_continuously_awake_and_overdue_before_slee
         .unwrap();
     assert_eq!(job_c["state"], "failing", "{job_c:?}");
 }
+
+#[tokio::test]
+async fn sleepable_host_systemd_wake_reanchors_and_preserves_until_run_or_next_run_at() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.schedule_overdue_feedback = true;
+        c.defaults.device_stale_secs = 90;
+    });
+
+    for (name, sleepable) in [("linux-laptop", true), ("linux-runner", false)] {
+        let (st, v) = t
+            .as_user("POST", "/v1/admin/devices", Some(json!({ "name": name })))
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+        if sleepable {
+            let (st, v) = t
+                .as_user(
+                    "PATCH",
+                    &format!("/v1/admin/devices/{name}"),
+                    Some(json!({ "sleepable": true })),
+                )
+                .await;
+            assert!(st.is_success(), "{st} {v}");
+        }
+    }
+
+    let t0 = t.clock.now();
+    let stale_disk_next = t0 + TimeDelta::seconds(60);
+
+    // Seed healthy systemd user timers on both hosts before sleep (mirroring board-feedback-1921..1923).
+    for (host, sleepable) in [("linux-laptop", true), ("linux-runner", false)] {
+        let (st, v) = t
+            .as_user(
+                "POST",
+                &format!("/v1/hosts/{host}/health"),
+                Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": sleepable })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+        let (st, v) = t
+            .as_user(
+                "PUT",
+                &format!("/v1/devices/{host}/heartbeat"),
+                Some(json!({ "os": "linux", "arch": "x86_64" })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+        let (st, v) = t
+            .as_user(
+                "POST",
+                &format!("/v1/hosts/{host}/schedules"),
+                Some(json!({
+                    "source": "systemd",
+                    "jobs": [
+                        {
+                            "id": "user:config-sync.timer",
+                            "name": "config-sync.timer",
+                            "category": "sync",
+                            "enabled": true,
+                            "schedule_human": "Every 30m",
+                            "schedule_raw": "TimersCalendar={ OnCalendar=*:0/30 ; next_elapse=n/a }",
+                            "expected_interval_secs": 1800,
+                            "state": "ok",
+                            "last_run_at": iso(t0 - TimeDelta::minutes(20)),
+                            "last_exit_code": 0
+                        },
+                        {
+                            "id": "user:disk-space-alert.timer",
+                            "name": "disk-space-alert.timer",
+                            "category": "monitoring",
+                            "enabled": true,
+                            "schedule_human": "Every 10m",
+                            "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=10min ; next_elapse=1min }",
+                            "expected_interval_secs": 600,
+                            "state": "ok",
+                            "last_run_at": iso(t0 - TimeDelta::minutes(9)),
+                            "next_run_at": iso(stale_disk_next),
+                            "last_exit_code": 0
+                        },
+                        {
+                            "id": "user:fleet-hub-collect-host.timer",
+                            "name": "fleet-hub-collect-host.timer",
+                            "category": "monitoring",
+                            "enabled": true,
+                            "schedule_human": "Every 5m",
+                            "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=5min ; next_elapse=n/a }",
+                            "expected_interval_secs": 300,
+                            "state": "ok",
+                            "last_run_at": iso(t0 - TimeDelta::minutes(4)),
+                            "last_exit_code": 0
+                        },
+                        {
+                            "id": "user:calendar-future.timer",
+                            "name": "calendar-future.timer",
+                            "category": "maintenance",
+                            "enabled": true,
+                            "schedule_human": "Hourly",
+                            "schedule_raw": "TimersCalendar={ OnCalendar=hourly }",
+                            "expected_interval_secs": 3600,
+                            "state": "ok",
+                            "last_run_at": iso(t0 - TimeDelta::minutes(55)),
+                            "next_run_at": iso(t0 + TimeDelta::minutes(5)),
+                            "last_exit_code": 0
+                        }
+                    ]
+                })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+    }
+
+    // Both hosts go silent for 2 hours across every pre-sleep deadline + grace.
+    t.advance(TimeDelta::hours(2));
+
+    // On wake, heartbeat and health snapshot arrive BEFORE the post-wake systemd schedule report.
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/linux-laptop/heartbeat",
+            Some(json!({ "os": "linux", "arch": "x86_64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-laptop/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let pre_sched_sweep = t.sweep_health_feedback();
+    assert!(
+        pre_sched_sweep.filed.is_empty(),
+        "wake heartbeat/health before systemd schedule report must not file overdue: {pre_sched_sweep:?}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // 5s later, post-wake systemd schedule report arrives:
+    // - config-sync.timer: next_run_at=None, last_run_at unchanged
+    // - disk-space-alert.timer: stale pre-sleep next_run_at <= wake, last_run_at unchanged
+    // - fleet-hub-collect-host.timer: next_run_at=None, ran once right before sleep (still stale by wake)
+    // - calendar-future.timer: real future next_run_at > wake
+    t.advance(TimeDelta::seconds(5));
+    let wake = t.clock.now();
+    let calendar_future_next = wake + TimeDelta::minutes(45);
+    let pre_sleep_collect_run = t0 + TimeDelta::minutes(1);
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-laptop/schedules",
+            Some(json!({
+                "source": "systemd",
+                "jobs": [
+                    {
+                        "id": "user:config-sync.timer",
+                        "name": "config-sync.timer",
+                        "category": "sync",
+                        "enabled": true,
+                        "schedule_human": "Every 30m",
+                        "schedule_raw": "TimersCalendar={ OnCalendar=*:0/30 ; next_elapse=n/a }",
+                        "expected_interval_secs": 1800,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::minutes(20)),
+                        "last_exit_code": 0
+                    },
+                    {
+                        "id": "user:disk-space-alert.timer",
+                        "name": "disk-space-alert.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 10m",
+                        "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=10min ; next_elapse=0s }",
+                        "expected_interval_secs": 600,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::minutes(9)),
+                        "next_run_at": iso(stale_disk_next),
+                        "last_exit_code": 0
+                    },
+                    {
+                        "id": "user:fleet-hub-collect-host.timer",
+                        "name": "fleet-hub-collect-host.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 5m",
+                        "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=5min ; next_elapse=n/a }",
+                        "expected_interval_secs": 300,
+                        "state": "ok",
+                        "last_run_at": iso(pre_sleep_collect_run),
+                        "last_exit_code": 0
+                    },
+                    {
+                        "id": "user:calendar-future.timer",
+                        "name": "calendar-future.timer",
+                        "category": "maintenance",
+                        "enabled": true,
+                        "schedule_human": "Hourly",
+                        "schedule_raw": "TimersCalendar={ OnCalendar=hourly }",
+                        "expected_interval_secs": 3600,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::minutes(55)),
+                        "next_run_at": iso(calendar_future_next),
+                        "last_exit_code": 0
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let scheds = t
+        .ok("GET", "/v1/schedules?host=linux-laptop", None, None)
+        .await;
+    let jobs = scheds["jobs"].as_array().unwrap();
+    let by_id = |id: &str| {
+        jobs.iter()
+            .find(|j| j["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}: {jobs:?}"))
+    };
+    assert_eq!(by_id("user:config-sync.timer")["state"], "ok");
+    assert_eq!(
+        by_id("user:config-sync.timer")["next_run_at"],
+        iso(wake + TimeDelta::seconds(1800))
+    );
+    assert_eq!(by_id("user:disk-space-alert.timer")["state"], "ok");
+    assert_eq!(
+        by_id("user:disk-space-alert.timer")["next_run_at"],
+        iso(wake + TimeDelta::seconds(600))
+    );
+    assert_eq!(by_id("user:fleet-hub-collect-host.timer")["state"], "ok");
+    assert_eq!(
+        by_id("user:fleet-hub-collect-host.timer")["next_run_at"],
+        iso(wake + TimeDelta::seconds(300))
+    );
+    assert_eq!(by_id("user:calendar-future.timer")["state"], "ok");
+    assert_eq!(
+        by_id("user:calendar-future.timer")["next_run_at"],
+        iso(calendar_future_next)
+    );
+    assert_eq!(
+        t.count(
+            "SELECT run_count_observed_at FROM scheduled_jobs \
+             WHERE job_key = 'linux-laptop:systemd:user:config-sync.timer'"
+        ),
+        wake.timestamp_millis()
+    );
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_jobs \
+             WHERE job_key = 'linux-laptop:systemd:user:calendar-future.timer' \
+               AND run_count_observed_at IS NULL"
+        ),
+        1
+    );
+    assert!(t.sweep_health_feedback().filed.is_empty());
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Follow-up poll 60s later while awake (<= 90s device_stale_secs): next_run_at is still
+    // None/stale and last_run_at is unchanged (with ephemeral `; next_elapse=...` text drift).
+    // The re-anchored next_run_at values must be preserved without sliding forward.
+    t.advance(TimeDelta::seconds(60));
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/linux-laptop/heartbeat",
+            Some(json!({ "os": "linux", "arch": "x86_64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-laptop/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-laptop/schedules",
+            Some(json!({
+                "source": "systemd",
+                "jobs": [
+                    {
+                        "id": "user:config-sync.timer",
+                        "name": "config-sync.timer",
+                        "category": "sync",
+                        "enabled": true,
+                        "schedule_human": "Every 30m",
+                        "schedule_raw": "TimersCalendar={ OnCalendar=*:0/30 ; next_elapse=pending }",
+                        "expected_interval_secs": 1800,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::minutes(20)),
+                        "last_exit_code": 0
+                    },
+                    {
+                        "id": "user:disk-space-alert.timer",
+                        "name": "disk-space-alert.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 10m",
+                        "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=10min ; next_elapse=stale }",
+                        "expected_interval_secs": 600,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::minutes(9)),
+                        "next_run_at": iso(stale_disk_next),
+                        "last_exit_code": 0
+                    },
+                    {
+                        "id": "user:fleet-hub-collect-host.timer",
+                        "name": "fleet-hub-collect-host.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 5m",
+                        "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=5min ; next_elapse=pending }",
+                        "expected_interval_secs": 300,
+                        "state": "ok",
+                        "last_run_at": iso(pre_sleep_collect_run),
+                        "last_exit_code": 0
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let scheds2 = t
+        .ok("GET", "/v1/schedules?host=linux-laptop", None, None)
+        .await;
+    let jobs2 = scheds2["jobs"].as_array().unwrap();
+    let by_id2 = |id: &str| {
+        jobs2
+            .iter()
+            .find(|j| j["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}: {jobs2:?}"))
+    };
+    assert_eq!(by_id2("user:config-sync.timer")["state"], "ok");
+    assert_eq!(
+        by_id2("user:config-sync.timer")["next_run_at"],
+        iso(wake + TimeDelta::seconds(1800))
+    );
+    assert_eq!(by_id2("user:disk-space-alert.timer")["state"], "ok");
+    assert_eq!(
+        by_id2("user:disk-space-alert.timer")["next_run_at"],
+        iso(wake + TimeDelta::seconds(600))
+    );
+    assert_eq!(by_id2("user:fleet-hub-collect-host.timer")["state"], "ok");
+    assert_eq!(
+        by_id2("user:fleet-hub-collect-host.timer")["next_run_at"],
+        iso(wake + TimeDelta::seconds(300))
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Next poll at wake+120s:
+    // - config-sync.timer gets a real post-wake next_run_at -> clears synthetic anchor
+    // - disk-space-alert.timer runs (last_run_at advances, next_run_at=None) -> clears synthetic anchor
+    // - fleet-hub-collect-host.timer stays stalled (next_run_at=None, last_run_at unchanged)
+    t.advance(TimeDelta::seconds(60));
+    let real_config_next = wake + TimeDelta::seconds(900);
+    let disk_post_wake_run = wake + TimeDelta::seconds(115);
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/linux-laptop/heartbeat",
+            Some(json!({ "os": "linux", "arch": "x86_64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-laptop/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-laptop/schedules",
+            Some(json!({
+                "source": "systemd",
+                "jobs": [
+                    {
+                        "id": "user:config-sync.timer",
+                        "name": "config-sync.timer",
+                        "category": "sync",
+                        "enabled": true,
+                        "schedule_human": "Every 30m",
+                        "schedule_raw": "TimersCalendar={ OnCalendar=*:0/30 }",
+                        "expected_interval_secs": 1800,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::minutes(20)),
+                        "next_run_at": iso(real_config_next),
+                        "last_exit_code": 0
+                    },
+                    {
+                        "id": "user:disk-space-alert.timer",
+                        "name": "disk-space-alert.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 10m",
+                        "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=10min }",
+                        "expected_interval_secs": 600,
+                        "state": "ok",
+                        "last_run_at": iso(disk_post_wake_run),
+                        "last_exit_code": 0
+                    },
+                    {
+                        "id": "user:fleet-hub-collect-host.timer",
+                        "name": "fleet-hub-collect-host.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 5m",
+                        "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=5min ; next_elapse=n/a }",
+                        "expected_interval_secs": 300,
+                        "state": "ok",
+                        "last_run_at": iso(pre_sleep_collect_run),
+                        "last_exit_code": 0
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let scheds3 = t
+        .ok("GET", "/v1/schedules?host=linux-laptop", None, None)
+        .await;
+    let jobs3 = scheds3["jobs"].as_array().unwrap();
+    let by_id3 = |id: &str| {
+        jobs3
+            .iter()
+            .find(|j| j["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}: {jobs3:?}"))
+    };
+    assert_eq!(by_id3("user:config-sync.timer")["state"], "ok");
+    assert_eq!(
+        by_id3("user:config-sync.timer")["next_run_at"],
+        iso(real_config_next)
+    );
+    assert_eq!(by_id3("user:disk-space-alert.timer")["state"], "ok");
+    assert!(by_id3("user:disk-space-alert.timer")["next_run_at"].is_null());
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_jobs \
+             WHERE job_key IN ( \
+                 'linux-laptop:systemd:user:config-sync.timer', \
+                 'linux-laptop:systemd:user:disk-space-alert.timer' \
+             ) AND run_count_observed_at IS NULL"
+        ),
+        2
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Keep polling every 60s while continuously awake through wake+480s (> wake+300s+120s grace).
+    // Stalled fleet-hub-collect-host.timer must NOT slide its pinned deadline and MUST file overdue.
+    for _ in 0..6 {
+        t.advance(TimeDelta::seconds(60));
+        let (st, v) = t
+            .as_user(
+                "PUT",
+                "/v1/devices/linux-laptop/heartbeat",
+                Some(json!({ "os": "linux", "arch": "x86_64" })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+        let (st, v) = t
+            .as_user(
+                "POST",
+                "/v1/hosts/linux-laptop/health",
+                Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+        let (st, v) = t
+            .as_user(
+                "POST",
+                "/v1/hosts/linux-laptop/schedules",
+                Some(json!({
+                    "source": "systemd",
+                    "jobs": [{
+                        "id": "user:fleet-hub-collect-host.timer",
+                        "name": "fleet-hub-collect-host.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 5m",
+                        "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=5min ; next_elapse=n/a }",
+                        "expected_interval_secs": 300,
+                        "state": "ok",
+                        "last_run_at": iso(pre_sleep_collect_run),
+                        "last_exit_code": 0
+                    }]
+                })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+    }
+
+    let stalled = t
+        .ok("GET", "/v1/schedules?host=linux-laptop", None, None)
+        .await;
+    assert_eq!(stalled["jobs"][0]["state"], "overdue", "{stalled}");
+    assert_eq!(
+        stalled["jobs"][0]["next_run_at"],
+        iso(wake + TimeDelta::seconds(300))
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+
+    let fb_id: String = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item["feedback"]["signature"]
+                == "schedule:linux-laptop:systemd:user:fleet-hub-collect-host.timer"
+        })
+        .expect("feedback for stalled systemd timer")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(t.get_task(&fb_id).await["feedback"]["reports"], 1);
+
+    // Sleep 2h while fleet-hub-collect-host.timer is ALREADY overdue, then wake: must NOT
+    // re-anchor and must record a repeat report.
+    t.advance(TimeDelta::hours(2));
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/linux-laptop/heartbeat",
+            Some(json!({ "os": "linux", "arch": "x86_64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-laptop/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-laptop/schedules",
+            Some(json!({
+                "source": "systemd",
+                "jobs": [{
+                    "id": "user:fleet-hub-collect-host.timer",
+                    "name": "fleet-hub-collect-host.timer",
+                    "category": "monitoring",
+                    "enabled": true,
+                    "schedule_human": "Every 5m",
+                    "schedule_raw": "TimersMonotonic={ OnUnitActiveSec=5min ; next_elapse=n/a }",
+                    "expected_interval_secs": 300,
+                    "state": "ok",
+                    "last_run_at": iso(pre_sleep_collect_run),
+                    "last_exit_code": 0
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let still_overdue = t
+        .ok("GET", "/v1/schedules?host=linux-laptop", None, None)
+        .await;
+    assert_eq!(still_overdue["jobs"][0]["state"], "overdue");
+    assert_eq!(
+        still_overdue["jobs"][0]["next_run_at"],
+        iso(wake + TimeDelta::seconds(300))
+    );
+    assert_eq!(t.get_task(&fb_id).await["feedback"]["reports"], 2);
+
+    // Negative control: non-sleepable Linux runner waking after the same gap does NOT re-anchor
+    // and immediately files overdue feedback.
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/linux-runner/heartbeat",
+            Some(json!({ "os": "linux", "arch": "x86_64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-runner/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": false })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/linux-runner/schedules",
+            Some(json!({
+                "source": "systemd",
+                "jobs": [{
+                    "id": "user:config-sync.timer",
+                    "name": "config-sync.timer",
+                    "category": "sync",
+                    "enabled": true,
+                    "schedule_human": "Every 30m",
+                    "schedule_raw": "TimersCalendar={ OnCalendar=*:0/30 ; next_elapse=n/a }",
+                    "expected_interval_secs": 1800,
+                    "state": "ok",
+                    "last_run_at": iso(t0 - TimeDelta::minutes(20)),
+                    "last_exit_code": 0
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let runner_scheds = t
+        .ok("GET", "/v1/schedules?host=linux-runner", None, None)
+        .await;
+    assert_eq!(runner_scheds["jobs"][0]["state"], "overdue");
+    assert!(runner_scheds["jobs"][0]["next_run_at"].is_null());
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 2);
+}

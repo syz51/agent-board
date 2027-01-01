@@ -910,8 +910,13 @@ fn bound_launchd_next_run(
 /// `next_run_at`, and history timestamps, while still flagging jobs `overdue` if `runs` stops
 /// advancing for longer than `expected_interval_secs + grace`.
 ///
-/// Non-`launchd` sources (`systemd`, `t3`, etc.) provide authoritative timestamps and pass
-/// through unchanged.
+/// Non-`launchd` sources (`systemd`, `t3`, etc.) provide authoritative timestamps and normally
+/// pass through unchanged, except when a sleepable host resumes across a healthy job's deadline
+/// without a future `next_run_at` (e.g. a `systemd` timer reporting `next_run_at: None` or
+/// `<= reported_ms` on wake): in that case `next_run_at` is re-anchored to
+/// `reported_ms + expected_interval_secs` (tracked via `run_count_observed_at`) and preserved
+/// across subsequent polls until a new run, a real post-wake `next_run_at`, a schedule edit, or
+/// a non-healthy state arrives.
 #[allow(clippy::too_many_arguments)]
 fn resolve_schedule_timestamps(
     source: ScheduleSource,
@@ -938,10 +943,39 @@ fn resolve_schedule_timestamps(
             (None, Some(_)) => true,
             _ => false,
         };
+        let interval_ms = expected_secs
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1_000));
+        let (next_run_ms, run_count_observed_at) = if enabled
+            && wake_after_sleep
+            && let Some(iv) = interval_ms
+            && incoming_next_run_ms.is_none_or(|n| n <= reported_ms)
+            && ((!count_increased && !incoming_explains_run)
+                || incoming_last_run_ms.is_some_and(|l| l.saturating_add(iv) <= reported_ms))
+        {
+            (Some(reported_ms.saturating_add(iv)), Some(reported_ms))
+        } else if enabled
+            && !count_increased
+            && !incoming_explains_run
+            && matches!(
+                state,
+                ScheduleState::Ok | ScheduleState::NeverRun | ScheduleState::Running
+            )
+            && let Some(p) = prev
+            && p.enabled
+            && let (Some(obs), Some(prev_next)) = (p.run_count_observed_at, p.next_run_at)
+            && p.expected_interval_secs == expected_secs
+            && normalize_schedule_raw(&p.schedule_raw) == normalize_schedule_raw(schedule_raw)
+            && incoming_next_run_ms.is_none_or(|n| n <= obs)
+        {
+            (Some(prev_next), Some(obs))
+        } else {
+            (incoming_next_run_ms, None)
+        };
         return ResolvedScheduleTimes {
             last_run_ms: incoming_last_run_ms,
-            next_run_ms: incoming_next_run_ms,
-            run_count_observed_at: None,
+            next_run_ms,
+            run_count_observed_at,
             run_observed: count_increased,
             incoming_explains_run,
         };
