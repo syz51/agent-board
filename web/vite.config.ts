@@ -70,12 +70,13 @@ export default defineConfig({
     options: {
       typeAware: true,
       typeCheck: true,
+      denyWarnings: true,
     },
     rules: {
       "eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_" }],
       "typescript/consistent-type-imports": "error",
       "react/rules-of-hooks": "error",
-      "react/exhaustive-deps": "warn",
+      "react/exhaustive-deps": "error",
     },
   },
   fmt: {
