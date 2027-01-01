@@ -4290,16 +4290,10 @@ async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
         c.defaults.device_stale_secs = 90;
     });
 
+    // Always-on (non-sleepable) host: overdue filing waits for any post-overdue contact, and a
+    // heartbeat past next_run_at + grace confirms the live host is overdue.
     let (st, v) = t
-        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "air" })))
-        .await;
-    assert!(st.is_success(), "{st} {v}");
-    let (st, v) = t
-        .as_user(
-            "PATCH",
-            "/v1/admin/devices/air",
-            Some(json!({ "sleepable": true })),
-        )
+        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "box" })))
         .await;
     assert!(st.is_success(), "{st} {v}");
 
@@ -4308,15 +4302,15 @@ async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
     let (st, v) = t
         .as_user(
             "POST",
-            "/v1/hosts/air/health",
-            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+            "/v1/hosts/box/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
         )
         .await;
     assert!(st.is_success(), "{st} {v}");
     let (st, v) = t
         .as_user(
             "POST",
-            "/v1/hosts/air/schedules",
+            "/v1/hosts/box/schedules",
             Some(json!({
                 "source": "launchd",
                 "jobs": [{
@@ -4343,7 +4337,7 @@ async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
     let (st, v) = t
         .as_user(
             "PUT",
-            "/v1/devices/air/heartbeat",
+            "/v1/devices/box/heartbeat",
             Some(json!({ "os": "macos", "arch": "arm64" })),
         )
         .await;
@@ -4359,12 +4353,12 @@ async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
     );
     assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
 
-    // Once the host actually makes contact past next_run_at + grace (heartbeat at t0+140s),
+    // Once the non-sleepable host makes contact past next_run_at + grace (heartbeat at t0+140s),
     // the job is confirmed overdue on a live reporting host and DOES file.
     let (st, v) = t
         .as_user(
             "PUT",
-            "/v1/devices/air/heartbeat",
+            "/v1/devices/box/heartbeat",
             Some(json!({ "os": "macos", "arch": "arm64" })),
         )
         .await;
@@ -4373,7 +4367,7 @@ async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
     assert_eq!(
         s2.filed.len(),
         1,
-        "online host reporting past overdue must file: {s2:?}"
+        "online non-sleepable host reporting past overdue must file: {s2:?}"
     );
     assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
 }
@@ -6219,4 +6213,652 @@ async fn pre_upgrade_revoked_device_excluded_from_health_and_feedback_and_cleare
             .any(|h| h["host"] == "legacy-box"),
         "recreated device must not inherit pre-revocation host_health_snapshots: {overview_after}"
     );
+}
+
+#[tokio::test]
+async fn sleepable_host_wake_after_sleep_reanchors_healthy_jobs_without_overdue_feedback() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.schedule_overdue_feedback = true;
+        c.defaults.device_stale_secs = 90;
+    });
+
+    // Register sleepable laptop (`pro`) and non-sleepable control host (`mini`).
+    for (name, sleepable) in [("pro", true), ("mini", false)] {
+        let (st, v) = t
+            .as_user("POST", "/v1/admin/devices", Some(json!({ "name": name })))
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+        if sleepable {
+            let (st, v) = t
+                .as_user(
+                    "PATCH",
+                    &format!("/v1/admin/devices/{name}"),
+                    Some(json!({ "sleepable": true })),
+                )
+                .await;
+            assert!(st.is_success(), "{st} {v}");
+        }
+    }
+
+    let t0 = t.clock.now();
+    let calendar_slot_1 = t0 + TimeDelta::minutes(30);
+    let calendar_slot_2 = t0 + TimeDelta::hours(24) + TimeDelta::minutes(30);
+
+    // Seed healthy jobs on both hosts before sleep.
+    for (host, sleepable) in [("pro", true), ("mini", false)] {
+        let (st, v) = t
+            .as_user(
+                "POST",
+                &format!("/v1/hosts/{host}/health"),
+                Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": sleepable })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+        let (st, v) = t
+            .as_user(
+                "PUT",
+                &format!("/v1/devices/{host}/heartbeat"),
+                Some(json!({ "os": "macos", "arch": "arm64" })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+        let (st, v) = t
+            .as_user(
+                "POST",
+                &format!("/v1/hosts/{host}/schedules"),
+                Some(json!({
+                    "source": "launchd",
+                    "jobs": [
+                        {
+                            "id": "com.example.log-archiver",
+                            "name": "log-archiver",
+                            "category": "maintenance",
+                            "enabled": true,
+                            "schedule_human": "Every 5m",
+                            "schedule_raw": "StartInterval=300",
+                            "expected_interval_secs": 300,
+                            "state": "ok",
+                            "last_run_at": iso(t0 - TimeDelta::seconds(240)),
+                            "next_run_at": iso(t0 + TimeDelta::seconds(60)),
+                            "last_exit_code": 0,
+                            "run_count": 100
+                        },
+                        {
+                            "id": "com.example.combo",
+                            "name": "combo-sync",
+                            "category": "sync",
+                            "enabled": true,
+                            "schedule_human": "Every 10m + daily 03:00",
+                            "schedule_raw": "StartInterval=600; StartCalendarInterval={\"Hour\":3,\"Minute\":0}",
+                            "expected_interval_secs": 600,
+                            "state": "ok",
+                            "last_run_at": iso(t0 - TimeDelta::seconds(540)),
+                            "next_run_at": iso(t0 + TimeDelta::seconds(60)),
+                            "last_exit_code": 0,
+                            "run_count": 50
+                        },
+                        {
+                            "id": "com.example.daily-calendar",
+                            "name": "daily-calendar",
+                            "category": "backup",
+                            "enabled": true,
+                            "schedule_human": "Daily 03:00",
+                            "schedule_raw": "StartCalendarInterval={\"Hour\":3,\"Minute\":0}",
+                            "expected_interval_secs": 86400,
+                            "state": "ok",
+                            "last_run_at": iso(t0 - TimeDelta::hours(23) - TimeDelta::minutes(30)),
+                            "next_run_at": iso(calendar_slot_1),
+                            "last_exit_code": 0,
+                            "run_count": 10
+                        }
+                    ]
+                })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+    }
+
+    // Both hosts go silent for 2 hours (crossing every pre-sleep next_run_at + grace).
+    t.advance(TimeDelta::hours(2));
+    let wake1 = t.clock.now();
+
+    // Sleepable `pro` wakes up: heartbeat + health + schedules arrive with unchanged `runs`
+    // (launchd hasn't fired the missed jobs yet during/right after wake).
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/pro/heartbeat",
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/pro/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/pro/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [
+                    {
+                        "id": "com.example.log-archiver",
+                        "name": "log-archiver",
+                        "category": "maintenance",
+                        "enabled": true,
+                        "schedule_human": "Every 5m",
+                        "schedule_raw": "StartInterval=300",
+                        "expected_interval_secs": 300,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::seconds(240)),
+                        "last_exit_code": 0,
+                        "run_count": 100
+                    },
+                    {
+                        "id": "com.example.combo",
+                        "name": "combo-sync",
+                        "category": "sync",
+                        "enabled": true,
+                        "schedule_human": "Every 10m + daily 03:00",
+                        "schedule_raw": "StartInterval=600; StartCalendarInterval={\"Hour\":3,\"Minute\":0}",
+                        "expected_interval_secs": 600,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::seconds(540)),
+                        "next_run_at": iso(calendar_slot_2),
+                        "last_exit_code": 0,
+                        "run_count": 50
+                    },
+                    {
+                        "id": "com.example.daily-calendar",
+                        "name": "daily-calendar",
+                        "category": "backup",
+                        "enabled": true,
+                        "schedule_human": "Daily 03:00",
+                        "schedule_raw": "StartCalendarInterval={\"Hour\":3,\"Minute\":0}",
+                        "expected_interval_secs": 86400,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::hours(23) - TimeDelta::minutes(30)),
+                        "next_run_at": iso(calendar_slot_2),
+                        "last_exit_code": 0,
+                        "run_count": 10
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let pro_scheds = t.ok("GET", "/v1/schedules?host=pro", None, None).await;
+    let jobs = pro_scheds["jobs"].as_array().unwrap();
+    let by_id = |id: &str| {
+        jobs.iter()
+            .find(|j| j["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}: {jobs:?}"))
+    };
+    assert_eq!(by_id("com.example.log-archiver")["state"], "ok");
+    assert_eq!(
+        by_id("com.example.log-archiver")["next_run_at"],
+        iso(wake1 + TimeDelta::seconds(300))
+    );
+    assert_eq!(by_id("com.example.combo")["state"], "ok");
+    assert_eq!(
+        by_id("com.example.combo")["next_run_at"],
+        iso(wake1 + TimeDelta::seconds(600))
+    );
+    assert_eq!(by_id("com.example.daily-calendar")["state"], "ok");
+    assert_eq!(
+        by_id("com.example.daily-calendar")["next_run_at"],
+        iso(calendar_slot_2)
+    );
+    let obs_ms: i64 = t.count(
+        "SELECT run_count_observed_at FROM scheduled_jobs \
+         WHERE job_key = 'pro:launchd:com.example.log-archiver'",
+    );
+    assert_eq!(obs_ms, wake1.timestamp_millis());
+
+    let sweep1 = t.sweep_health_feedback();
+    assert!(
+        sweep1.filed.is_empty(),
+        "sleepable wake re-anchoring must trigger 0 overdue feedback items: {sweep1:?}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Second sleep + Dark Wake cycle (another 3h later) also re-anchors cleanly with 0 feedback.
+    t.advance(TimeDelta::hours(3));
+    let wake2 = t.clock.now();
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/pro/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [
+                    {
+                        "id": "com.example.log-archiver",
+                        "name": "log-archiver",
+                        "category": "maintenance",
+                        "enabled": true,
+                        "schedule_human": "Every 5m",
+                        "schedule_raw": "StartInterval=300",
+                        "expected_interval_secs": 300,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::seconds(240)),
+                        "last_exit_code": 0,
+                        "run_count": 100
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let pro_scheds2 = t.ok("GET", "/v1/schedules?host=pro", None, None).await;
+    assert_eq!(
+        pro_scheds2["jobs"][0]["next_run_at"],
+        iso(wake2 + TimeDelta::seconds(300))
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Negative control: non-sleepable `mini` reporting after the same gap does NOT re-anchor and
+    // transitions to overdue + files feedback.
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/mini/heartbeat",
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/mini/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": false })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/mini/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [
+                    {
+                        "id": "com.example.log-archiver",
+                        "name": "log-archiver",
+                        "category": "maintenance",
+                        "enabled": true,
+                        "schedule_human": "Every 5m",
+                        "schedule_raw": "StartInterval=300",
+                        "expected_interval_secs": 300,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::seconds(240)),
+                        "last_exit_code": 0,
+                        "run_count": 100
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let mini_scheds = t.ok("GET", "/v1/schedules?host=mini", None, None).await;
+    assert_eq!(mini_scheds["jobs"][0]["state"], "overdue");
+    assert_eq!(
+        mini_scheds["jobs"][0]["next_run_at"],
+        iso(t0 + TimeDelta::seconds(60))
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+}
+
+#[tokio::test]
+async fn sleepable_host_wake_heartbeat_and_health_before_schedules_do_not_file_overdue() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.schedule_overdue_feedback = true;
+        c.defaults.device_stale_secs = 90;
+    });
+
+    let (st, v) = t
+        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "air" })))
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/air",
+            Some(json!({ "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let t0 = t.clock.now();
+    // 300s interval -> grace = 120s, next_run_at = t0+30s -> overdue after t0+150s.
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/air/heartbeat",
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [{
+                    "id": "com.example.config-sync",
+                    "name": "config-sync",
+                    "category": "sync",
+                    "enabled": true,
+                    "schedule_human": "Every 5m",
+                    "schedule_raw": "StartInterval=300",
+                    "expected_interval_secs": 300,
+                    "state": "ok",
+                    "last_run_at": iso(t0 - TimeDelta::seconds(270)),
+                    "next_run_at": iso(t0 + TimeDelta::seconds(30)),
+                    "last_exit_code": 0,
+                    "run_count": 42
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Sleep 20 minutes across next_run_at + grace.
+    t.advance(TimeDelta::minutes(20));
+    let wake = t.clock.now();
+
+    // On wake, heartbeat, health snapshot, and an unrelated `t3` schedule batch all arrive
+    // BEFORE the post-wake `launchd` schedule report.
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/air/heartbeat",
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/schedules",
+            Some(json!({
+                "source": "t3",
+                "jobs": [{
+                    "id": "scheduled-task:wake-sibling",
+                    "name": "wake-sibling",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "{\"type\":\"interval\",\"everyMs\":3600000}",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(wake),
+                    "next_run_at": iso(wake + TimeDelta::hours(1)),
+                    "run_count": 3
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Even though host_stale/host_asleep are now false and latest_contact_ms is at wake,
+    // sweep_health_feedback must NOT file overdue before the post-wake launchd report lands.
+    let s1 = t.sweep_health_feedback();
+    assert!(
+        s1.filed.is_empty(),
+        "heartbeat/health/other-source wake race must not file overdue: {s1:?}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Seconds later, the post-wake launchd schedule report lands and re-anchors next_run_at.
+    t.advance(TimeDelta::seconds(5));
+    let sched_wake = t.clock.now();
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [{
+                    "id": "com.example.config-sync",
+                    "name": "config-sync",
+                    "category": "sync",
+                    "enabled": true,
+                    "schedule_human": "Every 5m",
+                    "schedule_raw": "StartInterval=300",
+                    "expected_interval_secs": 300,
+                    "state": "ok",
+                    "last_run_at": iso(t0 - TimeDelta::seconds(270)),
+                    "last_exit_code": 0,
+                    "run_count": 42
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let scheds = t.ok("GET", "/v1/schedules?q=config-sync", None, None).await;
+    assert_eq!(scheds["jobs"][0]["state"], "ok");
+    assert_eq!(
+        scheds["jobs"][0]["next_run_at"],
+        iso(sched_wake + TimeDelta::seconds(300))
+    );
+    let s2 = t.sweep_health_feedback();
+    assert!(s2.filed.is_empty(), "{s2:?}");
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+}
+
+#[tokio::test]
+async fn sleepable_host_stalled_while_continuously_awake_and_overdue_before_sleep_still_file() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.schedule_overdue_feedback = true;
+        c.defaults.device_stale_secs = 90;
+    });
+
+    let (st, v) = t
+        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "pro" })))
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/pro",
+            Some(json!({ "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let t0 = t.clock.now();
+    // 300s interval -> grace = 120s.
+    // Job A starts healthy (next_run_at = t0 + 300s, overdue after t0 + 420s).
+    // Job B is already stalled near its deadline (next_run_at = t0 + 60s, overdue after t0 + 180s)
+    // and will be overdue BEFORE sleep.
+    let post_all = |last_a: chrono::DateTime<chrono::Utc>,
+                    next_a: Option<chrono::DateTime<chrono::Utc>>,
+                    last_b: chrono::DateTime<chrono::Utc>,
+                    next_b: Option<chrono::DateTime<chrono::Utc>>,
+                    fail_runs: u64| {
+        let t = &t;
+        async move {
+            let (st, v) = t
+                .as_user(
+                    "PUT",
+                    "/v1/devices/pro/heartbeat",
+                    Some(json!({ "os": "macos", "arch": "arm64" })),
+                )
+                .await;
+            assert!(st.is_success(), "{st} {v}");
+            let (st, v) = t
+                .as_user(
+                    "POST",
+                    "/v1/hosts/pro/health",
+                    Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+                )
+                .await;
+            assert!(st.is_success(), "{st} {v}");
+            let mut job_a = json!({
+                "id": "com.example.stalled-awake",
+                "name": "stalled-awake",
+                "category": "maintenance",
+                "enabled": true,
+                "schedule_human": "Every 5m",
+                "schedule_raw": "StartInterval=300",
+                "expected_interval_secs": 300,
+                "state": "ok",
+                "last_run_at": iso(last_a),
+                "last_exit_code": 0,
+                "run_count": 10
+            });
+            if let Some(na) = next_a {
+                job_a["next_run_at"] = json!(iso(na));
+            }
+            let mut job_b = json!({
+                "id": "com.example.already-overdue",
+                "name": "already-overdue",
+                "category": "monitoring",
+                "enabled": true,
+                "schedule_human": "Every 5m",
+                "schedule_raw": "StartInterval=300",
+                "expected_interval_secs": 300,
+                "state": "ok",
+                "last_run_at": iso(last_b),
+                "last_exit_code": 0,
+                "run_count": 20
+            });
+            if let Some(nb) = next_b {
+                job_b["next_run_at"] = json!(iso(nb));
+            }
+            let job_c = json!({
+                "id": "com.example.failing-job",
+                "name": "failing-job",
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "Every 5m",
+                "schedule_raw": "StartInterval=300",
+                "expected_interval_secs": 300,
+                "state": "failing",
+                "last_run_at": iso(t0),
+                "last_exit_code": 1,
+                "last_error": "exit 1",
+                "run_count": fail_runs
+            });
+            let (st, v) = t
+                .as_user(
+                    "POST",
+                    "/v1/hosts/pro/schedules",
+                    Some(json!({
+                        "source": "launchd",
+                        "jobs": [job_a, job_b, job_c]
+                    })),
+                )
+                .await;
+            assert!(st.is_success(), "{st} {v}");
+        }
+    };
+
+    post_all(
+        t0,
+        Some(t0 + TimeDelta::seconds(300)),
+        t0 - TimeDelta::seconds(240),
+        Some(t0 + TimeDelta::seconds(60)),
+        1,
+    )
+    .await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // 1. Stay continuously awake polling every 60s (<= 90s device_stale_secs) for 8 minutes (480s).
+    //    Job B crosses overdue after t0+180s (report at t0+240s); Job A crosses overdue after
+    //    t0+420s (report at t0+480s). Both must transition to overdue and file feedback.
+    for step in 1..=8 {
+        t.advance(TimeDelta::seconds(60));
+        let now = t.clock.now();
+        let next_a = (t0 + TimeDelta::seconds(300) > now).then_some(t0 + TimeDelta::seconds(300));
+        let next_b = (t0 + TimeDelta::seconds(60) > now).then_some(t0 + TimeDelta::seconds(60));
+        post_all(t0, next_a, t0 - TimeDelta::seconds(240), next_b, 1).await;
+        if step == 3 {
+            // At t0+180s neither is strictly past next_run_at + 120s grace yet.
+            assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+        }
+        if step == 4 {
+            // At t0+240s Job B is confirmed overdue while continuously awake.
+            assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+        }
+    }
+
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM feedback"),
+        2,
+        "both continuously-awake stalled jobs must file overdue feedback"
+    );
+    let fb_b_id: String = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item["feedback"]["signature"] == "schedule:pro:launchd:com.example.already-overdue"
+        })
+        .expect("feedback item for already-overdue job")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(t.get_task(&fb_b_id).await["feedback"]["reports"], 1);
+
+    // 2. Host now sleeps for 2 hours (past 1h repeat cooldown) while Job B was ALREADY overdue
+    //    prior to sleep, then wakes up with `runs` still unchanged.
+    t.advance(TimeDelta::hours(2));
+    post_all(t0, None, t0 - TimeDelta::seconds(240), None, 1).await;
+
+    // Job B must NOT be re-anchored: its pre-sleep deadline is preserved, its state stays overdue,
+    // and its feedback item records a repeat report. Failing job C also stays failing.
+    let scheds = t.ok("GET", "/v1/schedules?host=pro", None, None).await;
+    let jobs = scheds["jobs"].as_array().unwrap();
+    let job_b = jobs
+        .iter()
+        .find(|j| j["id"] == "com.example.already-overdue")
+        .unwrap();
+    assert_eq!(job_b["state"], "overdue", "{job_b:?}");
+    assert_eq!(
+        job_b["next_run_at"],
+        iso(t0 + TimeDelta::seconds(60)),
+        "already-overdue job must not re-anchor next_run_at across sleep"
+    );
+    assert_eq!(
+        t.get_task(&fb_b_id).await["feedback"]["reports"],
+        2,
+        "already-overdue job waking after cooldown must keep filing feedback"
+    );
+    let job_c = jobs
+        .iter()
+        .find(|j| j["id"] == "com.example.failing-job")
+        .unwrap();
+    assert_eq!(job_c["state"], "failing", "{job_c:?}");
 }
