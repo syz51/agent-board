@@ -3,8 +3,6 @@
 //! production `AcpRunner`, `LocalDb` (SQLite), `TranscriptWriter`, `transcript::parse_acp_jsonl`,
 //! hook env/limit checks, and `Daemon` + `board_server::Db` (SQLite) reconciliation.
 
-#![allow(clippy::disallowed_methods)]
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1096,6 +1094,67 @@ async fn sanitizer_scrubs_secrets_paths_emails_and_replays_cleanly() {
             reasoning_tokens: 110,
         })
     );
+}
+
+#[test]
+fn sanitizer_handles_multibyte_utf8_around_token_and_path_boundaries() {
+    let fake_gh_pat = format!("{}{}", "ghp_", "9876543210fedcba987654");
+    let fake_board_tok = format!("{}{}", "board_tok_", "fedcba0987654321");
+    // Exercise multi-byte UTF-8 characters (em-dash, ellipsis, box-drawing, CJK, emoji)
+    // specifically aligned so byte index `i + 7` lands inside multi-byte sequences
+    // (e.g. "abcdef—" where '—' spans bytes 6..9), alongside Bearer and prefixed tokens.
+    let multibyte_text = format!(
+        "abcdef— 123456… ─你好世界🚀✨ 状态：bearer eyJhbGciOiJIUzI1NiJ9.payload.sig—完成 —{fake_gh_pat}… ({fake_board_tok}) /Users/alice/docs/笔记.md alice@private.corp"
+    );
+    let record = serde_json::json!({
+        "at": "2026-12-28T15:30:00Z",
+        "dir": "agent",
+        "run_id": "run-utf8-raw",
+        "session_id": "sess-utf8-raw",
+        "payload": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-utf8-raw",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": multibyte_text,
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let sanitized = sanitize_transcript_jsonl(&record, &SanitizeOptions::default()).unwrap();
+
+    for forbidden in [
+        "run-utf8-raw",
+        "sess-utf8-raw",
+        "eyJhbGciOiJIUzI1NiJ9",
+        fake_gh_pat.as_str(),
+        fake_board_tok.as_str(),
+        "/Users/alice",
+        "alice@private.corp",
+    ] {
+        assert!(
+            !sanitized.contains(forbidden),
+            "sanitized UTF-8 transcript leaked `{forbidden}`:\n{sanitized}"
+        );
+    }
+
+    let parsed: Value = serde_json::from_str(sanitized.trim()).unwrap();
+    let text = parsed
+        .pointer("/payload/params/update/content/text")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(text.contains("abcdef— 123456… ─你好世界🚀✨"));
+    assert!(text.contains("状态：Bearer [REDACTED]—完成"));
+    assert!(text.contains("—[REDACTED_TOKEN]… ([REDACTED_TOKEN])"));
+    assert!(text.contains("/workspace/home/docs/笔记.md"));
+    assert!(text.contains("user@example.com"));
 }
 
 #[tokio::test]

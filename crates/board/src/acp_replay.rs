@@ -484,22 +484,19 @@ impl AcpTransport for ReplayAcpTransport {
 
         let observations = Arc::clone(&self.observations);
         let cancel_ready = self.options.cancel_ready.clone();
-        let driver = tokio::spawn(async move {
-            drive_replay_spawn(
-                spawn_index,
-                spawn_plan,
-                exit_after_plan,
-                exit_code,
-                stdin_server,
-                stdout_server,
-                stderr_server,
-                observations,
-                cancel_ready,
-                shutdown_rx,
-                exit_tx,
-            )
-            .await;
-        });
+        let driver = tokio::spawn(drive_replay_spawn(ReplaySpawnDriver {
+            spawn_index,
+            plan: spawn_plan,
+            exit_after_plan,
+            exit_code,
+            stdin_server,
+            stdout_server,
+            stderr_server,
+            observations,
+            cancel_ready,
+            shutdown_rx,
+            exit_tx,
+        }));
 
         Ok(AcpTransportStreams {
             stdin: Box::new(stdin_client) as AcpStdin,
@@ -586,20 +583,34 @@ async fn drain_buffered_stdin(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn drive_replay_spawn(
+struct ReplaySpawnDriver {
     spawn_index: usize,
     plan: RecordedSpawn,
     exit_after_plan: bool,
     exit_code: i32,
     stdin_server: DuplexStream,
-    mut stdout_server: DuplexStream,
-    mut stderr_server: DuplexStream,
+    stdout_server: DuplexStream,
+    stderr_server: DuplexStream,
     observations: Arc<Mutex<Vec<RecordedSpawnObservation>>>,
     cancel_ready: Option<Arc<Notify>>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     exit_tx: watch::Sender<Option<AcpExitStatus>>,
-) {
+}
+
+async fn drive_replay_spawn(driver: ReplaySpawnDriver) {
+    let ReplaySpawnDriver {
+        spawn_index,
+        plan,
+        exit_after_plan,
+        exit_code,
+        stdin_server,
+        mut stdout_server,
+        mut stderr_server,
+        observations,
+        cancel_ready,
+        mut shutdown_rx,
+        exit_tx,
+    } = driver;
     let mut stdin_lines = BufReader::new(stdin_server).lines();
     let mut cursor = 0usize;
     let mut final_exit_code = exit_code;
@@ -930,7 +941,7 @@ fn redact_prefixed_tokens(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         // Case-insensitive "Bearer <token>".
-        if bytes[i..].len() >= 7 && input[i..i + 7].eq_ignore_ascii_case("bearer ") {
+        if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
             let mut j = i + 7;
             while j < bytes.len() && bytes[j] == b' ' {
                 j += 1;
