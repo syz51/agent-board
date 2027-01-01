@@ -1191,6 +1191,21 @@ fn resolve_schedule_timestamps(
         newer_than_prev && !stale_after_multi_run
     });
 
+    let wake_reanchored_next = |anchor_last_run_ms: Option<i64>| -> Option<i64> {
+        let incoming_future = incoming_next_run_ms
+            .filter(|&n| n > reported_ms && !is_premature_calendar_next(n, anchor_last_run_ms));
+        let wake_interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
+        if pure_calendar {
+            incoming_future
+                .or(wake_interval_next)
+                .or(incoming_next_run_ms)
+        } else {
+            wake_interval_next
+                .or(incoming_future)
+                .or(incoming_next_run_ms)
+        }
+    };
+
     if count_increased || count_reset_with_run {
         let last_run_ms = if incoming_fresh_mtime {
             incoming_last_run_ms
@@ -1204,12 +1219,21 @@ fn resolve_schedule_timestamps(
             let interval_next = last_run_ms
                 .zip(interval_ms)
                 .map(|(l, iv)| l.saturating_add(iv));
-            bound_launchd_next_run(
+            let resolved = bound_launchd_next_run(
                 pure_calendar,
                 incoming_after_last,
                 interval_next,
                 incoming_next_run_ms,
-            )
+            );
+            // If the job ran between the last pre-sleep schedule poll and sleep, its
+            // pre-sleep `last_run_ms + interval` is already in the past on wake; re-anchor
+            // `next_run_ms` to the post-wake window while preserving `last_run_ms` and
+            // `run_observed` / `incoming_explains_run`.
+            if wake_after_sleep && resolved.is_none_or(|n| n <= reported_ms) {
+                wake_reanchored_next(last_run_ms)
+            } else {
+                resolved
+            }
         } else {
             let incoming_future = incoming_next_run_ms
                 .filter(|&n| n > reported_ms && !is_premature_calendar_next(n, last_run_ms));
@@ -1241,12 +1265,17 @@ fn resolve_schedule_timestamps(
         let interval_next = last_run_ms
             .zip(interval_ms)
             .map(|(l, iv)| l.saturating_add(iv));
-        let next_run_ms = bound_launchd_next_run(
+        let resolved = bound_launchd_next_run(
             pure_calendar,
             incoming_after_last,
             interval_next,
             incoming_next_run_ms,
         );
+        let next_run_ms = if wake_after_sleep && resolved.is_none_or(|n| n <= reported_ms) {
+            wake_reanchored_next(last_run_ms)
+        } else {
+            resolved
+        };
         return ResolvedScheduleTimes {
             last_run_ms,
             next_run_ms,
@@ -1309,17 +1338,9 @@ fn resolve_schedule_timestamps(
     // to a fresh post-wake window because macOS `launchd` does not run missed `StartInterval`
     // timers during sleep and may not have fired yet on wake or brief Dark Wake.
     if wake_after_sleep {
-        let incoming_future = incoming_next_run_ms
-            .filter(|&n| n > reported_ms && !is_premature_calendar_next(n, last_run_ms));
-        let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-        let next_run_ms = if pure_calendar {
-            incoming_future.or(interval_next).or(incoming_next_run_ms)
-        } else {
-            interval_next.or(incoming_future).or(incoming_next_run_ms)
-        };
         return ResolvedScheduleTimes {
             last_run_ms,
-            next_run_ms,
+            next_run_ms: wake_reanchored_next(last_run_ms),
             run_count_observed_at: Some(reported_ms),
             run_observed: false,
             incoming_explains_run: false,
