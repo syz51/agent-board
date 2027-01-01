@@ -28,8 +28,8 @@ use board_proto::{AgentId, BoardSlug, Runtime, Timestamp};
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 
 use crate::config::{AcpPermissionPolicy, AcpRunnerConfig, CgroupConfig, Home, ThreadModel};
@@ -390,6 +390,202 @@ impl Drop for TranscriptWriter {
     }
 }
 
+/// Boxed async stdin sink for an ACP leaf stdio transport.
+pub type AcpStdin = Box<dyn AsyncWrite + Unpin + Send>;
+/// Boxed async stdout/stderr stream for an ACP leaf stdio transport.
+pub type AcpStdout = Box<dyn AsyncRead + Unpin + Send>;
+
+/// Exit status returned by an [`AcpProcessControl`] when an ACP transport terminates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpExitStatus {
+    success: bool,
+    detail: String,
+}
+
+impl AcpExitStatus {
+    /// Wraps a real OS child [`std::process::ExitStatus`].
+    pub fn from_std(status: std::process::ExitStatus) -> Self {
+        Self {
+            success: status.success(),
+            detail: status.to_string(),
+        }
+    }
+
+    /// Creates an exit status from a synthetic numeric exit code (for leaf replay transports).
+    pub fn from_code(code: i32) -> Self {
+        Self {
+            success: code == 0,
+            detail: format!("exit status: {code}"),
+        }
+    }
+
+    /// Returns `true` if the underlying process/transport exited cleanly.
+    pub fn success(&self) -> bool {
+        self.success
+    }
+}
+
+impl std::fmt::Display for AcpExitStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+/// Parameters passed to an [`AcpTransport`] at the leaf spawn boundary.
+pub struct AcpSpawnRequest<'a> {
+    pub workdir: &'a Path,
+    pub run_id: &'a str,
+    pub env: &'a BTreeMap<String, String>,
+    pub board_agent: Option<&'a str>,
+    pub board_task: Option<&'a str>,
+    pub config: &'a AcpRunnerConfig,
+}
+
+/// Lifecycle control for a spawned ACP process (or deterministic leaf replay session).
+pub trait AcpProcessControl: Send + Sync {
+    /// OS PID, if backed by a real child process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+
+    /// Unix process-group ID, if backed by a real detached child process group.
+    fn pgid(&self) -> Option<u32> {
+        None
+    }
+
+    /// Waits for the underlying process or replay session to exit.
+    fn wait(&mut self) -> BoxFuture<'_, std::io::Result<AcpExitStatus>>;
+
+    /// Gracefully waits up to `grace`, then escalates teardown and returns a short teardown
+    /// mode label (`"graceful"`, `"sigterm"`, `"sigkill"`, or `"replay_closed"`).
+    fn teardown(&mut self, grace: Duration) -> BoxFuture<'_, &'static str>;
+}
+
+/// Leaf stdio streams and lifecycle control returned by [`AcpTransport::spawn`].
+pub struct AcpTransportStreams {
+    pub stdin: AcpStdin,
+    pub stdout: AcpStdout,
+    pub stderr: Option<AcpStdout>,
+    pub control: Box<dyn AcpProcessControl>,
+}
+
+/// Leaf stdio transport boundary for [`AcpRunner`].
+///
+/// Production runs use [`ProcessAcpTransport`], which spawns the configured official ACP
+/// binary in its own Unix process group. Deterministic integration tests can inject
+/// [`crate::acp_replay::ReplayAcpTransport`] at this leaf boundary to replay sanitized
+/// recorded JSONL transcripts through the unmodified `AcpRunner`, SQLite persistence,
+/// usage accounting, and daemon stack.
+pub trait AcpTransport: Send + Sync {
+    fn spawn(&self, req: AcpSpawnRequest<'_>) -> Result<AcpTransportStreams>;
+}
+
+struct ChildProcessControl {
+    child: Child,
+    pid: Option<u32>,
+    pgid: Option<u32>,
+}
+
+impl Drop for ChildProcessControl {
+    fn drop(&mut self) {
+        // If this handle is dropped without going through `teardown_process_group` (e.g. a
+        // `reconcile_budget` timeout drops `AcpRunner::spawn()` mid-handshake), `Child`'s
+        // `kill_on_drop(true)` only signals the direct child PID. While `child` is still unreaped
+        // (`child.id().is_some()`), its detached process group cannot have been reused by the OS,
+        // so signaling `-pgid` tears down any grandchildren spawned during the handshake too.
+        #[cfg(unix)]
+        if self.child.id().is_some()
+            && let Some(pg) = self.pgid.take()
+        {
+            let _ = signal_process_group(pg, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+impl AcpProcessControl for ChildProcessControl {
+    fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    fn pgid(&self) -> Option<u32> {
+        self.pgid
+    }
+
+    fn wait(&mut self) -> BoxFuture<'_, std::io::Result<AcpExitStatus>> {
+        Box::pin(async move { self.child.wait().await.map(AcpExitStatus::from_std) })
+    }
+
+    fn teardown(&mut self, grace: Duration) -> BoxFuture<'_, &'static str> {
+        Box::pin(async move {
+            let outcome = teardown_process_group(&mut self.child, self.pgid, grace).await;
+            self.pgid = None;
+            outcome
+        })
+    }
+}
+
+/// Default production [`AcpTransport`] spawning the configured official ACP binary over stdio.
+#[derive(Debug, Default)]
+pub struct ProcessAcpTransport;
+
+impl AcpTransport for ProcessAcpTransport {
+    fn spawn(&self, req: AcpSpawnRequest<'_>) -> Result<AcpTransportStreams> {
+        let bin = req.config.resolved_bin().ok_or_else(|| {
+            anyhow::anyhow!(
+                "no official ACP binary configured: set `[acp_runner] bin = \"...\"` in \
+                 config.toml or set `BOARD_ACP_BIN`"
+            )
+        })?;
+        let use_systemd = cfg!(target_os = "linux") && req.config.cgroup.enabled;
+        let launch = build_launch_command(&bin, &req.config.args, &req.config.cgroup, use_systemd);
+
+        let mut cmd = Command::new(&launch.program);
+        // Scrub ambient parent session identity vars before applying `req.env` so a daemon
+        // launched from a T3/Claude/Antigravity shell never leaks its own session identity
+        // into managed ACP children (or their `board mcp` grandchildren).
+        cmd.args(&launch.args)
+            .current_dir(req.workdir)
+            .env_remove(T3_THREAD_ENV)
+            .env_remove(ORCA_SESSION_ENV)
+            .env_remove(CLAUDE_SESSION_ENV)
+            .env_remove(OPENCODE_SESSION_ENV)
+            .env_remove(ANTIGRAVITY_CONVERSATION_ENV)
+            .env_remove(BOARD_AGENT_ENV)
+            .env_remove(BOARD_TASK_ENV)
+            .envs(req.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "spawning official ACP binary {:?} in {}",
+                launch.program,
+                req.workdir.display()
+            )
+        })?;
+        let pid = child.id();
+        #[cfg(unix)]
+        let pgid = pid;
+        #[cfg(not(unix))]
+        let pgid = None;
+
+        let stdin = child.stdin.take().context("ACP child stdin not piped")?;
+        let stdout = child.stdout.take().context("ACP child stdout not piped")?;
+        let stderr = child.stderr.take().map(|s| Box::new(s) as AcpStdout);
+
+        Ok(AcpTransportStreams {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            stderr,
+            control: Box::new(ChildProcessControl { child, pid, pgid }),
+        })
+    }
+}
+
 /// Headless ACP [`Runner`] speaking standard ACP JSON-RPC 2.0 over stdio to an official,
 /// unmodified vendor binary.
 #[derive(Clone)]
@@ -402,6 +598,7 @@ struct AcpRunnerInner {
     home: Home,
     local_db: LocalDb,
     clock: Clock,
+    transport: Arc<dyn AcpTransport>,
     idle_timeout: Duration,
     turn_timeout: Option<Duration>,
     loop_guard_threshold: usize,
@@ -490,12 +687,35 @@ impl AcpRunner {
                 home,
                 local_db,
                 clock: system_clock(),
+                transport: Arc::new(ProcessAcpTransport),
                 idle_timeout,
                 turn_timeout,
                 loop_guard_threshold: DEFAULT_ACP_LOOP_GUARD_THRESHOLD,
                 cancel_grace,
                 handshake_timeout,
                 transcripts,
+                sessions: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Replaces the leaf stdio [`AcpTransport`] used when spawning ACP sessions (for
+    /// deterministic recorded-transcript replay tests).
+    #[must_use]
+    pub fn with_transport(self, transport: Arc<dyn AcpTransport>) -> Self {
+        Self {
+            inner: Arc::new(AcpRunnerInner {
+                config: self.inner.config.clone(),
+                home: self.inner.home.clone(),
+                local_db: self.inner.local_db.clone(),
+                clock: Arc::clone(&self.inner.clock),
+                transport,
+                idle_timeout: self.inner.idle_timeout,
+                turn_timeout: self.inner.turn_timeout,
+                loop_guard_threshold: self.inner.loop_guard_threshold,
+                cancel_grace: self.inner.cancel_grace,
+                handshake_timeout: self.inner.handshake_timeout,
+                transcripts: Arc::clone(&self.inner.transcripts),
                 sessions: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -511,6 +731,7 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock,
+                transport: Arc::clone(&self.inner.transport),
                 idle_timeout: self.inner.idle_timeout,
                 turn_timeout: self.inner.turn_timeout,
                 loop_guard_threshold: self.inner.loop_guard_threshold,
@@ -533,6 +754,7 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock: Arc::clone(&self.inner.clock),
+                transport: Arc::clone(&self.inner.transport),
                 idle_timeout: timeout,
                 turn_timeout: self.inner.turn_timeout,
                 loop_guard_threshold: self.inner.loop_guard_threshold,
@@ -555,6 +777,7 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock: Arc::clone(&self.inner.clock),
+                transport: Arc::clone(&self.inner.transport),
                 idle_timeout: self.inner.idle_timeout,
                 turn_timeout: Some(timeout),
                 loop_guard_threshold: self.inner.loop_guard_threshold,
@@ -576,6 +799,7 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock: Arc::clone(&self.inner.clock),
+                transport: Arc::clone(&self.inner.transport),
                 idle_timeout: self.inner.idle_timeout,
                 turn_timeout: self.inner.turn_timeout,
                 loop_guard_threshold: threshold,
@@ -597,6 +821,7 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock: Arc::clone(&self.inner.clock),
+                transport: Arc::clone(&self.inner.transport),
                 idle_timeout: self.inner.idle_timeout,
                 turn_timeout: self.inner.turn_timeout,
                 loop_guard_threshold: self.inner.loop_guard_threshold,
@@ -617,6 +842,7 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock: Arc::clone(&self.inner.clock),
+                transport: Arc::clone(&self.inner.transport),
                 idle_timeout: self.inner.idle_timeout,
                 turn_timeout: self.inner.turn_timeout,
                 loop_guard_threshold: self.inner.loop_guard_threshold,
@@ -652,15 +878,6 @@ impl AcpRunner {
             permission_policy: self.inner.config.permission_policy,
             transcripts: Arc::clone(&self.inner.transcripts),
         }
-    }
-
-    fn resolve_bin(&self) -> Result<PathBuf> {
-        self.inner.config.resolved_bin().ok_or_else(|| {
-            anyhow::anyhow!(
-                "no official ACP binary configured: set `[acp_runner] bin = \"...\"` in \
-                 config.toml or set `BOARD_ACP_BIN`"
-            )
-        })
     }
 
     fn lookup_slot(&self, native_id: &str) -> Option<Arc<SessionSlot>> {
@@ -999,9 +1216,9 @@ enum SupervisorCommand {
 }
 
 struct SpawnedProcess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    control: Box<dyn AcpProcessControl>,
+    stdin: AcpStdin,
+    stdout: BufReader<AcpStdout>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     _transcript_lease: TranscriptLease,
@@ -1014,17 +1231,6 @@ impl Drop for SpawnedProcess {
     fn drop(&mut self) {
         if let Some(task) = self.stderr_task.take() {
             task.abort();
-        }
-        // If this handle is dropped without going through `teardown_process_group` (e.g. a
-        // `reconcile_budget` timeout drops `AcpRunner::spawn()` mid-handshake), `Child`'s
-        // `kill_on_drop(true)` only signals the direct child PID. While `child` is still unreaped
-        // (`child.id().is_some()`), its detached process group cannot have been reused by the OS,
-        // so signaling `-pgid` tears down any grandchildren spawned during the handshake too.
-        #[cfg(unix)]
-        if self.child.id().is_some()
-            && let Some(pg) = self.pgid.take()
-        {
-            let _ = signal_process_group(pg, rustix::process::Signal::KILL);
         }
     }
 }
@@ -1049,7 +1255,7 @@ async fn teardown_spawned_process(
     run_id: &str,
     grace: Duration,
 ) {
-    let _ = teardown_process_group(&mut proc.child, proc.pgid, grace).await;
+    let _ = proc.control.teardown(grace).await;
     proc.pgid = None;
     finish_stderr_task(&mut proc.stderr_task, Duration::from_millis(500)).await;
     drop(proc);
@@ -1067,59 +1273,28 @@ impl AcpRunner {
         crate::worktree::verify_workdir_exists(workdir)
             .with_context(|| format!("cannot spawn ACP child for {run_id}"))?;
         crate::rlimit::ensure_nofile_soft_limit_for_watch();
-        let bin = self.resolve_bin()?;
-        let use_systemd = cfg!(target_os = "linux") && self.inner.config.cgroup.enabled;
-        let launch = build_launch_command(
-            &bin,
-            &self.inner.config.args,
-            &self.inner.config.cgroup,
-            use_systemd,
-        );
         let mut child_env = build_child_env(&self.inner.config.env, board_agent);
         if let Some(task) = board_task.map(str::trim).filter(|s| !s.is_empty()) {
             child_env.insert(BOARD_TASK_ENV.to_owned(), task.to_owned());
         }
 
-        let mut cmd = Command::new(&launch.program);
-        // Scrub ambient parent session identity vars before applying `child_env` so a daemon
-        // launched from a T3/Claude/Antigravity shell never leaks its own session identity
-        // into managed ACP children (or their `board mcp` grandchildren).
-        cmd.args(&launch.args)
-            .current_dir(workdir)
-            .env_remove(T3_THREAD_ENV)
-            .env_remove(ORCA_SESSION_ENV)
-            .env_remove(CLAUDE_SESSION_ENV)
-            .env_remove(OPENCODE_SESSION_ENV)
-            .env_remove(ANTIGRAVITY_CONVERSATION_ENV)
-            .env_remove(BOARD_AGENT_ENV)
-            .env_remove(BOARD_TASK_ENV)
-            .envs(&child_env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "spawning official ACP binary {:?} in {}",
-                launch.program,
-                workdir.display()
-            )
+        let streams = self.inner.transport.spawn(AcpSpawnRequest {
+            workdir,
+            run_id,
+            env: &child_env,
+            board_agent,
+            board_task,
+            config: &self.inner.config,
         })?;
-        let pid = child.id();
-        #[cfg(unix)]
-        let pgid = pid;
-        #[cfg(not(unix))]
-        let pgid = None;
+        let pid = streams.control.pid();
+        let pgid = streams.control.pgid();
 
-        let stdin = child.stdin.take().context("ACP child stdin not piped")?;
-        let stdout = BufReader::new(child.stdout.take().context("ACP child stdout not piped")?);
+        let stdin = streams.stdin;
+        let stdout = BufReader::new(streams.stdout);
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL)));
 
         let transcript_lease = self.inner.transcripts.open(run_id);
-        let stderr_task = child.stderr.take().map(|stderr| {
+        let stderr_task = streams.stderr.map(|stderr| {
             let tail = Arc::clone(&stderr_tail);
             let transcripts = Arc::clone(&self.inner.transcripts);
             let stderr_lease = self.inner.transcripts.open(run_id);
@@ -1154,7 +1329,7 @@ impl AcpRunner {
         });
 
         Ok(SpawnedProcess {
-            child,
+            control: streams.control,
             stdin,
             stdout,
             stderr_tail,
@@ -3108,7 +3283,7 @@ async fn terminate_turn_on_guard(
     });
     let _ = write_json_line(&mut proc.stdin, &cancel_notif).await;
     let _ = proc.stdin.shutdown().await;
-    let teardown = teardown_process_group(&mut proc.child, proc.pgid, ctx.cancel_grace).await;
+    let teardown = proc.control.teardown(ctx.cancel_grace).await;
     let mut transcript_record = extra_transcript;
     transcript_record.insert("event".to_owned(), json!(outcome));
     transcript_record.insert("reason".to_owned(), json!(reason));
@@ -3382,12 +3557,10 @@ async fn run_supervisor(
                                     &mut pending_prompts,
                                 );
                                 let _ = proc.stdin.shutdown().await;
-                                let _ = teardown_process_group(
-                                    &mut proc.child,
-                                    proc.pgid,
-                                    ctx.cancel_grace.min(Duration::from_secs(2)),
-                                )
-                                .await;
+                                let _ = proc
+                                    .control
+                                    .teardown(ctx.cancel_grace.min(Duration::from_secs(2)))
+                                    .await;
                                 let _ = ctx.local_db.update_local_run_runtime(
                                     &run_id,
                                     LocalRunState::Failed,
@@ -3457,12 +3630,10 @@ async fn run_supervisor(
                                     &mut pending_prompts,
                                 );
                                 let _ = proc.stdin.shutdown().await;
-                                let outcome = teardown_process_group(
-                                    &mut proc.child,
-                                    proc.pgid,
-                                    ctx.cancel_grace.min(Duration::from_secs(2)),
-                                )
-                                .await;
+                                let outcome = proc
+                                    .control
+                                    .teardown(ctx.cancel_grace.min(Duration::from_secs(2)))
+                                    .await;
                                 let done_at = (ctx.clock)();
                                 let _ = ctx.transcripts.append(
                                     &run_id,
@@ -3622,12 +3793,10 @@ async fn run_supervisor(
                             "stdout_read_error",
                             &mut pending_prompts,
                         );
-                        let _ = teardown_process_group(
-                            &mut proc.child,
-                            proc.pgid,
-                            ctx.cancel_grace.min(Duration::from_secs(2)),
-                        )
-                        .await;
+                        let _ = proc
+                            .control
+                            .teardown(ctx.cancel_grace.min(Duration::from_secs(2)))
+                            .await;
                         let _ = ctx.local_db.update_local_run_runtime(
                             &run_id,
                             LocalRunState::Failed,
@@ -3744,9 +3913,7 @@ async fn run_supervisor(
                         );
                         let _ = proc.stdin.shutdown().await;
 
-                        let outcome =
-                            teardown_process_group(&mut proc.child, proc.pgid, ctx.cancel_grace)
-                                .await;
+                        let outcome = proc.control.teardown(ctx.cancel_grace).await;
                         let now = (ctx.clock)();
                         let _ = ctx.transcripts.append(
                             &run_id,
@@ -3799,12 +3966,10 @@ async fn run_supervisor(
                             &mut pending_prompts,
                         );
                         let _ = proc.stdin.shutdown().await;
-                        let _ = teardown_process_group(
-                            &mut proc.child,
-                            proc.pgid,
-                            ctx.cancel_grace.min(CLOSE_TEARDOWN_GRACE),
-                        )
-                        .await;
+                        let _ = proc
+                            .control
+                            .teardown(ctx.cancel_grace.min(CLOSE_TEARDOWN_GRACE))
+                            .await;
                         {
                             let mut shared =
                                 slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3907,7 +4072,7 @@ async fn run_supervisor(
         let mut cancel_req: Option<(String, oneshot::Sender<()>)> = None;
         let mut channel_closed = false;
         let exit_status = {
-            let wait_fut = proc.child.wait();
+            let wait_fut = proc.control.wait();
             tokio::pin!(wait_fut);
             let wait_timeout = tokio::time::sleep_until(wait_deadline);
             tokio::pin!(wait_timeout);
@@ -3944,12 +4109,10 @@ async fn run_supervisor(
                 &mut pending_prompts,
             );
             let _ = proc.stdin.shutdown().await;
-            let _ = teardown_process_group(
-                &mut proc.child,
-                proc.pgid,
-                ctx.cancel_grace.min(CLOSE_TEARDOWN_GRACE),
-            )
-            .await;
+            let _ = proc
+                .control
+                .teardown(ctx.cancel_grace.min(CLOSE_TEARDOWN_GRACE))
+                .await;
             {
                 let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 shared.pid = None;
@@ -3966,8 +4129,7 @@ async fn run_supervisor(
                 "cancelled",
                 &mut pending_prompts,
             );
-            let outcome =
-                teardown_process_group(&mut proc.child, proc.pgid, ctx.cancel_grace).await;
+            let outcome = proc.control.teardown(ctx.cancel_grace).await;
             let now = (ctx.clock)();
             {
                 let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3998,12 +4160,10 @@ async fn run_supervisor(
             // Tear down any lingering child or surviving grandchildren in the group.
             let had_lingering = exit_status.is_none() || raw_process_group_alive(proc.pgid);
             if had_lingering {
-                let _ = teardown_process_group(
-                    &mut proc.child,
-                    proc.pgid,
-                    ctx.cancel_grace.min(Duration::from_secs(2)),
-                )
-                .await;
+                let _ = proc
+                    .control
+                    .teardown(ctx.cancel_grace.min(Duration::from_secs(2)))
+                    .await;
             }
 
             if !pending_prompts.is_empty() {
@@ -4033,7 +4193,7 @@ async fn run_supervisor(
                     shared.busy = false;
                     shared.reason = Some(reason);
                     LocalRunState::Failed
-                } else if exit_status.is_some_and(|s| s.success()) {
+                } else if exit_status.as_ref().is_some_and(AcpExitStatus::success) {
                     // Clean idle exit: session remains resumable via session/load.
                     shared.state = RunnerState::Idle;
                     shared.runnable = true;
@@ -4251,7 +4411,7 @@ fn resolve_option_call(
 }
 
 async fn send_session_prompt(
-    stdin: &mut ChildStdin,
+    stdin: &mut AcpStdin,
     transcripts: &TranscriptWriter,
     run_id: &str,
     session_id: &str,
@@ -4379,7 +4539,7 @@ fn decide_permission(policy: AcpPermissionPolicy, params: Option<&Value>) -> Per
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_permission_request(
-    stdin: &mut ChildStdin,
+    stdin: &mut AcpStdin,
     transcripts: &TranscriptWriter,
     run_id: &str,
     session_id: Option<&str>,
@@ -4494,7 +4654,7 @@ async fn handle_permission_request(
 }
 
 async fn decline_client_request(
-    stdin: &mut ChildStdin,
+    stdin: &mut AcpStdin,
     transcripts: &TranscriptWriter,
     run_id: &str,
     session_id: Option<&str>,
@@ -4515,7 +4675,7 @@ async fn decline_client_request(
     Ok(())
 }
 
-async fn write_json_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
+async fn write_json_line(stdin: &mut AcpStdin, value: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(value).context("serializing ACP JSON-RPC message")?;
     bytes.push(b'\n');
     stdin
@@ -4528,8 +4688,8 @@ async fn write_json_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 async fn read_rpc_response(
-    stdout: &mut BufReader<ChildStdout>,
-    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<AcpStdout>,
+    stdin: &mut AcpStdin,
     expected_id: u64,
     timeout: Duration,
     transcripts: &TranscriptWriter,
@@ -4951,7 +5111,7 @@ fn stderr_suffix(stderr_tail: &Mutex<VecDeque<String>>) -> String {
 }
 
 fn format_exit_detail(
-    status: Option<std::process::ExitStatus>,
+    status: Option<AcpExitStatus>,
     stderr_tail: &Mutex<VecDeque<String>>,
 ) -> String {
     let base = match status {
