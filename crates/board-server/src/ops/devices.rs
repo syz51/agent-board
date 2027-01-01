@@ -91,9 +91,13 @@ fn load_telemetry_summaries(
     cx: &Ctx<'_>,
     now_ms: i64,
 ) -> Result<HashMap<String, TelemetrySummary>> {
-    let mut stmt = cx
-        .db
-        .prepare_cached("SELECT host, reported_at, ttl_secs FROM host_health_snapshots")?;
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT s.host, s.reported_at, s.ttl_secs \
+         FROM host_health_snapshots s \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM devices d WHERE d.name = s.host AND d.revoked_at IS NOT NULL \
+         )",
+    )?;
     let mut rows = stmt.query([])?;
     let mut out: HashMap<String, TelemetrySummary> = HashMap::new();
     while let Some(r) = rows.next()? {
@@ -566,6 +570,7 @@ pub(crate) fn create(
             format!("revoke it first (DELETE /v1/admin/devices/{name}) or pick another name"),
         ));
     }
+    let recreating_revoked = matches!(revoked, Some(Some(_)));
     let (user, approver, role) = match kind {
         DeviceTokenKind::Device => (false, false, "runner"),
         DeviceTokenKind::User => (true, false, "runner"),
@@ -594,6 +599,9 @@ pub(crate) fn create(
         "DELETE FROM telegram_harness_holds WHERE device = ?1",
         [name.as_str()],
     )?;
+    if recreating_revoked {
+        crate::ops::health::prune_for_revoked_device(cx, "server", name)?;
+    }
     Ok(DeviceToken {
         name: name.clone(),
         token,
@@ -1367,7 +1375,10 @@ pub(crate) fn revoke(cx: &mut Ctx<'_>, actor: &str, name: &DeviceName) -> Result
     }
     crate::ops::judges::end_registered_by(cx, &AgentId::dispatch(name))?;
 
-    // 4. Trail Rule audit event for the revocation itself.
+    // 4. Prune host telemetry snapshots, samples, external alert state, and scheduled jobs.
+    let telemetry_cleanup = crate::ops::health::prune_for_revoked_device(cx, actor, name)?;
+
+    // 5. Trail Rule audit event for the revocation itself.
     cx.emit(
         None,
         actor,
@@ -1381,6 +1392,10 @@ pub(crate) fn revoke(cx: &mut Ctx<'_>, actor: &str, name: &DeviceName) -> Result
             "released_leases": released_leases,
             "released_coordinators": released_coordinators,
             "orphaned_runs": orphaned_runs,
+            "pruned_health_snapshots": telemetry_cleanup.health_snapshots,
+            "pruned_health_samples": telemetry_cleanup.health_samples,
+            "pruned_external_alerts": telemetry_cleanup.external_alerts,
+            "pruned_scheduled_jobs": telemetry_cleanup.scheduled_jobs,
         }),
     )?;
     Ok(())

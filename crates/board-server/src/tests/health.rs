@@ -5539,11 +5539,12 @@ async fn revoked_device_schedules_prune_immediately_and_sweep_once_avoids_stale_
     .await;
     let (st, v) = t.as_user("DELETE", "/v1/admin/devices/old-mac", None).await;
     assert!(st.is_success(), "{st} {v}");
-    assert_eq!(t.prune_stale_schedules(), 1);
+    // Revocation itself prunes scheduled_jobs immediately in the same transaction.
     assert_eq!(
         t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'old-mac'"),
         0
     );
+    assert_eq!(t.prune_stale_schedules(), 0);
     let events = t.ok("GET", "/v1/events?limit=20", None, None).await;
     assert!(
         events["events"].as_array().unwrap().iter().any(|e| {
@@ -5553,6 +5554,33 @@ async fn revoked_device_schedules_prune_immediately_and_sweep_once_avoids_stale_
                 && e["payload"]["pruned"] == 1
         }),
         "expected device_revoked schedules_updated event: {events}"
+    );
+    assert!(
+        events["events"].as_array().unwrap().iter().any(|e| {
+            e["type"] == "device_updated"
+                && e["payload"]["device"] == "old-mac"
+                && e["payload"]["pruned_scheduled_jobs"] == 1
+        }),
+        "expected device_updated pruned_scheduled_jobs count: {events}"
+    );
+
+    // Pre-upgrade fallback: if a revoked device still has residual scheduled_jobs rows,
+    // `prune_stale_schedules` clears them on the next sweep too.
+    let now_ms = t.clock.now().timestamp_millis();
+    t.exec(&format!(
+        "INSERT INTO scheduled_jobs ( \
+             job_key, host, source, job_id, name, category, enabled, schedule_human, \
+             schedule_raw, expected_interval_secs, state, reported_at, updated_at \
+         ) VALUES ( \
+             'old-mac:t3:legacy-pre-upgrade', 'old-mac', 't3', 'legacy-pre-upgrade', \
+             'Legacy pre-upgrade job', 'agent_ops', 1, 'Hourly', '0 * * * *', 3600, \
+             'ok', {now_ms}, {now_ms} \
+         )"
+    ));
+    assert_eq!(t.prune_stale_schedules(), 1);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'old-mac'"),
+        0
     );
 
     // 2. `sweep_once` runs `prune_stale_schedules` (Phase 3) before `sweep_health_feedback`
@@ -5622,4 +5650,573 @@ async fn revoked_device_schedules_prune_immediately_and_sweep_once_avoids_stale_
         0
     );
     assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+}
+
+#[tokio::test]
+async fn revoking_device_prunes_telemetry_alerts_and_schedules_and_keeps_health_healthy() {
+    let t = T::new();
+    let t0 = t.clock.now();
+
+    for name in ["old-box", "no-sched"] {
+        let (st, v) = t
+            .as_user("POST", "/v1/admin/devices", Some(json!({ "name": name })))
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+    }
+
+    // Active device `mac` + external non-device host `ext-prom` (no row in `devices`) stay live.
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({
+            "collector": "host",
+            "ttl_secs": 300,
+            "resources": { "cpu_pct": 12.0, "mem_used_gib": 4.0, "mem_total_gib": 16.0 }
+        })),
+    )
+    .await;
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/ext-prom/health",
+            Some(json!({
+                "collector": "prometheus",
+                "ttl_secs": 300,
+                "resources": { "cpu_pct": 15.0, "mem_used_gib": 2.0, "mem_total_gib": 8.0 },
+                "alerts": [
+                    { "name": "Watchdog", "severity": "info", "summary": "ok", "is_watchdog": true }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/ext-prom/schedules",
+            Some(json!({
+                "source": "cron",
+                "jobs": [{
+                    "id": "ext-job",
+                    "name": "External backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "0 * * * *",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(t0 + TimeDelta::hours(1)),
+                    "run_count": 1
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // `old-box` reports 2 health collectors (samples + alerts + backups + certs + storage + vault
+    // + versions) and schedules across 2 sources with history and telegram_schedule_alerts rows.
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/old-box/health",
+            Some(json!({
+                "collector": "host",
+                "ttl_secs": 300,
+                "resources": { "cpu_pct": 40.0, "mem_used_gib": 8.0, "mem_total_gib": 16.0 },
+                "versions": { "board": "0000000old" },
+                "storage": [
+                    { "name": "old-disk", "backend": "local", "used_gib": 90.0, "quota_gib": 100.0, "warn_pct": 80.0 }
+                ],
+                "backups": [
+                    { "target": "old-db", "state": "failed", "last_success_at": iso(t0), "sla_secs": 86400 }
+                ],
+                "certs": [
+                    { "name": "old-tls", "kind": "tls", "expires_at": iso(t0 + TimeDelta::days(3)), "warn_days": 14, "ok": false }
+                ],
+                "vault": { "reachable": false, "sealed": true, "audit_ok": false, "agents_running": 0 }
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/old-box/health",
+            Some(json!({
+                "collector": "alerts",
+                "ttl_secs": 300,
+                "alerts": [
+                    { "name": "OldBoxDown", "severity": "critical", "state": "firing", "host": "old-box", "summary": "down" }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    for (source, job_id, name) in [
+        ("t3", "job-a", "T3 job"),
+        ("launchd", "job-b", "Launchd job"),
+    ] {
+        let (st, v) = t
+            .as_user(
+                "POST",
+                "/v1/hosts/old-box/schedules",
+                Some(json!({
+                    "source": source,
+                    "jobs": [{
+                        "id": job_id,
+                        "name": name,
+                        "category": "agent_ops",
+                        "enabled": true,
+                        "schedule_human": "Hourly",
+                        "schedule_raw": "0 * * * *",
+                        "expected_interval_secs": 3600,
+                        "state": "failing",
+                        "last_run_at": iso(t0),
+                        "last_exit_code": 1,
+                        "last_error": "boom",
+                        "run_count": 1
+                    }]
+                })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+    }
+    let now_ms = t0.timestamp_millis();
+    t.exec(&format!(
+        "INSERT INTO telegram_schedule_alerts (job_key, unhealthy_since, sent_at) \
+         SELECT job_key, {now_ms}, {now_ms} FROM scheduled_jobs WHERE host = 'old-box'"
+    ));
+
+    // `no-sched` reports a health snapshot with zero scheduled jobs.
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/no-sched/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_snapshots WHERE host = 'old-box'"),
+        2
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_samples WHERE host = 'old-box'"),
+        1
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM external_alert_state WHERE reporter_host = 'old-box'"),
+        1
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'old-box'"),
+        2
+    );
+    assert!(
+        t.count("SELECT COUNT(*) FROM scheduled_job_history WHERE job_key LIKE 'old-box:%'") >= 2
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM telegram_schedule_alerts WHERE job_key LIKE 'old-box:%'"),
+        2
+    );
+
+    // Revoke `old-box`: all telemetry, alert state, schedules, and FK-cascaded tables clear
+    // atomically in the revocation transaction.
+    let (st, v) = t.as_user("DELETE", "/v1/admin/devices/old-box", None).await;
+    assert_eq!(st.as_u16(), 204, "{v}");
+
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_snapshots WHERE host = 'old-box'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_samples WHERE host = 'old-box'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM external_alert_state WHERE reporter_host = 'old-box'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'old-box'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_job_history WHERE job_key LIKE 'old-box:%'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM telegram_schedule_alerts WHERE job_key LIKE 'old-box:%'"),
+        0
+    );
+
+    // Active device `mac` and external non-device host `ext-prom` are untouched.
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_snapshots WHERE host = 'mac'"),
+        1
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_snapshots WHERE host = 'ext-prom'"),
+        1
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'ext-prom'"),
+        1
+    );
+
+    // Revoke `no-sched` (has snapshot but zero schedules).
+    let (st, v) = t
+        .as_user("DELETE", "/v1/admin/devices/no-sched", None)
+        .await;
+    assert_eq!(st.as_u16(), 204, "{v}");
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_snapshots WHERE host = 'no-sched'"),
+        0
+    );
+
+    // Trail Rule: `schedules_updated` emitted per pruned source for `old-box`, none for
+    // `no-sched`; `device_updated` carries exact additive cleanup counts.
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=200", None, None)
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for source in ["t3", "launchd"] {
+        assert!(
+            events.iter().any(|e| {
+                e["type"] == "schedules_updated"
+                    && e["payload"]["host"] == "old-box"
+                    && e["payload"]["source"] == source
+                    && e["payload"]["reason"] == "device_revoked"
+                    && e["payload"]["pruned"] == 1
+            }),
+            "expected schedules_updated for old-box/{source}: {events:?}"
+        );
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|e| { e["type"] == "schedules_updated" && e["payload"]["host"] == "no-sched" }),
+        "must not emit schedules_updated when device had no schedules"
+    );
+    let old_box_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "device_updated"
+                && e["payload"]["device"] == "old-box"
+                && e["payload"]["fields"] == json!(["revoked_at"])
+        })
+        .expect("old-box device_updated event");
+    assert_eq!(old_box_ev["payload"]["pruned_health_snapshots"], 2);
+    assert_eq!(old_box_ev["payload"]["pruned_health_samples"], 1);
+    assert_eq!(old_box_ev["payload"]["pruned_external_alerts"], 1);
+    assert_eq!(old_box_ev["payload"]["pruned_scheduled_jobs"], 2);
+
+    let no_sched_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "device_updated"
+                && e["payload"]["device"] == "no-sched"
+                && e["payload"]["fields"] == json!(["revoked_at"])
+        })
+        .expect("no-sched device_updated event");
+    assert_eq!(no_sched_ev["payload"]["pruned_health_snapshots"], 1);
+    assert_eq!(no_sched_ev["payload"]["pruned_health_samples"], 0);
+    assert_eq!(no_sched_ev["payload"]["pruned_external_alerts"], 0);
+    assert_eq!(no_sched_ev["payload"]["pruned_scheduled_jobs"], 0);
+
+    // Advance past `old-box`'s old TTL while keeping `mac` and `ext-prom` fresh:
+    // `/v1/health/overview` remains `healthy` with 0 stale hosts and keeps `ext-prom`.
+    t.advance(TimeDelta::minutes(20));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/ext-prom/health",
+            Some(json!({
+                "collector": "prometheus",
+                "ttl_secs": 300,
+                "alerts": [
+                    { "name": "Watchdog", "severity": "info", "summary": "ok", "is_watchdog": true }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(overview["posture"], "healthy", "{overview}");
+    assert_eq!(overview["incidents"]["stale_hosts"], 0);
+    assert_eq!(overview["incidents"]["firing_alerts"], 0);
+    assert_eq!(overview["incidents"]["failing_jobs"], 0);
+    let host_names: Vec<&str> = overview["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(host_names, vec!["ext-prom", "mac"]);
+    assert!(overview.get("storage").is_none(), "{overview}");
+    assert!(overview.get("backups").is_none(), "{overview}");
+    assert!(overview.get("certs").is_none(), "{overview}");
+    assert!(overview.get("vault").is_none(), "{overview}");
+    assert!(overview.get("version_skews").is_none(), "{overview}");
+}
+
+#[tokio::test]
+async fn pre_upgrade_revoked_device_excluded_from_health_and_feedback_and_cleared_on_recreate() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.schedule_overdue_feedback = true;
+        c.defaults.alert_firing_after_secs = 600;
+        c.defaults.schedule_failure_threshold = 2;
+    });
+    let t0 = t.clock.now();
+
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "legacy-box" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Seed `legacy-box` (registered device), `mac` (active device), and `ext-collector`
+    // (external non-device host absent from `devices`).
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 1800 })),
+    )
+    .await;
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/legacy-box/health",
+            Some(json!({
+                "collector": "host",
+                "ttl_secs": 1800,
+                "resources": { "cpu_pct": 88.0, "mem_used_gib": 14.0, "mem_total_gib": 16.0 },
+                "backups": [
+                    { "target": "legacy-db", "state": "failed", "last_success_at": iso(t0), "sla_secs": 86400 }
+                ],
+                "alerts": [
+                    { "name": "LegacyAlert", "severity": "critical", "state": "firing", "host": "legacy-box", "summary": "stale revoked host alert" }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/legacy-box/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [{
+                    "id": "legacy-fail",
+                    "name": "Legacy failing job",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "0 * * * *",
+                    "expected_interval_secs": 3600,
+                    "state": "failing",
+                    "last_run_at": iso(t0),
+                    "last_exit_code": 1,
+                    "last_error": "legacy boom",
+                    "run_count": 1
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    // Put the legacy job over `schedule_failure_threshold` so `sweep_health_feedback` would file
+    // if it failed to exclude revoked devices.
+    t.exec("UPDATE scheduled_jobs SET consecutive_failures = 3 WHERE host = 'legacy-box'");
+
+    // External non-device collector (no row in `devices`) with its own firing alert and schedule.
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/ext-collector/health",
+            Some(json!({
+                "collector": "alertmanager",
+                "ttl_secs": 1800,
+                "alerts": [
+                    { "name": "ExtDiskFull", "severity": "warning", "state": "firing", "host": "nas-1", "summary": "NAS > 95%" }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/ext-collector/schedules",
+            Some(json!({
+                "source": "cron",
+                "jobs": [{
+                    "id": "ext-sync",
+                    "name": "External sync",
+                    "category": "sync",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "0 * * * *",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(t0 + TimeDelta::hours(1)),
+                    "run_count": 1
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Simulate a device revoked BEFORE upgrade: `devices.revoked_at` is set while pre-revocation
+    // telemetry, samples, alert state, and scheduled_jobs rows remain in SQLite.
+    let revoked_ms = t0.timestamp_millis();
+    t.exec(&format!(
+        "UPDATE devices SET revoked_at = {revoked_ms} WHERE name = 'legacy-box'"
+    ));
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_snapshots WHERE host = 'legacy-box'"),
+        1
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM external_alert_state WHERE reporter_host = 'legacy-box'"),
+        1
+    );
+
+    // Advance past `alert_firing_after_secs` (10m) while snapshots are still within TTL (30m).
+    t.advance(TimeDelta::minutes(11));
+
+    // 1. `GET /v1/health/overview` and `GET /v1/schedules` exclude `legacy-box` while preserving
+    //    external non-device host `ext-collector`.
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    let host_names: Vec<&str> = overview["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(host_names, vec!["ext-collector", "mac"]);
+    assert!(overview.get("backups").is_none(), "{overview}");
+    assert_eq!(overview["incidents"]["failing_jobs"], 0);
+    let alert_names: Vec<&str> = overview["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(alert_names, vec!["ExtDiskFull"]);
+
+    let scheds = t.ok("GET", "/v1/schedules", None, None).await;
+    let sched_hosts: Vec<&str> = scheds["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h.as_str().unwrap())
+        .collect();
+    assert_eq!(sched_hosts, vec!["ext-collector"]);
+
+    // 2. `sweep_health_feedback` files feedback for `ext-collector`'s alert and ignores
+    //    `legacy-box`'s alert and failing schedule.
+    let sweep = t.sweep_health_feedback();
+    assert_eq!(sweep.filed.len(), 1, "{sweep:?}");
+    let fb_tasks = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await;
+    let fb_arr = fb_tasks.as_array().unwrap();
+    assert_eq!(fb_arr.len(), 1, "{fb_tasks}");
+    assert_eq!(
+        fb_arr[0]["feedback"]["signature"],
+        "alert:ExtDiskFull:nas-1"
+    );
+
+    // 3. Even after `legacy-box`'s snapshot ages past TTL, `/v1/health/overview` does not count
+    //    it in `stale_hosts`.
+    t.advance(TimeDelta::minutes(30));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/ext-collector/health",
+            Some(json!({ "collector": "alertmanager", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let overview_stale = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(overview_stale["posture"], "healthy", "{overview_stale}");
+    assert_eq!(overview_stale["incidents"]["stale_hosts"], 0);
+
+    // 4. Recreating the previously revoked device name via `POST /v1/admin/devices` clears all
+    //    residual pre-revocation snapshots, samples, external alerts, and schedules so the new
+    //    device starts clean.
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "legacy-box" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_snapshots WHERE host = 'legacy-box'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM host_health_samples WHERE host = 'legacy-box'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM external_alert_state WHERE reporter_host = 'legacy-box'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM scheduled_jobs WHERE host = 'legacy-box'"),
+        0
+    );
+
+    let devices = t.ok("GET", "/v1/devices", None, None).await;
+    let recreated = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "legacy-box")
+        .expect("recreated legacy-box in /v1/devices");
+    assert_eq!(recreated["status"], "offline");
+    assert_eq!(recreated["status_source"], "heartbeat");
+    assert!(recreated["telemetry_at"].is_null(), "{recreated}");
+
+    let overview_after = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(overview_after["posture"], "healthy", "{overview_after}");
+    assert!(
+        !overview_after["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["host"] == "legacy-box"),
+        "recreated device must not inherit pre-revocation host_health_snapshots: {overview_after}"
+    );
 }

@@ -517,6 +517,109 @@ pub(crate) fn prune_samples(cx: &Ctx<'_>) -> Result<usize> {
     )?)
 }
 
+/// Counts of telemetry and schedule rows removed when a device is revoked.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RevokedTelemetryCleanup {
+    pub health_snapshots: usize,
+    pub health_samples: usize,
+    pub external_alerts: usize,
+    pub scheduled_jobs: usize,
+}
+
+fn prune_schedule_source_for_revoked_device(
+    cx: &mut Ctx<'_>,
+    actor: &str,
+    host: &str,
+    source: &str,
+    source_reported_ms: i64,
+) -> Result<usize> {
+    let job_keys: Vec<String> = cx
+        .db
+        .prepare_cached(
+            "SELECT job_key FROM scheduled_jobs \
+             WHERE host = ?1 AND source = ?2 ORDER BY job_key ASC",
+        )?
+        .query_map(params![host, source], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let pruned = cx.db.execute(
+        "DELETE FROM scheduled_jobs WHERE host = ?1 AND source = ?2",
+        params![host, source],
+    )?;
+    if pruned > 0 {
+        let sample_keys: Vec<&str> = job_keys
+            .iter()
+            .take(PRUNED_EVENT_JOB_KEYS_MAX)
+            .map(String::as_str)
+            .collect();
+        cx.emit(
+            None,
+            actor,
+            EventType::SchedulesUpdated,
+            None,
+            serde_json::json!({
+                "host": host,
+                "source": source,
+                "upserted": 0,
+                "pruned": pruned,
+                "history_recorded": 0,
+                "reason": "device_revoked",
+                "last_reported_at": ts(source_reported_ms),
+                "job_keys": sample_keys,
+                "job_keys_truncated": job_keys.len() > PRUNED_EVENT_JOB_KEYS_MAX,
+            }),
+        )?;
+    }
+    Ok(pruned)
+}
+
+/// Prunes all host telemetry snapshots, hourly samples, external alert state, and scheduled
+/// jobs (cascading `scheduled_job_history` and `telegram_schedule_alerts`) owned by a revoked
+/// device. Emits one `schedules_updated` (`reason: "device_revoked"`) event per pruned source.
+pub(crate) fn prune_for_revoked_device(
+    cx: &mut Ctx<'_>,
+    actor: &str,
+    host: &DeviceName,
+) -> Result<RevokedTelemetryCleanup> {
+    let health_snapshots = cx.db.execute(
+        "DELETE FROM host_health_snapshots WHERE host = ?1",
+        [host.as_str()],
+    )?;
+    let health_samples = cx.db.execute(
+        "DELETE FROM host_health_samples WHERE host = ?1",
+        [host.as_str()],
+    )?;
+    let external_alerts = cx.db.execute(
+        "DELETE FROM external_alert_state WHERE reporter_host = ?1",
+        [host.as_str()],
+    )?;
+
+    let schedule_sources: Vec<(String, i64)> = cx
+        .db
+        .prepare_cached(
+            "SELECT source, MAX(reported_at) FROM scheduled_jobs \
+             WHERE host = ?1 GROUP BY source ORDER BY source",
+        )?
+        .query_map([host.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut scheduled_jobs = 0usize;
+    for (source, source_reported_ms) in schedule_sources {
+        scheduled_jobs += prune_schedule_source_for_revoked_device(
+            cx,
+            actor,
+            host.as_str(),
+            &source,
+            source_reported_ms,
+        )?;
+    }
+
+    Ok(RevokedTelemetryCleanup {
+        health_snapshots,
+        health_samples,
+        external_alerts,
+        scheduled_jobs,
+    })
+}
+
 /// Automatically prunes stale `(host, source)` rows from `scheduled_jobs` when:
 /// 1. The owning device has been revoked (`devices.revoked_at IS NOT NULL`), or
 /// 2. The host is actively online/reporting (via another schedule source, its primary `"host"`
@@ -605,43 +708,13 @@ pub(crate) fn prune_stale_schedules(cx: &mut Ctx<'_>) -> Result<usize> {
 
     for g in &groups {
         if revoked_devices.contains(&g.host) {
-            let job_keys: Vec<String> = cx
-                .db
-                .prepare_cached(
-                    "SELECT job_key FROM scheduled_jobs \
-                     WHERE host = ?1 AND source = ?2 ORDER BY job_key ASC",
-                )?
-                .query_map(params![&g.host, &g.source], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let pruned = cx.db.execute(
-                "DELETE FROM scheduled_jobs WHERE host = ?1 AND source = ?2",
-                params![&g.host, &g.source],
+            total_pruned += prune_schedule_source_for_revoked_device(
+                cx,
+                "server",
+                &g.host,
+                &g.source,
+                g.source_reported_ms,
             )?;
-            if pruned > 0 {
-                let sample_keys: Vec<&str> = job_keys
-                    .iter()
-                    .take(PRUNED_EVENT_JOB_KEYS_MAX)
-                    .map(String::as_str)
-                    .collect();
-                cx.emit(
-                    None,
-                    "server",
-                    EventType::SchedulesUpdated,
-                    None,
-                    serde_json::json!({
-                        "host": &g.host,
-                        "source": &g.source,
-                        "upserted": 0,
-                        "pruned": pruned,
-                        "history_recorded": 0,
-                        "reason": "device_revoked",
-                        "last_reported_at": ts(g.source_reported_ms),
-                        "job_keys": sample_keys,
-                        "job_keys_truncated": job_keys.len() > PRUNED_EVENT_JOB_KEYS_MAX,
-                    }),
-                )?;
-                total_pruned += pruned;
-            }
             continue;
         }
 
@@ -1871,7 +1944,13 @@ fn load_host_freshness(cx: &Ctx<'_>) -> Result<HashMap<DeviceName, HostFreshness
     let mut map: HashMap<DeviceName, HostFreshness> = HashMap::new();
     let rows: Vec<(String, i64, i64)> = cx
         .db
-        .prepare_cached("SELECT host, reported_at, ttl_secs FROM host_health_snapshots")?
+        .prepare_cached(
+            "SELECT s.host, s.reported_at, s.ttl_secs \
+             FROM host_health_snapshots s \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM devices d WHERE d.name = s.host AND d.revoked_at IS NOT NULL \
+             )",
+        )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (host, reported_at, ttl_secs) in rows {
@@ -1931,11 +2010,16 @@ fn load_all_schedules_with_freshness(
     let rows: Vec<ScheduledJobSnapshot> = cx
         .db
         .prepare_cached(
-            "SELECT job_key, host, source, job_id, name, category, enabled, \
-                    schedule_human, schedule_raw, expected_interval_secs, state, \
-                    last_run_at, next_run_at, last_duration_ms, last_exit_code, \
-                    run_count, last_error, command_preview, deep_link, reported_at, updated_at \
-             FROM scheduled_jobs ORDER BY host, source, name",
+            "SELECT j.job_key, j.host, j.source, j.job_id, j.name, j.category, j.enabled, \
+                    j.schedule_human, j.schedule_raw, j.expected_interval_secs, j.state, \
+                    j.last_run_at, j.next_run_at, j.last_duration_ms, j.last_exit_code, \
+                    j.run_count, j.last_error, j.command_preview, j.deep_link, j.reported_at, \
+                    j.updated_at \
+             FROM scheduled_jobs j \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM devices d WHERE d.name = j.host AND d.revoked_at IS NOT NULL \
+             ) \
+             ORDER BY j.host, j.source, j.name",
         )?
         .query_map([], |r| {
             let host: DeviceName = parse_id(&r.get::<_, String>(1)?)?;
@@ -2920,8 +3004,12 @@ fn build_host_aggregates(
     let snaps: Vec<SnapRow> = cx
         .db
         .prepare_cached(
-            "SELECT host, collector, report_json, reported_at, ttl_secs \
-             FROM host_health_snapshots ORDER BY host, collector",
+            "SELECT s.host, s.collector, s.report_json, s.reported_at, s.ttl_secs \
+             FROM host_health_snapshots s \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM devices d WHERE d.name = s.host AND d.revoked_at IS NOT NULL \
+             ) \
+             ORDER BY s.host, s.collector",
         )?
         .query_map([], |r| {
             Ok(SnapRow {
@@ -2945,8 +3033,14 @@ fn build_host_aggregates(
     let sample_rows: Vec<(DeviceName, HostResourceSample)> = cx
         .db
         .prepare_cached(
-            "SELECT host, hour_bucket, cpu_pct, mem_used_pct, disk_used_pct, disk_free_gib \
-             FROM host_health_samples WHERE hour_bucket >= ?1 ORDER BY host, hour_bucket ASC",
+            "SELECT s.host, s.hour_bucket, s.cpu_pct, s.mem_used_pct, s.disk_used_pct, \
+                    s.disk_free_gib \
+             FROM host_health_samples s \
+             WHERE s.hour_bucket >= ?1 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM devices d WHERE d.name = s.host AND d.revoked_at IS NOT NULL \
+               ) \
+             ORDER BY s.host, s.hour_bucket ASC",
         )?
         .query_map([sample_cutoff], |r| {
             Ok((
@@ -3599,8 +3693,12 @@ pub(crate) fn sweep_health_feedback(cx: &mut Ctx<'_>) -> Result<HealthFeedbackSw
     let tracked: HashMap<String, (ScheduleState, u32, u32, Option<i64>)> = cx
         .db
         .prepare_cached(
-            "SELECT job_key, state, consecutive_failures, failure_filed_streak, overdue_filed_at \
-             FROM scheduled_jobs",
+            "SELECT j.job_key, j.state, j.consecutive_failures, j.failure_filed_streak, \
+                    j.overdue_filed_at \
+             FROM scheduled_jobs j \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM devices d WHERE d.name = j.host AND d.revoked_at IS NOT NULL \
+             )",
         )?
         .query_map([], |r| {
             Ok((
@@ -3754,6 +3852,10 @@ pub(crate) fn sweep_health_feedback(cx: &mut Ctx<'_>) -> Result<HealthFeedbackSw
              FROM external_alert_state a \
              JOIN host_health_snapshots s \
                ON s.host = a.reporter_host AND s.collector = a.collector \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM devices d \
+                 WHERE d.name = a.reporter_host AND d.revoked_at IS NOT NULL \
+             ) \
              ORDER BY a.first_firing_at ASC, a.signature ASC",
         )?
         .query_map([], |r| {
