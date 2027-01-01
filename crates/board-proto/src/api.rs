@@ -794,7 +794,7 @@ pub struct TaskAction {
 }
 
 /// `PATCH /v1/tasks/{id}`. Absent fields are left unchanged. `version` must match.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpdateTask {
     /// Acting agent (`<source>:<native id>`), or `"user"` / omitted for authenticated user
     /// sessions without `X-Board-Agent` (such as the browser Tailscale user). Required as an

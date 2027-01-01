@@ -56,6 +56,96 @@ async fn claim_as(t: &T, token: &str, body: Value) -> (u16, Value) {
     send_as(t, token, "POST", "/v1/dispatch/claim", None, Some(body)).await
 }
 
+async fn patch_run(t: &T, token: &str, run_id: &str, body: Value) {
+    let (s, v) = send_as(
+        t,
+        token,
+        "PATCH",
+        &format!("/v1/runs/{run_id}"),
+        None,
+        Some(body),
+    )
+    .await;
+    assert_eq!(s, 200, "PATCH /v1/runs/{run_id}: {v}");
+}
+
+async fn finish_run(t: &T, token: &str, run_id: &str, agent_id: Option<&str>) {
+    let running = match agent_id {
+        Some(a) => json!({ "state": "running", "agent_id": a }),
+        None => json!({ "state": "running" }),
+    };
+    patch_run(t, token, run_id, running).await;
+    patch_run(t, token, run_id, json!({ "state": "succeeded" })).await;
+}
+
+async fn post_run(t: &T, token: &str, body: Value) -> String {
+    let (s, v) = send_as(t, token, "POST", "/v1/runs", None, Some(body)).await;
+    assert_eq!(s, 200, "POST /v1/runs: {v}");
+    v["id"].as_str().unwrap().to_owned()
+}
+
+async fn post_note(t: &T, token: Option<&str>, task_id: &str, agent: &str, kind: &str, text: &str) {
+    let body = Some(json!({ "agent": agent, "kind": kind, "text": text }));
+    let path = format!("/v1/tasks/{task_id}/notes");
+    if let Some(tok) = token {
+        let (s, v) = send_as(t, tok, "POST", &path, Some(agent), body).await;
+        assert_eq!(s, 200, "POST {path}: {v}");
+    } else {
+        t.ok("POST", &path, Some(agent), body).await;
+    }
+}
+
+async fn post_lease(
+    t: &T,
+    agent: &str,
+    task: &str,
+    repo: &str,
+    globs: &[&str],
+    ttl_secs: Option<u64>,
+) -> Value {
+    let mut body = json!({ "agent": agent, "task": task, "repo": repo, "globs": globs });
+    if let Some(ttl) = ttl_secs {
+        body["ttl_secs"] = json!(ttl);
+    }
+    t.ok("POST", "/v1/leases", Some(agent), Some(body)).await
+}
+
+async fn register_coordinator(t: &T, tok: &str, device: &str, agent: &str, board: &str) {
+    let (s, v) = send_as(
+        t,
+        tok,
+        "POST",
+        "/v1/agents",
+        Some(agent),
+        Some(json!({ "id": agent, "device": device, "runtime": "claude", "role": "coordinator" })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = send_as(
+        t,
+        tok,
+        "POST",
+        &format!("/v1/boards/{board}/coordinator"),
+        Some(agent),
+        Some(json!({ "device": device, "agent": agent })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+}
+
+async fn send_heartbeat(t: &T, tok: &str, device: &str, body: Value) {
+    let (s, v) = send_as(
+        t,
+        tok,
+        "PUT",
+        &format!("/v1/devices/{device}/heartbeat"),
+        None,
+        Some(body),
+    )
+    .await;
+    assert_eq!(s, 200, "heartbeat {device}: {v}");
+}
+
 fn default_claim_body(device: &str, free_units: u32, repos: &[&str]) -> Value {
     json!({
         "device": device,
@@ -5696,11 +5786,12 @@ async fn curate_run_kind_enumerates_on_cadence_and_frontier_refill_and_grants_co
 }
 
 #[tokio::test]
-async fn curate_idle_board_wakes_on_new_or_updated_proposal_and_avoids_hourly_loop() {
+async fn curate_idle_board_wakes_overflow_fast_lane_and_anti_loop() {
     let t = T::new();
     let tok = create_device(&t, "mac-curate-idle").await;
     let curate_agent = "antigravity:curate-idle";
     t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
     t.register(curate_agent, Some(REPO), None).await;
     autopilot_board(&t, "idle-proj", &[REPO], 2).await;
 
@@ -5715,690 +5806,301 @@ async fn curate_idle_board_wakes_on_new_or_updated_proposal_and_avoids_hourly_lo
         })
     };
 
-    // 1. Seed one pending P2 proposal on an idle board (`ready_auto == 0`), run initial Curate,
-    //    and intentionally leave the proposal untouched.
+    // 1. Untouched pending proposal + Curate's own note/edit must NOT cause an hourly loop,
+    //    and unrelated completed tasks must NOT spuriously wake Curate.
     let prop1 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "idle-proj",
-                "title": "Proposal: initial deferred idea",
-                "body": "Proposal: keep pending for now",
-                "priority": "p2"
-            }),
-        )
+        .task_with(WORKER, json!({ "board": "idle-proj", "title": "Proposal: initial deferred idea", "body": "Proposal: keep pending for now", "priority": "p2" }))
         .await;
     let (s, r1) = claim_as(&t, &tok, claim_curate()).await;
     assert_eq!(s, 200, "{r1}");
-    assert_eq!(r1["claimed"].as_array().unwrap().len(), 1, "{r1}");
     let run1 = r1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run1}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": curate_agent })),
-        )
-        .await
-        .0,
-        200
-    );
-    // Adding a note explaining why the proposal stays pending must NOT cause an hourly loop.
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{prop1}/notes"),
-        Some(curate_agent),
-        Some(json!({ "agent": curate_agent, "kind": "note", "text": "leaving pending for now" })),
+    patch_run(
+        &t,
+        &tok,
+        &run1,
+        json!({ "state": "running", "agent_id": curate_agent }),
     )
     .await;
+    post_note(
+        &t,
+        None,
+        &prop1,
+        curate_agent,
+        "note",
+        "leaving pending for now",
+    )
+    .await;
+    t.advance(TimeDelta::seconds(10));
     assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run1}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
+        t.patch(curate_agent, &prop1, json!({ "priority": "p3" }))
+            .await
+            .0,
         200
     );
+    t.advance(TimeDelta::seconds(50));
+    patch_run(&t, &tok, &run1, json!({ "state": "succeeded" })).await;
 
-    // 2. Past the 1h cooldown with no proposal creation/update, Curate must NOT loop hourly.
     t.advance(TimeDelta::minutes(65));
-    let (s, r_no_loop) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r_no_loop}");
     assert!(
-        r_no_loop["claimed"].as_array().unwrap().is_empty(),
-        "untouched pending proposal must not re-trigger Curate hourly: {r_no_loop}"
+        claim_as(&t, &tok, claim_curate()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 
-    // 3. Unrelated non-proposal task activity (completing a ready task) must NOT spuriously
-    //    re-trigger Curate for the untouched proposal once the board drains back to ready_auto=0.
     let done_task = t.task(WORKER, "idle-proj", "Unrelated work item").await;
     assert_eq!(t.claim(WORKER, &done_task).await.0, 200);
     assert_eq!(t.done(WORKER, &done_task, check(0)).await.0.as_u16(), 200);
-    let (s, r_unrelated) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r_unrelated}");
     assert!(
-        r_unrelated["claimed"].as_array().unwrap().is_empty(),
-        "unrelated task completion must not wake Curate for untouched proposals: {r_unrelated}"
+        claim_as(&t, &tok, claim_curate()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 
-    // 4. Filing a new P2 proposal on the idle board past the 1h cooldown wakes Curate early
-    //    instead of waiting 24h.
-    let prop2 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "idle-proj",
-                "title": "Proposal: goal review follow-up",
-                "body": "Proposal: new work filed while idle",
-                "priority": "p2"
-            }),
-        )
-        .await;
-    let (s, r2) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r2}");
-    assert_eq!(
-        r2["claimed"].as_array().unwrap().len(),
-        1,
-        "new pending proposal on idle board past 1h cooldown must wake Curate: {r2}"
-    );
-    assert_eq!(r2["claimed"][0]["run"]["kind"], "curate");
-    let run2 = r2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    for state in ["running", "succeeded"] {
-        assert_eq!(
-            send_as(
-                &t,
-                &tok,
-                "PATCH",
-                &format!("/v1/runs/{run2}"),
-                None,
-                Some(json!({ "state": state })),
-            )
-            .await
-            .0,
-            200
-        );
-    }
-
-    // 5. Updating an existing pending proposal immediately after Curate succeeds (same frozen
-    //    clock ms) still respects the 1h cooldown, then wakes Curate once the cooldown passes.
-    let (s, updated) = t
-        .patch(
-            WORKER,
-            &prop2,
-            json!({ "body": "Proposal: updated scope with benchmark evidence" }),
-        )
-        .await;
-    assert_eq!(s, 200, "{updated}");
-    t.advance(TimeDelta::minutes(30));
-    let (s, r_cool) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r_cool}");
-    assert!(
-        r_cool["claimed"].as_array().unwrap().is_empty(),
-        "idle proposal wake-up must respect 1h cooldown: {r_cool}"
-    );
-    t.advance(TimeDelta::minutes(35));
-    let (s, r3) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r3}");
-    assert_eq!(
-        r3["claimed"].as_array().unwrap().len(),
-        1,
-        "updated pending proposal must wake Curate after 1h cooldown: {r3}"
-    );
-    let run3 = r3["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    for state in ["running", "succeeded"] {
-        assert_eq!(
-            send_as(
-                &t,
-                &tok,
-                "PATCH",
-                &format!("/v1/runs/{run3}"),
-                None,
-                Some(json!({ "state": state })),
-            )
-            .await
-            .0,
-            200
-        );
-    }
-
-    // 6. When `ready_auto >= 1` (board is NOT idle), a newly-added P2 proposal does NOT trigger
-    //    early Curate (only daily cadence or frontier refill with >=2 ready tasks).
-    let _ready_work = t.task(WORKER, "idle-proj", "Active ready auto task").await;
-    t.advance(TimeDelta::minutes(65));
-    let _prop3 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "idle-proj",
-                "title": "Proposal: queued while worker backlog non-empty",
-                "body": "Proposal: routine p2 while ready_auto == 1",
-                "priority": "p2"
-            }),
-        )
-        .await;
-    let (s, r_not_idle) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r_not_idle}");
-    assert!(
-        r_not_idle["claimed"].as_array().unwrap().is_empty(),
-        "non-idle board (ready_auto=1) must not trigger idle proposal Curate: {r_not_idle}"
-    );
-
-    // 7. After the full 24h daily cadence, normal daily Curate still triggers.
-    t.advance(TimeDelta::hours(24));
-    let (s, r_daily) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r_daily}");
-    assert_eq!(r_daily["claimed"].as_array().unwrap().len(), 1, "{r_daily}");
-}
-
-#[tokio::test]
-async fn curate_idle_board_overflow_proposals_follow_up_and_anti_loop() {
-    let t = T::new();
-    let tok = create_device(&t, "mac-curate-overflow").await;
-    let curate_agent = "antigravity:curate-overflow";
-    t.register(WORKER, Some(REPO), None).await;
-    t.register(curate_agent, Some(REPO), None).await;
-    autopilot_board(&t, "overflow-proj", &[REPO], 2).await;
-
-    let claim_curate = || {
-        json!({
-            "device": "mac-curate-overflow",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["curate"],
-            "max_claims": 1
-        })
-    };
-
-    // Seed 18 pending P2 proposals (> MAX_CURATE_PROPOSALS = 15) with ready_auto == 0.
-    let mut props = Vec::new();
-    for i in 1..=18 {
-        let id = t
-            .task_with(
-                WORKER,
-                json!({
-                    "board": "overflow-proj",
-                    "title": format!("Proposal: backlog item {i}"),
-                    "body": format!("Proposal: overflow test item {i}"),
-                    "priority": "p2"
-                }),
-            )
-            .await;
-        props.push(id);
-    }
-
-    // 1. Pass 1 claims Curate, drops 1 proposal (leaving 17 > 15 pending, none touched after
-    //    Run 1 ends), and succeeds.
-    let (s, r1) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r1}");
-    assert_eq!(r1["claimed"].as_array().unwrap().len(), 1, "{r1}");
-    let run1 = r1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run1}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": curate_agent })),
-        )
-        .await
-        .0,
-        200
-    );
-    let (s, dropped) = t
-        .patch(
-            curate_agent,
-            &props[0],
-            json!({ "status": "dropped", "reason": "duplicate" }),
-        )
-        .await;
-    assert_eq!(s, 200, "{dropped}");
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run1}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    // 2. Within 1h cooldown, overflow follow-up waits.
-    t.advance(TimeDelta::minutes(30));
-    let (s, r_cool) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r_cool}");
-    assert!(
-        r_cool["claimed"].as_array().unwrap().is_empty(),
-        "overflow Curate follow-up must respect 1h cooldown: {r_cool}"
-    );
-
-    // 3. Past 1h cooldown, productive pass leaving 17 > 15 pending proposals triggers pass 2.
-    t.advance(TimeDelta::minutes(35));
-    let (s, r2) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r2}");
-    assert_eq!(
-        r2["claimed"].as_array().unwrap().len(),
-        1,
-        "overflow (> MAX_CURATE_PROPOSALS) after productive pass must trigger follow-up: {r2}"
-    );
-    let run2 = r2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run2}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": curate_agent })),
-        )
-        .await
-        .0,
-        200
-    );
-    // Pass 2 intentionally leaves all 17 pending proposals untouched (a plain note only).
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{}/notes", props[1]),
-        Some(curate_agent),
-        Some(json!({ "agent": curate_agent, "kind": "note", "text": "deferring batch" })),
-    )
-    .await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run2}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    // 4. Past another 1h cooldown, because pass 2 left all proposals untouched, Curate MUST NOT
-    //    loop hourly even though pending_proposals (17) still exceeds MAX_CURATE_PROPOSALS (15).
-    t.advance(TimeDelta::minutes(65));
-    let (s, r_no_loop) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r_no_loop}");
-    assert!(
-        r_no_loop["claimed"].as_array().unwrap().is_empty(),
-        "overflow board left untouched by Curate must NOT loop hourly: {r_no_loop}"
-    );
-
-    // 5. Updating a proposal wakes pass 3; dropping 2 proposals brings pending_proposals to
-    //    exactly 15 (== MAX_CURATE_PROPOSALS), after which no overflow follow-up fires.
-    let (s, updated) = t
-        .patch(
-            WORKER,
-            &props[2],
-            json!({ "body": "Proposal: refreshed details" }),
-        )
-        .await;
-    assert_eq!(s, 200, "{updated}");
-    let (s, r3) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r3}");
-    assert_eq!(r3["claimed"].as_array().unwrap().len(), 1, "{r3}");
-    let run3 = r3["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run3}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": curate_agent })),
-        )
-        .await
-        .0,
-        200
-    );
-    for idx in [1usize, 2usize] {
-        let (s, body) = t
-            .patch(
-                curate_agent,
-                &props[idx],
-                json!({ "status": "dropped", "reason": "pruned" }),
-            )
-            .await;
-        assert_eq!(s, 200, "{body}");
-    }
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run3}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.advance(TimeDelta::minutes(65));
-    let (s, r_at_cap) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r_at_cap}");
-    assert!(
-        r_at_cap["claimed"].as_array().unwrap().is_empty(),
-        "at exactly MAX_CURATE_PROPOSALS (15), no overflow follow-up should fire: {r_at_cap}"
-    );
-}
-
-#[tokio::test]
-async fn curate_idle_board_defers_fast_lane_to_verdict_catches_mid_run_proposals_and_ignores_unrelated_overflow_churn()
- {
-    let t = T::new();
-    let tok = create_device(&t, "mac-curate-edge").await;
-    let curate_agent = "antigravity:curate-edge";
-    t.register(WORKER, Some(REPO), None).await;
-    t.register(REVIEWER, Some(REPO), None).await;
-    t.register(curate_agent, Some(REPO), None).await;
-    autopilot_board(&t, "edge-proj", &[REPO], 2).await;
-
-    let claim_curate = || {
-        json!({
-            "device": "mac-curate-edge",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["curate"],
-            "max_claims": 1
-        })
-    };
-
-    // 1. Mid-run proposal arrival vs Curate's own edit during execution:
-    //    Seed 1 proposal, start Curate Run 1 at T0, have Curate itself tweak `prop1` at T0+10s,
-    //    finish at T0+60s -> must NOT loop hourly.
-    let prop1 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "edge-proj",
-                "title": "Proposal: initial item",
-                "body": "Proposal: stays pending",
-                "priority": "p2"
-            }),
-        )
-        .await;
-    let (s, r1) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r1}");
-    let run1 = r1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run1}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": curate_agent })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.advance(TimeDelta::seconds(10));
-    let (s, self_edit) = t
-        .patch(curate_agent, &prop1, json!({ "priority": "p3" }))
-        .await;
-    assert_eq!(s, 200, "{self_edit}");
-    t.advance(TimeDelta::seconds(50));
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run1}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.advance(TimeDelta::minutes(65));
-    let (s, r_no_self_loop) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r_no_self_loop}");
-    assert!(
-        r_no_self_loop["claimed"].as_array().unwrap().is_empty(),
-        "Curate's own edit to a pending proposal during its run must not loop hourly: {r_no_self_loop}"
-    );
-
-    // 2. Fast-lane P1 proposal on an idle board (`verdict_judges = true`) past 1h cooldown:
-    //    claiming `["verdict", "curate"]` with `max_claims = 2` must dispatch ONLY `verdict`
-    //    (not `curate` concurrently on the same fast-lane proposal).
+    // 2. Fast-lane P1 proposal on an idle board dispatches ONLY `verdict` (not concurrent Curate).
     let p1_prop = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "edge-proj",
-                "title": "Proposal: urgent P1 fix",
-                "body": "Proposal: fast-lane P1 for verdict",
-                "priority": "p1"
-            }),
-        )
+        .task_with(WORKER, json!({ "board": "idle-proj", "title": "Proposal: urgent P1 fix", "body": "Proposal: fast-lane P1 for verdict", "priority": "p1" }))
         .await;
     let (s, r_both) = claim_as(
         &t,
         &tok,
-        json!({
-            "device": "mac-curate-edge",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["verdict", "curate"],
-            "max_claims": 2
-        }),
+        json!({ "device": "mac-curate-idle", "free_units": 8, "runners": ["acp"], "repos": [REPO], "supported_kinds": ["verdict", "curate"], "max_claims": 2 }),
     )
     .await;
     assert_eq!(s, 200, "{r_both}");
     let claimed = r_both["claimed"].as_array().unwrap();
-    assert_eq!(
-        claimed.len(),
-        1,
-        "fast-lane P1 proposal must dispatch only Verdict, not concurrent Curate: {r_both}"
-    );
+    assert_eq!(claimed.len(), 1, "{r_both}");
     assert_eq!(claimed[0]["run"]["kind"], "verdict");
     assert_eq!(claimed[0]["tasks"], json!([p1_prop]));
     let v_run = claimed[0]["run"]["id"].as_str().unwrap().to_owned();
-    // Drop the P1 proposal inside Verdict and finish Verdict so the board stays clean for step 3.
+    patch_run(
+        &t,
+        &tok,
+        &v_run,
+        json!({ "state": "running", "agent_id": REVIEWER }),
+    )
+    .await;
     assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{v_run}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": REVIEWER })),
-        )
-        .await
-        .0,
-        200
-    );
-    let (s, dropped_p1) = t
-        .patch(
+        t.patch(
             REVIEWER,
             &p1_prop,
-            json!({ "status": "dropped", "reason": "handled in verdict" }),
-        )
-        .await;
-    assert_eq!(s, 200, "{dropped_p1}");
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{v_run}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
+            json!({ "status": "dropped", "reason": "handled in verdict" })
         )
         .await
         .0,
         200
     );
+    patch_run(&t, &tok, &v_run, json!({ "state": "succeeded" })).await;
 
-    // 3. A new lazy P2 proposal filed WHILE a Curate run is already executing (between
-    //    `started_at` and `ended_at`) must still wake Curate after the 1h cooldown instead of
-    //    being hidden by `ended_at` for 24h.
-    let _trigger_prop = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "edge-proj",
-                "title": "Proposal: trigger run 2",
-                "body": "Proposal: triggers run 2",
-                "priority": "p2"
-            }),
-        )
+    // 3. New P2 proposal wakes Curate past 1h cooldown; proposal arriving mid-run wakes next
+    //    Curate after 1h cooldown; updating an existing proposal respects 1h cooldown then wakes.
+    let prop2 = t
+        .task_with(WORKER, json!({ "board": "idle-proj", "title": "Proposal: goal review follow-up", "body": "Proposal: new work filed while idle", "priority": "p2" }))
         .await;
     let (s, r2) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r2}");
-    let run2 = r2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
     assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run2}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": curate_agent })),
-        )
-        .await
-        .0,
-        200
+        (s, r2["claimed"][0]["run"]["kind"].as_str()),
+        (200, Some("curate"))
     );
+    let run2 = r2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    patch_run(
+        &t,
+        &tok,
+        &run2,
+        json!({ "state": "running", "agent_id": curate_agent }),
+    )
+    .await;
     t.advance(TimeDelta::seconds(15));
     let _mid_run_prop = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "edge-proj",
-                "title": "Proposal: arrived during Curate run 2",
-                "body": "Proposal: missed by run 2 prepack snapshot",
-                "priority": "p2"
-            }),
-        )
+        .task_with(WORKER, json!({ "board": "idle-proj", "title": "Proposal: arrived during Curate run 2", "body": "Proposal: missed by run 2 prepack snapshot", "priority": "p2" }))
         .await;
     t.advance(TimeDelta::seconds(45));
+    patch_run(&t, &tok, &run2, json!({ "state": "succeeded" })).await;
+
+    t.advance(TimeDelta::minutes(30));
+    assert!(
+        claim_as(&t, &tok, claim_curate()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    t.advance(TimeDelta::minutes(35));
+    let (s, r3) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!((s, r3["claimed"].as_array().unwrap().len()), (200, 1));
+    finish_run(
+        &t,
+        &tok,
+        r3["claimed"][0]["run"]["id"].as_str().unwrap(),
+        None,
+    )
+    .await;
+
     assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run2}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
+        t.patch(
+            WORKER,
+            &prop2,
+            json!({ "body": "Proposal: updated scope with benchmark evidence" })
         )
         .await
         .0,
         200
     );
-    t.advance(TimeDelta::minutes(65));
-    let (s, r3) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{r3}");
-    assert_eq!(
-        r3["claimed"].as_array().unwrap().len(),
-        1,
-        "proposal filed while Curate was running must wake Curate after 1h cooldown: {r3}"
+    t.advance(TimeDelta::minutes(30));
+    assert!(
+        claim_as(&t, &tok, claim_curate()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-    let run3 = r3["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    for state in ["running", "succeeded"] {
+    t.advance(TimeDelta::minutes(35));
+    let (s, r4) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!((s, r4["claimed"].as_array().unwrap().len()), (200, 1));
+    finish_run(
+        &t,
+        &tok,
+        r4["claimed"][0]["run"]["id"].as_str().unwrap(),
+        None,
+    )
+    .await;
+
+    // 4. Non-idle board (`ready_auto >= 1`) ignores idle proposal wake; 24h daily cadence still triggers.
+    let _ready_work = t.task(WORKER, "idle-proj", "Active ready auto task").await;
+    t.advance(TimeDelta::minutes(65));
+    let _prop3 = t
+        .task_with(WORKER, json!({ "board": "idle-proj", "title": "Proposal: queued while non-empty", "body": "Proposal: routine p2", "priority": "p2" }))
+        .await;
+    assert!(
+        claim_as(&t, &tok, claim_curate()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    t.advance(TimeDelta::hours(24));
+    let (s, r_daily) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!((s, r_daily["claimed"].as_array().unwrap().len()), (200, 1));
+    finish_run(
+        &t,
+        &tok,
+        r_daily["claimed"][0]["run"]["id"].as_str().unwrap(),
+        None,
+    )
+    .await;
+
+    // 5. Overflow board (>15 proposals): productive drop schedules 1h follow-up, untouched/rank-only
+    //    pass stops looping (even with unrelated task churn), and dropping down to ==15 stops follow-up.
+    autopilot_board(&t, "overflow-proj", &[REPO], 2).await;
+    let mut props = Vec::new();
+    for i in 1..=18 {
+        props.push(
+            t.task_with(WORKER, json!({ "board": "overflow-proj", "title": format!("Proposal: backlog item {i}"), "body": format!("Proposal: overflow item {i}"), "priority": "p2" }))
+                .await,
+        );
+    }
+    let (s, ro1) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!(
+        (s, ro1["claimed"][0]["run"]["board"].as_str()),
+        (200, Some("overflow-proj"))
+    );
+    let run_o1 = ro1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    patch_run(
+        &t,
+        &tok,
+        &run_o1,
+        json!({ "state": "running", "agent_id": curate_agent }),
+    )
+    .await;
+    assert_eq!(
+        t.patch(
+            curate_agent,
+            &props[0],
+            json!({ "status": "dropped", "reason": "duplicate" })
+        )
+        .await
+        .0,
+        200
+    );
+    patch_run(&t, &tok, &run_o1, json!({ "state": "succeeded" })).await;
+
+    t.advance(TimeDelta::minutes(30));
+    assert!(
+        claim_as(&t, &tok, claim_curate()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    t.advance(TimeDelta::minutes(35));
+    let (s, ro2) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!((s, ro2["claimed"].as_array().unwrap().len()), (200, 1));
+    let run_o2 = ro2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    patch_run(
+        &t,
+        &tok,
+        &run_o2,
+        json!({ "state": "running", "agent_id": curate_agent }),
+    )
+    .await;
+    post_note(&t, None, &props[1], curate_agent, "note", "deferring batch").await;
+    assert_eq!(
+        t.patch(curate_agent, &props[1], json!({ "rank": 1 }))
+            .await
+            .0,
+        200
+    );
+    patch_run(&t, &tok, &run_o2, json!({ "state": "succeeded" })).await;
+
+    let unrel = t
+        .task(WORKER, "overflow-proj", "Unrelated completed task")
+        .await;
+    assert_eq!(t.claim(WORKER, &unrel).await.0, 200);
+    assert_eq!(t.done(WORKER, &unrel, check(0)).await.0.as_u16(), 200);
+    t.advance(TimeDelta::minutes(65));
+    assert!(
+        claim_as(&t, &tok, claim_curate()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &props[2],
+            json!({ "body": "Proposal: refreshed details" })
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, ro3) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!((s, ro3["claimed"].as_array().unwrap().len()), (200, 1));
+    let run_o3 = ro3["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    patch_run(
+        &t,
+        &tok,
+        &run_o3,
+        json!({ "state": "running", "agent_id": curate_agent }),
+    )
+    .await;
+    for idx in [1usize, 2usize] {
         assert_eq!(
-            send_as(
-                &t,
-                &tok,
-                "PATCH",
-                &format!("/v1/runs/{run3}"),
-                None,
-                Some(json!({ "state": state })),
+            t.patch(
+                curate_agent,
+                &props[idx],
+                json!({ "status": "dropped", "reason": "pruned" })
             )
             .await
             .0,
             200
         );
     }
-
-    // 4. Overflow board (>15 proposals) where Curate leaves all proposals untouched and only
-    //    unrelated non-proposal tasks are created/completed or rank-updated must NOT spuriously
-    //    trigger Curate.
-    autopilot_board(&t, "overflow-quiet", &[REPO], 2).await;
-    let mut overflow_props = Vec::new();
-    for i in 1..=17 {
-        let id = t
-            .task_with(
-                WORKER,
-                json!({
-                    "board": "overflow-quiet",
-                    "title": format!("Proposal: quiet overflow {i}"),
-                    "body": format!("Proposal: untouched item {i}"),
-                    "priority": "p2"
-                }),
-            )
-            .await;
-        overflow_props.push(id);
-    }
-    let (s, rq1) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{rq1}");
-    assert_eq!(rq1["claimed"][0]["run"]["board"], "overflow-quiet");
-    let run_q1 = rq1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run_q1}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": curate_agent })),
-        )
-        .await
-        .0,
-        200
-    );
-    // Rank-only update during Curate without resolving any proposal must NOT count as overflow
-    // progress.
-    let (s, ranked) = t
-        .patch(curate_agent, &overflow_props[0], json!({ "rank": 1 }))
-        .await;
-    assert_eq!(s, 200, "{ranked}");
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run_q1}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-    // Unrelated non-proposal task created and completed after Curate also must NOT count as
-    // overflow proposal progress.
-    let unrelated = t
-        .task(WORKER, "overflow-quiet", "Unrelated completed task")
-        .await;
-    assert_eq!(t.claim(WORKER, &unrelated).await.0, 200);
-    assert_eq!(t.done(WORKER, &unrelated, check(0)).await.0.as_u16(), 200);
+    patch_run(&t, &tok, &run_o3, json!({ "state": "succeeded" })).await;
     t.advance(TimeDelta::minutes(65));
-    let (s, rq_none) = claim_as(&t, &tok, claim_curate()).await;
-    assert_eq!(s, 200, "{rq_none}");
     assert!(
-        rq_none["claimed"].as_array().unwrap().is_empty(),
-        "rank-only and unrelated task churn must not re-trigger untouched overflow board: {rq_none}"
+        claim_as(&t, &tok, claim_curate()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -15527,7 +15229,7 @@ async fn revalidate_verdict_rejects_stale_candidate_after_concurrent_batched_ver
 }
 
 #[tokio::test]
-async fn worker_rework_boost_prioritizes_reopened_draft_prs_within_priority_band() {
+async fn worker_rework_boost_prioritizes_draft_prs_within_bands_and_requires_pr() {
     let t = T::new();
     let tok = create_device(&t, "mac-rework").await;
     t.register(WORKER, Some(REPO), None).await;
@@ -15535,193 +15237,138 @@ async fn worker_rework_boost_prioritizes_reopened_draft_prs_within_priority_band
     t.register(DISPATCH_MAC, Some(REPO), None).await;
     autopilot_board(&t, "rw", &[REPO], 4).await;
 
-    // 1. Create a fresh P1 unranked task and several P2 tasks covering all rework triggers
-    //    plus negative controls (fresh PR mention, spoofed non-dispatcher review: void, and
-    //    pre-start failed worker run with an earlier PR mention).
+    // 1. Priority band & rework triggers + negative controls (fresh PR mention, spoofed void,
+    //    pre-start spawn failure, and started worker run without vs with PR).
     let fresh_p1 = t
         .task_with(
             WORKER,
-            json!({ "board": "rw", "title": "Fresh P1 unranked", "priority": "p1", "size": "l" }),
+            json!({ "board": "rw", "title": "Fresh P1", "priority": "p1", "size": "l" }),
         )
         .await;
     let fresh_p2_r1 = t
         .task_with(
             WORKER,
-            json!({ "board": "rw", "title": "Fresh P2 rank 1", "priority": "p2", "rank": 1 }),
+            json!({ "board": "rw", "title": "Fresh P2 r1", "priority": "p2", "rank": 1 }),
         )
         .await;
     let fresh_mentions_pr_r2 = t
         .task_with(
             WORKER,
-            json!({ "board": "rw", "title": "Fresh P2 mentioning old PR", "priority": "p2", "rank": 2 }),
+            json!({ "board": "rw", "title": "Fresh P2 old PR", "priority": "p2", "rank": 2 }),
         )
         .await;
     let spoofed_void_r3 = t
         .task_with(
             WORKER,
-            json!({ "board": "rw", "title": "Fresh P2 with spoofed void", "priority": "p2", "rank": 3 }),
+            json!({ "board": "rw", "title": "Fresh P2 spoofed void", "priority": "p2", "rank": 3 }),
         )
         .await;
-    let prestart_fail_r4 = t
+    let prestart_fail_r4 = t.task_with(WORKER, json!({ "board": "rw", "title": "Fresh P2 prestart fail", "priority": "p2", "rank": 4 })).await;
+    let started_no_pr_r5 = t
         .task_with(
             WORKER,
-            json!({ "board": "rw", "title": "Fresh P2 pre-start spawn fail", "priority": "p2", "rank": 4 }),
+            json!({ "board": "rw", "title": "Prior run without PR", "priority": "p2", "rank": 5 }),
         )
         .await;
     let void_conflict_r10 = t
         .task_with(
             WORKER,
-            json!({ "board": "rw", "title": "Reopened via dispatcher void", "priority": "p2", "rank": 10 }),
+            json!({ "board": "rw", "title": "Reopened void", "priority": "p2", "rank": 10 }),
         )
         .await;
     let review_fail_r14 = t
         .task_with(
             WORKER,
-            json!({ "board": "rw", "title": "Reopened via review fail", "priority": "p2", "rank": 14 }),
+            json!({ "board": "rw", "title": "Reopened review fail", "priority": "p2", "rank": 14 }),
         )
         .await;
-    let conflict_rework_unranked = t
-        .task_with(
-            WORKER,
-            json!({ "board": "rw", "title": "Unranked conflict rework", "priority": "p2", "size": "l" }),
-        )
-        .await;
-    let prior_worker_pr_unranked = t
-        .task_with(
-            WORKER,
-            json!({ "board": "rw", "title": "Unranked prior worker + PR", "priority": "p2", "size": "l" }),
-        )
-        .await;
+    let conflict_rework_unranked = t.task_with(WORKER, json!({ "board": "rw", "title": "Unranked conflict rework", "priority": "p2", "size": "l" })).await;
+    let prior_worker_pr_unranked = t.task_with(WORKER, json!({ "board": "rw", "title": "Unranked prior worker + PR", "priority": "p2", "size": "l" })).await;
+    let started_with_pr_unranked = t.task_with(WORKER, json!({ "board": "rw", "title": "Prior started run + PR", "priority": "p2", "size": "l" })).await;
 
-    // Negative control A: fresh task whose note mentions an unrelated PR URL (never worked).
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{fresh_mentions_pr_r2}/notes"),
-        Some(REVIEWER),
-        Some(json!({
-            "agent": REVIEWER,
-            "kind": "decision",
-            "text": "verdict: accept (follow-up to https://github.com/example/repo/pull/1)"
-        })),
+    post_note(
+        &t,
+        None,
+        &fresh_mentions_pr_r2,
+        REVIEWER,
+        "decision",
+        "verdict: accept (follow-up to https://github.com/example/repo/pull/1)",
     )
     .await;
-
-    // Negative control B: non-dispatcher `review: void` must NOT grant rework boost.
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{spoofed_void_r3}/notes"),
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "kind": "decision",
-            "text": "review: void. Unauthorized."
-        })),
+    post_note(
+        &t,
+        None,
+        &spoofed_void_r3,
+        WORKER,
+        "decision",
+        "review: void. Unauthorized.",
     )
     .await;
-
-    // Negative control C: proposal note mentions an old PR, then a managed worker run fails
-    // before starting (`started_at IS NULL`) and its spawn backoff expires -> still NOT rework.
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{prestart_fail_r4}/notes"),
-        Some(REVIEWER),
-        Some(json!({
-            "agent": REVIEWER,
-            "kind": "note",
-            "text": "Related historical PR https://github.com/example/repo/pull/2"
-        })),
+    post_note(
+        &t,
+        None,
+        &prestart_fail_r4,
+        REVIEWER,
+        "note",
+        "Related historical PR https://github.com/example/repo/pull/2",
     )
     .await;
     t.advance(TimeDelta::minutes(1));
-    let (s, pre_run) = send_as(
-        &t,
-        &tok,
-        "POST",
-        "/v1/runs",
-        None,
-        Some(json!({
-            "device": "mac-rework",
-            "board": "rw",
-            "task_id": prestart_fail_r4,
-            "kind": "worker",
-            "runner": "acp",
-            "title": "pre-start fail test"
-        })),
-    )
-    .await;
-    assert_eq!(s, 200, "{pre_run}");
-    let pre_run_id = pre_run["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        send_as(
+    let pre_run_id = post_run(&t, &tok, json!({ "device": "mac-rework", "board": "rw", "task_id": prestart_fail_r4, "kind": "worker", "runner": "acp", "title": "pre-start fail" })).await;
+    patch_run(&t, &tok, &pre_run_id, json!({ "state": "failed" })).await;
+
+    for (tid, with_pr) in [
+        (&started_no_pr_r5, false),
+        (&started_with_pr_unranked, true),
+    ] {
+        let rid = post_run(&t, &tok, json!({ "device": "mac-rework", "board": "rw", "task_id": tid, "kind": "worker", "runner": "acp", "title": "prior worker run" })).await;
+        patch_run(
             &t,
             &tok,
-            "PATCH",
-            &format!("/v1/runs/{pre_run_id}"),
-            None,
-            Some(json!({ "state": "failed" })),
+            &rid,
+            json!({ "state": "running", "agent_id": WORKER }),
         )
-        .await
-        .0,
-        200
-    );
-    // Advance past fast spawn-failure backoff window (30s) so `prestart_fail_r4` is eligible.
+        .await;
+        if with_pr {
+            post_note(
+                &t,
+                None,
+                tid,
+                WORKER,
+                "note",
+                "Opened draft PR https://github.com/example/repo/pull/777",
+            )
+            .await;
+        }
+        t.advance(TimeDelta::minutes(2));
+        patch_run(&t, &tok, &rid, json!({ "state": "failed" })).await;
+    }
     t.advance(TimeDelta::minutes(10));
 
-    // Rework trigger 1: LLM review judge `review: fail` decision note (rank 14).
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{review_fail_r14}/notes"),
-        Some(REVIEWER),
-        Some(json!({
-            "agent": REVIEWER,
-            "kind": "decision",
-            "text": "review: fail. Address missing edge-case test on PR #387."
-        })),
+    post_note(
+        &t,
+        None,
+        &review_fail_r14,
+        REVIEWER,
+        "decision",
+        "review: fail. Address missing edge-case test on PR #387.",
     )
     .await;
-
-    // Rework trigger 2: deterministic pre-review `decision: review: fail (conflict rework)`.
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{conflict_rework_unranked}/notes"),
-        Some(DISPATCH_MAC),
-        Some(json!({
-            "agent": DISPATCH_MAC,
-            "kind": "decision",
-            "text": "decision: review: fail (conflict rework). Skipped LLM review judge: pull request https://github.com/example/repo/pull/404 reports CONFLICTING/DIRTY merge state."
-        })),
-    )
-    .await;
-
-    // Rework trigger 3: deterministic post-pass `decision: review: void` from dispatcher.
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{void_conflict_r10}/notes"),
-        Some(DISPATCH_MAC),
-        Some(json!({
-            "agent": DISPATCH_MAC,
-            "kind": "decision",
-            "text": "decision: review: void. The dispatcher set this task open for a new worker: PR conflicts with main."
-        })),
-    )
-    .await;
-
-    // Rework trigger 4: prior worker claim + PR URL note posted during/after work, then released.
+    post_note(&t, None, &conflict_rework_unranked, DISPATCH_MAC, "decision", "decision: review: fail (conflict rework). Skipped LLM review judge: pull request https://github.com/example/repo/pull/404 reports CONFLICTING/DIRTY merge state.").await;
+    post_note(&t, None, &void_conflict_r10, DISPATCH_MAC, "decision", "decision: review: void. The dispatcher set this task open for a new worker: PR conflicts with main.").await;
     assert!(
         t.claim(WORKER, &prior_worker_pr_unranked)
             .await
             .0
             .is_success()
     );
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{prior_worker_pr_unranked}/notes"),
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "kind": "note",
-            "text": "Opened draft PR https://github.com/example/repo/pull/501 before pausing."
-        })),
+    post_note(
+        &t,
+        None,
+        &prior_worker_pr_unranked,
+        WORKER,
+        "note",
+        "Opened draft PR https://github.com/example/repo/pull/501 before pausing.",
     )
     .await;
     assert_eq!(
@@ -15736,94 +15383,60 @@ async fn worker_rework_boost_prioritizes_reopened_draft_prs_within_priority_band
         200
     );
 
-    // Round 1: claim top 4 workers.
-    // Expected strict order:
-    //   1. `fresh_p1` (P1 always beats P2 rework — bounded within priority band!)
-    //   2. `void_conflict_r10` (P2 rework rank 10)
-    //   3. `review_fail_r14` (P2 rework rank 14)
-    //   4. `conflict_rework_unranked` (P2 rework unranked — beats `fresh_p2_r1`!)
-    let (s, r1) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-rework",
-            "free_units": 16,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 4
-        }),
-    )
-    .await;
+    let claim_workers = |max_claims: u32| json!({ "device": "mac-rework", "free_units": 16, "runners": ["acp"], "repos": [REPO], "supported_kinds": ["worker"], "max_claims": max_claims });
+
+    let (s, r1) = claim_as(&t, &tok, claim_workers(4)).await;
     assert_eq!(s, 200, "{r1}");
-    let claimed1 = r1["claimed"].as_array().unwrap();
-    let ids1: Vec<&str> = claimed1
-        .iter()
-        .map(|c| c["task_id"].as_str().unwrap())
-        .collect();
+    let c1 = r1["claimed"].as_array().unwrap();
+    let ids1: Vec<&str> = c1.iter().map(|c| c["task_id"].as_str().unwrap()).collect();
+    let unranked_reworks = [
+        conflict_rework_unranked.as_str(),
+        prior_worker_pr_unranked.as_str(),
+        started_with_pr_unranked.as_str(),
+    ];
     assert_eq!(
-        ids1,
+        &ids1[..3],
         [
             fresh_p1.as_str(),
             void_conflict_r10.as_str(),
-            review_fail_r14.as_str(),
-            conflict_rework_unranked.as_str(),
-        ],
-        "expected P1 fresh > P2 rework rank 10 > P2 rework rank 14 > P2 rework unranked: {r1}"
+            review_fail_r14.as_str()
+        ]
     );
     assert!(
-        claimed1[0]["score_breakdown"]["rank"].as_f64().unwrap() < 2_450.0,
-        "fresh P1 must not get rework boost: {}",
-        claimed1[0]["score_breakdown"]
+        unranked_reworks.contains(&ids1[3]),
+        "expected one of the 3 unranked rework tasks in slot 4: {ids1:?}"
     );
-    for (idx, claim) in claimed1.iter().enumerate().skip(1) {
-        assert!(
-            claim["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0,
-            "rework claim #{idx} must include WORKER_REWORK_BOOST: {}",
-            claim["score_breakdown"]
-        );
+    assert!(c1[0]["score_breakdown"]["rank"].as_f64().unwrap() < 2_450.0);
+    for claim in &c1[1..] {
+        assert!(claim["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0);
     }
-
-    // Verify Trail Rule `run_created` event carries `"rework": true` for rework runs only.
     let events = t.ok("GET", "/v1/events?limit=200", None, None).await;
     let run_events = events["events"].as_array().unwrap();
-    let fresh_p1_run_id = claimed1[0]["run"]["id"].as_str().unwrap();
-    let rework_run_id = claimed1[2]["run"]["id"].as_str().unwrap();
     let fresh_evt = run_events
         .iter()
-        .find(|e| e["type"] == "run_created" && e["payload"]["run_id"] == fresh_p1_run_id)
+        .find(|e| e["type"] == "run_created" && e["payload"]["run_id"] == c1[0]["run"]["id"])
         .unwrap();
     let rework_evt = run_events
         .iter()
-        .find(|e| e["type"] == "run_created" && e["payload"]["run_id"] == rework_run_id)
+        .find(|e| e["type"] == "run_created" && e["payload"]["run_id"] == c1[2]["run"]["id"])
         .unwrap();
-    assert!(fresh_evt["payload"].get("rework").is_none());
-    assert_eq!(rework_evt["payload"]["rework"], true);
+    assert!(
+        fresh_evt["payload"].get("rework").is_none() && rework_evt["payload"]["rework"] == true
+    );
 
-    // Close the first 4 claimed tasks so we can inspect the exact remaining queue order:
-    // `prior_worker_pr_unranked` (rework!) MUST beat `fresh_p2_r1`, and all three negative
-    // controls (`rank 2, 3, 4`) MUST stay behind `fresh_p2_r1` without any rework boost.
-    for c in claimed1 {
-        let rid = c["run"]["id"].as_str().unwrap();
-        let tid = c["task_id"].as_str().unwrap();
-        assert_eq!(
-            send_as(
-                &t,
-                &tok,
-                "PATCH",
-                &format!("/v1/runs/{rid}"),
-                None,
-                Some(json!({ "state": "cancelled" })),
-            )
-            .await
-            .0,
-            200
-        );
+    for c in c1 {
+        patch_run(
+            &t,
+            &tok,
+            c["run"]["id"].as_str().unwrap(),
+            json!({ "state": "cancelled" }),
+        )
+        .await;
         assert_eq!(
             t.patch(
                 WORKER,
-                tid,
-                json!({ "status": "dropped", "reason": "test cleanup" }),
+                c["task_id"].as_str().unwrap(),
+                json!({ "status": "dropped", "reason": "cleanup" })
             )
             .await
             .0
@@ -15832,70 +15445,37 @@ async fn worker_rework_boost_prioritizes_reopened_draft_prs_within_priority_band
         );
     }
 
-    let (s, r2) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-rework",
-            "free_units": 16,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 4
-        }),
-    )
-    .await;
+    // Round 2: the remaining two unranked rework tasks beat fresh_p2_r1; negative controls stay unboosted.
+    let (s, r2) = claim_as(&t, &tok, claim_workers(4)).await;
     assert_eq!(s, 200, "{r2}");
-    let claimed2 = r2["claimed"].as_array().unwrap();
-    let ids2: Vec<&str> = claimed2
-        .iter()
-        .map(|c| c["task_id"].as_str().unwrap())
-        .collect();
+    let c2 = r2["claimed"].as_array().unwrap();
+    let ids2: Vec<&str> = c2.iter().map(|c| c["task_id"].as_str().unwrap()).collect();
+    let mut claimed_unranked = vec![ids1[3], ids2[0], ids2[1]];
+    claimed_unranked.sort_unstable();
+    let mut expected_unranked = unranked_reworks.to_vec();
+    expected_unranked.sort_unstable();
+    assert_eq!(claimed_unranked, expected_unranked);
     assert_eq!(
-        ids2,
-        [
-            prior_worker_pr_unranked.as_str(),
-            fresh_p2_r1.as_str(),
-            fresh_mentions_pr_r2.as_str(),
-            spoofed_void_r3.as_str(),
-        ],
-        "prior worker + PR must beat fresh rank 1, while negative controls keep fresh rank order: {r2}"
+        &ids2[2..],
+        [fresh_p2_r1.as_str(), fresh_mentions_pr_r2.as_str()]
     );
-    assert!(
-        claimed2[0]["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0,
-        "prior worker + PR must get WORKER_REWORK_BOOST: {}",
-        claimed2[0]["score_breakdown"]
-    );
-    for (idx, claim) in claimed2.iter().enumerate().skip(1) {
-        assert!(
-            claim["score_breakdown"]["rank"].as_f64().unwrap() <= 2_400.0,
-            "fresh/negative claim #{idx} must NOT get rework boost: {}",
-            claim["score_breakdown"]
-        );
-    }
-
-    // Verify `prestart_fail_r4` also has no rework boost.
-    for c in claimed2 {
-        let rid = c["run"]["id"].as_str().unwrap();
-        let tid = c["task_id"].as_str().unwrap();
-        assert_eq!(
-            send_as(
-                &t,
-                &tok,
-                "PATCH",
-                &format!("/v1/runs/{rid}"),
-                None,
-                Some(json!({ "state": "cancelled" })),
-            )
-            .await
-            .0,
-            200
-        );
+    assert!(c2[0]["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0);
+    assert!(c2[1]["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0);
+    assert!(c2[2]["score_breakdown"]["rank"].as_f64().unwrap() <= 2_400.0);
+    assert!(c2[3]["score_breakdown"]["rank"].as_f64().unwrap() <= 2_400.0);
+    for c in c2 {
+        patch_run(
+            &t,
+            &tok,
+            c["run"]["id"].as_str().unwrap(),
+            json!({ "state": "cancelled" }),
+        )
+        .await;
         assert_eq!(
             t.patch(
                 WORKER,
-                tid,
-                json!({ "status": "dropped", "reason": "test cleanup" }),
+                c["task_id"].as_str().unwrap(),
+                json!({ "status": "dropped", "reason": "cleanup" })
             )
             .await
             .0
@@ -15903,68 +15483,72 @@ async fn worker_rework_boost_prioritizes_reopened_draft_prs_within_priority_band
             200
         );
     }
-    let (s, r3) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-rework",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 1
-        }),
-    )
-    .await;
+
+    let (s, r3) = claim_as(&t, &tok, claim_workers(3)).await;
     assert_eq!(s, 200, "{r3}");
-    let c3 = &r3["claimed"][0];
-    assert_eq!(c3["task_id"], prestart_fail_r4);
-    assert!(
-        c3["score_breakdown"]["rank"].as_f64().unwrap() <= 2_100.0,
-        "pre-start spawn failure with old PR note must NOT get rework boost: {}",
-        c3["score_breakdown"]
+    let c3 = r3["claimed"].as_array().unwrap();
+    let ids3: Vec<&str> = c3.iter().map(|c| c["task_id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids3,
+        [
+            spoofed_void_r3.as_str(),
+            prestart_fail_r4.as_str(),
+            started_no_pr_r5.as_str()
+        ]
     );
-}
+    for c in c3 {
+        assert!(c["score_breakdown"]["rank"].as_f64().unwrap() <= 2_400.0);
+        patch_run(
+            &t,
+            &tok,
+            c["run"]["id"].as_str().unwrap(),
+            json!({ "state": "cancelled" }),
+        )
+        .await;
+        assert_eq!(
+            t.patch(
+                WORKER,
+                c["task_id"].as_str().unwrap(),
+                json!({ "status": "dropped", "reason": "cleanup" })
+            )
+            .await
+            .0
+            .as_u16(),
+            200
+        );
+    }
 
-#[tokio::test]
-async fn worker_rework_boost_never_inverts_expedited_bands() {
-    let t = T::new();
-    let tok = create_device(&t, "mac-rw-exp").await;
-    t.register(WORKER, Some(REPO), None).await;
-    t.register(REVIEWER, Some(REPO), None).await;
-    autopilot_board(&t, "rwexp", &[REPO], 4).await;
-
+    // 2. Expedited bands: rework boost stays strictly inside expedited and priority bands.
     let normal_p1_rework = t
         .task_with(
             WORKER,
-            json!({ "board": "rwexp", "title": "Normal P1 rework rank 1", "priority": "p1", "rank": 1 }),
+            json!({ "board": "rw", "title": "Normal P1 rework r1", "priority": "p1", "rank": 1 }),
         )
         .await;
     let exp_p3_fresh = t
         .task_with(
             WORKER,
-            json!({ "board": "rwexp", "title": "Expedited P3 fresh", "priority": "p3", "size": "l" }),
+            json!({ "board": "rw", "title": "Exp P3 fresh", "priority": "p3", "size": "l" }),
         )
         .await;
     let exp_p2_fresh_r1 = t
         .task_with(
             WORKER,
-            json!({ "board": "rwexp", "title": "Expedited P2 fresh rank 1", "priority": "p2", "rank": 1 }),
+            json!({ "board": "rw", "title": "Exp P2 fresh r1", "priority": "p2", "rank": 1 }),
         )
         .await;
     let exp_p2_rework_unranked = t
         .task_with(
             WORKER,
-            json!({ "board": "rwexp", "title": "Expedited P2 rework unranked", "priority": "p2", "size": "l" }),
+            json!({ "board": "rw", "title": "Exp P2 rework", "priority": "p2", "size": "l" }),
         )
         .await;
     let exp_p1_fresh = t
         .task_with(
             WORKER,
-            json!({ "board": "rwexp", "title": "Expedited P1 fresh", "priority": "p1", "size": "l" }),
+            json!({ "board": "rw", "title": "Exp P1 fresh", "priority": "p1", "size": "l" }),
         )
         .await;
-
     for tid in [
         &exp_p3_fresh,
         &exp_p2_fresh_r1,
@@ -15972,231 +15556,76 @@ async fn worker_rework_boost_never_inverts_expedited_bands() {
         &exp_p1_fresh,
     ] {
         let ver = t.get_task(tid).await["version"].as_i64().unwrap();
-        let (s, v) = t
-            .as_user(
+        assert_eq!(
+            t.as_user(
                 "PATCH",
                 &format!("/v1/tasks/{tid}"),
-                Some(json!({ "version": ver, "expedited": true })),
+                Some(json!({ "version": ver, "expedited": true }))
             )
-            .await;
-        assert_eq!(s.as_u16(), 200, "{v}");
+            .await
+            .0
+            .as_u16(),
+            200
+        );
     }
-
     for tid in [&normal_p1_rework, &exp_p2_rework_unranked] {
-        t.ok(
-            "POST",
-            &format!("/v1/tasks/{tid}/notes"),
-            Some(REVIEWER),
-            Some(json!({
-                "agent": REVIEWER,
-                "kind": "decision",
-                "text": "review: fail. Rework required."
-            })),
+        post_note(
+            &t,
+            None,
+            tid,
+            REVIEWER,
+            "decision",
+            "review: fail. Rework required.",
         )
         .await;
     }
-
-    // Claim top 4:
-    //   1. `exp_p1_fresh` (expedited P1 > expedited P2 rework)
-    //   2. `exp_p2_rework_unranked` (expedited P2 rework > expedited P2 fresh rank 1)
-    //   3. `exp_p2_fresh_r1` (expedited P2 fresh > expedited P3 fresh)
-    //   4. `exp_p3_fresh` (expedited P3 fresh > normal P1 rework rank 1!)
-    let (s, r) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-rw-exp",
-            "free_units": 16,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 4
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{r}");
-    let ids: Vec<&str> = r["claimed"]
+    let (s, re) = claim_as(&t, &tok, claim_workers(4)).await;
+    assert_eq!(s, 200, "{re}");
+    let e_ids: Vec<&str> = re["claimed"]
         .as_array()
         .unwrap()
         .iter()
         .map(|c| c["task_id"].as_str().unwrap())
         .collect();
     assert_eq!(
-        ids,
+        e_ids,
         [
             exp_p1_fresh.as_str(),
             exp_p2_rework_unranked.as_str(),
             exp_p2_fresh_r1.as_str(),
-            exp_p3_fresh.as_str(),
-        ],
-        "rework boost must stay strictly inside expedited and priority bands: {r}"
+            exp_p3_fresh.as_str()
+        ]
     );
-    assert!(!ids.contains(&normal_p1_rework.as_str()));
+    assert!(!e_ids.contains(&normal_p1_rework.as_str()));
 }
 
 #[tokio::test]
-async fn worker_rework_boost_requires_pr_for_prior_started_worker_run() {
-    let t = T::new();
-    let tok = create_device(&t, "mac-rw-run").await;
-    t.register(WORKER, Some(REPO), None).await;
-    autopilot_board(&t, "rwrun", &[REPO], 3).await;
-
-    let fresh_r1 = t
-        .task_with(
-            WORKER,
-            json!({ "board": "rwrun", "title": "Fresh rank 1", "priority": "p2", "rank": 1 }),
-        )
-        .await;
-    let started_no_pr = t
-        .task_with(
-            WORKER,
-            json!({ "board": "rwrun", "title": "Prior run without PR", "priority": "p2", "rank": 5 }),
-        )
-        .await;
-    let started_with_pr = t
-        .task_with(
-            WORKER,
-            json!({ "board": "rwrun", "title": "Prior run with PR", "priority": "p2", "size": "l" }),
-        )
-        .await;
-
-    // Both `started_no_pr` and `started_with_pr` have a started managed worker run (`leased ->
-    // running -> failed`, without `task_claimed`), but only `started_with_pr` posted a PR URL.
-    for (tid, post_pr) in [(&started_no_pr, false), (&started_with_pr, true)] {
-        let (s, run) = send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/runs",
-            None,
-            Some(json!({
-                "device": "mac-rw-run",
-                "board": "rwrun",
-                "task_id": tid,
-                "kind": "worker",
-                "runner": "acp",
-                "title": "prior worker run"
-            })),
-        )
-        .await;
-        assert_eq!(s, 200, "{run}");
-        let rid = run["id"].as_str().unwrap().to_owned();
-        assert_eq!(
-            send_as(
-                &t,
-                &tok,
-                "PATCH",
-                &format!("/v1/runs/{rid}"),
-                None,
-                Some(json!({ "state": "running", "agent_id": WORKER })),
-            )
-            .await
-            .0,
-            200
-        );
-        if post_pr {
-            t.ok(
-                "POST",
-                &format!("/v1/tasks/{tid}/notes"),
-                Some(WORKER),
-                Some(json!({
-                    "agent": WORKER,
-                    "kind": "note",
-                    "text": "Opened draft PR https://github.com/example/repo/pull/777"
-                })),
-            )
-            .await;
-        }
-        // Advance past fast-spawn-fail threshold (30s) before failing so no spawn backoff applies.
-        t.advance(TimeDelta::minutes(2));
-        assert_eq!(
-            send_as(
-                &t,
-                &tok,
-                "PATCH",
-                &format!("/v1/runs/{rid}"),
-                None,
-                Some(json!({ "state": "failed" })),
-            )
-            .await
-            .0,
-            200
-        );
-    }
-
-    let (s, r) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-rw-run",
-            "free_units": 12,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 3
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{r}");
-    let claimed = r["claimed"].as_array().unwrap();
-    let ids: Vec<&str> = claimed
-        .iter()
-        .map(|c| c["task_id"].as_str().unwrap())
-        .collect();
-    // `started_with_pr` (unranked rework) beats `fresh_r1`, while `started_no_pr` (rank 5, no PR)
-    // stays behind `fresh_r1` without any rework boost.
-    assert_eq!(
-        ids,
-        [
-            started_with_pr.as_str(),
-            fresh_r1.as_str(),
-            started_no_pr.as_str(),
-        ],
-        "{r}"
-    );
-    assert!(claimed[0]["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0);
-    assert!(claimed[1]["score_breakdown"]["rank"].as_f64().unwrap() <= 2_400.0);
-    assert!(claimed[2]["score_breakdown"]["rank"].as_f64().unwrap() <= 2_000.0);
-}
-
-#[tokio::test]
-async fn prior_lease_globs_exclude_explicitly_released_speculative_leases() {
+async fn prior_lease_globs_narrowing_and_broad_glob_filtering() {
     let t = T::new();
     let tok = create_device(&t, "mac-prior-rel").await;
     t.register(WORKER, Some(REPO), None).await;
+    t.register("t3:worker2", Some(REPO), None).await;
     t.register("t3:peer-proto", Some(REPO), None).await;
     autopilot_board(&t, "prel", &[REPO], 4).await;
 
-    // Task body names no paths; prior leases are the sole source of `likely_paths`.
-    let target = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "prel",
-                "title": "Narrow prior leases after explicit release",
-                "body": "Fix scheduler behavior",
-                "priority": "p2"
-            }),
-        )
-        .await;
+    let claim_w = |max_claims: u32| json!({ "device": "mac-prior-rel", "free_units": 8, "runners": ["acp"], "repos": [REPO], "supported_kinds": ["worker"], "max_claims": max_claims });
+
+    // 1. Explicitly released speculative lease is excluded from prior_lease_globs.
+    let target = t.task_with(WORKER, json!({ "board": "prel", "title": "Narrow after explicit release", "body": "Fix scheduler", "priority": "p2" })).await;
     assert_eq!(t.claim(WORKER, &target).await.0, 200);
-    let leased = t
-        .ok(
-            "POST",
-            "/v1/leases",
-            Some(WORKER),
-            Some(json!({
-                "agent": WORKER,
-                "task": target,
-                "repo": REPO,
-                "globs": [
-                    "crates/board-proto/src/lib.rs",
-                    "crates/board-server/src/ops/dispatch.rs"
-                ]
-            })),
-        )
-        .await;
-    let proto_lease_id = leased["leases"]
+    let leased = post_lease(
+        &t,
+        WORKER,
+        &target,
+        REPO,
+        &[
+            "crates/board-proto/src/lib.rs",
+            "crates/board-server/src/ops/dispatch.rs",
+        ],
+        None,
+    )
+    .await;
+    let proto_lid = leased["leases"]
         .as_array()
         .unwrap()
         .iter()
@@ -16204,11 +15633,9 @@ async fn prior_lease_globs_exclude_explicitly_released_speculative_leases() {
         .unwrap()["id"]
         .as_i64()
         .unwrap();
-
-    // Worker explicitly releases the speculative `board-proto` lease before reopening `target`.
     t.ok(
         "DELETE",
-        &format!("/v1/leases/{proto_lease_id}"),
+        &format!("/v1/leases/{proto_lid}"),
         Some(WORKER),
         None,
     )
@@ -16220,58 +15647,31 @@ async fn prior_lease_globs_exclude_explicitly_released_speculative_leases() {
         200
     );
 
-    // An unrelated doing task holds `crates/board-proto/src/lib.rs`.
     let peer_proto = t.task("t3:peer-proto", "prel", "Peer proto change").await;
     assert_eq!(t.claim("t3:peer-proto", &peer_proto).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some("t3:peer-proto"),
-        Some(json!({
-            "agent": "t3:peer-proto",
-            "task": peer_proto,
-            "repo": REPO,
-            "globs": ["crates/board-proto/src/lib.rs"]
-        })),
-    )
-    .await;
-
-    // Positive control first: if an active doing task holds `ops/dispatch.rs` (which was NOT
-    // explicitly released), `target` IS still held with `lease_overlap`.
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some("t3:peer-proto"),
-        Some(json!({
-            "agent": "t3:peer-proto",
-            "task": peer_proto,
-            "repo": REPO,
-            "globs": ["crates/board-server/src/ops/dispatch.rs"]
-        })),
-    )
-    .await;
-    let (s, r_held) = claim_as(
+    post_lease(
         &t,
-        &tok,
-        json!({
-            "device": "mac-prior-rel",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"]
-        }),
+        "t3:peer-proto",
+        &peer_proto,
+        REPO,
+        &[
+            "crates/board-proto/src/lib.rs",
+            "crates/board-server/src/ops/dispatch.rs",
+        ],
+        None,
     )
     .await;
+    let (s, r_held) = claim_as(&t, &tok, claim_w(1)).await;
     assert_eq!(s, 200, "{r_held}");
-    assert!(r_held["claimed"].as_array().unwrap().is_empty(), "{r_held}");
-    assert_eq!(r_held["holds_summary"][0]["reason"], "lease_overlap");
+    assert!(
+        r_held["claimed"].as_array().unwrap().is_empty()
+            && r_held["holds_summary"][0]["reason"] == "lease_overlap"
+    );
 
-    // Now release the peer's `ops/dispatch.rs` lease, leaving ONLY `board-proto/src/lib.rs` held.
-    // Because `target` explicitly released `board-proto/src/lib.rs`, `target` MUST be claimed!
     let peer_leases = t
         .ok("GET", "/v1/leases?agent=t3:peer-proto", Some(WORKER), None)
         .await;
-    let peer_dispatch_id = peer_leases
+    let peer_disp_lid = peer_leases
         .as_array()
         .unwrap()
         .iter()
@@ -16281,80 +15681,39 @@ async fn prior_lease_globs_exclude_explicitly_released_speculative_leases() {
         .unwrap();
     t.ok(
         "DELETE",
-        &format!("/v1/leases/{peer_dispatch_id}"),
+        &format!("/v1/leases/{peer_disp_lid}"),
         Some("t3:peer-proto"),
         None,
     )
     .await;
 
-    let (s, r_ok) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-prior-rel",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"]
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{r_ok}");
-    assert_eq!(r_ok["claimed"].as_array().unwrap().len(), 1, "{r_ok}");
-    assert_eq!(r_ok["claimed"][0]["task_id"], target);
-}
-
-#[tokio::test]
-async fn prior_lease_globs_restrict_to_latest_attempt_and_touched_review_paths() {
-    let t = T::new();
-    let tok = create_device(&t, "mac-prior-latest").await;
-    t.register(WORKER, Some(REPO), None).await;
-    t.register("t3:worker2", Some(REPO), None).await;
-    t.register("t3:peer-hold", Some(REPO), None).await;
-    autopilot_board(&t, "plat", &[REPO], 4).await;
-
-    // 1. Multi-attempt task: Run 1 speculatively leased `board-proto/src/lib.rs` + `daemon.rs`,
-    //    Run 2 only leased `daemon.rs`. Only Run 2's globs should survive.
-    let multi = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "plat",
-                "title": "Latest attempt narrows globs",
-                "body": "No file paths in body",
-                "priority": "p2"
-            }),
-        )
-        .await;
+    // 2. Multi-attempt narrowing (latest attempt drops stale glob) + review-bounce narrowing to touched paths.
+    let multi = t.task_with(WORKER, json!({ "board": "prel", "title": "Latest attempt narrows", "body": "No paths", "priority": "p2" })).await;
     assert_eq!(t.claim(WORKER, &multi).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "task": multi,
-            "repo": REPO,
-            "globs": ["crates/board-proto/src/lib.rs", "crates/board/src/daemon.rs"]
-        })),
+    post_lease(
+        &t,
+        WORKER,
+        &multi,
+        REPO,
+        &[
+            "crates/board-proto/src/lib.rs",
+            "crates/board/src/daemon.rs",
+        ],
+        None,
     )
     .await;
     assert_eq!(
         t.patch(WORKER, &multi, json!({ "status": "open" })).await.0,
         200
     );
-
     assert_eq!(t.claim("t3:worker2", &multi).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some("t3:worker2"),
-        Some(json!({
-            "agent": "t3:worker2",
-            "task": multi,
-            "repo": REPO,
-            "globs": ["crates/board/src/daemon.rs"]
-        })),
+    post_lease(
+        &t,
+        "t3:worker2",
+        &multi,
+        REPO,
+        &["crates/board/src/daemon.rs"],
+        None,
     )
     .await;
     assert_eq!(
@@ -16364,45 +15723,21 @@ async fn prior_lease_globs_restrict_to_latest_attempt_and_touched_review_paths()
         200
     );
 
-    // 2. Single completed run reaching `review`: leased 2 files, only touched `ops/dispatch.rs`.
-    let touched_only = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "plat",
-                "title": "Review bounce narrows to touched paths",
-                "body": "No file paths in body",
-                "priority": "p2"
-            }),
-        )
-        .await;
+    let touched_only = t.task_with(WORKER, json!({ "board": "prel", "title": "Review narrows to touched", "body": "No paths", "priority": "p2" })).await;
     assert_eq!(t.claim("t3:worker2", &touched_only).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some("t3:worker2"),
-        Some(json!({
-            "agent": "t3:worker2",
-            "task": touched_only,
-            "repo": REPO,
-            "globs": [
-                "crates/board-proto/src/lib.rs",
-                "crates/board-server/src/ops/dispatch.rs"
-            ]
-        })),
+    post_lease(
+        &t,
+        "t3:worker2",
+        &touched_only,
+        REPO,
+        &[
+            "crates/board-proto/src/lib.rs",
+            "crates/board-server/src/ops/tasks.rs",
+        ],
+        None,
     )
     .await;
-    t.ok(
-        "POST",
-        "/v1/touches",
-        Some("t3:worker2"),
-        Some(json!({
-            "agent": "t3:worker2",
-            "repo": REPO,
-            "paths": ["crates/board-server/src/ops/dispatch.rs"]
-        })),
-    )
-    .await;
+    t.ok("POST", "/v1/touches", Some("t3:worker2"), Some(json!({ "agent": "t3:worker2", "repo": REPO, "paths": ["crates/board-server/src/ops/tasks.rs"] }))).await;
     assert_eq!(
         t.patch("t3:worker2", &touched_only, json!({ "status": "review" }))
             .await
@@ -16416,436 +15751,332 @@ async fn prior_lease_globs_restrict_to_latest_attempt_and_touched_review_paths()
         200
     );
 
-    // Peer doing task holds `crates/board-proto/src/lib.rs` (neither task needs it anymore!).
-    let peer = t.task("t3:peer-hold", "plat", "Active proto edit").await;
-    assert_eq!(t.claim("t3:peer-hold", &peer).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some("t3:peer-hold"),
-        Some(json!({
-            "agent": "t3:peer-hold",
-            "task": peer,
-            "repo": REPO,
-            "globs": ["crates/board-proto/src/lib.rs"]
-        })),
-    )
-    .await;
-
-    let (s, r) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-prior-latest",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 3
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{r}");
-    let claimed_ids: Vec<&str> = r["claimed"]
+    let (s, r_ok) = claim_as(&t, &tok, claim_w(3)).await;
+    assert_eq!(s, 200, "{r_ok}");
+    let c_ids: Vec<&str> = r_ok["claimed"]
         .as_array()
         .unwrap()
         .iter()
         .map(|c| c["task_id"].as_str().unwrap())
         .collect();
     assert!(
-        claimed_ids.contains(&multi.as_str()),
-        "latest attempt should drop stale board-proto glob: {r}"
+        c_ids.contains(&target.as_str())
+            && c_ids.contains(&multi.as_str())
+            && c_ids.contains(&touched_only.as_str()),
+        "{r_ok}"
     );
+    for c in r_ok["claimed"].as_array().unwrap() {
+        patch_run(
+            &t,
+            &tok,
+            c["run"]["id"].as_str().unwrap(),
+            json!({ "state": "cancelled" }),
+        )
+        .await;
+        assert_eq!(
+            t.patch(
+                WORKER,
+                c["task_id"].as_str().unwrap(),
+                json!({ "status": "dropped", "reason": "done" })
+            )
+            .await
+            .0
+            .as_u16(),
+            200
+        );
+    }
+    assert_eq!(t.done("t3:peer-proto", &peer_proto, check(0)).await.0, 200);
+
+    // 3. Broad prose tokens / markdown bold do not trigger false overlap or reservation,
+    //    while 2-segment subdirs (`infra/github-runners/`) still hold; broad `infra/**` prior lease
+    //    is skipped during both hot-file reservation and same-call `active_doing_leases` propagation.
+    let active = t.task(WORKER, "prel", "Active runner edit").await;
+    assert_eq!(t.claim(WORKER, &active).await.0, 200);
+    post_lease(
+        &t,
+        WORKER,
+        &active,
+        REPO,
+        &[
+            "infra/github-runners/image/job-started.sh",
+            "crates/board-server/src/ops/dispatch.rs",
+        ],
+        None,
+    )
+    .await;
+
+    let prose_broad = t.task_with(WORKER, json!({ "board": "prel", "title": "Prose broad tokens", "body": "Files in `infra/` and `crates/` (`infra/*`, `crates/**`, `**/models--*`, **1.55/day**). Edit **infra/ansible/site.yml**.", "priority": "p2", "rank": 1 })).await;
+    let sibling_infra = t.task_with(WORKER, json!({ "board": "prel", "title": "Disjoint ciwatch pin", "body": "Update `infra/ciwatch/compose.json`", "priority": "p3", "rank": 1 })).await;
+    let scoped_subdir = t.task_with(WORKER, json!({ "board": "prel", "title": "Scoped github-runners", "body": "Update scripts under `infra/github-runners/`", "priority": "p2", "rank": 2 })).await;
+
+    let (s, rb) = claim_as(&t, &tok, claim_w(3)).await;
+    assert_eq!(s, 200, "{rb}");
+    let b_ids: Vec<&str> = rb["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
     assert!(
-        claimed_ids.contains(&touched_only.as_str()),
-        "completed review attempt should narrow to touched files: {r}"
+        b_ids.contains(&prose_broad.as_str())
+            && b_ids.contains(&sibling_infra.as_str())
+            && !b_ids.contains(&scoped_subdir.as_str()),
+        "{rb}"
+    );
+    assert_eq!(
+        (
+            rb["holds_summary"][0]["reason"].as_str(),
+            rb["holds_summary"][0]["count"].as_u64()
+        ),
+        (Some("lease_overlap"), Some(1))
+    );
+    for c in rb["claimed"].as_array().unwrap() {
+        patch_run(
+            &t,
+            &tok,
+            c["run"]["id"].as_str().unwrap(),
+            json!({ "state": "cancelled" }),
+        )
+        .await;
+        assert_eq!(
+            t.patch(
+                WORKER,
+                c["task_id"].as_str().unwrap(),
+                json!({ "status": "dropped", "reason": "done" })
+            )
+            .await
+            .0
+            .as_u16(),
+            200
+        );
+    }
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &scoped_subdir,
+            json!({ "status": "dropped", "reason": "done" })
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    assert_eq!(t.done(WORKER, &active, check(0)).await.0, 200);
+
+    let top_waiter = t.task_with(WORKER, json!({ "board": "prel", "title": "Top waiter broad prior", "body": "Update `infra/monitoring/alerts.yml`", "priority": "p2", "rank": 1 })).await;
+    assert_eq!(t.claim(WORKER, &top_waiter).await.0, 200);
+    post_lease(
+        &t,
+        WORKER,
+        &top_waiter,
+        REPO,
+        &["infra/**", "infra/monitoring/alerts.yml"],
+        None,
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &top_waiter, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+    let peer2 = t.task("t3:peer-proto", "prel", "Active alerts edit").await;
+    assert_eq!(t.claim("t3:peer-proto", &peer2).await.0, 200);
+    post_lease(
+        &t,
+        "t3:peer-proto",
+        &peer2,
+        REPO,
+        &["infra/monitoring/alerts.yml"],
+        None,
+    )
+    .await;
+    let disjoint_infra = t.task_with(WORKER, json!({ "board": "prel", "title": "Unrelated ciwatch", "body": "Update `infra/ciwatch/compose.json`", "priority": "p3", "rank": 1 })).await;
+    let (s, rr1) = claim_as(&t, &tok, claim_w(2)).await;
+    assert_eq!(s, 200, "{rr1}");
+    let r1_ids: Vec<&str> = rr1["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(r1_ids, vec![disjoint_infra.as_str()]);
+
+    assert_eq!(t.done("t3:peer-proto", &peer2, check(0)).await.0, 200);
+    let disjoint_infra_2 = t.task_with(WORKER, json!({ "board": "prel", "title": "Second unrelated infra", "body": "Update `infra/vault/config.hcl` and `infra/vault/README.md`", "priority": "p3", "rank": 2 })).await;
+    let (s, rr2) = claim_as(&t, &tok, claim_w(2)).await;
+    assert_eq!(s, 200, "{rr2}");
+    let r2_ids: Vec<&str> = rr2["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        r2_ids.contains(&top_waiter.as_str()) && r2_ids.contains(&disjoint_infra_2.as_str()),
+        "{rr2}"
     );
 }
 
 #[tokio::test]
-async fn hot_file_reservation_prevents_lower_ranked_task_from_starving_top_ranked_waiter() {
+async fn hot_file_reservation_and_lease_overlap_age_out() {
     let t = T::new();
     let tok = create_device(&t, "mac-hot-res").await;
     t.register(WORKER, Some(REPO), None).await;
+    t.register("t3:r1-worker", Some(REPO), None).await;
     autopilot_board(&t, "hres", &[REPO], 4).await;
 
-    // Active doing task currently holds `daemon.rs`.
+    let claim_w = |max_claims: u32| json!({ "device": "mac-hot-res", "free_units": 8, "runners": ["acp"], "repos": [REPO], "supported_kinds": ["worker"], "max_claims": max_claims });
+
+    // 1. Hot-file reservation prevents lower-ranked task from starving top-ranked waiter,
+    //    records Trail Rule reservation hold, allows disjoint task, and claims top waiter on release.
     let active = t.task(WORKER, "hres", "Active daemon edit").await;
     assert_eq!(t.claim(WORKER, &active).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "task": active,
-            "repo": REPO,
-            "globs": ["crates/board/src/daemon.rs"]
-        })),
-    )
-    .await;
-
-    // Rank 1 needs `daemon.rs` + `tests/daemon.rs` (currently held by `active` on `daemon.rs`).
-    let top_r1 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "hres",
-                "title": "Top ranked daemon work",
-                "body": "Update `crates/board/src/daemon.rs` and `crates/board/tests/daemon.rs`",
-                "priority": "p2",
-                "rank": 1
-            }),
-        )
-        .await;
-    // Rank 5 wants `tests/daemon.rs` (disjoint from `active`, but would starve `top_r1` once
-    // `active` finishes!).
-    let low_hot = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "hres",
-                "title": "Lower ranked hot test edit",
-                "body": "Update `crates/board/tests/daemon.rs`",
-                "priority": "p2",
-                "rank": 5
-            }),
-        )
-        .await;
-    // Rank 6 is completely disjoint (`render.rs`) and SHOULD still be dispatched!
-    let low_disjoint = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "hres",
-                "title": "Disjoint render edit",
-                "body": "Update `crates/board/src/render.rs`",
-                "priority": "p2",
-                "rank": 6
-            }),
-        )
-        .await;
-
-    let (s, r) = claim_as(
+    post_lease(
         &t,
-        &tok,
-        json!({
-            "device": "mac-hot-res",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 3
-        }),
+        WORKER,
+        &active,
+        REPO,
+        &["crates/board/src/daemon.rs"],
+        Some(3600),
     )
     .await;
+
+    let top_r1 = t.task_with(WORKER, json!({ "board": "hres", "title": "Top ranked daemon", "body": "Update `crates/board/src/daemon.rs` and `crates/board/tests/daemon.rs`", "priority": "p2", "rank": 1 })).await;
+    let low_hot = t.task_with(WORKER, json!({ "board": "hres", "title": "Lower hot test", "body": "Update `crates/board/tests/daemon.rs`", "priority": "p2", "rank": 5 })).await;
+    let low_disjoint = t.task_with(WORKER, json!({ "board": "hres", "title": "Disjoint render", "body": "Update `crates/board/src/render.rs`", "priority": "p2", "rank": 6 })).await;
+
+    let (s, r) = claim_as(&t, &tok, claim_w(3)).await;
     assert_eq!(s, 200, "{r}");
-    let claimed = r["claimed"].as_array().unwrap();
     assert_eq!(
-        claimed.len(),
-        1,
-        "only disjoint task should claim while rank 1 reserves tests/daemon.rs: {r}"
+        (
+            r["claimed"].as_array().unwrap().len(),
+            r["claimed"][0]["task_id"].as_str()
+        ),
+        (1, Some(low_disjoint.as_str()))
     );
-    assert_eq!(claimed[0]["task_id"], low_disjoint);
-    assert_eq!(r["holds_summary"][0]["reason"], "lease_overlap");
-    assert_eq!(r["holds_summary"][0]["count"], 2, "{r}");
     assert_eq!(
-        t.count(&format!(
-            "SELECT COUNT(*) FROM scheduler_holds \
-             WHERE task_id = '{low_hot}' AND reason = 'lease_overlap' \
-               AND detail LIKE '%reserved for higher-ranked waiting task%'"
-        )),
-        1,
-        "low_hot should record a Trail Rule reservation hold"
+        (
+            r["holds_summary"][0]["reason"].as_str(),
+            r["holds_summary"][0]["count"].as_u64()
+        ),
+        (Some("lease_overlap"), Some(2))
     );
-
-    // Once `active` finishes, `top_r1` claims immediately without being starved by `low_hot`.
-    assert_eq!(t.done(WORKER, &active, check(0)).await.0, 200);
-    let (s, r2) = claim_as(
+    assert_eq!(t.count(&format!("SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{low_hot}' AND reason = 'lease_overlap' AND detail LIKE '%reserved for higher-ranked waiting task%'")), 1);
+    patch_run(
         &t,
         &tok,
-        json!({
-            "device": "mac-hot-res",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 2
-        }),
+        r["claimed"][0]["run"]["id"].as_str().unwrap(),
+        json!({ "state": "cancelled" }),
     )
     .await;
-    assert_eq!(s, 200, "{r2}");
-    let claimed2 = r2["claimed"].as_array().unwrap();
-    assert_eq!(claimed2.len(), 1, "{r2}");
-    assert_eq!(claimed2[0]["task_id"], top_r1);
-}
-
-#[tokio::test]
-async fn top_ranked_lease_overlap_hold_ages_out_with_trail_record_and_resets_after_run() {
-    let t = T::new();
-    let tok = create_device(&t, "mac-ageout").await;
-    t.register(WORKER, Some(REPO), None).await;
-    autopilot_board(&t, "ageo", &[REPO], 4).await;
-
-    let active = t.task(WORKER, "ageo", "Long-running daemon edit").await;
-    assert_eq!(t.claim(WORKER, &active).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "task": active,
-            "repo": REPO,
-            "globs": ["crates/board/src/daemon.rs"],
-            "ttl_secs": 3600
-        })),
-    )
-    .await;
-
-    let top_r2 = t
-        .task_with(
+    assert_eq!(
+        t.patch(
             WORKER,
-            json!({
-                "board": "ageo",
-                "title": "Rank 2 daemon fix",
-                "body": "Edit `crates/board/src/daemon.rs`",
-                "priority": "p2",
-                "rank": 2
-            }),
+            &low_disjoint,
+            json!({ "status": "dropped", "reason": "done" })
         )
-        .await;
-    let low_r5 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "ageo",
-                "title": "Rank 5 daemon cleanup",
-                "body": "Edit `crates/board/src/daemon.rs`",
-                "priority": "p2",
-                "rank": 5
-            }),
-        )
-        .await;
+        .await
+        .0
+        .as_u16(),
+        200
+    );
 
-    let claim_body = || {
-        json!({
-            "device": "mac-ageout",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 2
-        })
-    };
-
-    // t = 0: both held by `lease_overlap`.
-    let (s, r0) = claim_as(&t, &tok, claim_body()).await;
-    assert_eq!(s, 200, "{r0}");
-    assert!(r0["claimed"].as_array().unwrap().is_empty(), "{r0}");
-    assert_eq!(r0["holds_summary"][0]["reason"], "lease_overlap");
-
-    // t = 15m: still under the 30m age-out threshold.
+    // 2. Age-out after 30m: rank 1 ages out at +31m with Trail Rule `lease_overlap_aged_out`,
+    //    `low_hot` stays held and its earlier reservation hold does NOT prematurely age it out
+    //    against `top_r1`'s new active lease!
     t.advance(TimeDelta::minutes(15));
-    let (s, r15) = claim_as(&t, &tok, claim_body()).await;
-    assert_eq!(s, 200, "{r15}");
-    assert!(r15["claimed"].as_array().unwrap().is_empty(), "{r15}");
-
-    // t = 31m: rank 2 ages out and claims; rank 5 stays held!
+    assert!(
+        claim_as(&t, &tok, claim_w(2)).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     t.advance(TimeDelta::minutes(16));
-    let (s, r31) = claim_as(&t, &tok, claim_body()).await;
+    let (s, r31) = claim_as(&t, &tok, claim_w(2)).await;
     assert_eq!(s, 200, "{r31}");
     let claimed31 = r31["claimed"].as_array().unwrap();
-    assert_eq!(claimed31.len(), 1, "{r31}");
-    assert_eq!(claimed31[0]["task_id"], top_r2);
-    let run_id = claimed31[0]["run"]["id"].as_str().unwrap().to_owned();
-
-    // Trail Rule: `run_created` event records `lease_overlap_aged_out` cause and wait duration.
-    let ev_payload: String = t.state.db().read(t.state.now(), t.state.settings(), |cx| {
-        Ok(cx.db.query_row(
-            "SELECT payload FROM events WHERE task = ?1 AND type = 'run_created' ORDER BY seq DESC LIMIT 1",
-            [top_r2.as_str()],
-            |r| r.get(0),
-        )?)
-    }).unwrap();
-    let ev: Value = serde_json::from_str(&ev_payload).unwrap();
-    assert!(
-        ev["lease_overlap_aged_out"]["waited_ms"].as_i64().unwrap() >= 30 * 60 * 1000,
-        "expected aged-out trail payload: {ev}"
-    );
     assert_eq!(
-        ev["lease_overlap_aged_out"]["path"],
-        "crates/board/src/daemon.rs"
+        (claimed31.len(), claimed31[0]["task_id"].as_str()),
+        (1, Some(top_r1.as_str()))
     );
-    assert_eq!(ev["lease_overlap_aged_out"]["holder"], active);
-
-    // If that run fails after >30s (no spawn backoff) and `active` still holds the lease,
-    // `top_r2` starts a fresh 30m hold timer (no spin-loop!) and records a fresh hold row.
-    t.advance(TimeDelta::minutes(2));
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run_id}"),
-            None,
-            Some(json!({ "state": "running" })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.advance(TimeDelta::minutes(2));
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run_id}"),
-            None,
-            Some(json!({ "state": "failed" })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.advance(TimeDelta::minutes(1));
-    let (s, r_reset) = claim_as(&t, &tok, claim_body()).await;
-    assert_eq!(s, 200, "{r_reset}");
-    assert!(
-        r_reset["claimed"].as_array().unwrap().is_empty(),
-        "post-run retry should restart fresh age-out window: {r_reset}"
-    );
-    let holds_for_top = t.count(&format!(
-        "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{top_r2}' AND reason = 'lease_overlap'"
-    ));
-    assert_eq!(
-        holds_for_top, 2,
-        "fresh post-run lease_overlap hold should not be deduped against pre-run hold"
-    );
-    assert_ne!(low_r5, top_r2);
-}
-
-#[tokio::test]
-async fn reservation_hold_does_not_prematurely_age_out_rank2_behind_rank1() {
-    let t = T::new();
-    let tok = create_device(&t, "mac-res-age").await;
-    t.register(WORKER, Some(REPO), None).await;
-    t.register("t3:r1-worker", Some(REPO), None).await;
-    autopilot_board(&t, "rage", &[REPO], 4).await;
-
-    let active = t.task(WORKER, "rage", "Active daemon edit").await;
-    assert_eq!(t.claim(WORKER, &active).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "task": active,
-            "repo": REPO,
-            "globs": ["crates/board/src/daemon.rs"],
-            "ttl_secs": 3600
-        })),
-    )
-    .await;
-
-    let r1 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "rage",
-                "title": "Rank 1 daemon and tests",
-                "body": "Edit `crates/board/src/daemon.rs` and `crates/board/tests/daemon.rs`",
-                "priority": "p2",
-                "rank": 1
-            }),
-        )
-        .await;
-    let r2 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "rage",
-                "title": "Rank 2 tests only",
-                "body": "Edit `crates/board/tests/daemon.rs`",
-                "priority": "p2",
-                "rank": 2
-            }),
-        )
-        .await;
-
-    let claim_body = || {
-        json!({
-            "device": "mac-res-age",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 2
-        })
-    };
-
-    // t = 0: `r1` held by active lease `active`, `r2` held by `r1`'s reservation.
-    let (s, res0) = claim_as(&t, &tok, claim_body()).await;
-    assert_eq!(s, 200, "{res0}");
-    assert!(res0["claimed"].as_array().unwrap().is_empty(), "{res0}");
-    assert_eq!(
-        t.count(&format!(
-            "SELECT COUNT(*) FROM scheduler_holds \
-             WHERE task_id = '{r2}' AND reason = 'lease_overlap' \
-               AND detail LIKE '%reserved for higher-ranked waiting task%'"
-        )),
-        1,
-        "r2 should record a reservation hold at t = 0"
-    );
-
-    // t = 31m: `r1` ages out and claims; `r2` must NOT claim in the same burst.
-    t.advance(TimeDelta::minutes(31));
-    let (s, res31) = claim_as(&t, &tok, claim_body()).await;
-    assert_eq!(s, 200, "{res31}");
-    let claimed31 = res31["claimed"].as_array().unwrap();
-    assert_eq!(claimed31.len(), 1, "{res31}");
-    assert_eq!(claimed31[0]["task_id"], r1);
     let r1_run_id = claimed31[0]["run"]["id"].as_str().unwrap().to_owned();
 
-    // `r1` binds its worker agent, claims the task, and leases `tests/daemon.rs`.
+    let ev_payload: String = t.state.db().read(t.state.now(), t.state.settings(), |cx| {
+        Ok(cx.db.query_row("SELECT payload FROM events WHERE task = ?1 AND type = 'run_created' ORDER BY seq DESC LIMIT 1", [top_r1.as_str()], |r| r.get(0))?)
+    }).unwrap();
+    let ev: Value = serde_json::from_str(&ev_payload).unwrap();
+    assert!(ev["lease_overlap_aged_out"]["waited_ms"].as_i64().unwrap() >= 30 * 60 * 1000);
     assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{r1_run_id}"),
-            None,
-            Some(json!({ "agent_id": "t3:r1-worker" })),
-        )
-        .await
-        .0,
-        200
+        (
+            ev["lease_overlap_aged_out"]["path"].as_str(),
+            ev["lease_overlap_aged_out"]["holder"].as_str()
+        ),
+        (Some("crates/board/src/daemon.rs"), Some(active.as_str()))
     );
-    assert_eq!(t.claim("t3:r1-worker", &r1).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some("t3:r1-worker"),
-        Some(json!({
-            "agent": "t3:r1-worker",
-            "task": r1,
-            "repo": REPO,
-            "globs": ["crates/board/tests/daemon.rs"],
-            "ttl_secs": 3600
-        })),
+
+    patch_run(&t, &tok, &r1_run_id, json!({ "agent_id": "t3:r1-worker" })).await;
+    assert_eq!(t.claim("t3:r1-worker", &top_r1).await.0, 200);
+    post_lease(
+        &t,
+        "t3:r1-worker",
+        &top_r1,
+        REPO,
+        &["crates/board/tests/daemon.rs"],
+        Some(3600),
     )
     .await;
-
-    // t = 32m: `r2`'s earlier reservation hold from t = 0 must NOT prematurely age out `r2`
-    // against `r1`'s brand-new active lease!
     t.advance(TimeDelta::minutes(1));
-    let (s, res32) = claim_as(&t, &tok, claim_body()).await;
-    assert_eq!(s, 200, "{res32}");
     assert!(
-        res32["claimed"].as_array().unwrap().is_empty(),
-        "r2 should wait for its own active-lease hold window against r1: {res32}"
+        claim_as(&t, &tok, claim_w(2)).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "low_hot reservation hold must not prematurely age out against top_r1's active lease"
+    );
+
+    // 3. After `top_r1`'s run fails (>30s, no spawn backoff) and returns to open while `active` still
+    //    holds `daemon.rs`, `top_r1` starts a fresh 30m hold window (no spin-loop, fresh hold row).
+    t.advance(TimeDelta::minutes(2));
+    patch_run(&t, &tok, &r1_run_id, json!({ "state": "running" })).await;
+    t.advance(TimeDelta::minutes(2));
+    patch_run(&t, &tok, &r1_run_id, json!({ "state": "failed" })).await;
+    assert_eq!(
+        t.patch("t3:r1-worker", &top_r1, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &low_hot,
+            json!({ "status": "dropped", "reason": "done" })
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    t.advance(TimeDelta::minutes(1));
+    assert!(
+        claim_as(&t, &tok, claim_w(2)).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(t.count(&format!("SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{top_r1}' AND reason = 'lease_overlap'")), 2);
+
+    // Once `active` finishes, `top_r1` claims immediately.
+    assert_eq!(t.done(WORKER, &active, check(0)).await.0, 200);
+    let (s, r_done) = claim_as(&t, &tok, claim_w(2)).await;
+    assert_eq!(
+        (
+            s,
+            r_done["claimed"].as_array().unwrap().len(),
+            r_done["claimed"][0]["task_id"].as_str()
+        ),
+        (200, 1, Some(top_r1.as_str()))
     );
 }
 
@@ -18012,257 +17243,6 @@ async fn triage_noop_batch_partial_resolution_mutating_cancelled_and_goal_not_st
             .unwrap()
             .contains("4 consecutive succeeded managed triage runs"),
         "{fb2_notes:?}"
-    );
-}
-
-#[tokio::test]
-async fn prose_broad_globs_and_markdown_bold_do_not_trigger_false_lease_overlap_or_reservation() {
-    let t = T::new();
-    let tok = create_device(&t, "mac-broad-glob").await;
-    t.register(WORKER, Some(REPO), None).await;
-    autopilot_board(&t, "bglob", &[REPO], 4).await;
-
-    // Active doing task holds a specific file under `infra/github-runners/` and `crates/`.
-    let active = t.task(WORKER, "bglob", "Active runner edit").await;
-    assert_eq!(t.claim(WORKER, &active).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "task": active,
-            "repo": REPO,
-            "globs": [
-                "infra/github-runners/image/job-started.sh",
-                "crates/board-server/src/ops/dispatch.rs"
-            ]
-        })),
-    )
-    .await;
-
-    // 1. Top-ranked task mentioning single-segment prose directories (`infra/`, `crates/`),
-    //    single-segment wildcards (`infra/*`, `crates/**`), leading wildcards (`**/models--*`),
-    //    and Markdown bold rates (`**1.55/day**`), plus an unrelated exact file (`infra/ansible/site.yml`).
-    //    None of these should falsely collide with `active`'s leases!
-    let prose_broad = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "bglob",
-                "title": "Top ranked prose broad tokens",
-                "body": "Files are tracked in `infra/` and `crates/` (7 `infra/*` bundles, `crates/**`, exclude `**/models--*`, rate **1.55/day**). Edit **infra/ansible/site.yml**.",
-                "priority": "p2",
-                "rank": 1
-            }),
-        )
-        .await;
-
-    // 2. Sibling task under `infra/ciwatch/compose.json` that would previously have been frozen
-    //    by `prose_broad` reserving `infra/**` or `**1.55/day**`.
-    let sibling_infra = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "bglob",
-                "title": "Disjoint ciwatch compose pin",
-                "body": "Update `infra/ciwatch/compose.json` digest",
-                "priority": "p3",
-                "rank": 1
-            }),
-        )
-        .await;
-
-    // 3. Task with a legitimate 2-segment directory mention (`infra/github-runners/`) SHOULD
-    //    still be held by `lease_overlap` against `active`'s lease in `infra/github-runners/`.
-    let scoped_subdir = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "bglob",
-                "title": "Scoped github-runners subdir edit",
-                "body": "Update scripts under `infra/github-runners/`",
-                "priority": "p2",
-                "rank": 2
-            }),
-        )
-        .await;
-
-    let (s, r) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-broad-glob",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 3
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{r}");
-    let claimed_ids: Vec<&str> = r["claimed"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["task_id"].as_str().unwrap())
-        .collect();
-    assert!(
-        claimed_ids.contains(&prose_broad.as_str()),
-        "broad prose tokens must not trigger false lease_overlap: {r}"
-    );
-    assert!(
-        claimed_ids.contains(&sibling_infra.as_str()),
-        "sibling infra task must not be frozen by broad prose tokens: {r}"
-    );
-    assert!(
-        !claimed_ids.contains(&scoped_subdir.as_str()),
-        "scoped 2-segment subdir `infra/github-runners/` must still hold on active lease overlap: {r}"
-    );
-    assert_eq!(r["holds_summary"][0]["reason"], "lease_overlap");
-    assert_eq!(r["holds_summary"][0]["count"], 1, "{r}");
-}
-
-#[tokio::test]
-async fn hot_file_reservation_skips_broad_prior_lease_globs() {
-    let t = T::new();
-    let tok = create_device(&t, "mac-broad-res").await;
-    t.register(WORKER, Some(REPO), None).await;
-    t.register("t3:peer-active", Some(REPO), None).await;
-    autopilot_board(&t, "bres", &[REPO], 4).await;
-
-    // Top-ranked task had a prior worker attempt that leased a broad `infra/**` glob alongside
-    // a specific hot file `infra/monitoring/alerts.yml`.
-    let top_waiter = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "bres",
-                "title": "Top waiter with broad prior lease",
-                "body": "Update `infra/monitoring/alerts.yml`",
-                "priority": "p2",
-                "rank": 1
-            }),
-        )
-        .await;
-    assert_eq!(t.claim(WORKER, &top_waiter).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "task": top_waiter,
-            "repo": REPO,
-            "globs": ["infra/**", "infra/monitoring/alerts.yml"]
-        })),
-    )
-    .await;
-    assert_eq!(
-        t.patch(WORKER, &top_waiter, json!({ "status": "open" }))
-            .await
-            .0,
-        200
-    );
-
-    // Peer doing task currently holds `infra/monitoring/alerts.yml`, holding `top_waiter`.
-    let peer = t.task("t3:peer-active", "bres", "Active alerts edit").await;
-    assert_eq!(t.claim("t3:peer-active", &peer).await.0, 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some("t3:peer-active"),
-        Some(json!({
-            "agent": "t3:peer-active",
-            "task": peer,
-            "repo": REPO,
-            "globs": ["infra/monitoring/alerts.yml"]
-        })),
-    )
-    .await;
-
-    // Unrelated lower-ranked task under `infra/ciwatch/compose.json` MUST NOT be frozen by
-    // `top_waiter`'s broad `infra/**` prior lease.
-    let disjoint_infra = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "bres",
-                "title": "Unrelated ciwatch pin",
-                "body": "Update `infra/ciwatch/compose.json`",
-                "priority": "p3",
-                "rank": 1
-            }),
-        )
-        .await;
-
-    let (s, r) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-broad-res",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 2
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{r}");
-    let claimed_ids: Vec<&str> = r["claimed"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["task_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        claimed_ids,
-        vec![disjoint_infra.as_str()],
-        "hot-file reservation must skip repo-wide `infra/**` glob while still holding top_waiter: {r}"
-    );
-
-    // Once `peer` finishes, a multi-claim call claiming `top_waiter` (which still carries the
-    // broad `infra/**` prior lease) alongside a second disjoint sibling must NOT propagate
-    // `infra/**` into same-call `active_doing_leases` and falsely hold the sibling!
-    assert_eq!(t.done("t3:peer-active", &peer, check(0)).await.0, 200);
-    let disjoint_infra_2 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "bres",
-                "title": "Second unrelated infra edit",
-                "body": "Update `infra/vault/config.hcl` and `infra/vault/README.md`",
-                "priority": "p3",
-                "rank": 2
-            }),
-        )
-        .await;
-    let (s2, r2) = claim_as(
-        &t,
-        &tok,
-        json!({
-            "device": "mac-broad-res",
-            "free_units": 8,
-            "runners": ["acp"],
-            "repos": [REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 2
-        }),
-    )
-    .await;
-    assert_eq!(s2, 200, "{r2}");
-    let claimed_ids_2: Vec<&str> = r2["claimed"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["task_id"].as_str().unwrap())
-        .collect();
-    assert!(
-        claimed_ids_2.contains(&top_waiter.as_str())
-            && claimed_ids_2.contains(&disjoint_infra_2.as_str()),
-        "same-call active_doing_leases must skip repo-wide `infra/**` prior lease: {r2}"
     );
 }
 
@@ -20812,660 +19792,233 @@ async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_o
 }
 
 #[tokio::test]
-async fn dispatch_claim_honors_review_deferral_cooldown_and_clears_on_expiry_or_activity() {
+async fn dispatch_claim_review_deferral_cooldown_and_adaptive_backoff() {
     let t = T::new();
     const CI_REPO: &str = "github.com/example/ci-gate";
     t.register(WORKER, Some(CI_REPO), None).await;
     autopilot_board(&t, "cigate", &[CI_REPO], 4).await;
-
     let tok = create_device(&t, "mac-ci").await;
-    let (hs, hv) = send_as(
+    send_heartbeat(
         &t,
         &tok,
-        "PUT",
-        "/v1/devices/mac-ci/heartbeat",
-        None,
-        Some(json!({
-            "role": "runner",
-            "os": "macos",
-            "arch": "aarch64",
-            "capacity": { "weight_units": 8 },
-            "free_units": 8,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [CI_REPO],
+        "mac-ci",
+        json!({
+            "role": "runner", "os": "macos", "arch": "aarch64",
+            "capacity": { "weight_units": 8 }, "free_units": 8,
+            "runners": ["acp"], "capabilities": ["os:macos"], "repos": [CI_REPO],
             "protocol_features": ["v1-json", "dispatch-claim-v1"]
-        })),
+        }),
     )
     .await;
-    assert_eq!(hs, 200, "{hv}");
 
     let t1 = make_reviewed_task(&t, "cigate", "Pending CI task", None).await;
     let t2 = make_reviewed_task(&t, "cigate", "Green CI sibling", None).await;
+    let claim_review = || json!({ "device": "mac-ci", "free_units": 8, "runners": ["acp"], "capabilities": ["os:macos"], "repos": [CI_REPO], "supported_kinds": ["review"], "max_claims": 1 });
 
-    let claim_review = || {
-        json!({
-            "device": "mac-ci",
-            "free_units": 8,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [CI_REPO],
-            "supported_kinds": ["review"],
-            "max_claims": 1
-        })
-    };
-
-    // 1. Claim t1 and cancel with `review_ci_pending` (60s poll cooldown).
-    let (s1, r1) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s1, 200, "{r1}");
-    assert_eq!(r1["claimed"][0]["task_id"], t1);
+    // 1. Pre-cancel note between run_created and run_cancelled must NOT bypass cooldown;
+    //    sibling t2 is not starved; cooldown expires at +60s; post-cancel note clears immediately.
+    let (s, r1) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(
+        (s, r1["claimed"][0]["task_id"].as_str()),
+        (200, Some(t1.as_str()))
+    );
     let run1 = r1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    let wait_until = (t.state.now() + TimeDelta::minutes(15)).to_rfc3339();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run1}"),
-            None,
-            Some(json!({
-                "state": "cancelled",
-                "reason": "deferring LLM review while PR checks are pending",
-                "outcome": {
-                    "status": "review_ci_pending",
-                    "defer_secs": 60,
-                    "wait_until": wait_until,
-                    "skipped_llm": true
-                }
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    // 2. Immediately claiming again skips t1 (in 60s cooldown) and claims sibling t2!
-    let (s2, r2) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s2, 200, "{r2}");
-    assert_eq!(
-        r2["claimed"][0]["task_id"], t2,
-        "sibling review task must not be starved while t1 waits on pending CI: {r2}"
-    );
-    let run2 = r2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run2}"),
-            None,
-            Some(json!({ "state": "cancelled", "reason": "test cleanup" })),
-        )
-        .await
-        .0,
-        200
-    );
-    let t2_ver = t.ok("GET", &format!("/v1/tasks/{t2}"), None, None).await["task"]["version"]
-        .as_i64()
-        .unwrap();
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t2}/done"),
-        Some(WORKER),
-        Some(
-            json!({ "agent": WORKER, "version": t2_ver, "summary": "done", "evidence": check(0) }),
-        ),
+    post_note(
+        &t,
+        None,
+        &t1,
+        WORKER,
+        "note",
+        "sibling lease-overlap note while leased",
     )
     .await;
+    let wait_until = (t.state.now() + TimeDelta::minutes(15)).to_rfc3339();
+    patch_run(&t, &tok, &run1, json!({
+        "state": "cancelled", "reason": "deferring LLM review while PR checks are pending",
+        "outcome": { "status": "review_ci_pending", "defer_secs": 60, "wait_until": wait_until, "skipped_llm": true }
+    })).await;
 
-    // 3. At +59s, t1 is still in cooldown; at +60s, t1 becomes claimable again.
-    t.advance(TimeDelta::seconds(59));
-    let (s3, r3) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s3, 200, "{r3}");
+    let (s, r2) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(
+        (s, r2["claimed"][0]["task_id"].as_str()),
+        (200, Some(t2.as_str()))
+    );
+    patch_run(
+        &t,
+        &tok,
+        r2["claimed"][0]["run"]["id"].as_str().unwrap(),
+        json!({ "state": "cancelled", "reason": "cleanup" }),
+    )
+    .await;
+    assert_eq!(t.done(WORKER, &t2, check(0)).await.0, 200);
+
     assert!(
-        r3["claimed"].as_array().unwrap().is_empty(),
-        "t1 must remain in deferral cooldown at +59s: {r3}"
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    t.advance(TimeDelta::seconds(59));
+    assert!(
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
     t.advance(TimeDelta::seconds(1));
-    let (s4, r4) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s4, 200, "{r4}");
-    assert_eq!(r4["claimed"][0]["task_id"], t1);
-    let run3 = r4["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
 
-    // 4. Cancel with `review_branch_updated` (60s cooldown), then post a newer note on t1 ->
-    //    activity clears the deferral cooldown immediately without waiting 60s.
+    let (s, r3) = claim_as(&t, &tok, claim_review()).await;
     assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run3}"),
-            None,
-            Some(json!({
-                "state": "cancelled",
-                "reason": "updated behind PR branch; waiting for fresh checks",
-                "outcome": {
-                    "status": "review_branch_updated",
-                    "defer_secs": 60,
-                    "skipped_llm": true
-                }
-            })),
-        )
-        .await
-        .0,
-        200
+        (s, r3["claimed"][0]["task_id"].as_str()),
+        (200, Some(t1.as_str()))
     );
-    let (s5, r5) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s5, 200, "{r5}");
-    assert!(r5["claimed"].as_array().unwrap().is_empty());
-
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t1}/notes"),
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "kind": "note",
-            "text": "pushed follow-up fix"
-        })),
-    )
-    .await;
-    let (s6, r6) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s6, 200, "{r6}");
-    assert_eq!(
-        r6["claimed"][0]["task_id"], t1,
-        "new note on t1 must clear review deferral cooldown immediately: {r6}"
-    );
-}
-
-#[tokio::test]
-async fn dispatch_claim_review_deferral_cooldown_ignores_pre_cancel_activity_and_clears_on_post_cancel_activity()
- {
-    let t = T::new();
-    const CI_REPO: &str = "github.com/example/ci-gate-seq";
-    t.register(WORKER, Some(CI_REPO), None).await;
-    autopilot_board(&t, "ciseq", &[CI_REPO], 4).await;
-
-    let tok = create_device(&t, "mac-ciseq").await;
-    let (hs, hv) = send_as(
+    patch_run(
         &t,
         &tok,
-        "PUT",
-        "/v1/devices/mac-ciseq/heartbeat",
-        None,
-        Some(json!({
-            "role": "runner",
-            "os": "macos",
-            "arch": "aarch64",
-            "capacity": { "weight_units": 8 },
-            "free_units": 8,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [CI_REPO],
-            "protocol_features": ["v1-json", "dispatch-claim-v1"]
-        })),
-    )
-    .await;
-    assert_eq!(hs, 200, "{hv}");
-
-    let t1 = make_reviewed_task(&t, "ciseq", "Pre-cancel activity task", None).await;
-    let claim_review = || {
+        r3["claimed"][0]["run"]["id"].as_str().unwrap(),
         json!({
-            "device": "mac-ciseq",
-            "free_units": 8,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [CI_REPO],
-            "supported_kinds": ["review"],
-            "max_claims": 1
-        })
-    };
-
-    // 1. Claim the review run (emits `run_created`), then record a task note WHILE the run is
-    //    still leased (e.g., a sibling lease-overlap note while `gh pr view` is in flight),
-    //    then cancel the run with `review_ci_pending` (emits `run_cancelled` at a higher seq).
-    let (s1, r1) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s1, 200, "{r1}");
-    assert_eq!(r1["claimed"][0]["task_id"], t1);
-    let run1 = r1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t1}/notes"),
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "kind": "note",
-            "text": "sibling lease-overlap note posted while pre-review run was leased"
-        })),
+            "state": "cancelled", "reason": "updated behind PR branch",
+            "outcome": { "status": "review_branch_updated", "defer_secs": 60, "skipped_llm": true }
+        }),
     )
     .await;
-
-    let wait_until = (t.state.now() + TimeDelta::minutes(15)).to_rfc3339();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run1}"),
-            None,
-            Some(json!({
-                "state": "cancelled",
-                "reason": "deferring LLM review while PR checks are pending",
-                "outcome": {
-                    "status": "review_ci_pending",
-                    "defer_secs": 60,
-                    "wait_until": wait_until,
-                    "skipped_llm": true
-                }
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    // 2. The note recorded BEFORE `run_cancelled` must NOT clear the deferral cooldown
-    //    immediately or at +59s.
-    let (s2, r2) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s2, 200, "{r2}");
     assert!(
-        r2["claimed"].as_array().unwrap().is_empty(),
-        "activity between run_created and run_cancelled must not bypass review deferral cooldown: {r2}"
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-    t.advance(TimeDelta::seconds(59));
-    let (s3, r3) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s3, 200, "{r3}");
-    assert!(
-        r3["claimed"].as_array().unwrap().is_empty(),
-        "cooldown must still hold at +59s despite pre-cancel note: {r3}"
-    );
+    post_note(&t, None, &t1, WORKER, "note", "pushed follow-up fix").await;
 
-    // 3. A note posted AFTER `run_cancelled` has seq > run_cancelled seq and clears cooldown
-    //    immediately!
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t1}/notes"),
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "kind": "note",
-            "text": "new commit pushed after deferral"
-        })),
-    )
-    .await;
-    let (s4, r4) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s4, 200, "{r4}");
-    assert_eq!(
-        r4["claimed"][0]["task_id"], t1,
-        "post-cancel activity must still clear review deferral cooldown immediately: {r4}"
-    );
-}
-
-#[tokio::test]
-async fn dispatch_claim_review_deferral_adaptive_backoff_escalates_and_clamps_to_wait_until() {
-    let t = T::new();
-    const CI_REPO: &str = "github.com/example/ci-backoff";
-    t.register(WORKER, Some(CI_REPO), None).await;
-    autopilot_board(&t, "cibackoff", &[CI_REPO], 4).await;
-
-    let tok = create_device(&t, "mac-cibackoff").await;
-    let (hs, hv) = send_as(
-        &t,
-        &tok,
-        "PUT",
-        "/v1/devices/mac-cibackoff/heartbeat",
-        None,
-        Some(json!({
-            "role": "runner",
-            "os": "macos",
-            "arch": "aarch64",
-            "capacity": { "weight_units": 8 },
-            "free_units": 8,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [CI_REPO],
-            "protocol_features": ["v1-json", "dispatch-claim-v1"]
-        })),
-    )
-    .await;
-    assert_eq!(hs, 200, "{hv}");
-
-    let t1 = make_reviewed_task(&t, "cibackoff", "Long CI task", None).await;
-    let claim_review = || {
-        json!({
-            "device": "mac-cibackoff",
-            "free_units": 8,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [CI_REPO],
-            "supported_kinds": ["review"],
-            "max_claims": 1
-        })
-    };
-
+    // 2. Adaptive backoff ladder on same head (60 -> 120 -> 180 -> 300 -> 300) and wait_until clamp.
     const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let far_wait_until = (t.state.now() + TimeDelta::minutes(30)).to_rfc3339();
+    const HEAD_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let defer_once = |head_oid: &'static str, defer_secs: i64, wait_until: String| {
+        let (t_ref, tok, t1) = (&t, &tok, &t1);
+        async move {
+            let (s, r) = claim_as(t_ref, tok, claim_review()).await;
+            assert_eq!(
+                (s, r["claimed"][0]["task_id"].as_str()),
+                (200, Some(t1.as_str())),
+                "{r}"
+            );
+            let rid = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+            patch_run(t_ref, tok, &rid, json!({
+                "state": "cancelled", "reason": "deferring LLM review while PR checks are pending",
+                "outcome": { "status": "review_ci_pending", "head_oid": head_oid, "defer_secs": defer_secs, "wait_until": wait_until, "skipped_llm": true }
+            })).await;
+        }
+    };
 
-    // Consecutive $0 `review_ci_pending` deferrals on the same `(task_id, head_oid)` must
-    // escalate 60s -> 120s -> 180s -> 300s and stay capped at 300s on subsequent deferrals.
-    for (step_idx, expected_secs) in [60_i64, 120, 180, 300, 300].into_iter().enumerate() {
-        let (s, r) = claim_as(&t, &tok, claim_review()).await;
-        assert_eq!(s, 200, "step {step_idx}: {r}");
-        assert_eq!(
-            r["claimed"][0]["task_id"], t1,
-            "step {step_idx} should claim t1: {r}"
-        );
-        let run_id = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-        assert_eq!(
-            send_as(
-                &t,
-                &tok,
-                "PATCH",
-                &format!("/v1/runs/{run_id}"),
-                None,
-                Some(json!({
-                    "state": "cancelled",
-                    "reason": "deferring LLM review while PR checks are pending",
-                    "outcome": {
-                        "status": "review_ci_pending",
-                        "head_oid": HEAD_A,
-                        "defer_secs": 60,
-                        "wait_until": far_wait_until,
-                        "skipped_llm": true
-                    }
-                })),
-            )
-            .await
-            .0,
-            200
-        );
-
-        t.advance(TimeDelta::seconds(expected_secs - 1));
-        let (sc, rc) = claim_as(&t, &tok, claim_review()).await;
-        assert_eq!(sc, 200, "{rc}");
+    let far_wait = (t.state.now() + TimeDelta::minutes(60)).to_rfc3339();
+    for expected in [60_i64, 120, 180, 300, 300] {
+        defer_once(HEAD_A, 60, far_wait.clone()).await;
+        t.advance(TimeDelta::seconds(expected - 1));
         assert!(
-            rc["claimed"].as_array().unwrap().is_empty(),
-            "step {step_idx} must stay in {expected_secs}s cooldown at +{}s: {rc}",
-            expected_secs - 1
+            claim_as(&t, &tok, claim_review()).await.1["claimed"]
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
         t.advance(TimeDelta::seconds(1));
     }
 
-    // Even at the 300s backoff cap, cooldown must clamp to `wait_until` so the CI-wait cap
-    // is never overshot.
-    let (s_cap, r_cap) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s_cap, 200, "{r_cap}");
-    assert_eq!(r_cap["claimed"][0]["task_id"], t1);
-    let run_cap = r_cap["claimed"][0]["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let tight_wait_until = (t.state.now() + TimeDelta::seconds(45)).to_rfc3339();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{run_cap}"),
-            None,
-            Some(json!({
-                "state": "cancelled",
-                "reason": "deferring LLM review near CI wait cap",
-                "outcome": {
-                    "status": "review_ci_pending",
-                    "head_oid": HEAD_A,
-                    "defer_secs": 45,
-                    "wait_until": tight_wait_until,
-                    "skipped_llm": true
-                }
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-
+    let tight_wait = (t.state.now() + TimeDelta::seconds(45)).to_rfc3339();
+    defer_once(HEAD_A, 45, tight_wait).await;
     t.advance(TimeDelta::seconds(44));
-    let (s44, r44) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s44, 200, "{r44}");
     assert!(
-        r44["claimed"].as_array().unwrap().is_empty(),
-        "must stay in cooldown at +44s before wait_until: {r44}"
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
     t.advance(TimeDelta::seconds(1));
-    let (s45, r45) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(s45, 200, "{r45}");
-    assert_eq!(
-        r45["claimed"][0]["task_id"], t1,
-        "wait_until must clamp 300s backoff and release at +45s: {r45}"
+
+    // 3. Pure rank update preserves streak; head change, note, non-rank mutation, and noop run reset to 60s.
+    let far_wait2 = (t.state.now() + TimeDelta::minutes(60)).to_rfc3339();
+    defer_once(HEAD_B, 60, far_wait2.clone()).await; // head changed -> reset to 60s
+    t.advance(TimeDelta::seconds(59));
+    assert!(
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-}
-
-#[tokio::test]
-async fn dispatch_claim_review_deferral_backoff_resets_on_head_note_mutation_and_ignores_rank() {
-    let t = T::new();
-    const CI_REPO: &str = "github.com/example/ci-backoff-reset";
-    t.register(WORKER, Some(CI_REPO), None).await;
-    autopilot_board(&t, "cireset", &[CI_REPO], 4).await;
-
-    let tok = create_device(&t, "mac-cireset").await;
-    let (hs, hv) = send_as(
-        &t,
-        &tok,
-        "PUT",
-        "/v1/devices/mac-cireset/heartbeat",
-        None,
-        Some(json!({
-            "role": "runner",
-            "os": "macos",
-            "arch": "aarch64",
-            "capacity": { "weight_units": 8 },
-            "free_units": 8,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [CI_REPO],
-            "protocol_features": ["v1-json", "dispatch-claim-v1"]
-        })),
-    )
-    .await;
-    assert_eq!(hs, 200, "{hv}");
-
-    let t1 = make_reviewed_task(&t, "cireset", "Reset backoff task", None).await;
-    let claim_review = || {
-        json!({
-            "device": "mac-cireset",
-            "free_units": 8,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [CI_REPO],
-            "supported_kinds": ["review"],
-            "max_claims": 1
-        })
-    };
-
-    const HEAD_A: &str = "1111111111111111111111111111111111111111";
-    const HEAD_B: &str = "2222222222222222222222222222222222222222";
-    let wait_until = (t.state.now() + TimeDelta::minutes(30)).to_rfc3339();
-
-    let defer_once = |head_oid: &'static str, defer_secs: i64| {
-        let tok = tok.clone();
-        let wait_until = wait_until.clone();
-        let t1 = t1.clone();
-        let t_ref = &t;
-        async move {
-            let (s, r) = claim_as(t_ref, &tok, claim_review()).await;
-            assert_eq!(s, 200, "{r}");
-            assert_eq!(
-                r["claimed"][0]["task_id"], t1,
-                "expected claim for {t1}: {r}"
-            );
-            let run_id = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-            assert_eq!(
-                send_as(
-                    t_ref,
-                    &tok,
-                    "PATCH",
-                    &format!("/v1/runs/{run_id}"),
-                    None,
-                    Some(json!({
-                        "state": "cancelled",
-                        "reason": "deferring LLM review while PR checks are pending",
-                        "outcome": {
-                            "status": "review_ci_pending",
-                            "head_oid": head_oid,
-                            "defer_secs": defer_secs,
-                            "wait_until": wait_until,
-                            "skipped_llm": true
-                        }
-                    })),
-                )
-                .await
-                .0,
-                200
-            );
-            run_id
-        }
-    };
-
-    // 1. Build a 2-run streak on HEAD_A (60s -> 120s), then perform a pure `rank` update.
-    //    Rank-only updates must NOT clear the 120s cooldown or reset the streak.
-    defer_once(HEAD_A, 60).await;
-    t.advance(TimeDelta::seconds(60));
-    defer_once(HEAD_A, 60).await;
-
-    let t1_ver = t.ok("GET", &format!("/v1/tasks/{t1}"), None, None).await["task"]["version"]
-        .as_i64()
-        .unwrap();
-    t.ok(
-        "PATCH",
-        &format!("/v1/tasks/{t1}"),
-        Some(WORKER),
-        Some(json!({ "agent": WORKER, "version": t1_ver, "rank": 2 })),
-    )
-    .await;
+    t.advance(TimeDelta::seconds(1));
+    defer_once(HEAD_B, 60, far_wait2.clone()).await; // streak 2 -> 120s
+    assert_eq!(t.patch(WORKER, &t1, json!({ "rank": 2 })).await.0, 200);
     t.advance(TimeDelta::seconds(119));
-    let (sr1, rr1) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(sr1, 200, "{rr1}");
     assert!(
-        rr1["claimed"].as_array().unwrap().is_empty(),
-        "pure rank shift must not clear or shorten 120s deferral cooldown: {rr1}"
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "pure rank shift must not clear 120s cooldown"
     );
     t.advance(TimeDelta::seconds(1));
-
-    // 3rd deferral on HEAD_A escalates to 180s (streak survived the pure rank shift).
-    defer_once(HEAD_A, 60).await;
+    defer_once(HEAD_B, 60, far_wait2.clone()).await; // streak 3 -> 180s across pure rank shift
     t.advance(TimeDelta::seconds(179));
-    let (sr2, rr2) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(sr2, 200, "{rr2}");
     assert!(
-        rr2["claimed"].as_array().unwrap().is_empty(),
-        "streak must escalate to 180s across pure rank shift: {rr2}"
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
     t.advance(TimeDelta::seconds(1));
 
-    // 2. Changed `head_oid` (HEAD_A -> HEAD_B) resets the streak back to 60s.
-    defer_once(HEAD_B, 60).await;
+    // Note clears cooldown & resets streak to 60s even on same head.
+    defer_once(HEAD_B, 60, far_wait2.clone()).await;
+    post_note(&t, None, &t1, WORKER, "note", "retriggered CI workflow").await;
+    defer_once(HEAD_B, 60, far_wait2.clone()).await;
     t.advance(TimeDelta::seconds(59));
-    let (sh1, rh1) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(sh1, 200, "{rh1}");
-    assert!(rh1["claimed"].as_array().unwrap().is_empty());
-    t.advance(TimeDelta::seconds(1));
-
-    // 2nd deferral on HEAD_B escalates to 120s.
-    defer_once(HEAD_B, 60).await;
-    t.advance(TimeDelta::seconds(60));
-    let (sh2, rh2) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(sh2, 200, "{rh2}");
     assert!(
-        rh2["claimed"].as_array().unwrap().is_empty(),
-        "2nd deferral on HEAD_B must hold at +60s (120s cooldown): {rh2}"
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-
-    // 3. A newer note clears the 120s cooldown immediately AND resets the streak back to 60s
-    //    even if the next deferral still reports HEAD_B.
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t1}/notes"),
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "kind": "note",
-            "text": "retriggered CI workflow"
-        })),
-    )
-    .await;
-    defer_once(HEAD_B, 60).await;
-    t.advance(TimeDelta::seconds(59));
-    let (sn1, rn1) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(sn1, 200, "{rn1}");
-    assert!(rn1["claimed"].as_array().unwrap().is_empty());
     t.advance(TimeDelta::seconds(1));
 
-    // Escalate back to streak 2 (120s), then apply a non-rank task mutation (title update).
-    defer_once(HEAD_B, 60).await;
+    // Non-rank mutation (title edit) clears cooldown & resets streak; defer_secs=90 floors 60s step.
+    defer_once(HEAD_B, 60, far_wait2.clone()).await;
     t.advance(TimeDelta::seconds(30));
-    let t1_ver2 = t.ok("GET", &format!("/v1/tasks/{t1}"), None, None).await["task"]["version"]
-        .as_i64()
-        .unwrap();
-    t.ok(
-        "PATCH",
-        &format!("/v1/tasks/{t1}"),
-        Some(WORKER),
-        Some(
-            json!({ "agent": WORKER, "version": t1_ver2, "title": "Reset backoff task (edited)" }),
-        ),
-    )
-    .await;
-
-    // 4. Non-rank task mutation clears cooldown immediately AND resets streak back to 60s
-    //    (also verify a higher `defer_secs` hint floors the 60s ladder step).
-    defer_once(HEAD_B, 90).await;
-    t.advance(TimeDelta::seconds(89));
-    let (sm1, rm1) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(sm1, 200, "{rm1}");
-    assert!(
-        rm1["claimed"].as_array().unwrap().is_empty(),
-        "defer_secs=90 must floor the reset 60s step: {rm1}"
-    );
-    t.advance(TimeDelta::seconds(1));
-    let (sm2, rm2) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(sm2, 200, "{rm2}");
     assert_eq!(
-        rm2["claimed"][0]["task_id"], t1,
-        "reset streak with defer_secs=90 must release at +90s (not 180s): {rm2}"
-    );
-
-    // 5. A non-deferral terminal review run (`noop`) breaks any prior streak back to 60s.
-    let noop_run = rm2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{noop_run}"),
-            None,
-            Some(json!({
-                "state": "cancelled",
-                "reason": "non-deferral cancellation",
-                "outcome": { "status": "noop", "skipped_llm": true }
-            })),
-        )
-        .await
-        .0,
+        t.patch(WORKER, &t1, json!({ "title": "Pending CI task (edited)" }))
+            .await
+            .0,
         200
     );
-    defer_once(HEAD_B, 60).await;
-    t.advance(TimeDelta::seconds(59));
-    let (sf1, rf1) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(sf1, 200, "{rf1}");
-    assert!(rf1["claimed"].as_array().unwrap().is_empty());
+    defer_once(HEAD_B, 90, far_wait2.clone()).await;
+    t.advance(TimeDelta::seconds(89));
+    assert!(
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     t.advance(TimeDelta::seconds(1));
-    let (sf2, rf2) = claim_as(&t, &tok, claim_review()).await;
-    assert_eq!(sf2, 200, "{rf2}");
+
+    // Non-deferral review run (`noop`) breaks streak back to 60s.
+    let (s, rn) = claim_as(&t, &tok, claim_review()).await;
     assert_eq!(
-        rf2["claimed"][0]["task_id"], t1,
-        "non-deferral review run must break streak back to 60s: {rf2}"
+        (s, rn["claimed"][0]["task_id"].as_str()),
+        (200, Some(t1.as_str()))
+    );
+    patch_run(&t, &tok, rn["claimed"][0]["run"]["id"].as_str().unwrap(), json!({
+        "state": "cancelled", "reason": "non-deferral", "outcome": { "status": "noop", "skipped_llm": true }
+    })).await;
+    defer_once(HEAD_B, 60, far_wait2).await;
+    t.advance(TimeDelta::seconds(59));
+    assert!(
+        claim_as(&t, &tok, claim_review()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    t.advance(TimeDelta::seconds(1));
+    assert_eq!(
+        claim_as(&t, &tok, claim_review()).await.1["claimed"][0]["task_id"],
+        t1
     );
 }
 
@@ -22136,83 +20689,37 @@ async fn active_serialized_merge_head_backs_off_adaptively_during_long_ci_wait()
 }
 
 #[tokio::test]
-async fn merge_dispatch_is_gated_while_review_run_or_legacy_review_judge_is_active() {
+async fn merge_and_review_active_run_mutual_exclusion() {
     let t = T::new();
     let tok = create_device(&t, "mac-gate").await;
     const DISPATCH: &str = "dispatch:mac-gate";
-    const LEGACY_REVIEWER_A: &str = "t3:legacy-review-a";
-    const LEGACY_REVIEWER_B: &str = "t3:legacy-review-b";
+    const LEGACY_A: &str = "t3:legacy-review-a";
+    const LEGACY_B: &str = "t3:legacy-review-b";
 
-    t.register(WORKER, Some(REPO), None).await;
-    t.register(REVIEWER, Some(REPO), None).await;
-    t.register(LEGACY_REVIEWER_A, Some(REPO), None).await;
-    t.register(LEGACY_REVIEWER_B, Some(REPO), None).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/agents",
-            Some(DISPATCH),
-            Some(json!({
-                "id": DISPATCH,
-                "device": "mac-gate",
-                "runtime": "claude",
-                "role": "coordinator",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
+    for a in [WORKER, REVIEWER, LEGACY_A, LEGACY_B] {
+        t.register(a, Some(REPO), None).await;
+    }
     autopilot_board(&t, "gate", &[REPO], 4).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/boards/gate/coordinator",
-            Some(DISPATCH),
-            Some(json!({ "device": "mac-gate", "agent": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
+    register_coordinator(&t, &tok, "mac-gate", DISPATCH, "gate").await;
 
-    let claim_review = json!({
-        "device": "mac-gate",
-        "free_units": 4,
-        "runners": ["acp", "deterministic"],
-        "capabilities": ["git:cloneable", "deploy:upgrade-conf"],
-        "repos": [REPO],
-        "supported_kinds": ["review"],
-        "max_claims": 1,
-    });
-    let claim_merge = json!({
-        "device": "mac-gate",
-        "free_units": 4,
-        "runners": ["acp", "deterministic"],
-        "capabilities": ["git:cloneable", "deploy:upgrade-conf"],
-        "repos": [REPO],
-        "supported_kinds": ["merge"],
-        "max_claims": 1,
-    });
+    let claim_kind = |k: &str| {
+        json!({
+            "device": "mac-gate", "free_units": 4, "runners": ["acp", "deterministic"],
+            "capabilities": ["git:cloneable", "deploy:upgrade-conf"], "repos": [REPO],
+            "supported_kinds": [k], "max_claims": 1
+        })
+    };
 
-    // 1. Pre-merge Merge must NOT dispatch while the managed Review run that posted
-    //    `review: pass` is still active (`running`), and must dispatch immediately once
-    //    that Review run reaches a terminal state (`succeeded`).
+    // 1. Pre-merge Merge withheld while managed Review run is active, dispatches once succeeded.
     let t_pre = t.task(WORKER, "gate", "Pre-merge review race").await;
     assert_eq!(t.claim(WORKER, &t_pre).await.0, 200);
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t_pre}/notes"),
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "kind": "note",
-            "text": "PR: https://github.com/example/repo/pull/901",
-        })),
+    post_note(
+        &t,
+        None,
+        &t_pre,
+        WORKER,
+        "note",
+        "PR: https://github.com/example/repo/pull/901",
     )
     .await;
     assert_eq!(
@@ -22229,117 +20736,80 @@ async fn merge_dispatch_is_gated_while_review_run_or_legacy_review_judge_is_acti
     )
     .await;
 
-    let (s, rev_claim) = claim_as(&t, &tok, claim_review.clone()).await;
-    assert_eq!(s, 200, "{rev_claim}");
-    assert_eq!(rev_claim["claimed"][0]["run"]["kind"], "review");
-    assert_eq!(rev_claim["claimed"][0]["task_id"], t_pre);
-    let rev_run_id = rev_claim["claimed"][0]["run"]["id"]
+    let (s, rev_c) = claim_as(&t, &tok, claim_kind("review")).await;
+    assert_eq!(
+        (
+            s,
+            rev_c["claimed"][0]["run"]["kind"].as_str(),
+            rev_c["claimed"][0]["task_id"].as_str()
+        ),
+        (200, Some("review"), Some(t_pre.as_str()))
+    );
+    let rev_id = rev_c["claimed"][0]["run"]["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{rev_run_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": REVIEWER })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t_pre}/notes"),
-        Some(REVIEWER),
-        Some(json!({
-            "agent": REVIEWER,
-            "kind": "decision",
-            "text": "review: pass. Looks good.\npr: https://github.com/example/repo/pull/901",
-        })),
-    )
-    .await;
-    assert!(
-        t.standing_review_pass(&t_pre).is_some(),
-        "pass note should stand while review run is finishing"
-    );
-
-    let (s, m_while_rev) = claim_as(&t, &tok, claim_merge.clone()).await;
-    assert_eq!(s, 200, "{m_while_rev}");
-    assert!(
-        m_while_rev["claimed"].as_array().unwrap().is_empty(),
-        "pre-merge Merge must be withheld while RunKind::Review is active: {m_while_rev}"
-    );
-
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{rev_run_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let (s, m_after_rev) = claim_as(&t, &tok, claim_merge.clone()).await;
-    assert_eq!(s, 200, "{m_after_rev}");
-    assert_eq!(m_after_rev["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(m_after_rev["claimed"][0]["run"]["kind"], "merge");
-    assert_eq!(m_after_rev["claimed"][0]["task_id"], t_pre);
-    let m_pre_id = m_after_rev["claimed"][0]["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_pre_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_pre_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-    let ver_pre = t.get_task(&t_pre).await["version"].clone();
-    let (s, done_pre) = send_as(
+    patch_run(
         &t,
         &tok,
-        "POST",
-        &format!("/v1/tasks/{t_pre}/done"),
-        Some(DISPATCH),
-        Some(json!({ "agent": DISPATCH, "version": ver_pre, "take": true, "evidence": [{ "kind": "check", "value": "cargo test", "exit_code": 0 }] })),
+        &rev_id,
+        json!({ "state": "running", "agent_id": REVIEWER }),
     )
     .await;
-    assert_eq!(s, 200, "{done_pre}");
+    post_note(
+        &t,
+        None,
+        &t_pre,
+        REVIEWER,
+        "decision",
+        "review: pass. Looks good.\npr: https://github.com/example/repo/pull/901",
+    )
+    .await;
+    assert!(t.standing_review_pass(&t_pre).is_some());
+    assert!(
+        claim_as(&t, &tok, claim_kind("merge")).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    patch_run(&t, &tok, &rev_id, json!({ "state": "succeeded" })).await;
 
-    // 2. Pre-merge Merge must also be withheld while a legacy `JudgeKind::Review` lease
-    //    is active on the task, and dispatch once that legacy judge ends.
-    let t_legacy = t.task(WORKER, "gate", "Legacy judge review race").await;
-    assert_eq!(t.claim(WORKER, &t_legacy).await.0, 200);
+    let (s, m_after) = claim_as(&t, &tok, claim_kind("merge")).await;
     assert_eq!(
-        t.patch(WORKER, &t_legacy, json!({ "status": "review" }))
+        (
+            s,
+            m_after["claimed"][0]["run"]["kind"].as_str(),
+            m_after["claimed"][0]["task_id"].as_str()
+        ),
+        (200, Some("merge"), Some(t_pre.as_str()))
+    );
+    finish_run(
+        &t,
+        &tok,
+        m_after["claimed"][0]["run"]["id"].as_str().unwrap(),
+        Some(DISPATCH),
+    )
+    .await;
+    let ver = t.get_task(&t_pre).await["version"].clone();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{t_pre}/done"),
+            Some(DISPATCH),
+            Some(json!({ "agent": DISPATCH, "version": ver, "take": true, "evidence": check(0) }))
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2. Pre-merge Merge withheld while legacy JudgeKind::Review lease is active.
+    let t_leg = t.task(WORKER, "gate", "Legacy judge review race").await;
+    assert_eq!(t.claim(WORKER, &t_leg).await.0, 200);
+    assert_eq!(
+        t.patch(WORKER, &t_leg, json!({ "status": "review" }))
             .await
             .0,
         200
@@ -22351,160 +20821,59 @@ async fn merge_dispatch_is_gated_while_review_run_or_legacy_review_judge_is_acti
             "POST",
             "/v1/boards/gate/judges",
             Some(DISPATCH),
-            Some(json!({
-                "agent": LEGACY_REVIEWER_A,
-                "kind": "review",
-                "tasks": [t_legacy],
-            })),
+            Some(json!({ "agent": LEGACY_A, "kind": "review", "tasks": [t_leg] }))
         )
         .await
         .0,
         200
     );
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t_legacy}/notes"),
-        Some(LEGACY_REVIEWER_A),
-        Some(json!({
-            "agent": LEGACY_REVIEWER_A,
-            "kind": "decision",
-            "text": "review: pass. Legacy pass.\npr: https://github.com/example/repo/pull/902",
-        })),
+    post_note(
+        &t,
+        None,
+        &t_leg,
+        LEGACY_A,
+        "decision",
+        "review: pass. Legacy pass.\npr: https://github.com/example/repo/pull/902",
     )
     .await;
-
-    let (s, m_while_legacy) = claim_as(&t, &tok, claim_merge.clone()).await;
-    assert_eq!(s, 200, "{m_while_legacy}");
     assert!(
-        m_while_legacy["claimed"].as_array().unwrap().is_empty(),
-        "pre-merge Merge must be withheld while legacy JudgeKind::Review is active: {m_while_legacy}"
+        claim_as(&t, &tok, claim_kind("merge")).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-
     t.ok(
         "POST",
-        &format!("/v1/agents/{LEGACY_REVIEWER_A}/state"),
-        Some(LEGACY_REVIEWER_A),
+        &format!("/v1/agents/{LEGACY_A}/state"),
+        Some(LEGACY_A),
         Some(json!({ "state": "ended", "paused_until": null })),
     )
     .await;
-
-    let (s, m_after_legacy) = claim_as(&t, &tok, claim_merge.clone()).await;
-    assert_eq!(s, 200, "{m_after_legacy}");
-    assert_eq!(m_after_legacy["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(m_after_legacy["claimed"][0]["run"]["kind"], "merge");
-    assert_eq!(m_after_legacy["claimed"][0]["task_id"], t_legacy);
-    let m_leg_id = m_after_legacy["claimed"][0]["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let (s, m_leg) = claim_as(&t, &tok, claim_kind("merge")).await;
     assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_leg_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
+        (s, m_leg["claimed"][0]["task_id"].as_str()),
+        (200, Some(t_leg.as_str()))
     );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_leg_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-    let (s, done_leg) = t
-        .done(
-            WORKER,
-            &t_legacy,
-            json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
-        )
-        .await;
-    assert_eq!(s.as_u16(), 200, "{done_leg}");
-
-    // 3. Deterministic after-merge deploy (`RunKind::Merge`, `is_after_merge = true`) must
-    //    likewise be withheld while a managed `RunKind::Review` run or legacy
-    //    `JudgeKind::Review` lease is active on the task, and dispatch once both are terminal.
-    let t_det = make_reviewed_task(
-        &t,
-        "gate",
-        "After-merge deterministic deploy race",
-        Some(
-            "review: pass. Clean diff.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/903",
-        ),
-    )
-    .await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            &format!("/v1/tasks/{t_det}/notes"),
-            Some(DISPATCH),
-            Some(json!({
-                "agent": DISPATCH,
-                "kind": "note",
-                "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/903\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let (s, active_rev) = send_as(
+    finish_run(
         &t,
         &tok,
-        "POST",
-        "/v1/runs",
-        None,
-        Some(json!({
-            "board": "gate",
-            "task_id": t_det,
-            "kind": "review",
-            "device": "mac-gate",
-            "runner": "acp",
-            "state": "running",
-            "agent_id": REVIEWER,
-            "title": format!("review {t_det}"),
-            "cost_units": 2,
-        })),
+        m_leg["claimed"][0]["run"]["id"].as_str().unwrap(),
+        Some(DISPATCH),
     )
     .await;
-    assert_eq!(s, 200, "{active_rev}");
-    let active_rev_id = active_rev["id"].as_str().unwrap().to_owned();
+    assert_eq!(t.done(WORKER, &t_leg, check(0)).await.0.as_u16(), 200);
 
-    let (s, det_while_rev) = claim_as(&t, &tok, claim_merge.clone()).await;
-    assert_eq!(s, 200, "{det_while_rev}");
+    // 3. Deterministic after-merge deploy withheld while managed Review or legacy JudgeKind::Review active.
+    let t_det = make_reviewed_task(&t, "gate", "After-merge det race", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/903")).await;
+    post_note(&t, Some(&tok), &t_det, DISPATCH, "note", "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/903\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes").await;
+    let active_rev_id = post_run(&t, &tok, json!({ "board": "gate", "task_id": t_det, "kind": "review", "device": "mac-gate", "runner": "acp", "state": "running", "agent_id": REVIEWER, "title": format!("review {t_det}"), "cost_units": 2 })).await;
     assert!(
-        det_while_rev["claimed"].as_array().unwrap().is_empty(),
-        "deterministic after-merge Merge must be withheld while RunKind::Review is active: {det_while_rev}"
+        claim_as(&t, &tok, claim_kind("merge")).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{active_rev_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
+    patch_run(&t, &tok, &active_rev_id, json!({ "state": "succeeded" })).await;
     assert_eq!(
         send_as(
             &t,
@@ -22512,181 +20881,250 @@ async fn merge_dispatch_is_gated_while_review_run_or_legacy_review_judge_is_acti
             "POST",
             "/v1/boards/gate/judges",
             Some(DISPATCH),
-            Some(json!({
-                "agent": LEGACY_REVIEWER_B,
-                "kind": "review",
-                "tasks": [t_det],
-            })),
+            Some(json!({ "agent": LEGACY_B, "kind": "review", "tasks": [t_det] }))
         )
         .await
         .0,
         200
     );
-
-    let (s, det_while_legacy) = claim_as(&t, &tok, claim_merge.clone()).await;
-    assert_eq!(s, 200, "{det_while_legacy}");
     assert!(
-        det_while_legacy["claimed"].as_array().unwrap().is_empty(),
-        "deterministic after-merge Merge must be withheld while legacy JudgeKind::Review is active: {det_while_legacy}"
+        claim_as(&t, &tok, claim_kind("merge")).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-
     t.ok(
         "POST",
-        &format!("/v1/agents/{LEGACY_REVIEWER_B}/state"),
-        Some(LEGACY_REVIEWER_B),
+        &format!("/v1/agents/{LEGACY_B}/state"),
+        Some(LEGACY_B),
         Some(json!({ "state": "ended", "paused_until": null })),
     )
     .await;
-
-    let (s, det_after_rev) = claim_as(&t, &tok, claim_merge).await;
-    assert_eq!(s, 200, "{det_after_rev}");
-    assert_eq!(det_after_rev["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(det_after_rev["claimed"][0]["run"]["kind"], "merge");
+    let (s, det_after) = claim_as(&t, &tok, claim_kind("merge")).await;
     assert_eq!(
-        det_after_rev["claimed"][0]["run"]["runner"],
-        "deterministic"
+        (
+            s,
+            det_after["claimed"][0]["run"]["runner"].as_str(),
+            det_after["claimed"][0]["task_id"].as_str()
+        ),
+        (200, Some("deterministic"), Some(t_det.as_str()))
     );
-    assert_eq!(det_after_rev["claimed"][0]["task_id"], t_det);
     assert!(
-        det_after_rev["claimed"][0]["run"]["title"]
+        det_after["claimed"][0]["run"]["title"]
             .as_str()
             .unwrap()
-            .starts_with("after-merge-deploy "),
-        "expected deterministic after-merge deploy candidate: {det_after_rev}"
+            .starts_with("after-merge-deploy ")
+    );
+    finish_run(
+        &t,
+        &tok,
+        det_after["claimed"][0]["run"]["id"].as_str().unwrap(),
+        Some(DISPATCH),
+    )
+    .await;
+    assert_eq!(t.done(WORKER, &t_det, check(0)).await.0.as_u16(), 200);
+
+    // 4. Reverse direction: Pre-merge Review and After-merge LLM Review withheld while RunKind::Merge active;
+    //    parked `waiting_external` Merge does NOT deadlock pre-merge Review after void.
+    let t_rpre = make_reviewed_task(
+        &t,
+        "gate",
+        "Pre-merge review gated by Merge",
+        Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/920"),
+    )
+    .await;
+    let m_pre_id = claim_as(&t, &tok, claim_kind("merge")).await.1["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    patch_run(
+        &t,
+        &tok,
+        &m_pre_id,
+        json!({ "state": "running", "agent_id": DISPATCH }),
+    )
+    .await;
+    post_note(
+        &t,
+        Some(&tok),
+        &t_rpre,
+        DISPATCH,
+        "decision",
+        "review: void (re-review). Head moved.",
+    )
+    .await;
+    assert!(t.standing_review_pass(&t_rpre).is_none());
+    assert!(
+        claim_as(&t, &tok, claim_kind("review")).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    patch_run(&t, &tok, &m_pre_id, json!({ "state": "succeeded" })).await;
+    let (s, r_ok) = claim_as(&t, &tok, claim_kind("review")).await;
+    assert_eq!(
+        (s, r_ok["claimed"][0]["task_id"].as_str()),
+        (200, Some(t_rpre.as_str()))
+    );
+    finish_run(
+        &t,
+        &tok,
+        r_ok["claimed"][0]["run"]["id"].as_str().unwrap(),
+        Some(REVIEWER),
+    )
+    .await;
+    assert_eq!(t.done(WORKER, &t_rpre, check(0)).await.0.as_u16(), 200);
+
+    let t_ram = make_reviewed_task(&t, "gate", "After-merge LLM review gated by Merge", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify live /healthz returns 200\npr: https://github.com/example/repo/pull/921")).await;
+    let m_am_id = claim_as(&t, &tok, claim_kind("merge")).await.1["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    patch_run(
+        &t,
+        &tok,
+        &m_am_id,
+        json!({ "state": "running", "agent_id": DISPATCH }),
+    )
+    .await;
+    post_note(&t, Some(&tok), &t_ram, DISPATCH, "note", "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/921\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify live /healthz returns 200").await;
+    assert!(
+        claim_as(&t, &tok, claim_kind("review")).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    patch_run(&t, &tok, &m_am_id, json!({ "state": "succeeded" })).await;
+    let (s, r_am) = claim_as(&t, &tok, claim_kind("review")).await;
+    assert_eq!(
+        (s, r_am["claimed"][0]["task_id"].as_str()),
+        (200, Some(t_ram.as_str()))
+    );
+    assert!(
+        r_am["claimed"][0]["run"]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("after-merge ")
+    );
+    finish_run(
+        &t,
+        &tok,
+        r_am["claimed"][0]["run"]["id"].as_str().unwrap(),
+        Some(REVIEWER),
+    )
+    .await;
+    assert_eq!(t.done(WORKER, &t_ram, check(0)).await.0.as_u16(), 200);
+
+    let t_wait = make_reviewed_task(
+        &t,
+        "gate",
+        "Waiting external merge does not deadlock review",
+        Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/922"),
+    )
+    .await;
+    let m_wait_id = claim_as(&t, &tok, claim_kind("merge")).await.1["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    patch_run(
+        &t,
+        &tok,
+        &m_wait_id,
+        json!({ "state": "running", "agent_id": DISPATCH }),
+    )
+    .await;
+    patch_run(&t, &tok, &m_wait_id, json!({ "state": "waiting_external" })).await;
+    post_note(
+        &t,
+        Some(&tok),
+        &t_wait,
+        DISPATCH,
+        "decision",
+        "review: void (re-review). PR updated while CI waited.",
+    )
+    .await;
+    let (s, r_wait) = claim_as(&t, &tok, claim_kind("review")).await;
+    assert_eq!(
+        (
+            s,
+            r_wait["claimed"][0]["run"]["kind"].as_str(),
+            r_wait["claimed"][0]["task_id"].as_str()
+        ),
+        (200, Some("review"), Some(t_wait.as_str()))
     );
 }
 
 #[tokio::test]
-async fn revalidate_merge_rejects_stale_candidate_when_review_starts_concurrently() {
+async fn revalidate_merge_and_review_rejects_stale_candidates_on_concurrent_events() {
+    use crate::ops::runs::{AFTER_MERGE_READY_NOTE_PREFIX, DET_AFTER_MERGE_FALLBACK_PREFIX};
     use board_proto::{DispatchClaimRequest, RunKind};
 
     let t = T::new();
-    let tok = create_device(&t, "runner-merge").await;
-    const DISPATCH: &str = "dispatch:runner-merge";
+    let tok = create_device(&t, "runner-reval").await;
+    const DISPATCH: &str = "dispatch:runner-reval";
     const LEGACY_REVIEWER: &str = "t3:legacy-revalidate";
 
-    t.register(WORKER, Some(REPO), None).await;
-    t.register(REVIEWER, Some(REPO), None).await;
-    t.register(LEGACY_REVIEWER, Some(REPO), None).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/agents",
-            Some(DISPATCH),
-            Some(json!({
-                "id": DISPATCH,
-                "device": "runner-merge",
-                "runtime": "claude",
-                "role": "coordinator",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
+    for a in [WORKER, REVIEWER, LEGACY_REVIEWER] {
+        t.register(a, Some(REPO), None).await;
+    }
     autopilot_board(&t, "reval", &[REPO], 4).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/boards/reval/coordinator",
-            Some(DISPATCH),
-            Some(json!({ "device": "runner-merge", "agent": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
+    register_coordinator(&t, &tok, "runner-reval", DISPATCH, "reval").await;
 
-    let make_merge_req = || {
+    let db = t.state.db();
+    let make_req = |kind: RunKind| {
         crate::ops::dispatch::validate_claim(DispatchClaimRequest {
-            device: "runner-merge".parse().unwrap(),
+            device: "runner-reval".parse().unwrap(),
             free_units: 4,
             memory: None,
             runners: vec!["acp".to_owned(), "deterministic".to_owned()],
             capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
             repos: vec![REPO.to_owned()],
-            supported_kinds: vec![RunKind::Merge],
+            supported_kinds: vec![kind],
             quota_bucket: None,
             max_claims: Some(1),
         })
         .unwrap()
     };
+    let prepare = |kind: RunKind| {
+        db.read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, make_req(kind))
+        })
+        .unwrap()
+    };
+    let commit = |prep| {
+        db.write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep),
+        )
+        .unwrap()
+    };
+    let close_task = |tid: String| {
+        let t = &t;
+        async move {
+            assert_eq!(t.done(WORKER, &tid, check(0)).await.0.as_u16(), 200);
+        }
+    };
+    let am_ready_note = |pr: u32, commit_sha: &str, left: &str, pass_num: u32| {
+        format!(
+            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #{pass_num}):\npr: https://github.com/example/repo/pull/{pr}\ncommit: {commit_sha}\nbase: main\nleft: {left}"
+        )
+    };
 
-    let db = t.state.db();
-
-    // 1. Pre-merge Merge prepared before a concurrent managed `RunKind::Review` run starts.
+    // 1. Pre-merge & det after-merge Merge rejected when concurrent Review run or legacy judge starts.
     let t_pre = make_reviewed_task(
         &t,
         "reval",
-        "Pre-merge concurrent review revalidation",
+        "Pre-merge concurrent review",
         Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/910"),
     )
     .await;
-    let prep_managed = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
+    let prep = prepare(RunKind::Merge);
+    let rev_id = post_run(&t, &tok, json!({ "board": "reval", "task_id": t_pre, "kind": "review", "device": "runner-reval", "runner": "acp", "state": "running", "agent_id": REVIEWER, "title": format!("review {t_pre}"), "cost_units": 2 })).await;
+    assert!(commit(prep).claimed.is_empty());
+    patch_run(&t, &tok, &rev_id, json!({ "state": "succeeded" })).await;
 
-    let (s, rev_run) = send_as(
-        &t,
-        &tok,
-        "POST",
-        "/v1/runs",
-        None,
-        Some(json!({
-            "board": "reval",
-            "task_id": t_pre,
-            "kind": "review",
-            "device": "runner-merge",
-            "runner": "acp",
-            "state": "running",
-            "agent_id": REVIEWER,
-            "title": format!("review {t_pre}"),
-            "cost_units": 2,
-        })),
-    )
-    .await;
-    assert_eq!(s, 200, "{rev_run}");
-    let rev_run_id = rev_run["id"].as_str().unwrap().to_owned();
-
-    let res_managed = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_managed),
-        )
-        .unwrap();
-    assert!(
-        res_managed.claimed.is_empty(),
-        "stale pre-merge Merge candidate must be rejected when RunKind::Review starts concurrently: {res_managed:?}"
-    );
-
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{rev_run_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    // 2. Pre-merge Merge prepared before a concurrent legacy `JudgeKind::Review` lease starts.
-    let prep_legacy = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-
+    let prep_leg = prepare(RunKind::Merge);
     assert_eq!(
         send_as(
             &t,
@@ -22694,29 +21132,13 @@ async fn revalidate_merge_rejects_stale_candidate_when_review_starts_concurrentl
             "POST",
             "/v1/boards/reval/judges",
             Some(DISPATCH),
-            Some(json!({
-                "agent": LEGACY_REVIEWER,
-                "kind": "review",
-                "tasks": [t_pre],
-            })),
+            Some(json!({ "agent": LEGACY_REVIEWER, "kind": "review", "tasks": [t_pre] }))
         )
         .await
         .0,
         200
     );
-
-    let res_legacy = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_legacy),
-        )
-        .unwrap();
-    assert!(
-        res_legacy.claimed.is_empty(),
-        "stale pre-merge Merge candidate must be rejected when legacy JudgeKind::Review starts concurrently: {res_legacy:?}"
-    );
-
+    assert!(commit(prep_leg).claimed.is_empty());
     t.ok(
         "POST",
         &format!("/v1/agents/{LEGACY_REVIEWER}/state"),
@@ -22724,637 +21146,65 @@ async fn revalidate_merge_rejects_stale_candidate_when_review_starts_concurrentl
         Some(json!({ "state": "ended", "paused_until": null })),
     )
     .await;
+    let res_ok = commit(prepare(RunKind::Merge));
+    assert_eq!(
+        (res_ok.claimed.len(), res_ok.claimed[0].run.kind),
+        (1, RunKind::Merge)
+    );
+    finish_run(&t, &tok, res_ok.claimed[0].run.id.as_str(), Some(DISPATCH)).await;
+    close_task(t_pre).await;
 
-    // Once the review judge ends, a fresh claim succeeds immediately.
-    let prep_ok = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    let res_ok = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_ok),
-        )
-        .unwrap();
-    assert_eq!(res_ok.claimed.len(), 1, "{res_ok:?}");
-    assert_eq!(res_ok.claimed[0].run.kind, RunKind::Merge);
-    assert_eq!(
-        res_ok.claimed[0].task_id.as_ref().map(|id| id.as_str()),
-        Some(t_pre.as_str())
+    let t_det = make_reviewed_task(&t, "reval", "After-merge concurrent review", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/911")).await;
+    post_note(
+        &t,
+        Some(&tok),
+        &t_det,
+        DISPATCH,
+        "note",
+        &am_ready_note(
+            911,
+            "0123456789abcdef0123456789abcdef01234567",
+            "deploy/upgrade.sh --yes",
+            1,
+        ),
+    )
+    .await;
+    let prep_det = prepare(RunKind::Merge);
+    let det_rev_id = post_run(&t, &tok, json!({ "board": "reval", "task_id": t_det, "kind": "review", "device": "runner-reval", "runner": "acp", "state": "running", "agent_id": REVIEWER, "title": format!("review {t_det}"), "cost_units": 2 })).await;
+    assert!(commit(prep_det).claimed.is_empty());
+    patch_run(&t, &tok, &det_rev_id, json!({ "state": "succeeded" })).await;
+    let res_det_ok = commit(prepare(RunKind::Merge));
+    assert!(
+        res_det_ok.claimed.len() == 1
+            && res_det_ok.claimed[0]
+                .run
+                .title
+                .as_deref()
+                .is_some_and(|s| s.starts_with("after-merge-deploy "))
     );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{}", res_ok.claimed[0].run.id),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{}", res_ok.claimed[0].run.id),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-    let ver_pre = t.get_task(&t_pre).await["version"].clone();
-    let (s, done_pre) = send_as(
+    finish_run(
         &t,
         &tok,
-        "POST",
-        &format!("/v1/tasks/{t_pre}/done"),
+        res_det_ok.claimed[0].run.id.as_str(),
         Some(DISPATCH),
-        Some(json!({ "agent": DISPATCH, "version": ver_pre, "take": true, "evidence": [{ "kind": "check", "value": "cargo test", "exit_code": 0 }] })),
     )
     .await;
-    assert_eq!(s, 200, "{done_pre}");
+    close_task(t_det).await;
 
-    // 3. Deterministic after-merge deploy Merge prepared before a concurrent `RunKind::Review`
-    //    starts on the same task must also be rejected during commit_claim revalidation.
-    let t_det = make_reviewed_task(
+    // 2. Pre-merge & multi-task after-merge Review rejected when concurrent Merge starts (including on non-primary task in cand.tasks).
+    let t_rpre = t.task(WORKER, "reval", "Pre-merge concurrent merge").await;
+    assert_eq!(t.claim(WORKER, &t_rpre).await.0, 200);
+    post_note(
         &t,
-        "reval",
-        "After-merge concurrent review revalidation",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/911",
-        ),
-    )
-    .await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            &format!("/v1/tasks/{t_det}/notes"),
-            Some(DISPATCH),
-            Some(json!({
-                "agent": DISPATCH,
-                "kind": "note",
-                "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/911\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let prep_det = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-
-    let (s, det_rev) = send_as(
-        &t,
-        &tok,
-        "POST",
-        "/v1/runs",
         None,
-        Some(json!({
-            "board": "reval",
-            "task_id": t_det,
-            "kind": "review",
-            "device": "runner-merge",
-            "runner": "acp",
-            "state": "running",
-            "agent_id": REVIEWER,
-            "title": format!("review {t_det}"),
-            "cost_units": 2,
-        })),
-    )
-    .await;
-    assert_eq!(s, 200, "{det_rev}");
-    let det_rev_id = det_rev["id"].as_str().unwrap().to_owned();
-
-    let res_det = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det),
-        )
-        .unwrap();
-    assert!(
-        res_det.claimed.is_empty(),
-        "stale deterministic after-merge Merge candidate must be rejected when RunKind::Review starts concurrently: {res_det:?}"
-    );
-
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{det_rev_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let prep_det_ok = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    let res_det_ok = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_ok),
-        )
-        .unwrap();
-    assert_eq!(res_det_ok.claimed.len(), 1, "{res_det_ok:?}");
-    assert_eq!(res_det_ok.claimed[0].run.kind, RunKind::Merge);
-    assert!(
-        res_det_ok.claimed[0]
-            .run
-            .title
-            .as_deref()
-            .is_some_and(|title| title.starts_with("after-merge-deploy ")),
-        "expected deterministic after-merge deploy after concurrent Review ends: {res_det_ok:?}"
-    );
-}
-
-#[tokio::test]
-async fn review_dispatch_is_gated_while_merge_run_is_active() {
-    let t = T::new();
-    let tok = create_device(&t, "mac-rev-gate").await;
-    const DISPATCH: &str = "dispatch:mac-rev-gate";
-
-    t.register(WORKER, Some(REPO), None).await;
-    t.register(REVIEWER, Some(REPO), None).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/agents",
-            Some(DISPATCH),
-            Some(json!({
-                "id": DISPATCH,
-                "device": "mac-rev-gate",
-                "runtime": "claude",
-                "role": "coordinator",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-    autopilot_board(&t, "revgate", &[REPO], 4).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/boards/revgate/coordinator",
-            Some(DISPATCH),
-            Some(json!({ "device": "mac-rev-gate", "agent": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let claim_review = json!({
-        "device": "mac-rev-gate",
-        "free_units": 4,
-        "runners": ["acp", "deterministic"],
-        "capabilities": ["git:cloneable", "deploy:upgrade-conf"],
-        "repos": [REPO],
-        "supported_kinds": ["review"],
-        "max_claims": 1,
-    });
-    let claim_merge = json!({
-        "device": "mac-rev-gate",
-        "free_units": 4,
-        "runners": ["acp", "deterministic"],
-        "capabilities": ["git:cloneable", "deploy:upgrade-conf"],
-        "repos": [REPO],
-        "supported_kinds": ["merge"],
-        "max_claims": 1,
-    });
-
-    // 1. Pre-merge Review must NOT dispatch while a deterministic RunKind::Merge run is
-    //    still active (`running`) after posting `review: void (re-review).`, and must
-    //    dispatch immediately once that Merge run reaches a terminal state (`succeeded`).
-    let t_pre = make_reviewed_task(
-        &t,
-        "revgate",
-        "Pre-merge review gated by active Merge",
-        Some("review: pass. Clean diff.\npr: https://github.com/example/repo/pull/920"),
-    )
-    .await;
-
-    let (s, m_claim) = claim_as(&t, &tok, claim_merge.clone()).await;
-    assert_eq!(s, 200, "{m_claim}");
-    assert_eq!(m_claim["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(m_claim["claimed"][0]["run"]["kind"], "merge");
-    assert_eq!(m_claim["claimed"][0]["task_id"], t_pre);
-    let m_pre_id = m_claim["claimed"][0]["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_pre_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    // Simulate Merge voiding a stale/unclear pass before the Merge run finishes.
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            &format!("/v1/tasks/{t_pre}/notes"),
-            Some(DISPATCH),
-            Some(json!({
-                "agent": DISPATCH,
-                "kind": "decision",
-                "text": "review: void (re-review). Head moved after pass.",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert!(
-        t.standing_review_pass(&t_pre).is_none(),
-        "void note must clear the standing review pass"
-    );
-
-    let (s, r_while_merge) = claim_as(&t, &tok, claim_review.clone()).await;
-    assert_eq!(s, 200, "{r_while_merge}");
-    assert!(
-        r_while_merge["claimed"].as_array().unwrap().is_empty(),
-        "pre-merge Review must be withheld while RunKind::Merge is active: {r_while_merge}"
-    );
-
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_pre_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let (s, r_after_merge) = claim_as(&t, &tok, claim_review.clone()).await;
-    assert_eq!(s, 200, "{r_after_merge}");
-    assert_eq!(r_after_merge["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(r_after_merge["claimed"][0]["run"]["kind"], "review");
-    assert_eq!(r_after_merge["claimed"][0]["task_id"], t_pre);
-    let r_pre_id = r_after_merge["claimed"][0]["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{r_pre_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": REVIEWER })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{r_pre_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-    let (s, done_pre) = t
-        .done(
-            WORKER,
-            &t_pre,
-            json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
-        )
-        .await;
-    assert_eq!(s.as_u16(), 200, "{done_pre}");
-
-    // 2. After-merge LLM Review (custom `after merge:` checks) must NOT dispatch while
-    //    the pre-merge `RunKind::Merge` run (which holds `repo:<repo>:merge`, not
-    //    `deploy:<task>`) is still active after posting AFTER_MERGE_READY_NOTE, and must
-    //    dispatch immediately once that Merge run reaches a terminal state (`succeeded`).
-    let t_after = make_reviewed_task(
-        &t,
-        "revgate",
-        "After-merge LLM review gated by active Merge",
-        Some(
-            "review: pass. Clean diff.\ncheck: cargo test => 0\nafter merge: verify live /healthz returns 200\npr: https://github.com/example/repo/pull/921",
-        ),
-    )
-    .await;
-
-    let (s, m_after_claim) = claim_as(&t, &tok, claim_merge.clone()).await;
-    assert_eq!(s, 200, "{m_after_claim}");
-    assert_eq!(m_after_claim["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(m_after_claim["claimed"][0]["run"]["kind"], "merge");
-    assert_eq!(m_after_claim["claimed"][0]["task_id"], t_after);
-    let m_after_id = m_after_claim["claimed"][0]["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_after_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    // Simulate pre-merge Merge posting AFTER_MERGE_READY_NOTE before finishing.
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            &format!("/v1/tasks/{t_after}/notes"),
-            Some(DISPATCH),
-            Some(json!({
-                "agent": DISPATCH,
-                "kind": "note",
-                "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/921\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify live /healthz returns 200",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let (s, r_after_while_merge) = claim_as(&t, &tok, claim_review.clone()).await;
-    assert_eq!(s, 200, "{r_after_while_merge}");
-    assert!(
-        r_after_while_merge["claimed"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "after-merge LLM Review must be withheld while RunKind::Merge is active: {r_after_while_merge}"
-    );
-
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_after_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let (s, r_after_ready) = claim_as(&t, &tok, claim_review.clone()).await;
-    assert_eq!(s, 200, "{r_after_ready}");
-    assert_eq!(r_after_ready["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(r_after_ready["claimed"][0]["run"]["kind"], "review");
-    assert_eq!(r_after_ready["claimed"][0]["task_id"], t_after);
-    assert!(
-        r_after_ready["claimed"][0]["run"]["title"]
-            .as_str()
-            .unwrap()
-            .starts_with("after-merge "),
-        "expected after-merge LLM Review once Merge finishes: {r_after_ready}"
-    );
-    let r_after_id = r_after_ready["claimed"][0]["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{r_after_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": REVIEWER })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{r_after_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-    let (s, done_after) = t
-        .done(
-            WORKER,
-            &t_after,
-            json!([{ "kind": "check", "value": "curl /healthz", "exit_code": 0 }]),
-        )
-        .await;
-    assert_eq!(s.as_u16(), 200, "{done_after}");
-
-    // 3. A parked `waiting_external` Merge run is NOT active on any host and must NOT block
-    //    pre-merge Review when a pass is voided while CI is pending.
-    let t_wait = make_reviewed_task(
-        &t,
-        "revgate",
-        "Waiting external merge does not deadlock review",
-        Some("review: pass. Clean diff.\npr: https://github.com/example/repo/pull/922"),
-    )
-    .await;
-
-    let (s, m_wait_claim) = claim_as(&t, &tok, claim_merge).await;
-    assert_eq!(s, 200, "{m_wait_claim}");
-    let m_wait_id = m_wait_claim["claimed"][0]["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_wait_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{m_wait_id}"),
-            None,
-            Some(json!({ "state": "waiting_external" })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            &format!("/v1/tasks/{t_wait}/notes"),
-            Some(DISPATCH),
-            Some(json!({
-                "agent": DISPATCH,
-                "kind": "decision",
-                "text": "review: void (re-review). PR updated while CI waited.",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let (s, r_while_waiting) = claim_as(&t, &tok, claim_review).await;
-    assert_eq!(s, 200, "{r_while_waiting}");
-    assert_eq!(
-        r_while_waiting["claimed"].as_array().unwrap().len(),
-        1,
-        "waiting_external Merge must not block pre-merge Review: {r_while_waiting}"
-    );
-    assert_eq!(r_while_waiting["claimed"][0]["run"]["kind"], "review");
-    assert_eq!(r_while_waiting["claimed"][0]["task_id"], t_wait);
-}
-
-#[tokio::test]
-async fn revalidate_review_rejects_stale_candidate_when_merge_starts_concurrently() {
-    use board_proto::{DispatchClaimRequest, RunKind};
-
-    let t = T::new();
-    let tok = create_device(&t, "runner-review").await;
-    const DISPATCH: &str = "dispatch:runner-review";
-
-    t.register(WORKER, Some(REPO), None).await;
-    t.register(REVIEWER, Some(REPO), None).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/agents",
-            Some(DISPATCH),
-            Some(json!({
-                "id": DISPATCH,
-                "device": "runner-review",
-                "runtime": "claude",
-                "role": "coordinator",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-    autopilot_board(&t, "revreval", &[REPO], 4).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/boards/revreval/coordinator",
-            Some(DISPATCH),
-            Some(json!({ "device": "runner-review", "agent": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let make_review_req = || {
-        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
-            device: "runner-review".parse().unwrap(),
-            free_units: 4,
-            memory: None,
-            runners: vec!["acp".to_owned(), "deterministic".to_owned()],
-            capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
-            repos: vec![REPO.to_owned()],
-            supported_kinds: vec![RunKind::Review],
-            quota_bucket: None,
-            max_claims: Some(1),
-        })
-        .unwrap()
-    };
-
-    let db = t.state.db();
-
-    // 1. Pre-merge Review prepared before a concurrent `RunKind::Merge` run starts on the task.
-    let t_pre = t
-        .task(
-            WORKER,
-            "revreval",
-            "Pre-merge concurrent merge revalidation",
-        )
-        .await;
-    assert_eq!(t.claim(WORKER, &t_pre).await.0, 200);
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t_pre}/notes"),
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "kind": "note",
-            "text": "PR: https://github.com/example/repo/pull/930",
-        })),
+        &t_rpre,
+        WORKER,
+        "note",
+        "PR: https://github.com/example/repo/pull/930",
     )
     .await;
     assert_eq!(
-        t.patch(WORKER, &t_pre, json!({ "status": "review" }))
+        t.patch(WORKER, &t_rpre, json!({ "status": "review" }))
             .await
             .0,
         200
@@ -23366,1276 +21216,470 @@ async fn revalidate_review_rejects_stale_candidate_when_merge_starts_concurrentl
         Some(json!({ "state": "ended" })),
     )
     .await;
-
-    let prep_pre = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_review_req())
-        })
-        .unwrap();
-
-    let (s, merge_pre) = send_as(
+    let prep_rp = prepare(RunKind::Review);
+    let m_pre_id = post_run(&t, &tok, json!({ "board": "reval", "task_id": t_rpre, "kind": "merge", "device": "runner-reval", "runner": "deterministic", "state": "running", "agent_id": DISPATCH, "title": format!("merge {t_rpre}"), "cost_units": 1 })).await;
+    assert!(commit(prep_rp).claimed.is_empty());
+    patch_run(&t, &tok, &m_pre_id, json!({ "state": "succeeded" })).await;
+    let res_rp_ok = commit(prepare(RunKind::Review));
+    assert_eq!(
+        (res_rp_ok.claimed.len(), res_rp_ok.claimed[0].run.kind),
+        (1, RunKind::Review)
+    );
+    finish_run(
         &t,
         &tok,
-        "POST",
-        "/v1/runs",
-        None,
-        Some(json!({
-            "board": "revreval",
-            "task_id": t_pre,
-            "kind": "merge",
-            "device": "runner-review",
-            "runner": "deterministic",
-            "state": "running",
-            "agent_id": DISPATCH,
-            "title": format!("merge {t_pre}"),
-            "cost_units": 1,
-        })),
+        res_rp_ok.claimed[0].run.id.as_str(),
+        Some(REVIEWER),
     )
     .await;
-    assert_eq!(s, 200, "{merge_pre}");
-    let merge_pre_id = merge_pre["id"].as_str().unwrap().to_owned();
+    close_task(t_rpre).await;
 
-    let res_pre = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre),
-        )
-        .unwrap();
-    assert!(
-        res_pre.claimed.is_empty(),
-        "stale pre-merge Review candidate must be rejected when RunKind::Merge starts concurrently: {res_pre:?}"
-    );
-
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{merge_pre_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let prep_pre_ok = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_review_req())
-        })
-        .unwrap();
-    let res_pre_ok = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_ok),
-        )
-        .unwrap();
-    assert_eq!(res_pre_ok.claimed.len(), 1, "{res_pre_ok:?}");
-    assert_eq!(res_pre_ok.claimed[0].run.kind, RunKind::Review);
-    assert_eq!(
-        res_pre_ok.claimed[0].task_id.as_ref().map(|id| id.as_str()),
-        Some(t_pre.as_str())
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{}", res_pre_ok.claimed[0].run.id),
-            None,
-            Some(json!({ "state": "running", "agent_id": REVIEWER })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{}", res_pre_ok.claimed[0].run.id),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-    let (s, done_pre) = t
-        .done(
-            WORKER,
-            &t_pre,
-            json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
-        )
-        .await;
-    assert_eq!(s.as_u16(), 200, "{done_pre}");
-
-    // 2. Multi-task after-merge LLM Review train prepared before a concurrent `RunKind::Merge`
-    //    starts on the second task in `cand.tasks` must be rejected during commit_claim
-    //    revalidation (`for tid in &cand.tasks`).
-    let t_after_1 = make_reviewed_task(
+    let t_a1 = make_reviewed_task(&t, "reval", "AM train 1", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify endpoint A returns 200\npr: https://github.com/example/repo/pull/931")).await;
+    let t_a2 = make_reviewed_task(&t, "reval", "AM train 2", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify endpoint B returns 200\npr: https://github.com/example/repo/pull/932")).await;
+    post_note(
         &t,
-        "revreval",
-        "After-merge train task 1",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify endpoint A returns 200\npr: https://github.com/example/repo/pull/931",
+        Some(&tok),
+        &t_a1,
+        DISPATCH,
+        "note",
+        &am_ready_note(
+            931,
+            "0123456789abcdef0123456789abcdef01234567",
+            "verify endpoint A returns 200",
+            1,
         ),
     )
     .await;
-    let t_after_2 = make_reviewed_task(
+    post_note(
         &t,
-        "revreval",
-        "After-merge train task 2",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify endpoint B returns 200\npr: https://github.com/example/repo/pull/932",
+        Some(&tok),
+        &t_a2,
+        DISPATCH,
+        "note",
+        &am_ready_note(
+            932,
+            "0123456789abcdef0123456789abcdef01234567",
+            "verify endpoint B returns 200",
+            1,
         ),
     )
     .await;
-    for (tid, pr_num, endpoint) in [
-        (&t_after_1, 931, "endpoint A"),
-        (&t_after_2, 932, "endpoint B"),
-    ] {
-        assert_eq!(
-            send_as(
-                &t,
-                &tok,
-                "POST",
-                &format!("/v1/tasks/{tid}/notes"),
-                Some(DISPATCH),
-                Some(json!({
-                    "agent": DISPATCH,
-                    "kind": "note",
-                    "text": format!(
-                        "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/{pr_num}\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify {endpoint} returns 200"
-                    ),
-                })),
-            )
-            .await
-            .0,
-            200
-        );
-    }
-
-    let prep_after = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_review_req())
-        })
-        .unwrap();
-
-    // Start an active RunKind::Merge on the second task in the train (not the primary task_id).
-    let (s, merge_after_2) = send_as(
+    let prep_am = prepare(RunKind::Review);
+    let m_a2_id = post_run(&t, &tok, json!({ "board": "reval", "task_id": t_a2, "kind": "merge", "device": "runner-reval", "runner": "deterministic", "state": "running", "agent_id": DISPATCH, "title": format!("merge {t_a2}"), "cost_units": 1 })).await;
+    assert!(commit(prep_am).claimed.is_empty());
+    patch_run(&t, &tok, &m_a2_id, json!({ "state": "succeeded" })).await;
+    let res_am_ok = commit(prepare(RunKind::Review));
+    assert!(
+        res_am_ok.claimed.len() == 1
+            && res_am_ok.claimed[0].tasks.len() == 2
+            && res_am_ok.claimed[0]
+                .run
+                .title
+                .as_deref()
+                .is_some_and(|s| s.starts_with("after-merge "))
+    );
+    finish_run(
         &t,
         &tok,
-        "POST",
-        "/v1/runs",
-        None,
-        Some(json!({
-            "board": "revreval",
-            "task_id": t_after_2,
-            "kind": "merge",
-            "device": "runner-review",
-            "runner": "deterministic",
-            "state": "running",
-            "agent_id": DISPATCH,
-            "title": format!("merge {t_after_2}"),
-            "cost_units": 1,
-        })),
+        res_am_ok.claimed[0].run.id.as_str(),
+        Some(REVIEWER),
     )
     .await;
-    assert_eq!(s, 200, "{merge_after_2}");
-    let merge_after_2_id = merge_after_2["id"].as_str().unwrap().to_owned();
+    close_task(t_a1).await;
+    close_task(t_a2).await;
 
-    let res_after = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_after),
-        )
-        .unwrap();
-    assert!(
-        res_after.claimed.is_empty(),
-        "stale after-merge Review candidate must be rejected when RunKind::Merge starts concurrently on any task in cand.tasks: {res_after:?}"
-    );
-
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{merge_after_2_id}"),
-            None,
-            Some(json!({ "state": "succeeded" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let prep_after_ok = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_review_req())
-        })
-        .unwrap();
-    let res_after_ok = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_after_ok),
-        )
-        .unwrap();
-    assert_eq!(res_after_ok.claimed.len(), 1, "{res_after_ok:?}");
-    assert_eq!(res_after_ok.claimed[0].run.kind, RunKind::Review);
-    assert!(
-        res_after_ok.claimed[0]
-            .run
-            .title
-            .as_deref()
-            .is_some_and(|title| title.starts_with("after-merge ")),
-        "expected after-merge LLM Review after concurrent Merge ends: {res_after_ok:?}"
-    );
-    assert_eq!(
-        res_after_ok.claimed[0].tasks.len(),
-        2,
-        "expected both tasks in after-merge Review train: {res_after_ok:?}"
-    );
-}
-
-#[tokio::test]
-async fn revalidate_merge_rejects_stale_candidate_on_concurrent_void_ready_and_fallback() {
-    use crate::ops::runs::{AFTER_MERGE_READY_NOTE_PREFIX, DET_AFTER_MERGE_FALLBACK_PREFIX};
-    use board_proto::{DispatchClaimRequest, RunKind};
-
-    let t = T::new();
-    let tok = create_device(&t, "runner-merge-toctou").await;
-    const DISPATCH: &str = "dispatch:runner-merge-toctou";
-
-    t.register(WORKER, Some(REPO), None).await;
-    t.register(REVIEWER, Some(REPO), None).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/agents",
-            Some(DISPATCH),
-            Some(json!({
-                "id": DISPATCH,
-                "device": "runner-merge-toctou",
-                "runtime": "claude",
-                "role": "coordinator",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-    autopilot_board(&t, "mtoctou", &[REPO], 4).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/boards/mtoctou/coordinator",
-            Some(DISPATCH),
-            Some(json!({ "device": "runner-merge-toctou", "agent": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let make_merge_req = || {
-        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
-            device: "runner-merge-toctou".parse().unwrap(),
-            free_units: 4,
-            memory: None,
-            runners: vec!["acp".to_owned(), "deterministic".to_owned()],
-            capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
-            repos: vec![REPO.to_owned()],
-            supported_kinds: vec![RunKind::Merge],
-            quota_bucket: None,
-            max_claims: Some(1),
-        })
-        .unwrap()
-    };
-
-    let db = t.state.db();
-
-    let post_note = |task_id: String, agent: &'static str, kind: &'static str, text: String| {
-        let t = &t;
-        let tok = &tok;
-        async move {
-            let body = Some(json!({
-                "agent": agent,
-                "kind": kind,
-                "text": text,
-            }));
-            if agent == DISPATCH {
-                let (s, v) = send_as(
-                    t,
-                    tok,
-                    "POST",
-                    &format!("/v1/tasks/{task_id}/notes"),
-                    Some(agent),
-                    body,
-                )
-                .await;
-                assert_eq!(s, 200, "{v}");
-            } else {
-                t.ok(
-                    "POST",
-                    &format!("/v1/tasks/{task_id}/notes"),
-                    Some(agent),
-                    body,
-                )
-                .await;
-            }
-        }
-    };
-
-    let close_task = |task_id: String| {
-        let t = &t;
-        async move {
-            let (s, v) = t
-                .done(
-                    WORKER,
-                    &task_id,
-                    json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
-                )
-                .await;
-            assert_eq!(s.as_u16(), 200, "{v}");
-        }
-    };
-
-    // 1. Fresh pre-merge Merge rejected when dispatcher voids standing review: pass concurrently.
-    let t_pre_void = make_reviewed_task(
+    // 3. Merge TOCTOU: concurrent review: void, review: fail, AFTER_MERGE_READY_NOTE, fallback finding,
+    //    both fresh and resumed waiting_external, plus positive controls on benign worker notes.
+    let t_void = make_reviewed_task(
         &t,
-        "mtoctou",
-        "Fresh pre-merge void race",
+        "reval",
+        "Fresh pre-merge void",
         Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/920"),
     )
     .await;
-    let prep_pre_void = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_pre_void.has_candidate(RunKind::Merge, false, None, &t_pre_void));
+    let p = prepare(RunKind::Merge);
+    assert!(p.has_candidate(RunKind::Merge, false, None, &t_void));
     post_note(
-        t_pre_void.clone(),
+        &t,
+        Some(&tok),
+        &t_void,
         DISPATCH,
         "decision",
-        "review: void (re-review).".to_owned(),
+        "review: void (re-review).",
     )
     .await;
-    let res_pre_void = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_void),
-        )
-        .unwrap();
-    assert!(
-        res_pre_void.claimed.is_empty(),
-        "stale fresh pre-merge Merge must be rejected after concurrent review: void: {res_pre_void:?}"
-    );
-    close_task(t_pre_void).await;
+    assert!(commit(p).claimed.is_empty());
+    close_task(t_void).await;
 
-    // 2. Fresh pre-merge Merge rejected when AFTER_MERGE_READY_NOTE lands concurrently
-    //    (flipping the task from pre-merge into after-merge ready state).
-    let t_pre_ready = make_reviewed_task(
+    let t_fail = make_reviewed_task(
         &t,
-        "mtoctou",
-        "Fresh pre-merge after-merge-ready race",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/921",
-        ),
-    )
-    .await;
-    let prep_pre_ready = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_pre_ready.has_candidate(RunKind::Merge, false, None, &t_pre_ready));
-    post_note(
-        t_pre_ready.clone(),
-        DISPATCH,
-        "note",
-        format!(
-            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/921\ncommit: 0123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
-        ),
-    )
-    .await;
-    let res_pre_ready = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_ready),
-        )
-        .unwrap();
-    assert!(
-        res_pre_ready.claimed.is_empty(),
-        "stale pre-merge Merge must be rejected once AFTER_MERGE_READY_NOTE lands concurrently: {res_pre_ready:?}"
-    );
-
-    // 3. Positive control: benign concurrent note on deterministic after-merge Merge still
-    //    commits cleanly.
-    let prep_det_benign = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_det_benign.has_candidate(RunKind::Merge, true, None, &t_pre_ready));
-    post_note(
-        t_pre_ready.clone(),
-        WORKER,
-        "note",
-        "note: unrelated progress note".to_owned(),
-    )
-    .await;
-    let res_det_benign = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_benign),
-        )
-        .unwrap();
-    assert_eq!(
-        res_det_benign.claimed.len(),
-        1,
-        "unrelated concurrent note must not reject valid deterministic after-merge Merge: {res_det_benign:?}"
-    );
-    assert!(
-        res_det_benign.claimed[0]
-            .run
-            .title
-            .as_deref()
-            .is_some_and(|title| title.starts_with("after-merge-deploy ")),
-        "{res_det_benign:?}"
-    );
-    // Park the deterministic after-merge Merge run in `waiting_external` to test resumed
-    // waiting_external revalidation against a concurrent deterministic fallback note.
-    let det_wait_run_id = res_det_benign.claimed[0].run.id.to_string();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{det_wait_run_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{det_wait_run_id}"),
-            None,
-            Some(json!({
-                "state": "waiting_external",
-                "outcome": { "status": "deferred", "reason": "ci pending", "poll_count": 1 },
-                "reason": "ci pending",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.advance(TimeDelta::seconds(65));
-
-    // 4. Resumed `waiting_external` deterministic after-merge Merge rejected on concurrent
-    //    deterministic fallback finding note.
-    let prep_det_wait_fallback = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_det_wait_fallback.has_candidate(
-        RunKind::Merge,
-        true,
-        Some(&det_wait_run_id),
-        &t_pre_ready,
-    ));
-    post_note(
-        t_pre_ready.clone(),
-        DISPATCH,
-        "finding",
-        format!(
-            "{DET_AFTER_MERGE_FALLBACK_PREFIX} (ssh timeout). Falling back to LLM after-merge review judge."
-        ),
-    )
-    .await;
-    let res_det_wait_fallback = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_wait_fallback),
-        )
-        .unwrap();
-    assert!(
-        res_det_wait_fallback.claimed.is_empty(),
-        "stale resumed waiting_external after-merge Merge must be rejected after concurrent fallback finding note: {res_det_wait_fallback:?}"
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{det_wait_run_id}"),
-            None,
-            Some(json!({ "state": "cancelled" })),
-        )
-        .await
-        .0,
-        200
-    );
-    close_task(t_pre_ready).await;
-
-    // 5. Fresh deterministic after-merge Merge rejected on concurrent fallback finding note,
-    //    and another fresh deterministic after-merge Merge rejected on concurrent review: void.
-    let t_det_fresh_fb = make_reviewed_task(
-        &t,
-        "mtoctou",
-        "Fresh det after-merge fallback race",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/922",
-        ),
-    )
-    .await;
-    post_note(
-        t_det_fresh_fb.clone(),
-        DISPATCH,
-        "note",
-        format!(
-            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/922\ncommit: 1123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
-        ),
-    )
-    .await;
-    let prep_det_fresh_fb = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_det_fresh_fb.has_candidate(RunKind::Merge, true, None, &t_det_fresh_fb));
-    post_note(
-        t_det_fresh_fb.clone(),
-        DISPATCH,
-        "finding",
-        format!(
-            "{DET_AFTER_MERGE_FALLBACK_PREFIX} (deploy failed). Falling back to LLM after-merge review judge."
-        ),
-    )
-    .await;
-    let res_det_fresh_fb = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_fresh_fb),
-        )
-        .unwrap();
-    assert!(
-        res_det_fresh_fb.claimed.is_empty(),
-        "stale fresh deterministic after-merge Merge must be rejected after concurrent fallback note: {res_det_fresh_fb:?}"
-    );
-    close_task(t_det_fresh_fb).await;
-
-    let t_det_fresh_void = make_reviewed_task(
-        &t,
-        "mtoctou",
-        "Fresh det after-merge void race",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/923",
-        ),
-    )
-    .await;
-    post_note(
-        t_det_fresh_void.clone(),
-        DISPATCH,
-        "note",
-        format!(
-            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/923\ncommit: 2123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
-        ),
-    )
-    .await;
-    let prep_det_fresh_void = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_det_fresh_void.has_candidate(RunKind::Merge, true, None, &t_det_fresh_void));
-    post_note(
-        t_det_fresh_void.clone(),
-        DISPATCH,
-        "decision",
-        "review: void (re-review).".to_owned(),
-    )
-    .await;
-    let res_det_fresh_void = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_det_fresh_void),
-        )
-        .unwrap();
-    assert!(
-        res_det_fresh_void.claimed.is_empty(),
-        "stale fresh deterministic after-merge Merge must be rejected after concurrent review: void: {res_det_fresh_void:?}"
-    );
-    close_task(t_det_fresh_void).await;
-
-    // 6. Resumed `waiting_external` pre-merge Merge rejected on concurrent AFTER_MERGE_READY_NOTE,
-    //    and resumed `waiting_external` deterministic after-merge Merge rejected on review: void.
-    let t_wait_void = make_reviewed_task(
-        &t,
-        "mtoctou",
-        "Waiting pre-merge void race",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/924",
-        ),
-    )
-    .await;
-    let prep_start = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    let started = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_start),
-        )
-        .unwrap();
-    assert_eq!(started.claimed.len(), 1, "{started:?}");
-    let wait_run_id = started.claimed[0].run.id.to_string();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{wait_run_id}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{wait_run_id}"),
-            None,
-            Some(json!({
-                "state": "waiting_external",
-                "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 },
-                "reason": "checks pending",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.advance(TimeDelta::seconds(65));
-
-    // Concurrent AFTER_MERGE_READY_NOTE rejects resumed waiting_external pre-merge Merge.
-    let prep_wait_ready = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(
-        prep_wait_ready.has_candidate(RunKind::Merge, false, Some(&wait_run_id), &t_wait_void,)
-    );
-    post_note(
-        t_wait_void.clone(),
-        DISPATCH,
-        "note",
-        format!(
-            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/924\ncommit: 3123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
-        ),
-    )
-    .await;
-    let res_wait_ready = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_wait_ready),
-        )
-        .unwrap();
-    assert!(
-        res_wait_ready.claimed.is_empty(),
-        "stale resumed waiting_external pre-merge Merge must be rejected after concurrent AFTER_MERGE_READY_NOTE: {res_wait_ready:?}"
-    );
-
-    // Concurrent review: void also rejects resumed waiting_external deterministic after-merge Merge
-    // (re-prepared now that AFTER_MERGE_READY_NOTE exists while `wait_run_id` is still waiting_external).
-    let prep_wait_void = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_wait_void.has_candidate(RunKind::Merge, true, Some(&wait_run_id), &t_wait_void,));
-    post_note(
-        t_wait_void.clone(),
-        DISPATCH,
-        "decision",
-        "review: void (re-review).".to_owned(),
-    )
-    .await;
-    let res_wait_void = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_wait_void),
-        )
-        .unwrap();
-    assert!(
-        res_wait_void.claimed.is_empty(),
-        "stale resumed waiting_external after-merge Merge must be rejected after concurrent review: void: {res_wait_void:?}"
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{wait_run_id}"),
-            None,
-            Some(json!({ "state": "cancelled" })),
-        )
-        .await
-        .0,
-        200
-    );
-    close_task(t_wait_void).await;
-
-    // 7. Resumed `waiting_external` pre-merge Merge: positive control on benign note, then
-    //    rejected directly on concurrent review: void.
-    let t_pre_wait_void = make_reviewed_task(
-        &t,
-        "mtoctou",
-        "Waiting pre-merge direct void race",
-        Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/925"),
-    )
-    .await;
-    let prep_start2 = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    let started2 = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_start2),
-        )
-        .unwrap();
-    assert_eq!(started2.claimed.len(), 1, "{started2:?}");
-    let wait_run_id2 = started2.claimed[0].run.id.to_string();
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{wait_run_id2}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{wait_run_id2}"),
-            None,
-            Some(json!({
-                "state": "waiting_external",
-                "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 },
-                "reason": "checks pending",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.advance(TimeDelta::seconds(65));
-
-    let prep_pre_wait_benign = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_pre_wait_benign.has_candidate(
-        RunKind::Merge,
-        false,
-        Some(&wait_run_id2),
-        &t_pre_wait_void,
-    ));
-    post_note(
-        t_pre_wait_void.clone(),
-        WORKER,
-        "note",
-        "note: benign concurrent note during waiting_external resume".to_owned(),
-    )
-    .await;
-    let res_pre_wait_benign = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_wait_benign),
-        )
-        .unwrap();
-    assert_eq!(
-        res_pre_wait_benign.claimed.len(),
-        1,
-        "unrelated concurrent note must not reject resumed waiting_external Merge: {res_pre_wait_benign:?}"
-    );
-    assert_eq!(
-        res_pre_wait_benign.claimed[0].run.id.to_string(),
-        wait_run_id2,
-        "must resume the existing waiting_external merge run row"
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{wait_run_id2}"),
-            None,
-            Some(json!({ "state": "running", "agent_id": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{wait_run_id2}"),
-            None,
-            Some(json!({
-                "state": "waiting_external",
-                "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 },
-                "reason": "checks pending",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-    t.advance(TimeDelta::seconds(65));
-
-    let prep_pre_wait_void2 = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_pre_wait_void2.has_candidate(
-        RunKind::Merge,
-        false,
-        Some(&wait_run_id2),
-        &t_pre_wait_void,
-    ));
-    post_note(
-        t_pre_wait_void.clone(),
-        DISPATCH,
-        "decision",
-        "review: void (re-review).".to_owned(),
-    )
-    .await;
-    let res_pre_wait_void = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_wait_void2),
-        )
-        .unwrap();
-    assert!(
-        res_pre_wait_void.claimed.is_empty(),
-        "stale resumed waiting_external pre-merge Merge must be rejected after concurrent review: void: {res_pre_wait_void:?}"
-    );
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "PATCH",
-            &format!("/v1/runs/{wait_run_id2}"),
-            None,
-            Some(json!({ "state": "cancelled" })),
-        )
-        .await
-        .0,
-        200
-    );
-    close_task(t_pre_wait_void).await;
-
-    // 8. Fresh pre-merge Merge rejected when reviewer posts concurrent `review: fail`.
-    let t_pre_fail = make_reviewed_task(
-        &t,
-        "mtoctou",
-        "Fresh pre-merge review fail race",
+        "reval",
+        "Fresh pre-merge fail",
         Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/926"),
     )
     .await;
-    let prep_pre_fail = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_merge_req())
-        })
-        .unwrap();
-    assert!(prep_pre_fail.has_candidate(RunKind::Merge, false, None, &t_pre_fail));
+    let p = prepare(RunKind::Merge);
+    assert!(p.has_candidate(RunKind::Merge, false, None, &t_fail));
     post_note(
-        t_pre_fail.clone(),
+        &t,
+        None,
+        &t_fail,
         REVIEWER,
         "decision",
-        "review: fail. Regression found.".to_owned(),
+        "review: fail. Regression found.",
     )
     .await;
-    let res_pre_fail = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_pre_fail),
-        )
-        .unwrap();
-    assert!(
-        res_pre_fail.claimed.is_empty(),
-        "stale pre-merge Merge must be rejected after concurrent review: fail: {res_pre_fail:?}"
-    );
-}
+    assert!(commit(p).claimed.is_empty());
+    close_task(t_fail).await;
 
-#[tokio::test]
-async fn revalidate_after_merge_review_rejects_stale_candidate_on_concurrent_events() {
-    use crate::ops::runs::{AFTER_MERGE_READY_NOTE_PREFIX, DET_AFTER_MERGE_FALLBACK_PREFIX};
-    use board_proto::{DispatchClaimRequest, RunKind};
-
-    let t = T::new();
-    let tok = create_device(&t, "runner-am-review").await;
-    const DISPATCH: &str = "dispatch:runner-am-review";
-
-    t.register(WORKER, Some(REPO), None).await;
-    t.register(REVIEWER, Some(REPO), None).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/agents",
-            Some(DISPATCH),
-            Some(json!({
-                "id": DISPATCH,
-                "device": "runner-am-review",
-                "runtime": "claude",
-                "role": "coordinator",
-            })),
-        )
-        .await
-        .0,
-        200
-    );
-    autopilot_board(&t, "amrev", &[REPO], 4).await;
-    assert_eq!(
-        send_as(
-            &t,
-            &tok,
-            "POST",
-            "/v1/boards/amrev/coordinator",
-            Some(DISPATCH),
-            Some(json!({ "device": "runner-am-review", "agent": DISPATCH })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    let make_review_req = || {
-        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
-            device: "runner-am-review".parse().unwrap(),
-            free_units: 4,
-            memory: None,
-            runners: vec!["acp".to_owned(), "deterministic".to_owned()],
-            capabilities: vec!["git:cloneable".to_owned(), "deploy:upgrade-conf".to_owned()],
-            repos: vec![REPO.to_owned()],
-            supported_kinds: vec![RunKind::Review],
-            quota_bucket: None,
-            max_claims: Some(1),
-        })
-        .unwrap()
-    };
-
-    let db = t.state.db();
-
-    let post_note = |task_id: String, agent: &'static str, kind: &'static str, text: String| {
-        let t = &t;
-        let tok = &tok;
-        async move {
-            let body = Some(json!({
-                "agent": agent,
-                "kind": kind,
-                "text": text,
-            }));
-            if agent == DISPATCH {
-                let (s, v) = send_as(
-                    t,
-                    tok,
-                    "POST",
-                    &format!("/v1/tasks/{task_id}/notes"),
-                    Some(agent),
-                    body,
-                )
-                .await;
-                assert_eq!(s, 200, "{v}");
-            } else {
-                t.ok(
-                    "POST",
-                    &format!("/v1/tasks/{task_id}/notes"),
-                    Some(agent),
-                    body,
-                )
-                .await;
-            }
-        }
-    };
-
-    let close_task = |task_id: String| {
-        let t = &t;
-        async move {
-            let (s, v) = t
-                .done(
-                    WORKER,
-                    &task_id,
-                    json!([{ "kind": "check", "value": "cargo test", "exit_code": 0 }]),
-                )
-                .await;
-            assert_eq!(s.as_u16(), 200, "{v}");
-        }
-    };
-
-    // 1. After-merge Review rejected when dispatcher voids standing review: pass concurrently.
-    let t_void = make_reviewed_task(
+    let t_ready = make_reviewed_task(&t, "reval", "Fresh pre-merge ready & det fallback", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/921")).await;
+    let p = prepare(RunKind::Merge);
+    assert!(p.has_candidate(RunKind::Merge, false, None, &t_ready));
+    post_note(
         &t,
-        "amrev",
-        "After-merge review void race",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/930",
-        ),
-    )
-    .await;
-    post_note(
-        t_void.clone(),
+        Some(&tok),
+        &t_ready,
         DISPATCH,
         "note",
-        format!(
-            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/930\ncommit: 4123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify prod smoke test"
+        &am_ready_note(
+            921,
+            "0123456789abcdef0123456789abcdef01234567",
+            "deploy/upgrade.sh --yes",
+            1,
         ),
     )
     .await;
-    let prep_void = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_review_req())
-        })
-        .unwrap();
-    assert!(prep_void.has_candidate(RunKind::Review, true, None, &t_void));
-    post_note(
-        t_void.clone(),
-        DISPATCH,
-        "decision",
-        "review: void (re-review).".to_owned(),
-    )
-    .await;
-    let res_void = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_void),
-        )
-        .unwrap();
-    assert!(
-        res_void.claimed.is_empty(),
-        "stale after-merge Review must be rejected after concurrent review: void: {res_void:?}"
-    );
-    close_task(t_void).await;
+    assert!(commit(p).claimed.is_empty());
 
-    // 2. After-merge Review rejected when a newer review: pass supersedes the pass note
-    //    without a subsequent AFTER_MERGE_READY_NOTE (invalidating after_merge_ready_at).
-    let t_superseded = make_reviewed_task(
+    // Positive control: benign note on deterministic after-merge Merge commits; park waiting_external -> fallback rejects.
+    let p_ben = prepare(RunKind::Merge);
+    assert!(p_ben.has_candidate(RunKind::Merge, true, None, &t_ready));
+    post_note(
         &t,
-        "amrev",
-        "After-merge review superseded pass race",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/931",
-        ),
-    )
-    .await;
-    post_note(
-        t_superseded.clone(),
-        DISPATCH,
-        "note",
-        format!(
-            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/931\ncommit: 5123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify prod smoke test"
-        ),
-    )
-    .await;
-    let prep_superseded = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_review_req())
-        })
-        .unwrap();
-    assert!(prep_superseded.has_candidate(RunKind::Review, true, None, &t_superseded));
-    post_note(
-        t_superseded.clone(),
-        REVIEWER,
-        "decision",
-        "review: pass. Re-reviewed.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/931".to_owned(),
-    )
-    .await;
-    let res_superseded = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_superseded),
-        )
-        .unwrap();
-    assert!(
-        res_superseded.claimed.is_empty(),
-        "stale after-merge Review must be rejected when a newer pass note invalidates after_merge_ready_at: {res_superseded:?}"
-    );
-    close_task(t_superseded).await;
-
-    // 3. After-merge Review (fallback from deterministic deploy) rejected when a newer
-    //    standard review: pass + AFTER_MERGE_READY_NOTE restores deterministic-deploy eligibility.
-    let t_flip_det = make_reviewed_task(
-        &t,
-        "amrev",
-        "After-merge review flips to det deploy",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/932",
-        ),
-    )
-    .await;
-    post_note(
-        t_flip_det.clone(),
-        DISPATCH,
-        "note",
-        format!(
-            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/932\ncommit: 6123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
-        ),
-    )
-    .await;
-    post_note(
-        t_flip_det.clone(),
-        DISPATCH,
-        "finding",
-        format!(
-            "{DET_AFTER_MERGE_FALLBACK_PREFIX} (transient ssh error). Falling back to LLM after-merge review judge."
-        ),
-    )
-    .await;
-    let prep_flip_det = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_review_req())
-        })
-        .unwrap();
-    assert!(prep_flip_det.has_candidate(RunKind::Review, true, None, &t_flip_det));
-    post_note(
-        t_flip_det.clone(),
-        REVIEWER,
-        "decision",
-        "review: pass. Re-verified.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/932".to_owned(),
-    )
-    .await;
-    post_note(
-        t_flip_det.clone(),
-        DISPATCH,
-        "note",
-        format!(
-            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #2):\npr: https://github.com/example/repo/pull/932\ncommit: 6123456789abcdef0123456789abcdef01234567\nbase: main\nleft: deploy/upgrade.sh --yes"
-        ),
-    )
-    .await;
-    let res_flip_det = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_flip_det),
-        )
-        .unwrap();
-    assert!(
-        res_flip_det.claimed.is_empty(),
-        "stale LLM after-merge Review must be rejected when task becomes deterministic-deploy eligible concurrently: {res_flip_det:?}"
-    );
-    close_task(t_flip_det).await;
-
-    // 4. Positive control: unrelated concurrent note on an after-merge Review task does not
-    //    falsely reject a valid candidate.
-    let t_ok = make_reviewed_task(
-        &t,
-        "amrev",
-        "After-merge review benign concurrent note",
-        Some(
-            "review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/933",
-        ),
-    )
-    .await;
-    post_note(
-        t_ok.clone(),
-        DISPATCH,
-        "note",
-        format!(
-            "{AFTER_MERGE_READY_NOTE_PREFIX} (pass #1):\npr: https://github.com/example/repo/pull/933\ncommit: 7123456789abcdef0123456789abcdef01234567\nbase: main\nleft: verify prod smoke test"
-        ),
-    )
-    .await;
-    let prep_ok = db
-        .read(t.state.now(), t.state.settings(), |cx| {
-            crate::ops::dispatch::prepare_claim(cx, make_review_req())
-        })
-        .unwrap();
-    assert!(prep_ok.has_candidate(RunKind::Review, true, None, &t_ok));
-    post_note(
-        t_ok.clone(),
+        None,
+        &t_ready,
         WORKER,
         "note",
-        "note: unrelated worker note".to_owned(),
+        "note: unrelated progress note",
     )
     .await;
-    let res_ok = db
-        .write(
-            || t.state.now(),
-            t.state.settings(),
-            |cx| crate::ops::dispatch::commit_claim(cx, DISPATCH, prep_ok),
-        )
-        .unwrap();
-    assert_eq!(
-        res_ok.claimed.len(),
-        1,
-        "unrelated concurrent note must not reject valid after-merge Review: {res_ok:?}"
-    );
-    assert_eq!(res_ok.claimed[0].run.kind, RunKind::Review);
+    let res_ben = commit(p_ben);
     assert!(
-        res_ok.claimed[0]
-            .run
-            .title
-            .as_deref()
-            .is_some_and(|title| title.starts_with("after-merge ")),
-        "{res_ok:?}"
+        res_ben.claimed.len() == 1
+            && res_ben.claimed[0]
+                .run
+                .title
+                .as_deref()
+                .is_some_and(|s| s.starts_with("after-merge-deploy "))
+    );
+    let det_wait_id = res_ben.claimed[0].run.id.to_string();
+    patch_run(
+        &t,
+        &tok,
+        &det_wait_id,
+        json!({ "state": "running", "agent_id": DISPATCH }),
+    )
+    .await;
+    patch_run(&t, &tok, &det_wait_id, json!({ "state": "waiting_external", "outcome": { "status": "deferred", "reason": "ci pending", "poll_count": 1 }, "reason": "ci pending" })).await;
+    t.advance(TimeDelta::seconds(65));
+    let p_dw = prepare(RunKind::Merge);
+    assert!(p_dw.has_candidate(RunKind::Merge, true, Some(&det_wait_id), &t_ready));
+    post_note(
+        &t,
+        Some(&tok),
+        &t_ready,
+        DISPATCH,
+        "finding",
+        &format!("{DET_AFTER_MERGE_FALLBACK_PREFIX} (ssh timeout). Falling back."),
+    )
+    .await;
+    assert!(commit(p_dw).claimed.is_empty());
+    patch_run(&t, &tok, &det_wait_id, json!({ "state": "cancelled" })).await;
+    close_task(t_ready).await;
+
+    // Fresh deterministic after-merge rejected on fallback finding and on review: void.
+    for (pr_num, is_void) in [(922u32, false), (923u32, true)] {
+        let tid = make_reviewed_task(&t, "reval", &format!("Fresh det {pr_num}"), Some(&format!("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/{pr_num}"))).await;
+        post_note(
+            &t,
+            Some(&tok),
+            &tid,
+            DISPATCH,
+            "note",
+            &am_ready_note(
+                pr_num,
+                "1123456789abcdef0123456789abcdef01234567",
+                "deploy/upgrade.sh --yes",
+                1,
+            ),
+        )
+        .await;
+        let p = prepare(RunKind::Merge);
+        assert!(p.has_candidate(RunKind::Merge, true, None, &tid));
+        if is_void {
+            post_note(
+                &t,
+                Some(&tok),
+                &tid,
+                DISPATCH,
+                "decision",
+                "review: void (re-review).",
+            )
+            .await;
+        } else {
+            post_note(
+                &t,
+                Some(&tok),
+                &tid,
+                DISPATCH,
+                "finding",
+                &format!("{DET_AFTER_MERGE_FALLBACK_PREFIX} (deploy failed)."),
+            )
+            .await;
+        }
+        assert!(commit(p).claimed.is_empty());
+        close_task(tid).await;
+    }
+
+    // Resumed waiting_external pre-merge: rejected on AFTER_MERGE_READY_NOTE, then after-merge void;
+    // benign note commits & resumes existing run row, then direct review: void rejects.
+    let t_w1 = make_reviewed_task(&t, "reval", "Waiting pre-merge ready+void", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/924")).await;
+    let w1_id = commit(prepare(RunKind::Merge)).claimed[0]
+        .run
+        .id
+        .to_string();
+    patch_run(
+        &t,
+        &tok,
+        &w1_id,
+        json!({ "state": "running", "agent_id": DISPATCH }),
+    )
+    .await;
+    patch_run(&t, &tok, &w1_id, json!({ "state": "waiting_external", "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 }, "reason": "checks pending" })).await;
+    t.advance(TimeDelta::seconds(65));
+    let p_wr = prepare(RunKind::Merge);
+    assert!(p_wr.has_candidate(RunKind::Merge, false, Some(&w1_id), &t_w1));
+    post_note(
+        &t,
+        Some(&tok),
+        &t_w1,
+        DISPATCH,
+        "note",
+        &am_ready_note(
+            924,
+            "3123456789abcdef0123456789abcdef01234567",
+            "deploy/upgrade.sh --yes",
+            1,
+        ),
+    )
+    .await;
+    assert!(commit(p_wr).claimed.is_empty());
+    let p_wv = prepare(RunKind::Merge);
+    assert!(p_wv.has_candidate(RunKind::Merge, true, Some(&w1_id), &t_w1));
+    post_note(
+        &t,
+        Some(&tok),
+        &t_w1,
+        DISPATCH,
+        "decision",
+        "review: void (re-review).",
+    )
+    .await;
+    assert!(commit(p_wv).claimed.is_empty());
+    patch_run(&t, &tok, &w1_id, json!({ "state": "cancelled" })).await;
+    close_task(t_w1).await;
+
+    let t_w2 = make_reviewed_task(
+        &t,
+        "reval",
+        "Waiting pre-merge benign+void",
+        Some("review: pass. Clean.\npr: https://github.com/example/repo/pull/925"),
+    )
+    .await;
+    let w2_id = commit(prepare(RunKind::Merge)).claimed[0]
+        .run
+        .id
+        .to_string();
+    patch_run(
+        &t,
+        &tok,
+        &w2_id,
+        json!({ "state": "running", "agent_id": DISPATCH }),
+    )
+    .await;
+    patch_run(&t, &tok, &w2_id, json!({ "state": "waiting_external", "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 }, "reason": "checks pending" })).await;
+    t.advance(TimeDelta::seconds(65));
+    let p_wb = prepare(RunKind::Merge);
+    assert!(p_wb.has_candidate(RunKind::Merge, false, Some(&w2_id), &t_w2));
+    post_note(
+        &t,
+        None,
+        &t_w2,
+        WORKER,
+        "note",
+        "note: benign concurrent note",
+    )
+    .await;
+    let res_wb = commit(p_wb);
+    assert_eq!(
+        (res_wb.claimed.len(), res_wb.claimed[0].run.id.to_string()),
+        (1, w2_id.clone())
+    );
+    patch_run(
+        &t,
+        &tok,
+        &w2_id,
+        json!({ "state": "running", "agent_id": DISPATCH }),
+    )
+    .await;
+    patch_run(&t, &tok, &w2_id, json!({ "state": "waiting_external", "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 }, "reason": "checks pending" })).await;
+    t.advance(TimeDelta::seconds(65));
+    let p_wv2 = prepare(RunKind::Merge);
+    assert!(p_wv2.has_candidate(RunKind::Merge, false, Some(&w2_id), &t_w2));
+    post_note(
+        &t,
+        Some(&tok),
+        &t_w2,
+        DISPATCH,
+        "decision",
+        "review: void (re-review).",
+    )
+    .await;
+    assert!(commit(p_wv2).claimed.is_empty());
+    patch_run(&t, &tok, &w2_id, json!({ "state": "cancelled" })).await;
+    close_task(t_w2).await;
+
+    // 4. After-merge Review TOCTOU: concurrent review: void, superseded pass without new ready note,
+    //    flip back to deterministic-deploy eligibility, plus benign note positive control.
+    let t_amv = make_reviewed_task(&t, "reval", "AM review void", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/930")).await;
+    post_note(
+        &t,
+        Some(&tok),
+        &t_amv,
+        DISPATCH,
+        "note",
+        &am_ready_note(
+            930,
+            "4123456789abcdef0123456789abcdef01234567",
+            "verify prod smoke test",
+            1,
+        ),
+    )
+    .await;
+    let p = prepare(RunKind::Review);
+    assert!(p.has_candidate(RunKind::Review, true, None, &t_amv));
+    post_note(
+        &t,
+        Some(&tok),
+        &t_amv,
+        DISPATCH,
+        "decision",
+        "review: void (re-review).",
+    )
+    .await;
+    assert!(commit(p).claimed.is_empty());
+    close_task(t_amv).await;
+
+    let t_ams = make_reviewed_task(&t, "reval", "AM review superseded", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/931")).await;
+    post_note(
+        &t,
+        Some(&tok),
+        &t_ams,
+        DISPATCH,
+        "note",
+        &am_ready_note(
+            931,
+            "5123456789abcdef0123456789abcdef01234567",
+            "verify prod smoke test",
+            1,
+        ),
+    )
+    .await;
+    let p = prepare(RunKind::Review);
+    assert!(p.has_candidate(RunKind::Review, true, None, &t_ams));
+    post_note(&t, None, &t_ams, REVIEWER, "decision", "review: pass. Re-reviewed.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/931").await;
+    assert!(commit(p).claimed.is_empty());
+    close_task(t_ams).await;
+
+    let t_flip = make_reviewed_task(&t, "reval", "AM review flips det", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/932")).await;
+    post_note(
+        &t,
+        Some(&tok),
+        &t_flip,
+        DISPATCH,
+        "note",
+        &am_ready_note(
+            932,
+            "6123456789abcdef0123456789abcdef01234567",
+            "deploy/upgrade.sh --yes",
+            1,
+        ),
+    )
+    .await;
+    post_note(
+        &t,
+        Some(&tok),
+        &t_flip,
+        DISPATCH,
+        "finding",
+        &format!("{DET_AFTER_MERGE_FALLBACK_PREFIX} (transient ssh error)."),
+    )
+    .await;
+    let p = prepare(RunKind::Review);
+    assert!(p.has_candidate(RunKind::Review, true, None, &t_flip));
+    post_note(&t, None, &t_flip, REVIEWER, "decision", "review: pass. Re-verified.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/932").await;
+    post_note(
+        &t,
+        Some(&tok),
+        &t_flip,
+        DISPATCH,
+        "note",
+        &am_ready_note(
+            932,
+            "6123456789abcdef0123456789abcdef01234567",
+            "deploy/upgrade.sh --yes",
+            2,
+        ),
+    )
+    .await;
+    assert!(commit(p).claimed.is_empty());
+    close_task(t_flip).await;
+
+    let t_amok = make_reviewed_task(&t, "reval", "AM review benign", Some("review: pass. Clean.\ncheck: cargo test => 0\nafter merge: verify prod smoke test\npr: https://github.com/example/repo/pull/933")).await;
+    post_note(
+        &t,
+        Some(&tok),
+        &t_amok,
+        DISPATCH,
+        "note",
+        &am_ready_note(
+            933,
+            "7123456789abcdef0123456789abcdef01234567",
+            "verify prod smoke test",
+            1,
+        ),
+    )
+    .await;
+    let p = prepare(RunKind::Review);
+    assert!(p.has_candidate(RunKind::Review, true, None, &t_amok));
+    post_note(
+        &t,
+        None,
+        &t_amok,
+        WORKER,
+        "note",
+        "note: unrelated worker note",
+    )
+    .await;
+    let res_ok = commit(p);
+    assert!(
+        res_ok.claimed.len() == 1
+            && res_ok.claimed[0].run.kind == RunKind::Review
+            && res_ok.claimed[0]
+                .run
+                .title
+                .as_deref()
+                .is_some_and(|s| s.starts_with("after-merge "))
     );
 }
 
@@ -26452,7 +23496,7 @@ async fn dispatch_claim_enforces_board_requires_alongside_task_requires() {
 }
 
 #[tokio::test]
-async fn multi_repo_board_dispatch_selects_target_repo_from_explicit_field_text_and_leases() {
+async fn multi_repo_dispatch_routes_all_kinds_and_partitions_verdict_batches() {
     let t = T::new();
     const PRIMARY_REPO: &str = "github.com/acme/research-lab";
     const SECONDARY_REPO: &str = "github.com/acme/profiler";
@@ -26460,210 +23504,93 @@ async fn multi_repo_board_dispatch_selects_target_repo_from_explicit_field_text_
 
     let primary_tok = create_device(&t, "mac-primary").await;
     let secondary_tok = create_device(&t, "mac-secondary").await;
+    let both_tok = create_device(&t, "mac-both").await;
     t.register(WORKER, Some(PRIMARY_REPO), None).await;
     autopilot_board(&t, "multi", &[PRIMARY_REPO, SECONDARY_REPO, PAPERS_REPO], 4).await;
+    assert_eq!(
+        t.as_user("PATCH", "/v1/boards/multi", Some(json!({ "goal": "Ship multi-repo milestones", "verdict_judges": true, "curate_every_secs": 0 }))).await.0.as_u16(),
+        200
+    );
 
-    for (dev, tok, repo) in [
-        ("mac-primary", &primary_tok, PRIMARY_REPO),
-        ("mac-secondary", &secondary_tok, SECONDARY_REPO),
+    for (dev, tok, repos) in [
+        ("mac-primary", &primary_tok, vec![PRIMARY_REPO]),
+        ("mac-secondary", &secondary_tok, vec![SECONDARY_REPO]),
     ] {
-        assert_eq!(
-            send_as(
-                &t,
-                tok,
-                "PUT",
-                &format!("/v1/devices/{dev}/heartbeat"),
-                None,
-                Some(json!({
-                    "os": "macos",
-                    "arch": "arm64",
-                    "capacity": { "weight_units": 8, "mem_gib": 32, "cpu_cores": 8 },
-                    "free_units": 8,
-                    "capabilities": ["os:macos"],
-                    "runners": ["acp", "deterministic"],
-                    "repos": [repo],
-                })),
-            )
-            .await
-            .0,
-            200
-        );
+        send_heartbeat(
+            &t,
+            tok,
+            dev,
+            json!({
+                "os": "macos", "arch": "arm64",
+                "capacity": { "weight_units": 8, "mem_gib": 32, "cpu_cores": 8 }, "free_units": 8,
+                "capabilities": ["os:macos"], "runners": ["acp", "deterministic"], "repos": repos,
+            }),
+        )
+        .await;
     }
 
-    // 1. Explicit `task.repo` targeting SECONDARY_REPO.
-    let explicit_body = t
-        .ok(
-            "POST",
-            "/v1/tasks",
-            Some(WORKER),
-            Some(json!({
-                "board": "multi",
-                "agent": WORKER,
-                "title": "Fix zero-byte trace crash",
-                "body": "Handles empty input gracefully.",
-                "repo": SECONDARY_REPO,
-                "auto": true,
-            })),
-        )
-        .await;
-    let t_explicit = explicit_body["id"].as_str().unwrap().to_owned();
-
-    // 2. Unset `task.repo`, title prefix targets SECONDARY_REPO.
-    let title_body = t
-        .ok(
-            "POST",
-            "/v1/tasks",
-            Some(WORKER),
-            Some(json!({
-                "board": "multi",
-                "agent": WORKER,
-                "title": "profiler: fix parser panic on empty log",
-                "body": "Follow-up to multi-1.",
-                "auto": true,
-            })),
-        )
-        .await;
-    let t_title = title_body["id"].as_str().unwrap().to_owned();
-
-    // 3. Unset `task.repo`, body path targets SECONDARY_REPO.
-    let body_path = t
-        .ok(
-            "POST",
-            "/v1/tasks",
-            Some(WORKER),
-            Some(json!({
-                "board": "multi",
-                "agent": WORKER,
-                "title": "Guard parser on empty file",
-                "body": "Edit profiler/src/parser.rs to return an empty summary.",
-                "auto": true,
-            })),
-        )
-        .await;
-    let t_body = body_path["id"].as_str().unwrap().to_owned();
-
-    // 4. Unset `task.repo`, generic text, historical lease targets SECONDARY_REPO.
-    let lease_task_body = t
-        .ok(
-            "POST",
-            "/v1/tasks",
-            Some(WORKER),
-            Some(json!({
-                "board": "multi",
-                "agent": WORKER,
-                "title": "Fix empty input panic",
-                "body": "Add guard in src/lib.rs.",
-                "auto": true,
-            })),
-        )
-        .await;
-    let t_lease = lease_task_body["id"].as_str().unwrap().to_owned();
-    let lbody = t
-        .ok(
-            "POST",
-            "/v1/leases",
-            Some(WORKER),
-            Some(json!({
-                "agent": WORKER,
-                "repo": SECONDARY_REPO,
-                "task": t_lease,
-                "globs": ["src/lib.rs"],
-                "ttl_secs": 300,
-            })),
-        )
-        .await;
-    let lease_id = lbody["leases"][0]["id"].as_i64().unwrap();
-    t.ok(
-        "DELETE",
-        &format!("/v1/leases/{lease_id}"),
-        Some(WORKER),
-        None,
+    // 1. Worker target repo selection from explicit field, title prefix, body path, historical lease,
+    //    and primary fallback (English "papers" must not false-match PAPERS_REPO).
+    let t_explicit = t.task_with(WORKER, json!({ "board": "multi", "title": "Fix zero-byte trace crash", "body": "Handles empty input.", "repo": SECONDARY_REPO, "auto": true })).await;
+    let t_title = t.task_with(WORKER, json!({ "board": "multi", "title": "profiler: fix parser panic on empty log", "body": "Follow-up.", "auto": true })).await;
+    let t_body = t.task_with(WORKER, json!({ "board": "multi", "title": "Guard parser on empty file", "body": "Edit profiler/src/parser.rs.", "auto": true })).await;
+    let t_lease = t.task_with(WORKER, json!({ "board": "multi", "title": "Fix empty input panic", "body": "Add guard in src/lib.rs.", "auto": true })).await;
+    let lid = post_lease(
+        &t,
+        WORKER,
+        &t_lease,
+        SECONDARY_REPO,
+        &["src/lib.rs"],
+        Some(300),
     )
-    .await;
-
-    // 5. Primary-repo task whose body mentions ordinary English "papers" must NOT
-    //    false-match PAPERS_REPO; it falls back to PRIMARY_REPO.
-    let primary_task_body = t
-        .ok(
-            "POST",
-            "/v1/tasks",
-            Some(WORKER),
-            Some(json!({
-                "board": "multi",
-                "agent": WORKER,
-                "title": "Add PDF summary cache",
-                "body": "When summarizing papers, cache extracted text in SQLite.",
-                "auto": true,
-            })),
-        )
+    .await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    t.ok("DELETE", &format!("/v1/leases/{lid}"), Some(WORKER), None)
         .await;
-    let t_primary = primary_task_body["id"].as_str().unwrap().to_owned();
+    let t_primary = t.task_with(WORKER, json!({ "board": "multi", "title": "Add PDF summary cache", "body": "When summarizing papers, cache extracted text.", "auto": true })).await;
 
-    // `mac-primary` (only PRIMARY_REPO warm) must claim ONLY `t_primary`, and hold the four
-    // SECONDARY_REPO tasks due to missing SECONDARY_REPO.
+    let claim_k = |dev: &str, repos: &[&str], kind: &str, max: u32| {
+        json!({
+            "device": dev, "free_units": 8, "runners": ["acp", "deterministic"], "capabilities": ["os:macos"],
+            "repos": repos, "supported_kinds": [kind], "max_claims": max,
+        })
+    };
+
     let (s, p_resp) = claim_as(
         &t,
         &primary_tok,
-        json!({
-            "device": "mac-primary",
-            "free_units": 8,
-            "runners": ["acp", "deterministic"],
-            "capabilities": ["os:macos"],
-            "repos": [PRIMARY_REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 4,
-        }),
+        claim_k("mac-primary", &[PRIMARY_REPO], "worker", 4),
     )
     .await;
     assert_eq!(s, 200, "{p_resp}");
-    let p_claimed: Vec<&str> = p_resp["claimed"]
+    let p_ids: Vec<&str> = p_resp["claimed"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|c| c["task_id"].as_str())
         .collect();
-    assert_eq!(
-        p_claimed,
-        vec![t_primary.as_str()],
-        "primary-only host must claim only the primary-repo task: {p_resp}"
-    );
+    assert_eq!(p_ids, vec![t_primary.as_str()]);
     assert!(
-        p_resp["holds_summary"].as_array().unwrap().iter().any(|h| {
-            h["reason"] == "repo" && h["detail"].as_str().unwrap_or("").contains(SECONDARY_REPO)
-        }),
-        "expected missing secondary repo hold on mac-primary: {p_resp}"
+        p_resp["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "repo"
+                && h["detail"].as_str().unwrap_or("").contains(SECONDARY_REPO))
     );
+    patch_run(
+        &t,
+        &primary_tok,
+        p_resp["claimed"][0]["run"]["id"].as_str().unwrap(),
+        json!({ "state": "cancelled" }),
+    )
+    .await;
 
-    // Release `multi-5`'s leased run so all 4 board `parallel_tasks` slots are free for `mac-secondary`.
-    let p_run_id = p_resp["claimed"][0]["run"]["id"].as_str().unwrap();
-    assert_eq!(
-        send_as(
-            &t,
-            &primary_tok,
-            "PATCH",
-            &format!("/v1/runs/{p_run_id}"),
-            None,
-            Some(json!({ "state": "cancelled" })),
-        )
-        .await
-        .0,
-        200
-    );
-
-    // `mac-secondary` (only SECONDARY_REPO warm) claims the secondary-repo tasks with
-    // `repo:github.com/acme/profiler:write` conflict locks (not PRIMARY_REPO).
     let (s, s_resp) = claim_as(
         &t,
         &secondary_tok,
-        json!({
-            "device": "mac-secondary",
-            "free_units": 8,
-            "runners": ["acp", "deterministic"],
-            "capabilities": ["os:macos"],
-            "repos": [SECONDARY_REPO],
-            "supported_kinds": ["worker"],
-            "max_claims": 4,
-        }),
+        claim_k("mac-secondary", &[SECONDARY_REPO], "worker", 4),
     )
     .await;
     assert_eq!(s, 200, "{s_resp}");
@@ -26676,464 +23603,245 @@ async fn multi_repo_board_dispatch_selects_target_repo_from_explicit_field_text_
         s_ids.contains(&t_explicit.as_str())
             && s_ids.contains(&t_title.as_str())
             && s_ids.contains(&t_body.as_str())
-            && s_ids.contains(&t_lease.as_str()),
-        "secondary host should claim explicit, title-, body-, and lease-inferred tasks: {s_resp}"
+            && s_ids.contains(&t_lease.as_str())
     );
     for c in s_claimed {
-        assert_eq!(
-            c["repo"].as_str(),
-            Some(SECONDARY_REPO),
-            "claimed run must carry server-resolved target repo: {c}"
-        );
+        assert_eq!(c["repo"].as_str(), Some(SECONDARY_REPO));
         let keys: Vec<&str> = c["conflict_keys"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|k| k["key"].as_str())
             .collect();
-        assert!(
-            keys.contains(&format!("repo:{SECONDARY_REPO}:write").as_str()),
-            "expected secondary repo write lock on {}: {keys:?}",
-            c["task_id"]
-        );
-    }
-}
-
-#[tokio::test]
-async fn multi_repo_dispatch_honors_leases_for_verdict_triage_command_and_uses_primary_for_goal() {
-    let t = T::new();
-    const PRIMARY_REPO: &str = "github.com/acme/research-lab";
-    const SECONDARY_REPO: &str = "github.com/acme/profiler";
-
-    let primary_tok = create_device(&t, "mac-primary").await;
-    let secondary_tok = create_device(&t, "mac-secondary").await;
-    t.register(WORKER, Some(PRIMARY_REPO), None).await;
-    autopilot_board(&t, "multi", &[PRIMARY_REPO, SECONDARY_REPO], 4).await;
-    let (s, _) = t
-        .as_user(
-            "PATCH",
-            "/v1/boards/multi",
-            Some(json!({ "goal": "Ship multi-repo milestones", "verdict_judges": true })),
+        assert!(keys.contains(&format!("repo:{SECONDARY_REPO}:write").as_str()));
+        patch_run(
+            &t,
+            &secondary_tok,
+            c["run"]["id"].as_str().unwrap(),
+            json!({ "state": "cancelled" }),
         )
         .await;
-    assert_eq!(s.as_u16(), 200);
-
-    for (dev, tok, repo) in [
-        ("mac-primary", &primary_tok, PRIMARY_REPO),
-        ("mac-secondary", &secondary_tok, SECONDARY_REPO),
-    ] {
+    }
+    for tid in [&t_explicit, &t_title, &t_body, &t_lease, &t_primary] {
         assert_eq!(
-            send_as(
-                &t,
-                tok,
-                "PUT",
-                &format!("/v1/devices/{dev}/heartbeat"),
-                None,
-                Some(json!({
-                    "os": "macos",
-                    "arch": "arm64",
-                    "capacity": { "weight_units": 8, "mem_gib": 32, "cpu_cores": 8 },
-                    "free_units": 8,
-                    "capabilities": ["os:macos"],
-                    "runners": ["acp", "deterministic"],
-                    "repos": [repo],
-                })),
+            t.patch(
+                WORKER,
+                tid,
+                json!({ "status": "dropped", "reason": "done" })
             )
             .await
-            .0,
+            .0
+            .as_u16(),
             200
         );
     }
 
-    // 1. Verdict: proposal with generic text and a lease in SECONDARY_REPO must route to
-    //    `mac-secondary` with `claimed[0].repo == SECONDARY_REPO`.
-    let prop_body = t
-        .ok(
-            "POST",
-            "/v1/tasks",
-            Some(WORKER),
-            Some(json!({
-                "board": "multi",
-                "agent": WORKER,
-                "title": "Proposal: guard empty trace buffer",
-                "body": "Avoid panic in src/lib.rs.",
-                "auto": false,
-                "priority": "p1",
-                "proposal": true,
-            })),
-        )
-        .await;
-    let prop_id = prop_body["id"].as_str().unwrap().to_owned();
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "repo": SECONDARY_REPO,
-            "task": prop_id,
-            "globs": ["src/lib.rs"],
-            "ttl_secs": 300,
-        })),
-    )
-    .await;
-
-    let (s, p_verdict) = claim_as(
+    // 2. Verdict, Command, and Triage honor secondary leases; Goal resolves PRIMARY_REPO.
+    let prop_id = t.task_with(WORKER, json!({ "board": "multi", "title": "Proposal: guard empty trace buffer", "body": "Avoid panic in src/lib.rs.", "auto": false, "priority": "p1", "proposal": true })).await;
+    post_lease(
         &t,
-        &primary_tok,
-        json!({
-            "device": "mac-primary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [PRIMARY_REPO],
-            "supported_kinds": ["verdict"],
-        }),
+        WORKER,
+        &prop_id,
+        SECONDARY_REPO,
+        &["src/lib.rs"],
+        Some(300),
     )
     .await;
-    assert_eq!(s, 200, "{p_verdict}");
     assert!(
-        p_verdict["claimed"].as_array().unwrap().is_empty(),
-        "primary-only host must not claim secondary-repo verdict: {p_verdict}"
-    );
-    let (s, s_verdict) = claim_as(
-        &t,
-        &secondary_tok,
-        json!({
-            "device": "mac-secondary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [SECONDARY_REPO],
-            "supported_kinds": ["verdict"],
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{s_verdict}");
-    assert_eq!(s_verdict["claimed"][0]["run"]["kind"], "verdict");
-    assert_eq!(s_verdict["claimed"][0]["task_id"], prop_id);
-    assert_eq!(s_verdict["claimed"][0]["repo"], SECONDARY_REPO);
-    let verdict_run_id = s_verdict["claimed"][0]["run"]["id"].as_str().unwrap();
-    assert_eq!(
-        send_as(
+        claim_as(
             &t,
-            &secondary_tok,
-            "PATCH",
-            &format!("/v1/runs/{verdict_run_id}"),
-            None,
-            Some(json!({ "state": "cancelled" })),
+            &primary_tok,
+            claim_k("mac-primary", &[PRIMARY_REPO], "verdict", 1)
         )
         .await
-        .0,
-        200
+        .1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-
-    // 2. Command: queued LLM command run linked to a task with a lease in SECONDARY_REPO must
-    //    route to `mac-secondary` with `claimed[0].repo == SECONDARY_REPO`.
-    let cmd_run = t
-        .ok(
-            "POST",
-            "/v1/runs",
-            None,
-            Some(json!({
-                "board": "multi",
-                "task_id": prop_id,
-                "kind": "command",
-                "device": "mac",
-                "runner": "acp",
-                "state": "queued",
-                "title": "Verify secondary repo build",
-                "cost_units": 1,
-            })),
-        )
-        .await;
-    let cmd_id = cmd_run["id"].as_str().unwrap().to_owned();
-    let (s, p_cmd) = claim_as(
-        &t,
-        &primary_tok,
-        json!({
-            "device": "mac-primary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [PRIMARY_REPO],
-            "supported_kinds": ["command"],
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{p_cmd}");
-    assert!(
-        p_cmd["claimed"].as_array().unwrap().is_empty(),
-        "primary-only host must not claim secondary-repo command run: {p_cmd}"
-    );
-    let (s, s_cmd) = claim_as(
+    let (s, sv) = claim_as(
         &t,
         &secondary_tok,
-        json!({
-            "device": "mac-secondary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [SECONDARY_REPO],
-            "supported_kinds": ["command"],
-        }),
+        claim_k("mac-secondary", &[SECONDARY_REPO], "verdict", 1),
     )
     .await;
-    assert_eq!(s, 200, "{s_cmd}");
-    assert_eq!(s_cmd["claimed"][0]["run"]["id"], cmd_id);
-    assert_eq!(s_cmd["claimed"][0]["repo"], SECONDARY_REPO);
     assert_eq!(
-        send_as(
+        (
+            s,
+            sv["claimed"][0]["task_id"].as_str(),
+            sv["claimed"][0]["repo"].as_str()
+        ),
+        (200, Some(prop_id.as_str()), Some(SECONDARY_REPO))
+    );
+    patch_run(
+        &t,
+        &secondary_tok,
+        sv["claimed"][0]["run"]["id"].as_str().unwrap(),
+        json!({ "state": "cancelled" }),
+    )
+    .await;
+
+    let cmd_id = t.ok("POST", "/v1/runs", None, Some(json!({ "board": "multi", "task_id": prop_id, "kind": "command", "device": "mac", "runner": "acp", "state": "queued", "title": "Verify secondary build", "cost_units": 1 }))).await["id"].as_str().unwrap().to_owned();
+    assert!(
+        claim_as(
             &t,
-            &secondary_tok,
-            "PATCH",
-            &format!("/v1/runs/{cmd_id}"),
-            None,
-            Some(json!({ "state": "cancelled" })),
+            &primary_tok,
+            claim_k("mac-primary", &[PRIMARY_REPO], "command", 1)
         )
         .await
-        .0,
-        200
+        .1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
+    let (s, sc) = claim_as(
+        &t,
+        &secondary_tok,
+        claim_k("mac-secondary", &[SECONDARY_REPO], "command", 1),
+    )
+    .await;
+    assert_eq!(
+        (
+            s,
+            sc["claimed"][0]["run"]["id"].as_str(),
+            sc["claimed"][0]["repo"].as_str()
+        ),
+        (200, Some(cmd_id.as_str()), Some(SECONDARY_REPO))
+    );
+    patch_run(&t, &secondary_tok, &cmd_id, json!({ "state": "cancelled" })).await;
 
-    // 3. Triage: feedback item on a multi-repo `board-feedback` board with a lease in
-    //    SECONDARY_REPO must route to `mac-secondary` with `claimed[0].repo == SECONDARY_REPO`.
-    let fb = t
+    let fb_id = t
         .ok(
             "POST",
             "/v1/feedback",
             Some(WORKER),
             Some(json!({ "about": "board", "text": "Slow check\ndetails in src/lib.rs" })),
         )
-        .await;
-    let fb_id = fb["task"]["id"].as_str().unwrap().to_owned();
-    let (s, _) = t
-        .as_user(
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        t.as_user(
             "PATCH",
             "/v1/boards/board-feedback",
-            Some(json!({
-                "autopilot": true,
-                "repos": [PRIMARY_REPO, SECONDARY_REPO],
-            })),
+            Some(json!({ "autopilot": true, "repos": [PRIMARY_REPO, SECONDARY_REPO] }))
         )
-        .await;
-    assert_eq!(s.as_u16(), 200);
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "repo": SECONDARY_REPO,
-            "task": fb_id,
-            "globs": ["src/lib.rs"],
-            "ttl_secs": 300,
-        })),
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    post_lease(
+        &t,
+        WORKER,
+        &fb_id,
+        SECONDARY_REPO,
+        &["src/lib.rs"],
+        Some(300),
     )
     .await;
     t.advance(TimeDelta::seconds(91));
-    let (s, p_triage) = claim_as(
-        &t,
-        &primary_tok,
-        json!({
-            "device": "mac-primary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [PRIMARY_REPO],
-            "supported_kinds": ["triage"],
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{p_triage}");
     assert!(
-        p_triage["claimed"].as_array().unwrap().is_empty(),
-        "primary-only host must not claim secondary-repo triage: {p_triage}"
+        claim_as(
+            &t,
+            &primary_tok,
+            claim_k("mac-primary", &[PRIMARY_REPO], "triage", 1)
+        )
+        .await
+        .1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-    let (s, s_triage) = claim_as(
+    let (s, st) = claim_as(
         &t,
         &secondary_tok,
-        json!({
-            "device": "mac-secondary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [SECONDARY_REPO],
-            "supported_kinds": ["triage"],
-        }),
+        claim_k("mac-secondary", &[SECONDARY_REPO], "triage", 1),
     )
     .await;
-    assert_eq!(s, 200, "{s_triage}");
-    assert_eq!(s_triage["claimed"][0]["run"]["kind"], "triage");
-    assert_eq!(s_triage["claimed"][0]["task_id"], fb_id);
-    assert_eq!(s_triage["claimed"][0]["repo"], SECONDARY_REPO);
+    assert_eq!(
+        (
+            s,
+            st["claimed"][0]["task_id"].as_str(),
+            st["claimed"][0]["repo"].as_str()
+        ),
+        (200, Some(fb_id.as_str()), Some(SECONDARY_REPO))
+    );
 
-    // 4. Goal: drop the proposal and finish a task targeting SECONDARY_REPO so `last_done_task`
-    //    belongs to SECONDARY_REPO; `RunKind::Goal` must still resolve `PRIMARY_REPO`.
-    let (s, _) = t
-        .as_user(
+    assert_eq!(
+        t.as_user(
             "PATCH",
             &format!("/v1/tasks/{prop_id}"),
-            Some(json!({ "status": "dropped", "version": 1 })),
+            Some(json!({ "status": "dropped", "version": 1 }))
         )
-        .await;
-    assert_eq!(s.as_u16(), 200);
-    let done_secondary = t
-        .ok(
-            "POST",
-            "/v1/tasks",
-            Some(WORKER),
-            Some(json!({
-                "board": "multi",
-                "agent": WORKER,
-                "title": "Finish secondary milestone",
-                "repo": SECONDARY_REPO,
-                "auto": true,
-            })),
-        )
-        .await;
-    let done_id = done_secondary["id"].as_str().unwrap().to_owned();
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let done_id = t.task_with(WORKER, json!({ "board": "multi", "title": "Finish secondary milestone", "repo": SECONDARY_REPO, "auto": true })).await;
     assert_eq!(t.claim(WORKER, &done_id).await.0, 200);
     assert_eq!(t.done(WORKER, &done_id, check(0)).await.0.as_u16(), 200);
-
-    let (s, goal_resp) = claim_as(
+    let (s, gr) = claim_as(
         &t,
         &primary_tok,
-        json!({
-            "device": "mac-primary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [PRIMARY_REPO],
-            "supported_kinds": ["goal"],
-        }),
+        claim_k("mac-primary", &[PRIMARY_REPO], "goal", 1),
     )
     .await;
-    assert_eq!(s, 200, "{goal_resp}");
-    assert_eq!(goal_resp["claimed"][0]["run"]["kind"], "goal");
-    assert_eq!(goal_resp["claimed"][0]["task_id"], done_id);
-    assert_eq!(goal_resp["claimed"][0]["repo"], PRIMARY_REPO);
-}
+    assert_eq!(
+        (
+            s,
+            gr["claimed"][0]["run"]["kind"].as_str(),
+            gr["claimed"][0]["task_id"].as_str(),
+            gr["claimed"][0]["repo"].as_str()
+        ),
+        (
+            200,
+            Some("goal"),
+            Some(done_id.as_str()),
+            Some(PRIMARY_REPO)
+        )
+    );
 
-#[tokio::test]
-async fn multi_repo_verdict_batches_partition_by_effective_repo_and_scope_lock_keys() {
-    let t = T::new();
-    const PRIMARY_REPO: &str = "github.com/acme/research-lab";
-    const SECONDARY_REPO: &str = "github.com/acme/profiler";
-
-    let both_tok = create_device(&t, "mac-both").await;
-    let primary_tok = create_device(&t, "mac-primary").await;
-    let secondary_tok = create_device(&t, "mac-secondary").await;
-    t.register(WORKER, Some(PRIMARY_REPO), None).await;
-
+    // 3. Verdict batching partitions root & shared-parent proposals by effective repo with repo-scoped lock keys,
+    //    while single-repo boards preserve legacy `verdict:{board}:{parent}` lock keys.
     autopilot_board(&t, "multi-verdict", &[PRIMARY_REPO, SECONDARY_REPO], 4).await;
-    let (s, _) = t
-        .as_user(
+    assert_eq!(
+        t.as_user(
             "PATCH",
             "/v1/boards/multi-verdict",
-            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 })),
+            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 }))
         )
-        .await;
-    assert_eq!(s.as_u16(), 200);
-
-    // 1. Root (`parent = None`) proposals targeting different repos on a multi-repo board must
-    //    partition into separate Verdict batches with repo-scoped lock keys, even when the first
-    //    proposal resolves to PRIMARY_REPO and another resolves to SECONDARY_REPO via lease.
-    let p_prim_generic = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "multi-verdict",
-                "priority": "p1",
-                "auto": false,
-                "proposal": true,
-                "title": "Proposal: tighten root config parsing",
-                "body": "Proposal: validate defaults in src/config.rs."
-            }),
-        )
-        .await;
-    let p_sec_explicit = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "multi-verdict",
-                "priority": "p1",
-                "auto": false,
-                "proposal": true,
-                "repo": SECONDARY_REPO,
-                "title": "Proposal: fix profiler ring buffer wrap",
-                "body": "Proposal: avoid off-by-one in src/ring.rs."
-            }),
-        )
-        .await;
-    let p_sec_lease = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "multi-verdict",
-                "priority": "p1",
-                "auto": false,
-                "proposal": true,
-                "title": "Proposal: guard empty sample slice",
-                "body": "Proposal: check empty input in src/lib.rs."
-            }),
-        )
-        .await;
-    t.ok(
-        "POST",
-        "/v1/leases",
-        Some(WORKER),
-        Some(json!({
-            "agent": WORKER,
-            "repo": SECONDARY_REPO,
-            "task": p_sec_lease,
-            "globs": ["src/lib.rs"],
-            "ttl_secs": 300,
-        })),
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let p_prim_gen = t.task_with(WORKER, json!({ "board": "multi-verdict", "priority": "p1", "auto": false, "proposal": true, "title": "Proposal: root config", "body": "Proposal: validate src/config.rs." })).await;
+    let p_sec_exp = t.task_with(WORKER, json!({ "board": "multi-verdict", "priority": "p1", "auto": false, "proposal": true, "repo": SECONDARY_REPO, "title": "Proposal: ring wrap", "body": "Proposal: src/ring.rs." })).await;
+    let p_sec_lease = t.task_with(WORKER, json!({ "board": "multi-verdict", "priority": "p1", "auto": false, "proposal": true, "title": "Proposal: empty slice", "body": "Proposal: src/lib.rs." })).await;
+    post_lease(
+        &t,
+        WORKER,
+        &p_sec_lease,
+        SECONDARY_REPO,
+        &["src/lib.rs"],
+        Some(300),
     )
     .await;
-    let p_prim_explicit = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "multi-verdict",
-                "priority": "p1",
-                "auto": false,
-                "proposal": true,
-                "repo": PRIMARY_REPO,
-                "title": "Proposal: log metric flush errors",
-                "body": "Proposal: surface write failures in src/metrics.rs."
-            }),
-        )
-        .await;
+    let p_prim_exp = t.task_with(WORKER, json!({ "board": "multi-verdict", "priority": "p1", "auto": false, "proposal": true, "repo": PRIMARY_REPO, "title": "Proposal: metric flush", "body": "Proposal: src/metrics.rs." })).await;
 
     let (s, resp) = claim_as(
         &t,
         &both_tok,
-        json!({
-            "device": "mac-both",
-            "free_units": 8,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [PRIMARY_REPO, SECONDARY_REPO],
-            "supported_kinds": ["verdict"],
-            "max_claims": 4,
-        }),
+        claim_k("mac-both", &[PRIMARY_REPO, SECONDARY_REPO], "verdict", 4),
     )
     .await;
-    assert_eq!(s, 200, "{resp}");
-    let claimed = resp["claimed"].as_array().unwrap();
-    assert_eq!(
-        claimed.len(),
-        2,
-        "multi-repo root proposals must emit two separate Verdict candidates (one per repo): {resp}"
-    );
-
+    assert_eq!((s, resp["claimed"].as_array().unwrap().len()), (200, 2));
     let mut by_repo: std::collections::BTreeMap<String, (Vec<String>, Vec<String>, String)> =
         std::collections::BTreeMap::new();
-    for item in claimed {
-        assert_eq!(item["run"]["kind"], "verdict");
-        let repo = item["repo"].as_str().unwrap().to_owned();
+    for item in resp["claimed"].as_array().unwrap() {
         let mut tasks: Vec<String> = item["tasks"]
             .as_array()
             .unwrap()
@@ -27141,236 +23849,141 @@ async fn multi_repo_verdict_batches_partition_by_effective_repo_and_scope_lock_k
             .map(|v| v.as_str().unwrap().to_owned())
             .collect();
         tasks.sort();
-        let lock_keys: Vec<String> = item["conflict_keys"]
+        let locks: Vec<String> = item["conflict_keys"]
             .as_array()
             .unwrap()
             .iter()
             .map(|k| k["key"].as_str().unwrap().to_owned())
             .collect();
-        let run_id = item["run"]["id"].as_str().unwrap().to_owned();
-        by_repo.insert(repo, (tasks, lock_keys, run_id));
+        by_repo.insert(
+            item["repo"].as_str().unwrap().to_owned(),
+            (tasks, locks, item["run"]["id"].as_str().unwrap().to_owned()),
+        );
     }
-
-    let mut expected_primary = vec![p_prim_generic.clone(), p_prim_explicit.clone()];
-    expected_primary.sort();
-    let mut expected_secondary = vec![p_sec_explicit.clone(), p_sec_lease.clone()];
-    expected_secondary.sort();
-
-    let (prim_tasks, prim_locks, prim_run_id) = by_repo
-        .get(PRIMARY_REPO)
-        .expect("missing PRIMARY_REPO verdict batch");
-    assert_eq!(prim_tasks, &expected_primary);
+    let mut exp_p = vec![p_prim_gen.clone(), p_prim_exp.clone()];
+    exp_p.sort();
+    let mut exp_s = vec![p_sec_exp.clone(), p_sec_lease.clone()];
+    exp_s.sort();
+    assert_eq!(by_repo[PRIMARY_REPO].0, exp_p);
     assert_eq!(
-        prim_locks,
-        &vec![format!("verdict:multi-verdict:root:{PRIMARY_REPO}")]
+        by_repo[PRIMARY_REPO].1,
+        vec![format!("verdict:multi-verdict:root:{PRIMARY_REPO}")]
     );
-
-    let (sec_tasks, sec_locks, sec_run_id) = by_repo
-        .get(SECONDARY_REPO)
-        .expect("missing SECONDARY_REPO verdict batch");
-    assert_eq!(sec_tasks, &expected_secondary);
+    assert_eq!(by_repo[SECONDARY_REPO].0, exp_s);
     assert_eq!(
-        sec_locks,
-        &vec![format!("verdict:multi-verdict:root:{SECONDARY_REPO}")]
+        by_repo[SECONDARY_REPO].1,
+        vec![format!("verdict:multi-verdict:root:{SECONDARY_REPO}")]
     );
-
-    for run_id in [prim_run_id, sec_run_id] {
+    for (_, _, rid) in by_repo.values() {
+        patch_run(&t, &both_tok, rid, json!({ "state": "cancelled" })).await;
+    }
+    for tid in [&p_prim_gen, &p_sec_exp, &p_sec_lease, &p_prim_exp] {
         assert_eq!(
-            send_as(
-                &t,
-                &both_tok,
+            t.as_user(
                 "PATCH",
-                &format!("/v1/runs/{run_id}"),
-                None,
-                Some(json!({ "state": "cancelled" })),
+                &format!("/v1/tasks/{tid}"),
+                Some(json!({ "status": "dropped", "version": 1 }))
             )
             .await
-            .0,
+            .0
+            .as_u16(),
             200
         );
     }
-    for tid in [
-        &p_prim_generic,
-        &p_sec_explicit,
-        &p_sec_lease,
-        &p_prim_explicit,
-    ] {
-        let (s, _) = t
-            .as_user(
-                "PATCH",
-                &format!("/v1/tasks/{tid}"),
-                Some(json!({ "status": "dropped", "version": 1 })),
-            )
-            .await;
-        assert_eq!(s.as_u16(), 200);
-    }
 
-    // 2. Proposals sharing the same explicit parent under different repos must route cleanly
-    //    to single-repo devices without blocking each other via lock keys, while a sibling
-    //    proposal targeting the same repo remains serialized on its repo-scoped lock key.
     let parent_id = t
         .task_with(
             WORKER,
-            json!({
-                "board": "multi-verdict",
-                "title": "Parent epic",
-                "auto": false,
-            }),
+            json!({ "board": "multi-verdict", "title": "Parent epic", "auto": false }),
         )
         .await;
-    let c_prim = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "multi-verdict",
-                "parent": parent_id,
-                "priority": "p1",
-                "auto": false,
-                "proposal": true,
-                "repo": PRIMARY_REPO,
-                "title": "Proposal: primary child task",
-                "body": "Proposal: update primary repo."
-            }),
-        )
-        .await;
-    let c_sec = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "multi-verdict",
-                "parent": parent_id,
-                "priority": "p1",
-                "auto": false,
-                "proposal": true,
-                "repo": SECONDARY_REPO,
-                "title": "Proposal: secondary child task",
-                "body": "Proposal: update secondary repo."
-            }),
-        )
-        .await;
-
-    let (s, prim_claim) = claim_as(
+    let c_prim = t.task_with(WORKER, json!({ "board": "multi-verdict", "parent": parent_id, "priority": "p1", "auto": false, "proposal": true, "repo": PRIMARY_REPO, "title": "Proposal: primary child", "body": "Proposal: primary." })).await;
+    let c_sec = t.task_with(WORKER, json!({ "board": "multi-verdict", "parent": parent_id, "priority": "p1", "auto": false, "proposal": true, "repo": SECONDARY_REPO, "title": "Proposal: secondary child", "body": "Proposal: secondary." })).await;
+    let (s, pc) = claim_as(
         &t,
         &primary_tok,
-        json!({
-            "device": "mac-primary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [PRIMARY_REPO],
-            "supported_kinds": ["verdict"],
-        }),
+        claim_k("mac-primary", &[PRIMARY_REPO], "verdict", 1),
     )
     .await;
-    assert_eq!(s, 200, "{prim_claim}");
-    assert_eq!(prim_claim["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(prim_claim["claimed"][0]["repo"], PRIMARY_REPO);
-    assert_eq!(prim_claim["claimed"][0]["tasks"], json!([c_prim]));
     assert_eq!(
-        prim_claim["claimed"][0]["conflict_keys"][0]["key"],
-        format!("verdict:multi-verdict:{parent_id}:{PRIMARY_REPO}")
-    );
-
-    // Add a second primary-repo proposal under the same parent while `c_prim`'s Verdict is active:
-    // the repo-scoped lock key must keep it serialized, while `c_sec` in SECONDARY_REPO claims freely.
-    let _c_prim_2 = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "multi-verdict",
-                "parent": parent_id,
-                "priority": "p1",
-                "auto": false,
-                "proposal": true,
-                "repo": PRIMARY_REPO,
-                "title": "Proposal: second primary child",
-                "body": "Proposal: queued behind active primary verdict."
-            }),
+        (
+            s,
+            pc["claimed"][0]["repo"].as_str(),
+            &pc["claimed"][0]["tasks"],
+            pc["claimed"][0]["conflict_keys"][0]["key"].as_str()
+        ),
+        (
+            200,
+            Some(PRIMARY_REPO),
+            &json!([c_prim]),
+            Some(format!("verdict:multi-verdict:{parent_id}:{PRIMARY_REPO}").as_str())
         )
-        .await;
-    let (s, prim_blocked) = claim_as(
-        &t,
-        &primary_tok,
-        json!({
-            "device": "mac-primary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [PRIMARY_REPO],
-            "supported_kinds": ["verdict"],
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{prim_blocked}");
-    assert!(
-        prim_blocked["claimed"].as_array().unwrap().is_empty(),
-        "active repo-scoped verdict lock must serialize sibling primary-repo proposals: {prim_blocked}"
     );
 
-    let (s, sec_claim) = claim_as(
+    let _c_prim_2 = t.task_with(WORKER, json!({ "board": "multi-verdict", "parent": parent_id, "priority": "p1", "auto": false, "proposal": true, "repo": PRIMARY_REPO, "title": "Proposal: second primary", "body": "Proposal: queued." })).await;
+    assert!(
+        claim_as(
+            &t,
+            &primary_tok,
+            claim_k("mac-primary", &[PRIMARY_REPO], "verdict", 1)
+        )
+        .await
+        .1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (s, sc) = claim_as(
         &t,
         &secondary_tok,
-        json!({
-            "device": "mac-secondary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [SECONDARY_REPO],
-            "supported_kinds": ["verdict"],
-        }),
+        claim_k("mac-secondary", &[SECONDARY_REPO], "verdict", 1),
     )
     .await;
-    assert_eq!(s, 200, "{sec_claim}");
-    assert_eq!(sec_claim["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(sec_claim["claimed"][0]["repo"], SECONDARY_REPO);
-    assert_eq!(sec_claim["claimed"][0]["tasks"], json!([c_sec]));
     assert_eq!(
-        sec_claim["claimed"][0]["conflict_keys"][0]["key"],
-        format!("verdict:multi-verdict:{parent_id}:{SECONDARY_REPO}")
+        (
+            s,
+            sc["claimed"][0]["repo"].as_str(),
+            &sc["claimed"][0]["tasks"],
+            sc["claimed"][0]["conflict_keys"][0]["key"].as_str()
+        ),
+        (
+            200,
+            Some(SECONDARY_REPO),
+            &json!([c_sec]),
+            Some(format!("verdict:multi-verdict:{parent_id}:{SECONDARY_REPO}").as_str())
+        )
     );
 
-    // 3. Single-repo boards preserve the legacy `verdict:{board}:{parent}` lock key format.
     autopilot_board(&t, "single-verdict", &[PRIMARY_REPO], 4).await;
-    let (s, _) = t
-        .as_user(
+    assert_eq!(
+        t.as_user(
             "PATCH",
             "/v1/boards/single-verdict",
-            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 })),
+            Some(json!({ "verdict_judges": true, "curate_every_secs": 0 }))
         )
-        .await;
-    assert_eq!(s.as_u16(), 200);
-    let single_prop = t
-        .task_with(
-            WORKER,
-            json!({
-                "board": "single-verdict",
-                "priority": "p1",
-                "auto": false,
-                "proposal": true,
-                "title": "Proposal: single-repo check",
-                "body": "Proposal: keep single-repo lock key unchanged."
-            }),
-        )
-        .await;
-    let (s, single_claim) = claim_as(
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let single_prop = t.task_with(WORKER, json!({ "board": "single-verdict", "priority": "p1", "auto": false, "proposal": true, "title": "Proposal: single", "body": "Proposal: single." })).await;
+    let (s, sg) = claim_as(
         &t,
         &primary_tok,
-        json!({
-            "device": "mac-primary",
-            "free_units": 4,
-            "runners": ["acp"],
-            "capabilities": ["os:macos"],
-            "repos": [PRIMARY_REPO],
-            "supported_kinds": ["verdict"],
-        }),
+        claim_k("mac-primary", &[PRIMARY_REPO], "verdict", 1),
     )
     .await;
-    assert_eq!(s, 200, "{single_claim}");
-    assert_eq!(single_claim["claimed"][0]["tasks"], json!([single_prop]));
-    assert_eq!(single_claim["claimed"][0]["repo"], PRIMARY_REPO);
     assert_eq!(
-        single_claim["claimed"][0]["conflict_keys"][0]["key"],
-        "verdict:single-verdict:root"
+        (
+            s,
+            &sg["claimed"][0]["tasks"],
+            sg["claimed"][0]["conflict_keys"][0]["key"].as_str()
+        ),
+        (
+            200,
+            &json!([single_prop]),
+            Some("verdict:single-verdict:root")
+        )
     );
 }
 
@@ -28883,20 +25496,21 @@ async fn tiered_spillover_preserves_heavy_home_devices_affinity_warm_repo_and_sp
 }
 
 #[tokio::test]
-async fn memory_pressure_causes_immediate_spillover_and_logs_metrics_in_trail_records() {
+async fn memory_pressure_spillover_and_gate_tripped_control_exemption() {
     let t = T::new();
     let air_tok = create_device(&t, "laptop-air").await;
     let pro_tok = create_device(&t, "laptop-pro").await;
+    const GONE_ASKER: &str = "claude:gone-asker";
     t.register(WORKER, Some(REPO), None).await;
+    t.register(GONE_ASKER, Some(REPO), None).await;
     autopilot_board(&t, "mem-spill", &[REPO], 4).await;
 
-    // Higher-tier Air (pref=20) -> lower-tier Pro (pref=5).
     for (dev, pref) in [("laptop-air", 20), ("laptop-pro", 5)] {
         assert_eq!(
             t.as_user(
                 "PATCH",
                 &format!("/v1/admin/devices/{dev}"),
-                Some(json!({ "preference": pref })),
+                Some(json!({ "preference": pref }))
             )
             .await
             .0
@@ -28905,281 +25519,106 @@ async fn memory_pressure_causes_immediate_spillover_and_logs_metrics_in_trail_re
         );
     }
 
-    let send_hb = |tok: &str, name: &str, units: u32, free: u32, mem: serde_json::Value| {
-        let tok = tok.to_owned();
-        let name = name.to_owned();
-        let t_ref = &t;
+    let hb_mem = |tok: &str, name: &str, units: u32, free: u32, mem: Value| {
+        let (t_ref, tok, name) = (&t, tok.to_owned(), name.to_owned());
         async move {
-            let (s, resp) = send_as(
+            send_heartbeat(
                 t_ref,
                 &tok,
-                "PUT",
-                &format!("/v1/devices/{name}/heartbeat"),
-                None,
-                Some(json!({
-                    "os": "macos",
-                    "arch": "arm64",
-                    "capacity": { "weight_units": units, "mem_gib": 16, "cpu_cores": 8 },
-                    "free_units": free,
-                    "memory": mem,
-                    "capabilities": ["git:cloneable"],
-                    "runners": ["acp", "deterministic"],
-                    "repos": [REPO],
+                &name,
+                json!({
+                    "os": "macos", "arch": "arm64",
+                    "capacity": { "weight_units": units, "mem_gib": 16, "cpu_cores": 8 }, "free_units": free, "memory": mem,
+                    "capabilities": ["git:cloneable"], "runners": ["acp", "deterministic"], "repos": [REPO],
                     "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1", "git-clone-on-demand-v1"]
-                })),
+                }),
             )
             .await;
-            assert_eq!(s, 200, "{resp}");
         }
     };
 
-    // 1. Air is healthy (free_pct=65, avail_gib=6.0, pressure_level=1, gate_tripped=false):
-    //    Pro yields via tier_yield and the Trail Rule hold detail records Air's memory metrics.
-    send_hb(
-        &air_tok,
-        "laptop-air",
-        4,
-        4,
-        json!({
-            "total_gib": 16.0,
-            "avail_gib": 6.0,
-            "free_pct": 65.0,
-            "pressure_level": 1,
-            "gate_tripped": false,
-            "startup_reserved_gib": 0.0
-        }),
-    )
-    .await;
-    send_hb(
-        &pro_tok,
-        "laptop-pro",
-        12,
-        12,
-        json!({
-            "total_gib": 48.0,
-            "avail_gib": 24.0,
-            "free_pct": 75.0,
-            "pressure_level": 1,
-            "gate_tripped": false,
-            "startup_reserved_gib": 0.0
-        }),
-    )
-    .await;
+    // 1. Healthy Air -> Pro yields with memory metrics in Trail Rule hold detail.
+    hb_mem(&air_tok, "laptop-air", 4, 4, json!({ "total_gib": 16.0, "avail_gib": 6.0, "free_pct": 65.0, "pressure_level": 1, "gate_tripped": false, "startup_reserved_gib": 0.0 })).await;
+    hb_mem(&pro_tok, "laptop-pro", 12, 12, json!({ "total_gib": 48.0, "avail_gib": 24.0, "free_pct": 75.0, "pressure_level": 1, "gate_tripped": false, "startup_reserved_gib": 0.0 })).await;
 
     let t1 = t.task(WORKER, "mem-spill", "Memory spillover task 1").await;
     let (s, c_yield) = claim_as(&t, &pro_tok, default_claim_body("laptop-pro", 12, &[REPO])).await;
     assert_eq!(s, 200, "{c_yield}");
-    assert!(
-        c_yield["claimed"].as_array().unwrap().is_empty(),
-        "{c_yield}"
-    );
-    let ty_hold = c_yield["holds_summary"]
+    assert!(c_yield["claimed"].as_array().unwrap().is_empty());
+    let ty_detail = c_yield["holds_summary"]
         .as_array()
         .unwrap()
         .iter()
         .find(|h| h["reason"] == "tier_yield")
-        .unwrap_or_else(|| panic!("expected tier_yield hold summary: {c_yield}"));
-    let ty_detail = ty_hold["detail"].as_str().unwrap();
+        .unwrap()["detail"]
+        .as_str()
+        .unwrap();
     assert!(
         ty_detail.contains("free_pct=65%")
             && ty_detail.contains("avail_gib=6.00")
-            && ty_detail.contains("pressure_level=1"),
-        "tier_yield Trail Rule hold must include free_pct, avail_gib, and pressure_level: {ty_detail}"
+            && ty_detail.contains("pressure_level=1")
     );
-    assert_eq!(
-        t.count(&format!(
-            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{t1}' AND reason = 'tier_yield' \
-             AND detail LIKE '%free_pct=65%%' AND detail LIKE '%avail_gib=6.00%' AND detail LIKE '%pressure_level=1%'"
-        )),
-        1,
-        "persisted scheduler_holds row must include memory metrics"
-    );
+    assert_eq!(t.count(&format!("SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{t1}' AND reason = 'tier_yield' AND detail LIKE '%free_pct=65%%' AND detail LIKE '%avail_gib=6.00%' AND detail LIKE '%pressure_level=1%'")), 1);
 
-    // 2. Air reports pressure_level=2 (even while still reporting free_units=4 and gate_tripped=false):
-    //    server treats Air as immediately saturated -> Pro claims t1 at t + 0s (0s spillover)
-    //    and records tier_spillover memory metrics on the run_created Trail Rule event!
-    send_hb(
-        &air_tok,
-        "laptop-air",
-        4,
-        4,
-        json!({
-            "total_gib": 16.0,
-            "avail_gib": 2.2,
-            "free_pct": 18.0,
-            "pressure_level": 2,
-            "gate_tripped": false,
-            "startup_reserved_gib": 2.0
-        }),
-    )
-    .await;
-
+    // 2. Air pressure_level=2 -> Pro spills over at 0s and logs tier_spillover memory metrics.
+    hb_mem(&air_tok, "laptop-air", 4, 4, json!({ "total_gib": 16.0, "avail_gib": 2.2, "free_pct": 18.0, "pressure_level": 2, "gate_tripped": false, "startup_reserved_gib": 2.0 })).await;
     let (s, c_spill1) = claim_as(&t, &pro_tok, default_claim_body("laptop-pro", 12, &[REPO])).await;
-    assert_eq!(s, 200, "{c_spill1}");
     assert_eq!(
-        c_spill1["claimed"][0]["task_id"], t1,
-        "Pro must claim immediately (0s spillover) when higher-tier Air has pressure_level >= 2: {c_spill1}"
+        (s, c_spill1["claimed"][0]["task_id"].as_str()),
+        (200, Some(t1.as_str()))
     );
     let run1_id = c_spill1["claimed"][0]["run"]["id"].as_str().unwrap();
     let events1 = t.ok("GET", "/v1/events?since=0", None, None).await;
-    let ev1_payload = events1["events"]
+    let ev1 = events1["events"]
         .as_array()
         .unwrap()
         .iter()
         .rev()
         .find(|e| e["type"] == "run_created" && e["task"] == t1)
-        .expect("run_created Trail Rule event for t1")["payload"]
-        .clone();
-    assert_eq!(ev1_payload["run_id"], run1_id);
-    assert_eq!(ev1_payload["tier_spillover"][0]["device"], "laptop-air");
-    assert_eq!(
-        ev1_payload["tier_spillover"][0]["reason"],
-        "memory_pressure"
-    );
-    assert_eq!(ev1_payload["tier_spillover"][0]["free_pct"], 18.0);
-    assert_eq!(ev1_payload["tier_spillover"][0]["avail_gib"], 2.2);
-    assert_eq!(ev1_payload["tier_spillover"][0]["pressure_level"], 2);
-
-    // 3. Air recovers via heartbeat, then trips its hard gate via POST /v1/dispatch/claim
-    //    (gate_tripped=true, pressure_level=1, avail_gib=1.9, free_units=0). Server persists
-    //    that memory snapshot and Pro immediately spills over on t2 at t + 0s!
-    send_hb(
-        &air_tok,
-        "laptop-air",
-        4,
-        4,
-        json!({
-            "total_gib": 16.0,
-            "avail_gib": 6.0,
-            "free_pct": 60.0,
-            "pressure_level": 1,
-            "gate_tripped": false
-        }),
-    )
-    .await;
-    let (s, air_claim) = claim_as(
-        &t,
-        &air_tok,
-        json!({
-            "device": "laptop-air",
-            "free_units": 0,
-            "memory": {
-                "total_gib": 16.0,
-                "avail_gib": 1.9,
-                "free_pct": 16.0,
-                "pressure_level": 1,
-                "gate_tripped": true
-            },
-            "runners": ["deterministic"],
-            "capabilities": ["git:cloneable"],
-            "repos": [REPO],
-            "supported_kinds": ["housekeeping"],
-            "max_claims": 1
-        }),
-    )
-    .await;
-    assert_eq!(s, 200, "{air_claim}");
-
-    let t2 = t.task(WORKER, "mem-spill", "Memory spillover task 2").await;
-    let (s, c_spill2) = claim_as(&t, &pro_tok, default_claim_body("laptop-pro", 10, &[REPO])).await;
-    assert_eq!(s, 200, "{c_spill2}");
-    assert_eq!(
-        c_spill2["claimed"][0]["task_id"], t2,
-        "Pro must spill over immediately when higher-tier Air reported gate_tripped=true: {c_spill2}"
-    );
-    let events2 = t.ok("GET", "/v1/events?since=0", None, None).await;
-    let ev2_payload = events2["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|e| e["type"] == "run_created" && e["task"] == t2)
-        .expect("run_created Trail Rule event for t2")["payload"]
+        .unwrap()["payload"]
         .clone();
     assert_eq!(
-        ev2_payload["tier_spillover"][0]["reason"],
-        "memory_pressure"
-    );
-    assert_eq!(ev2_payload["tier_spillover"][0]["gate_tripped"], true);
-    assert_eq!(ev2_payload["tier_spillover"][0]["avail_gib"], 1.9);
-    assert_eq!(ev2_payload["tier_spillover"][0]["free_pct"], 16.0);
-}
-
-#[tokio::test]
-async fn memory_gate_tripped_claim_exempts_deterministic_control_runs_and_blocks_llm() {
-    let t = T::new();
-    let air_tok = create_device(&t, "laptop-air").await;
-    t.register(WORKER, Some(REPO), None).await;
-    autopilot_board(&t, "mem-det", &[REPO], 4).await;
-
-    assert_eq!(
-        send_as(
-            &t,
-            &air_tok,
-            "PUT",
-            "/v1/devices/laptop-air/heartbeat",
-            None,
-            Some(json!({
-                "os": "macos",
-                "arch": "arm64",
-                "capacity": { "weight_units": 8, "mem_gib": 16, "cpu_cores": 8 },
-                "free_units": 0,
-                "memory": {
-                    "total_gib": 16.0,
-                    "avail_gib": 1.7,
-                    "free_pct": 14.0,
-                    "pressure_level": 2,
-                    "gate_tripped": true
-                },
-                "capabilities": ["git:cloneable"],
-                "runners": ["acp", "deterministic"],
-                "repos": [REPO],
-                "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
-            })),
+        (
+            &ev1["run_id"],
+            &ev1["tier_spillover"][0]["device"],
+            &ev1["tier_spillover"][0]["reason"],
+            &ev1["tier_spillover"][0]["free_pct"],
+            &ev1["tier_spillover"][0]["avail_gib"],
+            &ev1["tier_spillover"][0]["pressure_level"]
+        ),
+        (
+            &json!(run1_id),
+            &json!("laptop-air"),
+            &json!("memory_pressure"),
+            &json!(18.0),
+            &json!(2.2),
+            &json!(2)
         )
-        .await
-        .0,
-        200
     );
 
-    // Ready LLM worker task + ready deterministic housekeeping (answered ask on a gone asker).
-    const GONE_ASKER: &str = "claude:gone-asker";
-    t.register(GONE_ASKER, Some(REPO), None).await;
-    let llm_task = t.task(WORKER, "mem-det", "LLM worker task").await;
-    let hk_task = t.task(WORKER, "mem-det", "Answered ask task").await;
+    // 3. Air recovers then trips hard memory gate via claim (free_units=0, gate_tripped=true):
+    //    deterministic housekeeping control run is STILL granted on Air while LLM worker is held
+    //    on capacity, AND Pro immediately spills over on the LLM worker at 0s!
+    hb_mem(&air_tok, "laptop-air", 4, 4, json!({ "total_gib": 16.0, "avail_gib": 6.0, "free_pct": 60.0, "pressure_level": 1, "gate_tripped": false })).await;
+    let t2 = t.task(WORKER, "mem-spill", "Memory spillover task 2").await;
+    let hk_task = t.task(WORKER, "mem-spill", "Answered ask task").await;
     assert_eq!(t.claim(GONE_ASKER, &hk_task).await.0, 200);
     assert_eq!(
         t.patch(
             GONE_ASKER,
             &hk_task,
-            json!({ "status": "blocked", "blocked_reason": "waiting on user" }),
+            json!({ "status": "blocked", "blocked_reason": "waiting on user" })
         )
         .await
         .0,
         200
     );
-    let ask_id = t
-        .ok(
-            "POST",
-            "/v1/asks",
-            Some(GONE_ASKER),
-            Some(json!({
-                "board": "mem-det",
-                "task": hk_task,
-                "agent": GONE_ASKER,
-                "kind": "decision",
-                "question": "Pick option?",
-                "options": ["A", "B"]
-            })),
-        )
-        .await["id"]
-        .as_i64()
-        .unwrap();
+    let ask_id = t.ok("POST", "/v1/asks", Some(GONE_ASKER), Some(json!({ "board": "mem-spill", "task": hk_task, "agent": GONE_ASKER, "kind": "decision", "question": "Pick option?", "options": ["A", "B"] }))).await["id"].as_i64().unwrap();
     assert_eq!(
         t.as_user(
             "POST",
             &format!("/v1/asks/{ask_id}/answer"),
-            Some(json!({ "answer": "A" })),
+            Some(json!({ "answer": "A" }))
         )
         .await
         .0
@@ -29194,44 +25633,60 @@ async fn memory_gate_tripped_claim_exempts_deterministic_control_runs_and_blocks
     )
     .await;
 
-    // Claiming with free_units=0 and gate_tripped=true must block the LLM worker (Capacity)
-    // while still granting the deterministic Housekeeping control run.
-    let (s, resp) = claim_as(
+    let (s, air_claim) = claim_as(
         &t,
         &air_tok,
         json!({
-            "device": "laptop-air",
-            "free_units": 0,
-            "memory": {
-                "total_gib": 16.0,
-                "avail_gib": 1.7,
-                "free_pct": 14.0,
-                "pressure_level": 2,
-                "gate_tripped": true
-            },
-            "runners": ["acp", "deterministic"],
-            "capabilities": ["git:cloneable"],
-            "repos": [REPO],
-            "supported_kinds": ["worker", "housekeeping"],
-            "max_claims": 2
+            "device": "laptop-air", "free_units": 0,
+            "memory": { "total_gib": 16.0, "avail_gib": 1.9, "free_pct": 16.0, "pressure_level": 1, "gate_tripped": true },
+            "runners": ["acp", "deterministic"], "capabilities": ["git:cloneable"], "repos": [REPO],
+            "supported_kinds": ["worker", "housekeeping"], "max_claims": 2
         }),
     )
     .await;
-    assert_eq!(s, 200, "{resp}");
-    let claimed = resp["claimed"].as_array().unwrap();
+    assert_eq!(s, 200, "{air_claim}");
     assert_eq!(
-        claimed.len(),
-        1,
-        "expected only deterministic control run: {resp}"
+        (
+            air_claim["claimed"].as_array().unwrap().len(),
+            air_claim["claimed"][0]["run"]["kind"].as_str(),
+            air_claim["claimed"][0]["task_id"].as_str()
+        ),
+        (1, Some("housekeeping"), Some(hk_task.as_str()))
     );
-    assert_eq!(claimed[0]["run"]["kind"], "housekeeping");
-    assert_eq!(claimed[0]["task_id"], hk_task);
     assert!(
-        resp["holds_summary"]
+        air_claim["holds_summary"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|h| h["reason"] == "capacity"),
-        "LLM worker {llm_task} must be held on capacity when gate_tripped clamps free_units=0: {resp}"
+            .any(|h| h["reason"] == "capacity")
+    );
+
+    let (s, c_spill2) = claim_as(&t, &pro_tok, default_claim_body("laptop-pro", 10, &[REPO])).await;
+    assert_eq!(
+        (s, c_spill2["claimed"][0]["task_id"].as_str()),
+        (200, Some(t2.as_str()))
+    );
+    let events2 = t.ok("GET", "/v1/events?since=0", None, None).await;
+    let ev2 = events2["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "run_created" && e["task"] == t2)
+        .unwrap()["payload"]
+        .clone();
+    assert_eq!(
+        (
+            &ev2["tier_spillover"][0]["reason"],
+            &ev2["tier_spillover"][0]["gate_tripped"],
+            &ev2["tier_spillover"][0]["avail_gib"],
+            &ev2["tier_spillover"][0]["free_pct"]
+        ),
+        (
+            &json!("memory_pressure"),
+            &json!(true),
+            &json!(1.9),
+            &json!(16.0)
+        )
     );
 }
