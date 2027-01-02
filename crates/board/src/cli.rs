@@ -197,11 +197,11 @@ const JSON_SHAPES: &[(&str, &str)] = &[
     ("errors", "{signatures: [...], since, retention_days}"),
     (
         "health",
-        "{generated_at, days, posture, posture_reasons, incidents, server, factory, tokens, hosts, storage, backups, certs, alerts, vault, ci, version_skews, devices, usage_buckets}",
+        "{generated_at, days, posture, posture_reasons, incidents, server, factory, tokens, hosts, storage, backups, certs, alerts, vault, ci, version_skews, devices, usage_buckets} (or {triggered, failed: [{device, error}]} with --refresh)",
     ),
     (
         "schedules",
-        "{generated_at, summary: {total, failing, overdue, running, ok, never_run, disabled, os_hidden}, hosts, jobs: [{job_key, host, source, id, name, category, state, ...}]}",
+        "{generated_at, summary: {total, failing, overdue, running, ok, never_run, disabled, os_hidden}, hosts, jobs: [{job_key, host, source, id, name, category, state, ...}]} (or {job_key, entries: [{id, at, state, exit_code?, duration_ms?, error_summary?, run_count?}]} with --history)",
     ),
     ("snapshot", "{kind, text, seq, at}"),
     ("feedback", "{task, duplicate, reports}"),
@@ -1130,10 +1130,11 @@ pub enum Command {
         )]
         limit: u32,
     },
-    /// Fleet health overview (GET /v1/health/overview): posture, hosts, version skews, alerts,
-    /// and active issues.
+    /// Fleet health overview (GET /v1/health/overview) or live host refresh (POST /v1/health/refresh
+    /// with --refresh).
     Health(HealthArgs),
-    /// Cross-machine scheduled jobs (GET /v1/schedules): summary counts and job status lines.
+    /// Cross-machine scheduled jobs (GET /v1/schedules) or one job's run history
+    /// (GET /v1/schedules/{job_key}/history with --history).
     Schedules(SchedulesArgs),
     /// Print your board snapshot.
     Snapshot {
@@ -2178,8 +2179,11 @@ pub enum DeviceCommand {
 #[derive(Debug, Args)]
 pub struct HealthArgs {
     /// Days of token/run history to aggregate, 1 to 365 (server default: 7).
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=365))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=365), conflicts_with = "refresh")]
     pub days: Option<u32>,
+    /// Trigger online heartbeat devices to report health now (POST /v1/health/refresh, user only).
+    #[arg(long, conflicts_with = "days")]
+    pub refresh: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2211,6 +2215,14 @@ pub struct SchedulesArgs {
     /// Only jobs matching this text in id, name, schedule, command, or error (case-insensitive).
     #[arg(long, allow_hyphen_values = true)]
     pub search: Option<String>,
+    /// Show recent run history for one scheduled job (`job_key` from `board schedules --json`).
+    #[arg(
+        long,
+        value_name = "JOB_KEY",
+        value_parser = parse_job_key,
+        conflicts_with_all = ["host", "source", "category", "status", "include_os", "search"],
+    )]
+    pub history: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -3949,17 +3961,27 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             ops::errors(&ctx()?, &q).await?
         }
-        Command::Health(a) => ops::health_overview(&ctx()?, a.days).await?,
+        Command::Health(a) => {
+            if a.refresh {
+                ops::health_refresh(&ctx()?).await?
+            } else {
+                ops::health_overview(&ctx()?, a.days).await?
+            }
+        }
         Command::Schedules(a) => {
-            let q = crate::client::SchedulesQuery {
-                host: a.host,
-                source: a.source,
-                category: a.category,
-                status: a.status,
-                include_os: a.include_os,
-                q: a.search,
-            };
-            ops::schedules(&ctx()?, &q).await?
+            if let Some(job_key) = a.history {
+                ops::schedule_history(&ctx()?, &job_key).await?
+            } else {
+                let q = crate::client::SchedulesQuery {
+                    host: a.host,
+                    source: a.source,
+                    category: a.category,
+                    status: a.status,
+                    include_os: a.include_os,
+                    q: a.search,
+                };
+                ops::schedules(&ctx()?, &q).await?
+            }
         }
         Command::Hook { .. }
         | Command::ReadThread { .. }
@@ -3985,6 +4007,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
 fn single_unique_id(ids: &[TaskId]) -> bool {
     ids.first()
         .is_some_and(|first| ids.iter().all(|id| id == first))
+}
+
+fn parse_job_key(value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        bail!("job_key cannot be empty; run `board schedules --json` to list job_key values");
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// A `--reserve` value: a percent, or `off` (`None`).

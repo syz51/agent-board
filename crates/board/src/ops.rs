@@ -4215,10 +4215,37 @@ pub async fn health_overview(ctx: &Ctx, days: Option<u32>) -> Result<Output> {
     Ok(Output::new(render_health_overview(&overview), &overview))
 }
 
+/// Triggers online heartbeat devices to report health now (`POST /v1/health/refresh`, user only).
+pub async fn health_refresh(ctx: &Ctx) -> Result<Output> {
+    let resp = ctx.client.refresh_health().await?;
+    Ok(Output::new(render_health_refresh(&resp), &resp))
+}
+
 /// Normalized scheduled jobs across hosts (`GET /v1/schedules`).
 pub async fn schedules(ctx: &Ctx, q: &crate::client::SchedulesQuery) -> Result<Output> {
     let resp = ctx.client.schedules(q).await?;
     Ok(Output::new(render_schedules(&resp), &resp))
+}
+
+/// Recent run history for one scheduled job (`GET /v1/schedules/{job_key}/history`).
+pub async fn schedule_history(ctx: &Ctx, job_key: &str) -> Result<Output> {
+    let resp = ctx.client.schedule_history(job_key).await?;
+    Ok(Output::new(render_schedule_history(&resp), &resp))
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        if secs < 3_600 {
+            format!("{}m{}s", secs / 60, secs % 60)
+        } else {
+            format!("{}h{}m", secs / 3_600, (secs % 3_600) / 60)
+        }
+    }
 }
 
 fn format_uptime_short(secs: u64) -> String {
@@ -4689,6 +4716,84 @@ pub fn render_schedules(resp: &board_proto::ScheduleListResponse) -> String {
         }
         if let Some(err) = job
             .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            parts.push(format!("err: {}", sanitize_inline(err, 160)));
+        }
+        let _ = write!(out, "\n{}", parts.join(" · "));
+    }
+    out
+}
+
+pub fn render_health_refresh(resp: &board_proto::HealthRefreshResponse) -> String {
+    use std::fmt::Write as _;
+
+    if resp.triggered.is_empty() && resp.failed.is_empty() {
+        return "health refresh: 0 triggered, 0 failed (no online heartbeat devices)".to_owned();
+    }
+    let mut out = format!(
+        "health refresh: {} triggered, {} failed",
+        resp.triggered.len(),
+        resp.failed.len(),
+    );
+    if !resp.triggered.is_empty() {
+        let hosts: Vec<&str> = resp
+            .triggered
+            .iter()
+            .map(board_proto::DeviceName::as_str)
+            .collect();
+        let _ = write!(out, "\ntriggered: {}", hosts.join(", "));
+    }
+    if !resp.failed.is_empty() {
+        out.push_str("\nfailed:");
+        for f in &resp.failed {
+            let err = sanitize_inline(&f.error, 160);
+            let msg = if err.is_empty() {
+                "unknown error"
+            } else {
+                &err
+            };
+            let _ = write!(out, "\n  {}: {msg}", f.device);
+        }
+    }
+    out
+}
+
+pub fn render_schedule_history(resp: &board_proto::ScheduleHistoryResponse) -> String {
+    use std::fmt::Write as _;
+
+    let entry_word = if resp.entries.len() == 1 {
+        "entry"
+    } else {
+        "entries"
+    };
+    let mut out = format!(
+        "schedule history: {} ({} {entry_word})",
+        sanitize_inline(&resp.job_key, 160),
+        resp.entries.len(),
+    );
+    if resp.entries.is_empty() {
+        out.push_str("\nnone");
+        return out;
+    }
+    for entry in &resp.entries {
+        let mut parts = vec![
+            entry.at.format("%Y-%m-%d %H:%M:%SZ").to_string(),
+            render::enum_str(&entry.state),
+        ];
+        if let Some(code) = entry.exit_code {
+            parts.push(format!("exit {code}"));
+        }
+        if let Some(ms) = entry.duration_ms {
+            parts.push(format_duration_ms(ms));
+        }
+        if let Some(n) = entry.run_count {
+            parts.push(format!("run #{n}"));
+        }
+        if let Some(err) = entry
+            .error_summary
             .as_deref()
             .map(str::trim)
             .filter(|e| !e.is_empty())

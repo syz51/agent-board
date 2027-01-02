@@ -1862,9 +1862,27 @@ impl Client {
         }
     }
 
+    /// Triggers online heartbeat devices to report health now (`POST /v1/health/refresh`, user only).
+    pub async fn refresh_health(&self) -> Result<board_proto::HealthRefreshResponse> {
+        self.send(
+            self.request(Method::POST, "/v1/health/refresh"),
+            Retry::Never,
+        )
+        .await
+    }
+
     /// Lists normalized scheduled jobs across hosts (`GET /v1/schedules`).
     pub async fn schedules(&self, q: &SchedulesQuery) -> Result<board_proto::ScheduleListResponse> {
         self.get_query("/v1/schedules", q).await
+    }
+
+    /// Reads recent run history for one scheduled job (`GET /v1/schedules/{job_key}/history`).
+    pub async fn schedule_history(
+        &self,
+        job_key: &str,
+    ) -> Result<board_proto::ScheduleHistoryResponse> {
+        let path = format!("/v1/schedules/{}/history", enc(job_key));
+        self.get(&path).await
     }
 
     // Runs
