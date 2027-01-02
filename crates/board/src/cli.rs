@@ -195,6 +195,14 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "{since, holds: [{id, at, board?, task_id?, device?, reason, detail?, conflict_key?, policy_version?}], total, retention_days}",
     ),
     ("errors", "{signatures: [...], since, retention_days}"),
+    (
+        "health",
+        "{generated_at, days, posture, posture_reasons, incidents, server, factory, tokens, hosts, storage, backups, certs, alerts, vault, ci, version_skews, devices, usage_buckets}",
+    ),
+    (
+        "schedules",
+        "{generated_at, summary: {total, failing, overdue, running, ok, never_run, disabled, os_hidden}, hosts, jobs: [{job_key, host, source, id, name, category, state, ...}]}",
+    ),
     ("snapshot", "{kind, text, seq, at}"),
     ("feedback", "{task, duplicate, reports}"),
     ("resolve", "the task object {id, status, owner, ...}"),
@@ -1122,6 +1130,11 @@ pub enum Command {
         )]
         limit: u32,
     },
+    /// Fleet health overview (GET /v1/health/overview): posture, hosts, version skews, alerts,
+    /// and active issues.
+    Health(HealthArgs),
+    /// Cross-machine scheduled jobs (GET /v1/schedules): summary counts and job status lines.
+    Schedules(SchedulesArgs),
     /// Print your board snapshot.
     Snapshot {
         #[arg(long, default_value = "full", value_parser = enum_arg::<SnapshotKind>())]
@@ -2160,6 +2173,44 @@ pub enum DeviceCommand {
     /// Wait until this device has enough free agent-turn slots for a launch, counted the
     /// same way as the launch hook, or exit nonzero at the timeout.
     Wait(DeviceWaitArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HealthArgs {
+    /// Days of token/run history to aggregate, 1 to 365 (server default: 7).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=365))]
+    pub days: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct SchedulesArgs {
+    /// Only scheduled jobs reported by this host.
+    #[arg(long)]
+    pub host: Option<DeviceName>,
+    /// Only jobs from this scheduler source.
+    #[arg(
+        long,
+        value_parser = enum_arg_excluding::<board_proto::ScheduleSource>(&["unknown"]),
+    )]
+    pub source: Option<board_proto::ScheduleSource>,
+    /// Only jobs in this category.
+    #[arg(
+        long,
+        value_parser = enum_arg_excluding::<board_proto::ScheduleCategory>(&["unknown"]),
+    )]
+    pub category: Option<board_proto::ScheduleCategory>,
+    /// Only jobs in this state.
+    #[arg(
+        long,
+        value_parser = enum_arg_excluding::<board_proto::ScheduleState>(&["unknown"]),
+    )]
+    pub status: Option<board_proto::ScheduleState>,
+    /// Include OS-level system jobs (hidden by default).
+    #[arg(long)]
+    pub include_os: bool,
+    /// Only jobs matching this text in id, name, schedule, command, or error (case-insensitive).
+    #[arg(long, allow_hyphen_values = true)]
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -3897,6 +3948,18 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 limit,
             };
             ops::errors(&ctx()?, &q).await?
+        }
+        Command::Health(a) => ops::health_overview(&ctx()?, a.days).await?,
+        Command::Schedules(a) => {
+            let q = crate::client::SchedulesQuery {
+                host: a.host,
+                source: a.source,
+                category: a.category,
+                status: a.status,
+                include_os: a.include_os,
+                q: a.search,
+            };
+            ops::schedules(&ctx()?, &q).await?
         }
         Command::Hook { .. }
         | Command::ReadThread { .. }
