@@ -1447,12 +1447,29 @@ impl BoardMcp {
                 None,
                 Some(crate::client::REQUEST_TIMEOUT),
             )?;
-            // Retry safe reads/idempotent calls across reverse-proxy restart blips and fast
-            // transient connect failures so the agent does not pay an extra tool call.
+            // Retry safe reads/idempotent calls across reverse-proxy restart blips, fast
+            // transient connect failures, and stale-connection/read timeouts (enabled by
+            // default on `Client::new`) so the agent does not pay an extra tool call.
             ctx.client = ctx
                 .client
                 .with_read_retries(crate::client::READ_RETRY_DELAYS)
                 .with_connect_retries(crate::client::CONNECT_RETRY_DELAYS);
+            // Debug builds only: allow integration tests to shorten the per-attempt timeout
+            // for idempotent GET retries without waiting `READ_ATTEMPT_TIMEOUT` (8s).
+            // Release builds ignore this variable.
+            #[cfg(debug_assertions)]
+            if let Some(attempt_timeout) = std::env::var("BOARD_MCP_READ_ATTEMPT_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .map(std::time::Duration::from_millis)
+                .map(|d| d.min(crate::client::READ_ATTEMPT_TIMEOUT))
+            {
+                ctx.client = ctx.client.with_read_timeout_retries(
+                    crate::client::READ_TIMEOUT_RETRY_DELAYS,
+                    attempt_timeout,
+                );
+            }
             *cached = Some(ctx);
         }
         let base = cached.as_ref().expect("set above");
