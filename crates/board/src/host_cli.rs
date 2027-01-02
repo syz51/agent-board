@@ -172,23 +172,29 @@ pub async fn run_cli(args: HostArgs, json_mode: bool) -> i32 {
 
     match outcome {
         Ok(out) => {
-            if json_mode {
+            let write_res = if json_mode {
                 match serde_json::to_string_pretty(&out.json) {
-                    Ok(rendered) => println!("{rendered}"),
+                    Ok(rendered) => crate::stdout::write_line(&rendered),
                     Err(err) => {
                         eprintln!("board: failed to serialize JSON output: {err}");
                         return 1;
                     }
                 }
             } else {
-                println!("{}", out.text);
+                crate::stdout::write_line(&out.text)
+            };
+            if let Err(err) = write_res {
+                eprintln!("board: {err}");
+                return 1;
             }
             0
         }
         Err(err) => {
-            if json_mode && let Ok(rendered) = serde_json::to_string_pretty(&err.to_json_envelope())
+            if json_mode
+                && let Ok(rendered) = serde_json::to_string_pretty(&err.to_json_envelope())
+                && let Err(write_err) = crate::stdout::write_line(&rendered)
             {
-                println!("{rendered}");
+                eprintln!("board: {write_err}");
             }
             eprintln!("board: {err}");
             1

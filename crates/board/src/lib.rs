@@ -37,6 +37,7 @@ pub mod runner;
 pub mod secret;
 pub mod sse;
 pub mod state;
+pub mod stdout;
 pub mod t3;
 pub mod t3_mcp;
 pub mod task_surface;

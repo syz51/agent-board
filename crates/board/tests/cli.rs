@@ -11842,3 +11842,150 @@ async fn health_and_schedules_round_trip_against_live_server() {
     state.shutdown();
     handle.abort();
 }
+
+#[test]
+fn cli_exits_zero_without_panic_when_stdout_pipe_closes_early() {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::process::Stdio;
+
+    let e = env();
+
+    // Large task list (> 160 KiB) so the OS pipe buffer fills and mid-stream closure triggers EPIPE.
+    let many_tasks: Vec<board_proto::Task> = (1..=1500)
+        .map(|i| {
+            task_fixture(
+                &format!("factory-{i}"),
+                &format!("Task number {i:04} with enough padding to exceed pipe buffer size"),
+            )
+        })
+        .collect();
+    e.stub.on("GET /v1/tasks", many_tasks);
+
+    // Large task detail (> 200 KiB) for both text and `--json` `board show`.
+    let mut big_task = task_fixture("factory-1", "Large task for broken-pipe test");
+    big_task.body = (0..2500)
+        .map(|i| {
+            format!("line {i:04}: detailed task body text padding to ensure pipe write hits EPIPE")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let big_detail = TaskDetail {
+        task: big_task,
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    };
+    e.stub.on("GET /v1/tasks/factory-1", big_detail);
+
+    // 1. Reader closes stdout immediately (before any bytes are read).
+    for args in [
+        &["ls"][..],
+        &["ls", "--json"][..],
+        &["show", "factory-1"][..],
+        &["show", "factory-1", "--json"][..],
+        &["install", "claude"][..],
+    ] {
+        let mut cmd = board_command(&e.home, &e.cwd, &[("BOARD_AGENT", ME)], args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        // Close the read end immediately so the first stdout write hits BrokenPipe.
+        drop(child.stdout.take());
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "immediate close for {args:?}: status={status:?} stderr={err:?}"
+        );
+        assert!(
+            err.is_empty(),
+            "immediate close for {args:?} wrote unexpected stderr: {err:?}"
+        );
+    }
+
+    // 2. Reader consumes the first line and closes stdout mid-stream (like `| head -n 1`).
+    for args in [
+        &["show", "factory-1"][..],
+        &["show", "factory-1", "--json"][..],
+        &["ls", "--limit", "2000"][..],
+        &["ls", "--limit", "2000", "--json"][..],
+    ] {
+        let mut cmd = board_command(&e.home, &e.cwd, &[("BOARD_AGENT", ME)], args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut first_line = String::new();
+        let n = reader.read_line(&mut first_line).unwrap();
+        assert!(n > 0, "expected at least one line from {args:?}");
+        // Close stdout read end while the child still has > 160 KiB left to write.
+        drop(reader);
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "early close for {args:?}: status={status:?} stderr={err:?}"
+        );
+        assert!(
+            err.is_empty(),
+            "early close for {args:?} wrote unexpected stderr: {err:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_propagates_non_broken_pipe_stdout_write_errors() {
+    use std::fs::OpenOptions;
+    use std::process::Stdio;
+
+    let e = env();
+    e.stub
+        .on("GET /v1/tasks", [task_fixture("factory-1", "Task")]);
+
+    for args in [&["ls"][..], &["ls", "--json"][..]] {
+        // `/dev/full` returns `ENOSPC` (`StorageFull`) on write, exercising real non-BrokenPipe
+        // stdout failure propagation (Rust's `std::io::Stdout` intentionally ignores `EBADF`).
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let mut cmd = board_command(&e.home, &e.cwd, &[("BOARD_AGENT", ME)], args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::from(full))
+            .stderr(Stdio::piped());
+        let out = cmd.spawn().unwrap().wait_with_output().unwrap();
+        let err = stderr(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "non-BrokenPipe stdout error for {args:?} must exit 1: stderr={err:?}"
+        );
+        assert!(
+            err.contains("board:"),
+            "expected board error on stderr for {args:?}, got: {err:?}"
+        );
+        assert!(
+            !err.contains("panicked"),
+            "non-BrokenPipe stdout error must not panic for {args:?}: {err:?}"
+        );
+    }
+}
