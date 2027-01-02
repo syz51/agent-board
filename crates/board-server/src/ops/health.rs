@@ -2046,8 +2046,6 @@ pub(crate) struct ScheduleFilter {
 
 #[derive(Debug, Default)]
 struct HostFreshness {
-    /// Newest `reported_at` across `host_health_snapshots` for this host, if any.
-    health_reported_at: Option<i64>,
     /// Newest `reported_at + ttl_secs * 1000` across `host_health_snapshots`, if any.
     health_expiry: Option<i64>,
     /// Latest `devices.heartbeat_at` for this non-revoked device, if any.
@@ -2069,19 +2067,6 @@ impl HostFreshness {
             .is_some_and(|hb| now_ms.saturating_sub(hb) > device_stale_ms);
         snapshot_stale || heartbeat_stale
     }
-
-    /// Latest timestamp at which the host made any contact (schedule report, health snapshot,
-    /// or device heartbeat).
-    fn latest_contact_ms(&self, schedule_reported_ms: i64) -> i64 {
-        let mut latest = schedule_reported_ms;
-        if let Some(h) = self.health_reported_at {
-            latest = latest.max(h);
-        }
-        if let Some(hb) = self.heartbeat_at {
-            latest = latest.max(hb);
-        }
-        latest
-    }
 }
 
 fn load_host_freshness(cx: &Ctx<'_>) -> Result<HashMap<DeviceName, HostFreshness>> {
@@ -2101,12 +2086,6 @@ fn load_host_freshness(cx: &Ctx<'_>) -> Result<HashMap<DeviceName, HostFreshness
         let host: DeviceName = parse_id(&host)?;
         let expiry = reported_at.saturating_add(ttl_secs.saturating_mul(1_000));
         let entry = map.entry(host).or_default();
-        if entry
-            .health_reported_at
-            .is_none_or(|prev| reported_at > prev)
-        {
-            entry.health_reported_at = Some(reported_at);
-        }
         if entry.health_expiry.is_none_or(|prev| expiry > prev) {
             entry.health_expiry = Some(expiry);
         }
@@ -2142,14 +2121,6 @@ fn load_sleepable_hosts(cx: &Ctx<'_>) -> Result<HashSet<DeviceName>> {
 pub(crate) fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapshot>> {
     let freshness = load_host_freshness(cx)?;
     let sleepable_hosts = load_sleepable_hosts(cx)?;
-    load_all_schedules_with_freshness(cx, &freshness, &sleepable_hosts)
-}
-
-fn load_all_schedules_with_freshness(
-    cx: &Ctx<'_>,
-    freshness: &HashMap<DeviceName, HostFreshness>,
-    sleepable_hosts: &HashSet<DeviceName>,
-) -> Result<Vec<ScheduledJobSnapshot>> {
     let now_ms = cx.now_ms();
     let device_stale_ms = cx.s.device_stale_ms();
     let rows: Vec<ScheduledJobSnapshot> = cx
@@ -3858,17 +3829,7 @@ pub(crate) fn sweep_health_feedback(cx: &mut Ctx<'_>) -> Result<HealthFeedbackSw
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    let freshness = load_host_freshness(cx)?;
-    let sleepable_hosts = load_sleepable_hosts(cx)?;
-    let schedules = load_all_schedules_with_freshness(cx, &freshness, &sleepable_hosts)?;
-    let mut host_schedule_reported: HashMap<DeviceName, i64> = HashMap::new();
-    for job in &schedules {
-        let rep = job.reported_at.timestamp_millis();
-        host_schedule_reported
-            .entry(job.host.clone())
-            .and_modify(|prev| *prev = (*prev).max(rep))
-            .or_insert(rep);
-    }
+    let schedules = load_all_schedules(cx)?;
 
     for job in schedules {
         if !job.enabled || job.category == ScheduleCategory::Os {
@@ -3881,28 +3842,17 @@ pub(crate) fn sweep_health_feedback(cx: &mut Ctx<'_>) -> Result<HealthFeedbackSw
         let last_run_ms = job.last_run_at.map(|t| t.timestamp_millis());
         let next_run_ms = job.next_run_at.map(|t| t.timestamp_millis());
         let job_rep_ms = job.reported_at.timestamp_millis();
-        let sched_rep_ms = host_schedule_reported
-            .get(&job.host)
-            .copied()
-            .unwrap_or(job_rep_ms);
-        let confirm_contact_ms = if sleepable_hosts.contains(&job.host) {
-            // Sleepable hosts send wake heartbeats, health snapshots, and other schedule sources
-            // before a given source's post-wake `POST /v1/hosts/{host}/schedules` arrives (and
-            // re-anchors pre-sleep `next_run_at`). Require this job's own schedule report past the
-            // overdue threshold before filing overdue feedback.
-            job_rep_ms
-        } else {
-            freshness
-                .get(&job.host)
-                .map_or(sched_rep_ms, |f| f.latest_contact_ms(sched_rep_ms))
-        };
+        // Require this job's own schedule report past the overdue threshold before filing overdue
+        // feedback on both sleepable and always-on hosts: after a wake or brief network/Tailscale
+        // outage, device heartbeats, health snapshots, and other schedule sources can land before
+        // this source's `POST /v1/hosts/{host}/schedules` refreshes stale pre-outage timestamps.
         let overdue_confirmed_by_contact = effective_schedule_state(
             stored_state,
             job.enabled,
             last_run_ms,
             next_run_ms,
             job.expected_interval_secs,
-            confirm_contact_ms,
+            job_rep_ms,
         ) == ScheduleState::Overdue;
 
         if job.state == ScheduleState::Failing

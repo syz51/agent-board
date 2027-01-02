@@ -3044,8 +3044,49 @@ async fn schedule_feedback_excludes_os_category_and_handles_overdue_online_vs_as
     assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
 
     // Advance 90m (past next_run_at + 15m grace).
-    // Refresh ONLY `mac` health so `mac` is online/reporting while `air` is asleep!
+    // Report `mac`'s still-stalled schedule snapshot while health TTL is transiently expired
+    // (so `upsert_host_schedules` records the post-overdue `reported_at` without filing yet),
+    // then refresh ONLY `mac` health so `mac` is online/reporting while `air` is asleep.
     t.advance(TimeDelta::minutes(90));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "systemd",
+            "jobs": [
+                {
+                    "id": "apt-daily.timer",
+                    "name": "APT daily",
+                    "category": "os",
+                    "enabled": true,
+                    "schedule_human": "Daily",
+                    "schedule_raw": "OnCalendar=daily",
+                    "expected_interval_secs": 86400,
+                    "state": "failing",
+                    "last_run_at": iso(t0 + TimeDelta::minutes(3)),
+                    "last_exit_code": 1,
+                    "run_count": 3,
+                    "last_error": "os timer failed"
+                },
+                {
+                    "id": "online-sync.timer",
+                    "name": "Online sync",
+                    "category": "sync",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "OnCalendar=hourly",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(t0 + TimeDelta::hours(1)),
+                    "last_exit_code": 0,
+                    "run_count": 10
+                }
+            ]
+        })),
+    )
+    .await;
     t.ok(
         "POST",
         "/v1/hosts/mac/health",
@@ -4283,15 +4324,15 @@ async fn sleepable_heartbeating_host_flips_asleep_on_stale_heartbeat_during_heal
 }
 
 #[tokio::test]
-async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
+async fn sweep_health_feedback_requires_schedule_report_after_overdue_threshold() {
     let t = T::with(|c| {
         c.defaults.health_feedback_enabled = true;
         c.defaults.schedule_overdue_feedback = true;
         c.defaults.device_stale_secs = 90;
     });
 
-    // Always-on (non-sleepable) host: overdue filing waits for any post-overdue contact, and a
-    // heartbeat past next_run_at + grace confirms the live host is overdue.
+    // Always-on (non-sleepable) host: overdue filing requires a schedule report for this job
+    // past next_run_at + grace, not merely a heartbeat, health snapshot, or another source.
     let (st, v) = t
         .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "box" })))
         .await;
@@ -4353,8 +4394,8 @@ async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
     );
     assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
 
-    // Once the non-sleepable host makes contact past next_run_at + grace (heartbeat at t0+140s),
-    // the job is confirmed overdue on a live reporting host and DOES file.
+    // Heartbeat, health snapshot, and an unrelated schedule source arriving past next_run_at +
+    // grace must NOT file overdue before `launchd` reports this job's post-threshold state.
     let (st, v) = t
         .as_user(
             "PUT",
@@ -4363,13 +4404,260 @@ async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
         )
         .await;
     assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/box/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/box/schedules",
+            Some(json!({
+                "source": "t3",
+                "jobs": [{
+                    "id": "scheduled-task:sibling",
+                    "name": "sibling",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "{\"type\":\"interval\",\"everyMs\":3600000}",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t.clock.now()),
+                    "next_run_at": iso(t.clock.now() + TimeDelta::hours(1)),
+                    "run_count": 3
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
     let s2 = t.sweep_health_feedback();
+    assert!(
+        s2.filed.is_empty(),
+        "heartbeat/health/other-source contact alone must not file overdue on non-sleepable host: {s2:?}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Once `launchd` reports this job past the overdue threshold (here arriving just before health
+    // refreshes after TTL expiry so `sweep_health_feedback` performs the filing), it DOES file.
+    t.advance(TimeDelta::seconds(310));
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/box/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [{
+                    "id": "com.mtgakb.log-archiver",
+                    "name": "log-archiver",
+                    "category": "maintenance",
+                    "enabled": true,
+                    "schedule_human": "Every 5m",
+                    "schedule_raw": "StartInterval=300",
+                    "expected_interval_secs": 300,
+                    "state": "ok",
+                    "last_run_at": iso(t0 - TimeDelta::seconds(290)),
+                    "next_run_at": iso(t0 + TimeDelta::seconds(10)),
+                    "last_exit_code": 0,
+                    "run_count": 2569
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/box/heartbeat",
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/box/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let s3 = t.sweep_health_feedback();
     assert_eq!(
-        s2.filed.len(),
+        s3.filed.len(),
         1,
-        "online non-sleepable host reporting past overdue must file: {s2:?}"
+        "online non-sleepable host with post-overdue schedule report must file: {s3:?}"
     );
     assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+}
+
+#[tokio::test]
+async fn non_sleepable_host_reconnect_heartbeat_before_schedule_post_does_not_file_overdue() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.schedule_overdue_feedback = true;
+        c.defaults.device_stale_secs = 90;
+    });
+
+    // Always-on (non-sleepable) Linux host (agent-board-1269):
+    // short 2m systemd timers (grace = 120s -> overdue after next_run_at + 120s).
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "worker-linux" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let t0 = t.clock.now();
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/worker-linux/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/worker-linux/heartbeat",
+            Some(json!({ "os": "linux", "arch": "x86_64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/worker-linux/schedules",
+            Some(json!({
+                "source": "systemd",
+                "jobs": [
+                    {
+                        "id": "system:net-watchdog.timer",
+                        "name": "net-watchdog.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 2m",
+                        "schedule_raw": "OnUnitActiveSec=2min",
+                        "expected_interval_secs": 120,
+                        "state": "ok",
+                        "last_run_at": iso(t0),
+                        "next_run_at": iso(t0 + TimeDelta::seconds(120)),
+                        "last_exit_code": 0
+                    },
+                    {
+                        "id": "system:stalled-worker.timer",
+                        "name": "stalled-worker.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 2m",
+                        "schedule_raw": "OnUnitActiveSec=2min",
+                        "expected_interval_secs": 120,
+                        "state": "ok",
+                        "last_run_at": iso(t0),
+                        "next_run_at": iso(t0 + TimeDelta::seconds(120)),
+                        "last_exit_code": 0
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Tailscale outage prevents schedule/heartbeat delivery until t0+271s (31s past the t0+240s
+    // overdue threshold, while the pre-outage 300s health snapshot is still fresh).
+    t.advance(TimeDelta::seconds(271));
+
+    // Device heartbeat lands first upon reconnect, 5s before POST /v1/hosts/worker-linux/schedules.
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/worker-linux/heartbeat",
+            Some(json!({ "os": "linux", "arch": "x86_64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let pre_scheds = t
+        .ok("GET", "/v1/schedules?host=worker-linux", None, None)
+        .await;
+    for job in pre_scheds["jobs"].as_array().unwrap() {
+        assert_eq!(job["host_stale"], false, "{job:?}");
+        assert_eq!(job["host_asleep"], false, "{job:?}");
+        assert_eq!(job["state"], "overdue", "{job:?}");
+    }
+
+    // Even though host_stale is false and now > next_run_at + 120s grace, sweep_health_feedback
+    // must NOT file overdue feedback from the reconnect heartbeat before schedules arrive.
+    let pre_sched_sweep = t.sweep_health_feedback();
+    assert!(
+        pre_sched_sweep.filed.is_empty(),
+        "reconnect heartbeat before post-outage schedule POST must not file overdue: {pre_sched_sweep:?}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // 5s later, the post-reconnect systemd schedule snapshot arrives:
+    // - `net-watchdog.timer` kept firing locally throughout the outage -> recovers to `ok` with 0 feedback
+    // - `stalled-worker.timer` genuinely never ran during the outage -> files 1 overdue feedback item
+    t.advance(TimeDelta::seconds(5));
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/worker-linux/schedules",
+            Some(json!({
+                "source": "systemd",
+                "jobs": [
+                    {
+                        "id": "system:net-watchdog.timer",
+                        "name": "net-watchdog.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 2m",
+                        "schedule_raw": "OnUnitActiveSec=2min",
+                        "expected_interval_secs": 120,
+                        "state": "ok",
+                        "last_run_at": iso(t0 + TimeDelta::seconds(240)),
+                        "next_run_at": iso(t0 + TimeDelta::seconds(360)),
+                        "last_exit_code": 0
+                    },
+                    {
+                        "id": "system:stalled-worker.timer",
+                        "name": "stalled-worker.timer",
+                        "category": "monitoring",
+                        "enabled": true,
+                        "schedule_human": "Every 2m",
+                        "schedule_raw": "OnUnitActiveSec=2min",
+                        "expected_interval_secs": 120,
+                        "state": "ok",
+                        "last_run_at": iso(t0),
+                        "next_run_at": iso(t0 + TimeDelta::seconds(120)),
+                        "last_exit_code": 0
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let post_sched_sweep = t.sweep_health_feedback();
+    assert!(post_sched_sweep.filed.is_empty(), "{post_sched_sweep:?}");
+    let items = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(
+        items[0]["feedback"]["signature"],
+        "schedule:worker-linux:systemd:system:stalled-worker.timer"
+    );
 }
 
 #[tokio::test]
