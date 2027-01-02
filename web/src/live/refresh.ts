@@ -113,6 +113,10 @@ export function tagsForEvent(event: BoardEvent): string[] {
     case "scheduler_policy_updated":
       out.push(tags.scheduler, tags.health);
       break;
+    case "usage_bucket_deleted":
+    case "usage_reserve_updated":
+      out.push(tags.usage, tags.health, tags.scheduler);
+      break;
     case "host_health_updated":
       out.push(tags.health);
       break;

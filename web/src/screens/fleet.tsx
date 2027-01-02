@@ -5,6 +5,7 @@ import { type ApiFailure, api } from "@/api/client.ts";
 import type {
   AutotuneDecision,
   AutotuneMode,
+  DeleteUsageBucketResponse,
   DeviceEntry,
   DeviceRole,
   DeviceStatus,
@@ -37,6 +38,7 @@ import {
   SectionTitle,
   useTitle,
 } from "@/ui/common.tsx";
+import { ConfirmDialog } from "@/ui/confirm.tsx";
 import { FilterSelect } from "@/ui/filters.tsx";
 
 const fleetRoute = getRouteApi("/fleet");
@@ -781,7 +783,25 @@ const USAGE_FRESH_MS = 30 * 60 * 1000;
 const PACE_DAY_MS = 24 * 60 * 60 * 1000;
 const PACE_NEAR_POINTS = 2.0;
 
+export function useDeleteUsageBucket() {
+  const queryClient = useQueryClient();
+  return useMutation<DeleteUsageBucketResponse, ApiFailure, { provider: string; account: string }>({
+    mutationFn: fetching(({ provider, account }: { provider: string; account: string }) =>
+      api.deleteUsageBucket(provider, account),
+    ),
+    onSuccess(_deleted, { provider, account }) {
+      queryClient.setQueryData<UsageBucket[]>(queries.usageBuckets().queryKey, (prev) =>
+        prev?.filter((b) => !(b.provider === provider && b.account === account)),
+      );
+      void invalidateTags(queryClient, [tags.usage, tags.health, tags.scheduler]);
+    },
+  });
+}
+
 export function QuotaBucketCard({ bucket, now }: { bucket: UsageBucket; now: number }) {
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const deleteMutation = useDeleteUsageBucket();
+  const bucketLabel = `${bucket.provider}/${bucket.account}`;
   const five = bucket.five_hour;
   const week = bucket.seven_day;
   const pace = bucket.pace;
@@ -838,11 +858,9 @@ export function QuotaBucketCard({ bucket, now }: { bucket: UsageBucket; now: num
 
   return (
     <article className="grid content-start gap-3 rounded-lg border bg-card p-4">
-      <header className="flex flex-wrap items-baseline justify-between gap-2">
+      <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <h3 className="ident text-sm font-semibold text-foreground">
-            {bucket.provider}/{bucket.account}
-          </h3>
+          <h3 className="ident text-sm font-semibold text-foreground">{bucketLabel}</h3>
           {hardBreached && (
             <Badge variant="bad" shape="tag">
               Hard line
@@ -864,17 +882,36 @@ export function QuotaBucketCard({ bucket, now }: { bucket: UsageBucket; now: num
             </Badge>
           )}
         </div>
-        <span className="text-xs text-muted-foreground">
-          {bucket.read_at ? (
-            <>
-              read <RelTime at={bucket.read_at} />
-              {bucket.device ? ` by ${bucket.device}` : ""}
-            </>
-          ) : (
-            "reserve only"
-          )}
-        </span>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <span className="text-xs text-muted-foreground">
+            {bucket.read_at ? (
+              <>
+                read <RelTime at={bucket.read_at} />
+                {bucket.device ? ` by ${bucket.device}` : ""}
+              </>
+            ) : (
+              "reserve only"
+            )}
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={deleteMutation.isPending}
+            aria-busy={deleteMutation.isPending}
+            aria-label={`Delete ${bucketLabel}`}
+            title={`Delete usage bucket ${bucketLabel}`}
+            onClick={() => {
+              deleteMutation.reset();
+              setConfirmingDelete(true);
+            }}
+          >
+            {deleteMutation.isPending ? "Deleting…" : "Delete"}
+          </Button>
+        </div>
       </header>
+
+      {deleteMutation.error && <ErrorNotice error={deleteMutation.error} compact />}
 
       {five && (
         <div className="grid gap-1">
@@ -975,6 +1012,27 @@ export function QuotaBucketCard({ bucket, now }: { bucket: UsageBucket; now: num
           {pace && !weekActive && <span>Week reset · awaiting reading</span>}
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmingDelete}
+        title={
+          <>
+            Delete usage bucket <span className="ident">{bucketLabel}</span>?
+          </>
+        }
+        confirmLabel="Delete bucket"
+        onConfirm={() => {
+          setConfirmingDelete(false);
+          deleteMutation.mutate({ provider: bucket.provider, account: bucket.account });
+        }}
+        onCancel={() => setConfirmingDelete(false)}
+      >
+        <p>
+          Removes stored quota readings, weekly pace anchors, and samples for{" "}
+          <span className="ident">{bucketLabel}</span>. If a daemon still reports for this bucket,
+          it will reappear on its next reading.
+        </p>
+      </ConfirmDialog>
     </article>
   );
 }

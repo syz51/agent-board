@@ -264,6 +264,8 @@ export function createApi(
     updateDevice,
     setDeviceDrain: (name: string, drain: boolean) => updateDevice(name, { drain }),
     usageBuckets: () => get("/v1/usage/buckets", array(s.usageBucket)),
+    deleteUsageBucket: (provider: string, account: string) =>
+      request("DELETE", `/v1/usage/${seg(provider)}/${seg(account)}`, s.deleteUsageBucketResponse),
     schedulerStats: (params: { days?: number; board?: string; policy_version?: string } = {}) =>
       get(`/v1/stats/scheduler${query(params)}`, s.schedulerStats),
     schedulerPolicy: (history = false) =>

@@ -942,4 +942,69 @@ describe("api client parsing", () => {
       ["PATCH", "/v1/boards/factory", '{"status":"active"}'],
     ]);
   });
+
+  test("deletes a usage bucket, encodes path segments, defaults omitted counts, and surfaces errors", async () => {
+    const { api, calls } = fakeFetch((url, init) => {
+      if (url === "/v1/usage/anthropic/default" && init?.method === "DELETE") {
+        return json({
+          provider: "anthropic",
+          account: "default",
+          deleted_anchors: 2,
+          deleted_samples: 14,
+        });
+      }
+      if (url === "/v1/usage/my%20provider/acct%2F1" && init?.method === "DELETE") {
+        return json({
+          provider: "my provider",
+          account: "acct/1",
+        });
+      }
+      return json(
+        {
+          code: "forbidden",
+          message: "only the user may delete usage buckets",
+          next: "sign in via Tailscale",
+        },
+        403,
+      );
+    });
+
+    const full = await api.deleteUsageBucket("anthropic", "default");
+    expect(full).toEqual({
+      provider: "anthropic",
+      account: "default",
+      deleted_anchors: 2,
+      deleted_samples: 14,
+    });
+
+    const minimal = await api.deleteUsageBucket("my provider", "acct/1");
+    expect(minimal).toEqual({
+      provider: "my provider",
+      account: "acct/1",
+      deleted_anchors: 0,
+      deleted_samples: 0,
+    });
+
+    expect(calls.map((c) => [c.init?.method, c.url, c.init?.body])).toEqual([
+      ["DELETE", "/v1/usage/anthropic/default", undefined],
+      ["DELETE", "/v1/usage/my%20provider/acct%2F1", undefined],
+    ]);
+    expect(calls[0]?.init?.credentials).toBe("same-origin");
+    expect(Object.keys(calls[0]?.init?.headers ?? {})).toEqual(["accept"]);
+
+    const forbidden = await failure(api.deleteUsageBucket("openai", "default"));
+    expect(forbidden).toMatchObject({
+      status: 403,
+      code: "forbidden",
+      message: "only the user may delete usage buckets",
+      next: "sign in via Tailscale",
+    });
+
+    const bad = fakeFetch(() =>
+      json({ provider: "anthropic", account: "default", deleted_anchors: "2" }),
+    );
+    expect((await failure(bad.api.deleteUsageBucket("anthropic", "default"))).message).toContain(
+      "deleted_anchors: expected an integer",
+    );
+  });
 });

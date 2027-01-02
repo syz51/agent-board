@@ -8,6 +8,7 @@ import type {
   Board,
   BoardEvent,
   CancelRunResponse,
+  DeleteUsageBucketResponse,
   DeviceEntry,
   EventsPage,
   Handoff,
@@ -351,6 +352,35 @@ export class DevState {
 
   usageBuckets(): UsageBucket[] {
     return this.data.usageBuckets;
+  }
+
+  deleteUsageBucket(provider: string, account: string): DeleteUsageBucketResponse {
+    const idx = this.data.usageBuckets.findIndex(
+      (b) => b.provider === provider && b.account === account,
+    );
+    if (idx === -1) {
+      throw new DevApiError(
+        404,
+        "not_found",
+        `usage bucket ${provider}/${account} not found`,
+        "refresh the page to view current usage buckets",
+      );
+    }
+    this.data.usageBuckets.splice(idx, 1);
+    this.data.healthOverview = {
+      ...this.data.healthOverview,
+      usage_buckets: [...this.data.usageBuckets],
+    };
+    const deleted_anchors = 1;
+    const deleted_samples = 6;
+    this.emit({
+      board: null,
+      actor: "user",
+      type: "usage_bucket_deleted",
+      task: null,
+      payload: { provider, account, deleted_anchors, deleted_samples },
+    });
+    return { provider, account, deleted_anchors, deleted_samples };
   }
 
   schedulerPolicy(): SchedulerPolicyResponse {
