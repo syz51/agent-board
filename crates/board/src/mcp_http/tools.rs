@@ -16,7 +16,8 @@ use board_proto::{
     CreateTask, DeployMode, DeviceEntry, DeviceName, DeviceRole, NoteKind, Priority,
     RESOLUTION_REASON_CHARS_MAX, RankTasks, RegisterAgent, ResolutionKind, ResolveFeedback,
     ResourceWeight, Run, RunFilter, RunId, RunKind, RunOrigin, RunState, Runtime, SteerRunRequest,
-    TaskAffinity, TaskId, TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageReserve,
+    TaskAffinity, TaskId, TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageBucket,
+    UsageReserve,
 };
 use chrono::Utc;
 use rmcp::model::{
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::client::{Client, ErrorsQuery, TaskQuery};
+use crate::client::{Client, ErrorsQuery, TaskQuery, is_endpoint_unsupported};
 use crate::host_tools::{
     self, HostProjectsListArgs, HostSessionLaunchArgs, HostSessionReadArgs, HostSessionSendArgs,
     HostSessionStatusFilter, HostSessionsListArgs,
@@ -363,7 +364,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "usage_status",
         title: "Usage Status",
-        description: "Show current 5-hour and weekly Antigravity usage quota, reserve, pace, and per-board allowed concurrency.",
+        description: "Show current 5-hour and weekly usage quota, reserve, pace, staleness, and per-board allowed concurrency across all reported provider/account buckets.",
         safety: ToolSafety::ReadOnly,
         params: Vec::new,
     },
@@ -1566,12 +1567,9 @@ impl FleetMcp {
             }
             "usage_status" => {
                 let _: EmptyArgs = parse(name, args)?;
-                let (usage, reserve, boards) = tokio::try_join!(
-                    self.user_client.usage(),
-                    self.user_client.usage_reserve(),
-                    self.user_client.boards()
-                )?;
-                Ok(render_usage_summary(usage.as_ref(), &reserve, &boards, now))
+                let (usage_state, boards) =
+                    tokio::try_join!(self.fetch_usage_state(), self.user_client.boards())?;
+                Ok(render_usage_summary(&usage_state, &boards, now))
             }
             "stats_show" => {
                 let a: StatsShowArgs = parse(name, args)?;
@@ -2124,29 +2122,50 @@ impl FleetMcp {
         Ok(format!("device {device}: {summary}"))
     }
 
+    async fn fetch_legacy_usage(&self) -> Result<UsageSnapshot> {
+        let (usage, reserve) = tokio::try_join!(self.user_client.usage(), async {
+            match self.user_client.usage_reserve().await {
+                Ok(r) => Ok(r),
+                Err(err) if is_endpoint_unsupported(&err) => Ok(UsageReserve {
+                    reserve: None,
+                    until: None,
+                    previous: None,
+                }),
+                Err(err) => Err(err),
+            }
+        })?;
+        Ok(UsageSnapshot::Legacy {
+            usage: usage.map(Box::new),
+            reserve,
+        })
+    }
+
+    async fn fetch_usage_state(&self) -> Result<UsageSnapshot> {
+        match self.user_client.list_usage_buckets().await {
+            Ok(buckets) if !buckets.is_empty() => Ok(UsageSnapshot::Buckets(buckets)),
+            Ok(_) => self.fetch_legacy_usage().await,
+            Err(err) if is_endpoint_unsupported(&err) => self.fetch_legacy_usage().await,
+            Err(err) => Err(err),
+        }
+    }
+
     async fn fleet_overview(&self, now: Timestamp) -> Result<String> {
         let active_filter = RunFilter {
             active: Some(true),
             limit: Some(50),
             ..RunFilter::default()
         };
-        let (boards, asks, devices, runs, usage, reserve) = tokio::try_join!(
+        let (boards, asks, devices, runs, usage_state) = tokio::try_join!(
             self.user_client.boards(),
             self.user_client.asks(Some("open"), None, Some(20)),
             self.user_client.list_devices(),
             self.user_client.list_runs(&active_filter),
-            self.user_client.usage(),
-            self.user_client.usage_reserve()
+            self.fetch_usage_state()
         )?;
 
         let mut out = String::new();
         out.push_str("## Usage\n");
-        out.push_str(&render_usage_compact(
-            usage.as_ref(),
-            &reserve,
-            &boards,
-            now,
-        ));
+        out.push_str(&render_usage_compact(&usage_state, &boards, now));
         out.push_str("\n\n## Devices\n");
         out.push_str(&render_devices_compact(&devices));
         out.push_str("\n\n## Open Asks\n");
@@ -2276,16 +2295,58 @@ fn render_devices_compact(devices: &[DeviceEntry]) -> String {
         .join("\n")
 }
 
-fn render_usage_compact(
+enum UsageSnapshot {
+    Buckets(Vec<UsageBucket>),
+    Legacy {
+        usage: Option<Box<Usage>>,
+        reserve: UsageReserve,
+    },
+}
+
+fn bucket_reserve(bucket: &UsageBucket) -> UsageReserve {
+    UsageReserve {
+        reserve: bucket.reserve.or_else(|| bucket.pace.map(|p| p.reserve)),
+        until: bucket.reserve_until,
+        previous: bucket.reserve_prev,
+    }
+}
+
+fn render_usage_compact(snapshot: &UsageSnapshot, boards: &[Board], now: Timestamp) -> String {
+    match snapshot {
+        UsageSnapshot::Buckets(buckets) => {
+            if buckets.is_empty() {
+                return "no usage reading".to_owned();
+            }
+            buckets
+                .iter()
+                .map(|b| {
+                    let label = format!("{}/{}", b.provider, b.account);
+                    let usage = b.as_usage();
+                    let reserve = bucket_reserve(b);
+                    render_usage_compact_entry(Some(&label), usage.as_ref(), &reserve, boards, now)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        UsageSnapshot::Legacy { usage, reserve } => {
+            render_usage_compact_entry(None, usage.as_deref(), reserve, boards, now)
+        }
+    }
+}
+
+fn render_usage_compact_entry(
+    label: Option<&str>,
     usage: Option<&Usage>,
     reserve: &UsageReserve,
     boards: &[Board],
     now: Timestamp,
 ) -> String {
+    let prefix = label.map(|l| format!("{l}: ")).unwrap_or_default();
+    let indent = if label.is_some() { "  " } else { "" };
     let Some(u) = usage else {
         return match reserve.reserve {
-            Some(r) => format!("no usage reading · reserve {r:.1}%"),
-            None => "no usage reading".to_owned(),
+            Some(r) => format!("{prefix}no usage reading · reserve {r:.1}%"),
+            None => format!("{prefix}no usage reading"),
         };
     };
     let mut parts: Vec<String> = u
@@ -2300,12 +2361,22 @@ fn render_usage_compact(
             None => format!("{} {:.0}%", kind.label(), w.percent.floor()),
         })
         .collect();
-    if let Some(r) = reserve.reserve {
+    if let Some(r) = reserve.reserve.or_else(|| u.pace.map(|p| p.reserve)) {
         parts.push(format!("reserve {r:.1}%"));
+    }
+    if let Some(p) = u.pace_at(now) {
+        if now >= p.next_day() {
+            parts.push(format!("pace hard line {:.1}%", p.hard_line()));
+        } else {
+            parts.push(format!(
+                "pace {:.1}%->{:.1}% (proj {:.1}%)",
+                p.anchor, p.line, p.projected
+            ));
+        }
     }
     let stale = if u.fresh(now) { "" } else { " stale" };
     parts.push(format!("read {}{stale}", render::ago_at(u.read_at, now)));
-    let mut out = parts.join(" · ");
+    let mut out = format!("{prefix}{}", parts.join(" · "));
     let held: Vec<String> = boards
         .iter()
         .filter(|b| b.status != BoardStatus::Closed)
@@ -2315,10 +2386,10 @@ fn render_usage_compact(
         })
         .collect();
     if !held.is_empty() {
-        let _ = write!(out, "\nheld: {}", held.join(", "));
+        let _ = write!(out, "\n{indent}held: {}", held.join(", "));
     }
     if u.hard_since(now).is_some() {
-        out.push_str("\nhard line reached: board agents halted");
+        let _ = write!(out, "\n{indent}hard line reached: board agents halted");
     }
     out
 }
@@ -2605,12 +2676,39 @@ fn render_updates(updates: &board_proto::Updates, now: Timestamp) -> String {
 }
 
 fn render_usage_summary(
-    usage: Option<&board_proto::Usage>,
-    reserve: &board_proto::UsageReserve,
+    snapshot: &UsageSnapshot,
     boards: &[board_proto::Board],
     now: Timestamp,
 ) -> String {
-    render::usage(usage, reserve, boards, now)
+    match snapshot {
+        UsageSnapshot::Buckets(buckets) => {
+            if buckets.is_empty() {
+                let empty_reserve = UsageReserve {
+                    reserve: None,
+                    until: None,
+                    previous: None,
+                };
+                return render::usage(None, &empty_reserve, boards, now);
+            }
+            buckets
+                .iter()
+                .map(|b| {
+                    let usage = b.as_usage();
+                    let reserve = bucket_reserve(b);
+                    format!(
+                        "## {}/{}\n{}",
+                        b.provider,
+                        b.account,
+                        render::usage(usage.as_ref(), &reserve, boards, now)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+        UsageSnapshot::Legacy { usage, reserve } => {
+            render::usage(usage.as_deref(), reserve, boards, now)
+        }
+    }
 }
 
 fn refuse_unknown_args(name: &str, args: &Value) -> Result<()> {
@@ -4105,5 +4203,153 @@ mod tests {
         let pw: PrWatchToolArgs = parse("pr_watch", json!({"action": "list"})).unwrap();
         assert_eq!(pw.action, Some(PrWatchAction::List));
         assert!(parse::<PrWatchToolArgs>("pr_watch", json!({"action": "unknown"})).is_err());
+    }
+
+    #[test]
+    fn render_usage_buckets_compact_and_summary_cover_multi_provider_pace_staleness_and_holds() {
+        let now: Timestamp = "2027-01-02T12:00:00Z".parse().unwrap();
+        let next_day: Timestamp = "2027-01-03T00:00:00Z".parse().unwrap();
+        let week_reset: Timestamp = "2027-01-08T00:00:00Z".parse().unwrap();
+        let five_reset: Timestamp = "2027-01-02T15:00:00Z".parse().unwrap();
+
+        let demo_board = Board {
+            slug: "demo".parse().unwrap(),
+            title: "Demo".to_owned(),
+            goal: String::new(),
+            status: BoardStatus::Active,
+            temporary: false,
+            repos: Vec::new(),
+            autopilot: true,
+            parallel_tasks: 2,
+            parallel_tasks_until: None,
+            parallel_tasks_prev: None,
+            usage_stop_at: 80,
+            usage_stop_at_until: None,
+            usage_stop_at_prev: None,
+            reserve_exempt: false,
+            verdict_judges: true,
+            goal_review_every_secs: None,
+            kind: board_proto::BoardKind::Project,
+            curate_every_secs: None,
+            deploy_mode: DeployMode::Manual,
+            requires: Vec::new(),
+            coordinator: None,
+            dispatch: board_proto::Dispatch::Daemon,
+            home_devices: Vec::new(),
+            counts: board_proto::StatusCounts::default(),
+            open_asks: 0,
+            paused_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let antigravity = UsageBucket {
+            provider: "antigravity".to_owned(),
+            account: "default".to_owned(),
+            five_hour: Some(board_proto::UsageWindow {
+                percent: 82.0,
+                resets_at: Some(five_reset),
+            }),
+            seven_day: Some(board_proto::UsageWindow {
+                percent: 45.0,
+                resets_at: Some(week_reset),
+            }),
+            read_at: Some(now - chrono::TimeDelta::minutes(2)),
+            device: Some("mac-runner".parse().unwrap()),
+            reserve: Some(10.0),
+            pace: Some(board_proto::UsagePace {
+                reserve: 10.0,
+                day_start: next_day - chrono::TimeDelta::days(1),
+                anchor: 36.0,
+                line: 46.8,
+                projected: 49.5,
+                hard_since: None,
+            }),
+            reserve_until: None,
+            reserve_prev: None,
+        };
+        let openai_stale = UsageBucket {
+            provider: "openai".to_owned(),
+            account: "default".to_owned(),
+            five_hour: Some(board_proto::UsageWindow {
+                percent: 18.0,
+                resets_at: Some(five_reset),
+            }),
+            seven_day: Some(board_proto::UsageWindow {
+                percent: 25.0,
+                resets_at: Some(week_reset),
+            }),
+            read_at: Some(now - chrono::TimeDelta::minutes(35)),
+            device: Some("mac-runner".parse().unwrap()),
+            reserve: None,
+            pace: None,
+            reserve_until: None,
+            reserve_prev: None,
+        };
+        let reserve_only = UsageBucket {
+            provider: "gemini".to_owned(),
+            account: "work".to_owned(),
+            five_hour: None,
+            seven_day: None,
+            read_at: None,
+            device: None,
+            reserve: Some(15.0),
+            pace: None,
+            reserve_until: None,
+            reserve_prev: None,
+        };
+
+        let snap = UsageSnapshot::Buckets(vec![antigravity, reserve_only, openai_stale]);
+        let compact = render_usage_compact(&snap, std::slice::from_ref(&demo_board), now);
+        assert!(
+            compact.contains(
+                "antigravity/default: 5h 82% (resets 01-02 15:00Z) · week 45% (resets 01-08 00:00Z) · reserve 10.0% · pace 36.0%->46.8% (proj 49.5%) · read 2m ago\n  held: demo (5h>=80%)"
+            ),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("gemini/work: no usage reading · reserve 15.0%"),
+            "{compact}"
+        );
+        assert!(
+            compact.contains(
+                "openai/default: 5h 18% (resets 01-02 15:00Z) · week 25% (resets 01-08 00:00Z) · read 35m ago stale"
+            ),
+            "{compact}"
+        );
+
+        let detailed = render_usage_summary(&snap, std::slice::from_ref(&demo_board), now);
+        assert!(detailed.contains("## antigravity/default\n"), "{detailed}");
+        assert!(
+            detailed.contains("starting no new task: demo (5h >= 80%)"),
+            "{detailed}"
+        );
+        assert!(detailed.contains("pace: reserve 10.0%"), "{detailed}");
+        assert!(
+            detailed.contains("tasks at once by pace: demo"),
+            "{detailed}"
+        );
+        assert!(
+            detailed.contains("## gemini/work\nno usage reading yet"),
+            "{detailed}"
+        );
+        assert!(
+            detailed.contains("pace: reserve 15.0% set; it applies from the first reading"),
+            "{detailed}"
+        );
+        assert!(detailed.contains("## openai/default\n"), "{detailed}");
+        assert!(
+            detailed.contains("read 35m ago by mac-runner (stale: it holds no board)"),
+            "{detailed}"
+        );
+
+        // usage_status tool description covers all provider/account buckets.
+        let usage_tool = tools()
+            .into_iter()
+            .find(|t| t.name == "usage_status")
+            .unwrap();
+        let desc = usage_tool.description.as_deref().unwrap_or("");
+        assert!(desc.contains("provider/account buckets"), "{desc}");
+        assert!(!desc.contains("Antigravity"), "{desc}");
     }
 }
