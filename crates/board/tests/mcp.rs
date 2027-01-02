@@ -39,12 +39,26 @@ impl Mcp {
         t3_thread: Option<&str>,
         token: &str,
     ) -> Self {
+        Self::spawn_with_env(home, cwd, args, t3_thread, token, &[])
+    }
+
+    fn spawn_with_env(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        args: &[&str],
+        t3_thread: Option<&str>,
+        token: &str,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_board"));
         command.args(args).arg("mcp");
         match t3_thread {
             Some(thread) => command.env("T3CODE_THREAD_ID", thread),
             None => command.env_remove("T3CODE_THREAD_ID"),
         };
+        for &(k, v) in extra_env {
+            command.env(k, v);
+        }
         let mut child = command
             .current_dir(cwd)
             .env("BOARD_HOME", home)
@@ -4685,4 +4699,197 @@ fn mcp_task_update_sets_clears_preserves_and_refuses_parent_end_to_end() {
     });
 
     server_handle.abort();
+}
+
+#[test]
+fn mcp_board_status_and_task_show_recover_from_stalled_connections_on_fresh_retry() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let stall_cutoff = Arc::new(AtomicUsize::new(1));
+    let stalled_hits = Arc::new(AtomicUsize::new(0));
+
+    let agent_body = serde_json::to_string(&agent_fixture(
+        "t3:thread-1",
+        DEVICE,
+        board_proto::AgentState::Running,
+    ))
+    .unwrap();
+    let board_body = serde_json::to_string(&board_fixture("factory", &[])).unwrap();
+    let boards_body = format!("[{board_body}]");
+    let agents_body = format!("[{agent_body}]");
+    let detail_body = serde_json::to_string(&TaskDetail {
+        task: task_fixture("factory-12", "Recovered after stale socket"),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    })
+    .unwrap();
+
+    let stop_bg = Arc::clone(&stop);
+    let conn_bg = Arc::clone(&conn_count);
+    let cutoff_bg = Arc::clone(&stall_cutoff);
+    let stalled_bg = Arc::clone(&stalled_hits);
+    let server = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let conn_id = conn_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    let stop_conn = Arc::clone(&stop_bg);
+                    let cutoff_conn = Arc::clone(&cutoff_bg);
+                    let stalled_conn = Arc::clone(&stalled_bg);
+                    let agent_body = agent_body.clone();
+                    let board_body = board_body.clone();
+                    let boards_body = boards_body.clone();
+                    let agents_body = agents_body.clone();
+                    let detail_body = detail_body.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        loop {
+                            let mut buf = [0u8; 4096];
+                            let n = match stream.read(&mut buf) {
+                                Ok(0) => return,
+                                Ok(n) => n,
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    if stop_conn.load(Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                Err(_) => return,
+                            };
+                            if conn_id <= cutoff_conn.load(Ordering::SeqCst) {
+                                stalled_conn.fetch_add(1, Ordering::SeqCst);
+                                // Hold the socket open silently (no response, no RST) until
+                                // the test finishes, reproducing a half-open Tailscale socket.
+                                while !stop_conn.load(Ordering::SeqCst) {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                                return;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("");
+                            let body = if path.starts_with("/v1/agents/t3") {
+                                agent_body.as_str()
+                            } else if path == "/v1/boards" {
+                                boards_body.as_str()
+                            } else if path == "/v1/boards/factory" {
+                                board_body.as_str()
+                            } else if path.starts_with("/v1/agents?") {
+                                agents_body.as_str()
+                            } else if path.starts_with("/v1/tasks/factory-12") {
+                                detail_body.as_str()
+                            } else if path.starts_with("/v1/tasks") {
+                                "[]"
+                            } else {
+                                "{}"
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            if stream.write_all(resp.as_bytes()).is_err() {
+                                return;
+                            }
+                            let _ = stream.flush();
+                        }
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_for(dir.path(), &format!("http://{addr}"));
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut mcp = Mcp::spawn_with_env(
+        &home,
+        &cwd,
+        &[],
+        Some("thread-1"),
+        TOKEN,
+        &[("BOARD_MCP_READ_ATTEMPT_TIMEOUT_MS", "150")],
+    );
+    let _init = mcp.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0.1"}
+        }),
+    );
+
+    // 1. Turn-1 `board_status`: connection #1 stalls silently on the first GET; MCP client
+    //    times out at 150ms, resets the pool, and recovers automatically on fresh connection #2.
+    let status = mcp.call(2, "board_status", json!({"board": "factory"}));
+    assert_ne!(
+        status["isError"], true,
+        "board_status must recover: {status}"
+    );
+    assert!(
+        text(&status).contains("factory"),
+        "expected board_status text, got: {status}"
+    );
+    let after_status_conns = conn_count.load(Ordering::SeqCst);
+    assert!(
+        after_status_conns >= 2,
+        "expected fresh retry connection for board_status, got {after_status_conns}"
+    );
+    assert_eq!(stalled_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Subsequent `task_show` over a pooled connection that silently died while idle:
+    //    stall every connection established so far, then verify `task_show` evicts the stale
+    //    pool and recovers automatically on a fresh connection.
+    stall_cutoff.store(after_status_conns, Ordering::SeqCst);
+    let shown = mcp.call(3, "task_show", json!({"id": "factory-12"}));
+    assert_ne!(shown["isError"], true, "task_show must recover: {shown}");
+    assert!(
+        text(&shown).contains("Recovered after stale socket"),
+        "expected task_show body, got: {shown}"
+    );
+    assert!(
+        conn_count.load(Ordering::SeqCst) > after_status_conns,
+        "expected fresh retry connection for task_show"
+    );
+    assert_eq!(stalled_hits.load(Ordering::SeqCst), 2);
+
+    drop(mcp);
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
 }

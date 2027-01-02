@@ -547,6 +547,13 @@ fn is_connect_timeout_error(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether `err` is a non-connect request or response timeout (`is_timeout_error(err)` and not
+/// a connect/DNS timeout), e.g. a half-open pooled socket after sleep/wake or a transient
+/// tailnet stall after TCP/TLS connection establishment.
+fn is_read_timeout_error(err: &anyhow::Error) -> bool {
+    is_timeout_error(err) && !is_connect_timeout_error(err)
+}
+
 /// Whether `deadline` (if set) leaves strictly more than `delay` remaining for a retry.
 fn has_retry_budget(delay: Duration, deadline: Option<tokio::time::Instant>) -> bool {
     deadline.is_none_or(|d| d.saturating_duration_since(tokio::time::Instant::now()) > delay)
@@ -920,9 +927,19 @@ pub const SURFACE_TASK_TIMEOUT: Duration = Duration::from_secs(DEVICE_RPC_TIMEOU
 /// where safe), as it does for a few seconds while the server restarts.
 pub const READ_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(1), Duration::from_secs(2)];
 
-/// Default TCP+TLS connect timeout for [`Client::new`]. Capped below [`REQUEST_TIMEOUT`] so
-/// a stalled connect leaves time within the overall request deadline for a bounded retry.
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default TCP+TLS connect timeout for [`Client::new`]. Kept short enough relative to
+/// [`REQUEST_TIMEOUT`] (20s) that a stalled initial/wake connect over Tailscale fails fast
+/// and retries on a fresh connection well within the overall request deadline.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-attempt timeout cap for safe, idempotent `GET` requests (`Retry::Unanswered`) when
+/// read-timeout retries are enabled and the caller configured a longer overall `timeout`.
+/// Strictly greater than [`DEFAULT_CONNECT_TIMEOUT`] so connect timeouts fire and classify
+/// first, while leaving ample remaining budget within [`REQUEST_TIMEOUT`] (20s) to evict a
+/// stale/half-open pooled socket (such as after macOS sleep, where monotonic clocks pause)
+/// and retry on a fresh TCP+TLS connection. Only applied while read-timeout retries remain;
+/// the final attempt gets the full remaining deadline.
+pub const READ_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The pauses before each repeat of a request whose DNS lookup or connection failed fast
 /// before any HTTP bytes were sent (`(is_connect() || is_dns()) && !is_timeout()`, safe for
@@ -938,14 +955,25 @@ pub const CONNECT_RETRY_DELAYS: &[Duration] = &[
 /// one retry within the client's overall request deadline.
 pub const CONNECT_TIMEOUT_RETRY_DELAYS: &[Duration] = &[Duration::from_millis(200)];
 
+/// The pause before repeating a safe, idempotent `GET` request (`Retry::Unanswered`) on a
+/// fresh connection after a non-connect per-attempt timeout, within the client's overall
+/// `timeout` deadline.
+pub const READ_TIMEOUT_RETRY_DELAYS: &[Duration] = &[Duration::from_millis(200)];
+
 /// The pauses before each repeat of a safe/idempotent request that failed with a transient
 /// `SendRequest` connection error (e.g. a stale pooled keep-alive socket reset by peer).
 /// The first repeat is immediate so an evicted dead socket adds no artificial latency.
 pub const STALE_SEND_RETRY_DELAYS: &[Duration] = &[Duration::ZERO, Duration::from_millis(50)];
 
 /// How long an idle connection stays in [`Client`]'s pool before it is dropped proactively,
-/// staying under common reverse-proxy and Tailscale idle timeouts (60-75s).
+/// staying under common reverse-proxy and Tailscale idle timeouts (60-75s). Enforced both by
+/// hyper's monotonic pool timer and by [`HttpPool`]'s wall-clock idle check (so macOS sleep,
+/// which pauses monotonic `Instant`, still evicts stale sockets on wake).
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// TCP keep-alive probe interval for [`Client`]'s TCP connections, matching the hook relay
+/// (`relay.rs`) so half-open sockets over Tailscale/NAT are detected proactively.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 /// Which failed answers a request is sent again after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -988,11 +1016,147 @@ impl Retry {
     fn allows_body_retry(self) -> bool {
         matches!(self, Self::Unanswered | Self::Idempotent)
     }
+
+    fn allows_timeout_retry(self) -> bool {
+        matches!(self, Self::Unanswered)
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // wall-clock boundary for sleep/idle pool eviction
+fn system_wall_clock() -> std::time::SystemTime {
+    std::time::SystemTime::now()
+}
+
+type HttpRebuildFn = std::sync::Arc<dyn Fn() -> Result<reqwest::Client> + Send + Sync>;
+type WallClockFn = std::sync::Arc<dyn Fn() -> std::time::SystemTime + Send + Sync>;
+
+struct PoolState {
+    http: reqwest::Client,
+    generation: u64,
+    last_activity: Option<std::time::SystemTime>,
+}
+
+/// Shared HTTP client pool with wall-clock idle eviction and timeout-triggered reset.
+///
+/// On macOS, monotonic `Instant` (`mach_absolute_time`) pauses during system sleep, so
+/// `hyper`'s monotonic `pool_idle_timeout` does not notice that pooled sockets died while the
+/// laptop slept. Tracking wall-clock `last_activity` and rebuilding the underlying
+/// `reqwest::Client` evicts every dead socket before the next request or before a timeout
+/// retry, ensuring a guaranteed fresh TCP+TLS connection across cloned `Client` handles.
+struct HttpPool {
+    state: std::sync::Mutex<PoolState>,
+    rebuild: Option<HttpRebuildFn>,
+    wall_clock: WallClockFn,
+    idle_reset: Duration,
+}
+
+impl HttpPool {
+    fn new(http: reqwest::Client, rebuild: Option<HttpRebuildFn>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(PoolState {
+                http,
+                generation: 0,
+                last_activity: None,
+            }),
+            rebuild,
+            wall_clock: std::sync::Arc::new(system_wall_clock),
+            idle_reset: POOL_IDLE_TIMEOUT,
+        }
+    }
+
+    fn acquire(&self) -> (reqwest::Client, u64) {
+        let now = (self.wall_clock)();
+        let stale_gen = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match state.last_activity {
+                Some(last) => match now.duration_since(last) {
+                    Ok(elapsed) if elapsed >= self.idle_reset && self.rebuild.is_some() => {
+                        Some(state.generation)
+                    }
+                    Ok(_) | Err(_) => {
+                        state.last_activity = Some(now);
+                        return (state.http.clone(), state.generation);
+                    }
+                },
+                None => {
+                    state.last_activity = Some(now);
+                    return (state.http.clone(), state.generation);
+                }
+            }
+        };
+        if let Some(expected_gen) = stale_gen {
+            tracing::debug!(
+                "HTTP pool wall-clock idle exceeded {:?}; rebuilding client to evict stale sockets",
+                self.idle_reset
+            );
+            return self.reset_if_current(expected_gen);
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.http.clone(), state.generation)
+    }
+
+    fn reset_if_current(&self, expected_gen: u64) -> (reqwest::Client, u64) {
+        let now = (self.wall_clock)();
+        let Some(rebuild) = &self.rebuild else {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.last_activity = Some(now);
+            return (state.http.clone(), state.generation);
+        };
+        let fresh = match rebuild() {
+            Ok(client) => Some(client),
+            Err(err) => {
+                tracing::debug!("rebuilding HTTP client failed ({err:#}); keeping existing pool");
+                None
+            }
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation == expected_gen
+            && let Some(client) = fresh
+        {
+            state.http = client;
+            state.generation = state.generation.wrapping_add(1);
+        }
+        state.last_activity = Some(now);
+        (state.http.clone(), state.generation)
+    }
+
+    fn touch(&self, generation: u64) {
+        let now = (self.wall_clock)();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation == generation {
+            state.last_activity = Some(now);
+        }
+    }
+}
+
+fn build_tcp_http(connect_timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .user_agent(concat!("agent-board/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("building the HTTP client")
 }
 
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    pool: std::sync::Arc<HttpPool>,
     base: String,
     /// `None` through the device daemon's relay, which adds the device token itself.
     token: Option<String>,
@@ -1011,6 +1175,14 @@ pub struct Client {
     /// ([`CONNECT_TIMEOUT_RETRY_DELAYS`]); empty on [`Client::with_connect_limit`] and
     /// [`Client::relayed`].
     connect_timeout_retries: &'static [Duration],
+    /// The pauses before repeating a safe, idempotent `GET` (`Retry::Unanswered`) on a fresh
+    /// connection after a non-connect per-attempt timeout; bounded by `timeout` when set.
+    /// Enabled by default on [`Client::new`] ([`READ_TIMEOUT_RETRY_DELAYS`]); empty on
+    /// [`Client::with_connect_limit`] and [`Client::relayed`].
+    read_timeout_retries: &'static [Duration],
+    /// Per-attempt timeout cap applied to `Retry::Unanswered` requests while
+    /// `read_timeout_retries` still has retries remaining (and `timeout` is `Some`).
+    read_attempt_timeout: Option<Duration>,
     /// The pauses before repeating a safe/idempotent request that failed with a transient
     /// `SendRequest` connection error (e.g. stale pooled keep-alive socket reset); empty
     /// tries once.
@@ -1028,9 +1200,9 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    /// A client for `base`; `timeout` bounds each whole request (including any connect
-    /// timeout retry), and only the opening of the event stream, whose events arrive for as
-    /// long as it stays open.
+    /// A client for `base`; `timeout` bounds each whole request (including any connect or
+    /// idempotent-read timeout retry), and only the opening of the event stream, whose events
+    /// arrive for as long as it stays open.
     pub fn new(
         base: &str,
         token: String,
@@ -1039,10 +1211,21 @@ impl Client {
     ) -> Result<Self> {
         let connect_timeout =
             timeout.map_or(DEFAULT_CONNECT_TIMEOUT, |t| t.min(DEFAULT_CONNECT_TIMEOUT));
-        let http = reqwest::Client::builder().connect_timeout(connect_timeout);
-        let mut client = Self::build(http, base, Some(token), agent, timeout)?;
-        client.connect_timeout_retries = CONNECT_TIMEOUT_RETRY_DELAYS;
-        Ok(client)
+        let http = build_tcp_http(connect_timeout)?;
+        let rebuild: HttpRebuildFn = std::sync::Arc::new(move || build_tcp_http(connect_timeout));
+        Ok(Self {
+            pool: std::sync::Arc::new(HttpPool::new(http, Some(rebuild))),
+            base: base.trim_end_matches('/').to_owned(),
+            token: Some(token),
+            agent,
+            timeout,
+            read_retries: &[],
+            connect_retries: &[],
+            connect_timeout_retries: CONNECT_TIMEOUT_RETRY_DELAYS,
+            read_timeout_retries: READ_TIMEOUT_RETRY_DELAYS,
+            read_attempt_timeout: Some(READ_ATTEMPT_TIMEOUT),
+            send_retries: STALE_SEND_RETRY_DELAYS,
+        })
     }
 
     /// A client from `http`, which gets the user agent; each request gets `timeout`.
@@ -1059,7 +1242,7 @@ impl Client {
             .build()
             .context("building the HTTP client")?;
         Ok(Self {
-            http,
+            pool: std::sync::Arc::new(HttpPool::new(http, None)),
             base: base.trim_end_matches('/').to_owned(),
             token,
             agent,
@@ -1067,6 +1250,8 @@ impl Client {
             read_retries: &[],
             connect_retries: &[],
             connect_timeout_retries: &[],
+            read_timeout_retries: &[],
+            read_attempt_timeout: None,
             send_retries: STALE_SEND_RETRY_DELAYS,
         })
     }
@@ -1109,7 +1294,9 @@ impl Client {
     where
         F: Fn() -> Option<Duration> + Clone + Send + Sync + 'static,
     {
-        let http = reqwest::Client::builder().connector_layer(ConnectLimit(limit));
+        let http = reqwest::Client::builder()
+            .tcp_keepalive(TCP_KEEPALIVE)
+            .connector_layer(ConnectLimit(limit));
         Self::build(http, base, Some(token), agent, Some(timeout))
     }
 
@@ -1177,6 +1364,53 @@ impl Client {
         }
     }
 
+    /// The same client repeating a safe, idempotent `GET` (`Retry::Unanswered`) on a fresh
+    /// connection after a per-attempt timeout (`attempt_timeout`), pausing for each of
+    /// `delays` in turn while time remains within `timeout`. Non-idempotent writes,
+    /// idempotent writes (`POST /v1/leases`), and cursor-advancing snapshots
+    /// (`GET /v1/snapshot`) are never repeated on read timeouts. Enabled by default on
+    /// [`Client::new`] ([`READ_TIMEOUT_RETRY_DELAYS`], [`READ_ATTEMPT_TIMEOUT`]). Empty
+    /// `delays` disables read-timeout retries.
+    pub fn with_read_timeout_retries(
+        self,
+        delays: &'static [Duration],
+        attempt_timeout: Duration,
+    ) -> Self {
+        Self {
+            read_timeout_retries: delays,
+            read_attempt_timeout: (!delays.is_empty()).then_some(attempt_timeout),
+            ..self
+        }
+    }
+
+    #[cfg(test)]
+    fn with_wall_clock<F>(self, clock: F) -> Self
+    where
+        F: Fn() -> std::time::SystemTime + Send + Sync + 'static,
+    {
+        let (http, generation, last_activity) = {
+            let state = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.http.clone(), state.generation, state.last_activity)
+        };
+        Self {
+            pool: std::sync::Arc::new(HttpPool {
+                state: std::sync::Mutex::new(PoolState {
+                    http,
+                    generation,
+                    last_activity,
+                }),
+                rebuild: self.pool.rebuild.clone(),
+                wall_clock: std::sync::Arc::new(clock),
+                idle_reset: self.pool.idle_reset,
+            }),
+            ..self
+        }
+    }
+
     /// The same client repeating a safe/idempotent request that failed with a transient
     /// `SendRequest` connection error (e.g. a stale pooled socket reset by peer) after each
     /// of `delays` in turn ([`STALE_SEND_RETRY_DELAYS`] by default). Non-idempotent writes
@@ -1194,7 +1428,8 @@ impl Client {
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        let mut req = self.http.request(method, format!("{}{path}", self.base));
+        let (http, _) = self.pool.acquire();
+        let mut req = http.request(method, format!("{}{path}", self.base));
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
         }
@@ -1206,10 +1441,13 @@ impl Client {
 
     /// Sends `req`, repeating on transient fast connect errors (`connect_retries`, safe for
     /// all methods), transient connect timeouts (`connect_timeout_retries`, safe for all
-    /// methods within the overall `timeout` deadline), transient `SendRequest`
-    /// stale-connection errors (`send_retries` on safe/idempotent requests), and proxy status
-    /// or mid-body transport errors (`read_retries` while `retry` allows them).
+    /// methods within the overall `timeout` deadline), transient non-connect timeouts on
+    /// safe idempotent `GET`s (`read_timeout_retries` on a fresh connection within the
+    /// overall `timeout` deadline), transient `SendRequest` stale-connection errors
+    /// (`send_retries` on safe/idempotent requests), and proxy status or mid-body transport
+    /// errors (`read_retries` while `retry` allows them).
     async fn send<T: DeserializeOwned>(&self, req: RequestBuilder, retry: Retry) -> Result<T> {
+        let base_req = req.build().context("building the board request")?;
         let mut read_delays = if retry == Retry::Never {
             &[]
         } else {
@@ -1217,6 +1455,11 @@ impl Client {
         };
         let mut connect_delays = self.connect_retries;
         let mut connect_timeout_delays = self.connect_timeout_retries;
+        let mut read_timeout_delays = if retry.allows_timeout_retry() {
+            self.read_timeout_retries
+        } else {
+            &[]
+        };
         let mut send_delays = if retry.allows_send_retry() {
             self.send_retries
         } else {
@@ -1225,16 +1468,23 @@ impl Client {
         let deadline = self.timeout.map(|t| tokio::time::Instant::now() + t);
         let mut status_tries = 1;
         let (status, bytes) = loop {
-            let attempt_timeout =
+            let (http, pool_gen) = self.pool.acquire();
+            let remaining =
                 deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+            let attempt_timeout = match (remaining, self.read_attempt_timeout) {
+                (Some(rem), Some(cap)) if !read_timeout_delays.is_empty() => Some(rem.min(cap)),
+                (rem, _) => rem,
+            };
             if (!read_delays.is_empty()
                 || !connect_delays.is_empty()
                 || !connect_timeout_delays.is_empty()
+                || !read_timeout_delays.is_empty()
                 || !send_delays.is_empty())
-                && let Some(copy) = req.try_clone()
+                && let Some(copy) = base_req.try_clone()
             {
-                match self.send_once(copy, attempt_timeout).await {
+                match self.send_once(&http, copy, attempt_timeout).await {
                     Ok(answer) => {
+                        self.pool.touch(pool_gen);
                         if retry.covers(answer.0)
                             && let Some((delay, rest)) = read_delays.split_first()
                             && has_retry_budget(*delay, deadline)
@@ -1271,7 +1521,10 @@ impl Client {
                             && let Some((delay, rest)) = connect_timeout_delays.split_first()
                             && has_retry_budget(*delay, deadline)
                         {
-                            tracing::debug!("connect timed out ({err:#}); repeating in {delay:?}");
+                            tracing::debug!(
+                                "connect timed out ({err:#}); resetting pool and repeating in {delay:?}"
+                            );
+                            self.pool.reset_if_current(pool_gen);
                             if !delay.is_zero() {
                                 tokio::time::sleep(*delay).await;
                             }
@@ -1279,6 +1532,23 @@ impl Client {
                                 return Err(annotate_timeout_error(err, self.timeout, retry));
                             }
                             connect_timeout_delays = rest;
+                            continue;
+                        }
+                        if is_read_timeout_error(&err)
+                            && let Some((delay, rest)) = read_timeout_delays.split_first()
+                            && has_retry_budget(*delay, deadline)
+                        {
+                            tracing::debug!(
+                                "idempotent read timed out ({err:#}); resetting pool and repeating on a fresh connection in {delay:?}"
+                            );
+                            self.pool.reset_if_current(pool_gen);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(*delay).await;
+                            }
+                            if !has_retry_budget(Duration::ZERO, deadline) {
+                                return Err(annotate_timeout_error(err, self.timeout, retry));
+                            }
+                            read_timeout_delays = rest;
                             continue;
                         }
                         if is_transient_send_error(&err)
@@ -1318,10 +1588,12 @@ impl Client {
                     }
                 }
             } else {
-                break self
-                    .send_once(req, attempt_timeout)
+                let answer = self
+                    .send_once(&http, base_req, attempt_timeout)
                     .await
                     .map_err(|err| annotate_timeout_error(err, self.timeout, retry))?;
+                self.pool.touch(pool_gen);
+                break answer;
             }
         };
         if status.is_success() {
@@ -1360,16 +1632,18 @@ impl Client {
         )))
     }
 
-    /// Sends `req` once: the answer's status and body.
+    /// Sends `req` once on `http`: the answer's status and body.
     async fn send_once(
         &self,
-        mut req: RequestBuilder,
+        http: &reqwest::Client,
+        mut req: reqwest::Request,
         timeout: Option<Duration>,
     ) -> Result<(StatusCode, Vec<u8>)> {
-        if let Some(timeout) = timeout {
-            req = req.timeout(timeout);
-        }
-        let resp = req.send().await.context("board server unreachable")?;
+        *req.timeout_mut() = timeout;
+        let resp = http
+            .execute(req)
+            .await
+            .context("board server unreachable")?;
         // Only the relay sets the header, and only a relayed client (no token) believes it.
         if self.token.is_none()
             && let Some(kind) = resp.headers().get(crate::relay::RELAY_HEADER)
@@ -4448,6 +4722,424 @@ mod tests {
             elapsed < Duration::from_millis(150),
             "must not sleep past request timeout; elapsed={elapsed:?}"
         );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn read_timeout_retries_evict_stale_pooled_connections_and_recover_safe_gets_only() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        static FAST_TIMEOUT_RETRY: &[Duration] = &[Duration::from_millis(15)];
+
+        let agent: AgentId = "antigravity:test-read-timeout".parse().unwrap();
+        let task_id: TaskId = "acme-1".parse().unwrap();
+
+        // 1. Default wiring and timeout ordering invariants:
+        //    DEFAULT_CONNECT_TIMEOUT (5s) < READ_ATTEMPT_TIMEOUT (8s) < REQUEST_TIMEOUT (20s),
+        //    enabled by default on `Client::new` and off on `with_connect_limit` / `relayed`.
+        assert_eq!(DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(READ_ATTEMPT_TIMEOUT, Duration::from_secs(8));
+        assert!(DEFAULT_CONNECT_TIMEOUT < READ_ATTEMPT_TIMEOUT);
+        assert!(READ_ATTEMPT_TIMEOUT < REQUEST_TIMEOUT);
+
+        let default_cli = Client::new(
+            "http://127.0.0.1:9",
+            "tok".into(),
+            None,
+            Some(REQUEST_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(default_cli.read_timeout_retries, READ_TIMEOUT_RETRY_DELAYS);
+        assert_eq!(default_cli.read_attempt_timeout, Some(READ_ATTEMPT_TIMEOUT));
+
+        let limited_cli = Client::with_connect_limit(
+            "http://127.0.0.1:9",
+            "tok".into(),
+            None,
+            Duration::from_secs(2),
+            || Some(Duration::from_millis(100)),
+        )
+        .unwrap();
+        assert!(limited_cli.read_timeout_retries.is_empty());
+        assert_eq!(limited_cli.read_attempt_timeout, None);
+
+        let relayed_cli = Client::relayed(
+            std::path::Path::new("/tmp/unused-board-relay.sock"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(relayed_cli.read_timeout_retries.is_empty());
+        assert_eq!(relayed_cli.read_attempt_timeout, None);
+
+        // 2. Multi-socket half-open pool eviction: warm TWO concurrent keep-alive connections
+        //    (`conn 1` and `conn 2`), then silently blackhole both of them (simulating macOS
+        //    sleep or Tailscale NAT drop). A safe GET times out at `attempt_timeout`, resets
+        //    the entire HTTP pool (evicting BOTH dead sockets), and recovers on fresh `conn 3`
+        //    — and the immediately following GET reuses `conn 3` without tripping on `conn 2`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let next_conn_id = Arc::new(AtomicUsize::new(0));
+        let stall_cutoff = Arc::new(AtomicUsize::new(0));
+        let stalled_hits = Arc::new(AtomicUsize::new(0));
+        let warm_delay = Arc::new(AtomicBool::new(true));
+        let conn_bg = Arc::clone(&next_conn_id);
+        let cutoff_bg = Arc::clone(&stall_cutoff);
+        let stalled_bg = Arc::clone(&stalled_hits);
+        let warm_bg = Arc::clone(&warm_delay);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = conn_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let cutoff_bg = Arc::clone(&cutoff_bg);
+                let stalled_bg = Arc::clone(&stalled_bg);
+                let warm_bg = Arc::clone(&warm_bg);
+                tokio::spawn(async move {
+                    loop {
+                        let mut first = [0u8; 1];
+                        if socket.read_exact(&mut first).await.is_err() {
+                            return;
+                        }
+                        if read_http_request(&mut socket, first[0]).await.is_err() {
+                            return;
+                        }
+                        if conn_id <= cutoff_bg.load(Ordering::SeqCst) {
+                            stalled_bg.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            return;
+                        }
+                        if warm_bg.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\n[]";
+                        if socket.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = Client::new(
+            &url,
+            "tok".into(),
+            Some(agent.clone()),
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap()
+        .with_read_timeout_retries(FAST_TIMEOUT_RETRY, Duration::from_millis(80));
+        // Clone simulates BoardMcp cloning `Ctx`/`Client` per tool call while sharing `HttpPool`.
+        let sibling = client.with_agent(Some(agent.clone()));
+        let (r1, r2) = tokio::join!(client.boards(), sibling.boards());
+        assert!(r1.unwrap().is_empty() && r2.unwrap().is_empty());
+        let warmed = next_conn_id.load(Ordering::SeqCst);
+        assert!(
+            warmed >= 2,
+            "expected at least 2 concurrent pooled connections, got {warmed}"
+        );
+        warm_delay.store(false, Ordering::SeqCst);
+        stall_cutoff.store(warmed, Ordering::SeqCst);
+
+        // First GET after both pooled sockets go blackholed recovers on a fresh connection.
+        assert!(client.boards().await.unwrap().is_empty());
+        assert_eq!(stalled_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            next_conn_id.load(Ordering::SeqCst) > warmed,
+            "retry must open a fresh TCP connection past stalled cutoff {warmed}"
+        );
+
+        // Immediate follow-up GET on a cloned handle reuses the new healthy pool and NEVER
+        // touches the second dead socket from the old pool.
+        let started = std::time::Instant::now();
+        assert!(sibling.boards().await.unwrap().is_empty());
+        assert_eq!(
+            stalled_hits.load(Ordering::SeqCst),
+            1,
+            "pool reset must evict ALL dead pooled sockets, not just the first timed-out one"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(80),
+            "follow-up GET should reuse the new healthy connection immediately"
+        );
+        srv.abort();
+
+        // 3. Final attempt gets the full remaining deadline (no per-attempt cap): a
+        //    legitimately slow response (130ms) > attempt_timeout (70ms) succeeds on retry.
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let slow_hits_bg = Arc::clone(&slow_hits);
+        let slow_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = slow_listener.accept().await else {
+                    break;
+                };
+                let slow_hits_bg = Arc::clone(&slow_hits_bg);
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if socket.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if read_http_request(&mut socket, first[0]).await.is_err() {
+                        return;
+                    }
+                    slow_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(130)).await;
+                    let resp = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let slow_cli = Client::new(
+            &slow_url,
+            "tok".into(),
+            Some(agent.clone()),
+            Some(Duration::from_millis(450)),
+        )
+        .unwrap()
+        .with_read_timeout_retries(FAST_TIMEOUT_RETRY, Duration::from_millis(70));
+        assert!(slow_cli.boards().await.unwrap().is_empty());
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 2);
+
+        // And with `timeout == None`, `read_attempt_timeout` does NOT impose a surprise cap.
+        slow_hits.store(0, Ordering::SeqCst);
+        let unbounded_cli = Client::new(&slow_url, "tok".into(), Some(agent.clone()), None)
+            .unwrap()
+            .with_read_timeout_retries(FAST_TIMEOUT_RETRY, Duration::from_millis(50));
+        assert!(unbounded_cli.boards().await.unwrap().is_empty());
+        assert_eq!(
+            slow_hits.load(Ordering::SeqCst),
+            1,
+            "timeout == None must not apply per-attempt timeout cap"
+        );
+        slow_srv.abort();
+
+        // 4. Persistent silent server: strictly bounded attempts + deadline, and non-safe
+        //    operations (POST claim, PATCH task, POST leases, GET snapshot) NEVER retry on
+        //    read timeouts even when `with_read_timeout_retries` is explicitly configured.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_url = format!("http://{}", silent.local_addr().unwrap());
+        let silent_reqs = Arc::new(AtomicUsize::new(0));
+        let silent_reqs_bg = Arc::clone(&silent_reqs);
+        let silent_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = silent.accept().await else {
+                    break;
+                };
+                let silent_reqs_bg = Arc::clone(&silent_reqs_bg);
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if socket.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if read_http_request(&mut socket, first[0]).await.is_err() {
+                        return;
+                    }
+                    silent_reqs_bg.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let bounded_cli = Client::new(
+            &silent_url,
+            "tok".into(),
+            Some(agent.clone()),
+            Some(Duration::from_millis(260)),
+        )
+        .unwrap()
+        .with_read_timeout_retries(FAST_TIMEOUT_RETRY, Duration::from_millis(80));
+
+        // Safe GET exhausts retries within 260ms and keeps actionable error text.
+        silent_reqs.store(0, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let err = bounded_cli.boards().await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(is_read_timeout_error(&err), "{err:#}");
+        assert!(!is_connect_timeout_error(&err), "{err:#}");
+        assert!(is_unreachable(&err) && is_transient_unavailable(&err));
+        assert_eq!(silent_reqs.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "read timeout retry must respect overall deadline; elapsed={elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("board server did not answer within 260ms")
+                && msg.contains("no change was sent"),
+            "{msg}"
+        );
+
+        // Tight deadline with backoff > remaining budget must NOT sleep or retry past timeout.
+        static LONG_BACKOFF: &[Duration] = &[Duration::from_millis(140)];
+        silent_reqs.store(0, Ordering::SeqCst);
+        let tight_cli = Client::new(
+            &silent_url,
+            "tok".into(),
+            Some(agent.clone()),
+            Some(Duration::from_millis(110)),
+        )
+        .unwrap()
+        .with_read_timeout_retries(LONG_BACKOFF, Duration::from_millis(60));
+        let started = std::time::Instant::now();
+        let err = tight_cli.boards().await.unwrap_err();
+        assert!(is_read_timeout_error(&err), "{err:#}");
+        assert_eq!(silent_reqs.load(Ordering::SeqCst), 1);
+        assert!(
+            started.elapsed() < Duration::from_millis(160),
+            "must not sleep past deadline; elapsed={:?}",
+            started.elapsed()
+        );
+
+        // Non-idempotent POST, non-idempotent PATCH, idempotent POST /v1/leases, and
+        // cursor-moving GET /v1/snapshot are NEVER retried on read timeout.
+        let unsafe_cli = Client::new(
+            &silent_url,
+            "tok".into(),
+            Some(agent.clone()),
+            Some(Duration::from_millis(120)),
+        )
+        .unwrap()
+        .with_read_timeout_retries(FAST_TIMEOUT_RETRY, Duration::from_millis(40));
+
+        silent_reqs.store(0, Ordering::SeqCst);
+        let _ = unsafe_cli.task_action(&task_id, "claim").await.unwrap_err();
+        assert_eq!(
+            silent_reqs.load(Ordering::SeqCst),
+            1,
+            "POST claim must not retry on read timeout"
+        );
+
+        silent_reqs.store(0, Ordering::SeqCst);
+        let update: UpdateTask =
+            serde_json::from_value(serde_json::json!({"version": 1, "status": "review"})).unwrap();
+        let _ = unsafe_cli.update_task(&task_id, &update).await.unwrap_err();
+        assert_eq!(
+            silent_reqs.load(Ordering::SeqCst),
+            1,
+            "PATCH task must not retry on read timeout"
+        );
+
+        silent_reqs.store(0, Ordering::SeqCst);
+        let _ = unsafe_cli
+            .lease(&CreateLeases {
+                agent: agent.clone(),
+                repo: "github.com/acme/web".into(),
+                globs: vec!["src/lib.rs".into()],
+                task: None,
+                ttl_secs: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            silent_reqs.load(Ordering::SeqCst),
+            1,
+            "POST /v1/leases must not retry on read timeout"
+        );
+
+        silent_reqs.store(0, Ordering::SeqCst);
+        let _ = unsafe_cli
+            .snapshot(&SnapshotQuery {
+                agent,
+                kind: SnapshotKind::Delta,
+                since: None,
+                format: SnapshotFormat::Lines,
+                board: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            silent_reqs.load(Ordering::SeqCst),
+            1,
+            "GET /v1/snapshot (Retry::Unreached) must not retry on read timeout"
+        );
+
+        silent_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wall_clock_idle_evicts_stale_pool_proactively_across_sleep() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::UNIX_EPOCH;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let next_conn_id = Arc::new(AtomicUsize::new(0));
+        let stall_conn_1 = Arc::new(AtomicUsize::new(0));
+        let stalled_hits = Arc::new(AtomicUsize::new(0));
+        let conn_bg = Arc::clone(&next_conn_id);
+        let stall_bg = Arc::clone(&stall_conn_1);
+        let hits_bg = Arc::clone(&stalled_hits);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = conn_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let stall_bg = Arc::clone(&stall_bg);
+                let hits_bg = Arc::clone(&hits_bg);
+                tokio::spawn(async move {
+                    loop {
+                        let mut first = [0u8; 1];
+                        if socket.read_exact(&mut first).await.is_err() {
+                            return;
+                        }
+                        if read_http_request(&mut socket, first[0]).await.is_err() {
+                            return;
+                        }
+                        if conn_id <= stall_bg.load(Ordering::SeqCst) {
+                            hits_bg.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            return;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\n[]";
+                        if socket.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let wall = Arc::new(Mutex::new(UNIX_EPOCH + Duration::from_secs(1_700_000_000)));
+        let wall_ref = Arc::clone(&wall);
+        let client = Client::new(&url, "tok".into(), None, Some(Duration::from_secs(2)))
+            .unwrap()
+            .with_wall_clock(move || *wall_ref.lock().unwrap());
+
+        // 1. Warm connection #1.
+        assert!(client.boards().await.unwrap().is_empty());
+        assert_eq!(next_conn_id.load(Ordering::SeqCst), 1);
+
+        // 2. Simulate macOS sleep: wall clock advances past POOL_IDLE_TIMEOUT (30s) while
+        //    monotonic Instant barely moves, and connection #1 is silently blackholed.
+        stall_conn_1.store(1, Ordering::SeqCst);
+        *wall.lock().unwrap() += POOL_IDLE_TIMEOUT + Duration::from_secs(1);
+
+        let started = std::time::Instant::now();
+        assert!(client.boards().await.unwrap().is_empty());
+        assert_eq!(
+            stalled_hits.load(Ordering::SeqCst),
+            0,
+            "proactive wall-clock idle reset must bypass dead conn #1 before attempt 1"
+        );
+        assert_eq!(next_conn_id.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "proactive reset must succeed immediately without waiting for attempt timeout; elapsed={:?}",
+            started.elapsed()
+        );
+
+        // 3. Backwards NTP clock jump does not panic or break subsequent requests.
+        *wall.lock().unwrap() -= Duration::from_secs(60);
+        assert!(client.boards().await.unwrap().is_empty());
+        assert_eq!(next_conn_id.load(Ordering::SeqCst), 2);
 
         srv.abort();
     }
