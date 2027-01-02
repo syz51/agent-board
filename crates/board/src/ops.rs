@@ -4209,6 +4209,497 @@ pub async fn scheduler_holds(
     Ok(Output::new(render_scheduler_holds(&resp, now), &resp))
 }
 
+/// Aggregated fleet health overview (`GET /v1/health/overview`).
+pub async fn health_overview(ctx: &Ctx, days: Option<u32>) -> Result<Output> {
+    let overview = ctx.client.health_overview(days).await?;
+    Ok(Output::new(render_health_overview(&overview), &overview))
+}
+
+/// Normalized scheduled jobs across hosts (`GET /v1/schedules`).
+pub async fn schedules(ctx: &Ctx, q: &crate::client::SchedulesQuery) -> Result<Output> {
+    let resp = ctx.client.schedules(q).await?;
+    Ok(Output::new(render_schedules(&resp), &resp))
+}
+
+fn format_uptime_short(secs: u64) -> String {
+    if secs >= 86_400 {
+        format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3_600)
+    } else if secs >= 3_600 {
+        format!("{}h{}m", secs / 3_600, (secs % 3_600) / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn sanitize_inline(text: &str, max_chars: usize) -> String {
+    let clean = text.replace(['\r', '\n'], " ");
+    let trimmed = clean.trim();
+    if trimmed.chars().count() > max_chars && max_chars > 1 {
+        let mut s: String = trimmed.chars().take(max_chars - 1).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_active_unhealthy_container(c: &board_proto::ContainerStatus) -> bool {
+    let active = matches!(
+        c.state.to_ascii_lowercase().as_str(),
+        "running" | "restarting"
+    );
+    active
+        && c.health
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case("unhealthy"))
+}
+
+pub fn render_health_overview(overview: &board_proto::HealthOverview) -> String {
+    use std::fmt::Write as _;
+
+    let generated = overview.generated_at.format("%Y-%m-%d %H:%MZ");
+    let mut out = format!(
+        "health: {} ({}d window, generated {generated})",
+        render::enum_str(&overview.posture),
+        overview.days,
+    );
+
+    if !overview.posture_reasons.is_empty() {
+        let reasons: Vec<String> = overview
+            .posture_reasons
+            .iter()
+            .map(|r| sanitize_inline(r, 160))
+            .collect();
+        let _ = write!(out, "\nreasons: {}", reasons.join("; "));
+    }
+
+    let short_commit: String = overview.server.commit.chars().take(12).collect();
+    let _ = write!(
+        out,
+        "\nserver: v{} ({}) · schema {} · up {}",
+        overview.server.version,
+        short_commit,
+        overview.server.schema_version,
+        format_uptime_short(overview.server.uptime_secs),
+    );
+
+    let inc = &overview.incidents;
+    let watchdog = match inc.watchdog_ok {
+        Some(true) => " (watchdog ok)",
+        Some(false) => " (watchdog missing)",
+        None => "",
+    };
+    let asleep = if inc.asleep_hosts > 0 {
+        format!("/{} asleep", inc.asleep_hosts)
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        out,
+        "\nincidents: alerts {}{watchdog} · jobs {} failing/{} overdue · hosts {} stale{asleep} · skews {} · asks {} · stale_leases {} · feedback {}",
+        inc.firing_alerts,
+        inc.failing_jobs,
+        inc.overdue_jobs,
+        inc.stale_hosts,
+        inc.version_skews,
+        inc.open_asks,
+        inc.stale_leases,
+        inc.open_feedback,
+    );
+
+    let fac = &overview.factory;
+    let q = &fac.queue;
+    let _ = write!(
+        out,
+        "\nfactory: active_runs {} · queue {} auto/{} manual/{} doing/{} review/{} blocked · runs {} ({} ok, {} failed, {} orphaned)",
+        fac.active_runs,
+        q.ready_auto,
+        q.ready_manual,
+        q.doing,
+        q.review,
+        q.blocked,
+        fac.runs_total,
+        fac.runs_succeeded,
+        fac.runs_failed,
+        fac.runs_orphaned,
+    );
+
+    if overview.hosts.is_empty() {
+        out.push_str("\nhosts: none");
+    } else {
+        let _ = write!(out, "\nhosts ({}):", overview.hosts.len());
+        for h in &overview.hosts {
+            let mut head = h.host.to_string();
+            if let Some(role) = h.device_role {
+                let _ = write!(head, " [{}]", render::enum_str(&role));
+            }
+            let _ = write!(head, " {}", render::enum_str(&h.status));
+            if h.asleep {
+                head.push_str(" (asleep)");
+            }
+            let mut parts = vec![head];
+            if let Some(res) = &h.resources {
+                if let Some(cpu) = res.cpu_pct {
+                    parts.push(format!("cpu {cpu:.0}%"));
+                }
+                if let (Some(used), Some(total)) = (res.mem_used_gib, res.mem_total_gib) {
+                    parts.push(format!("mem {used:.1}/{total:.1}GiB"));
+                }
+                if let Some(free) = res.disk_free_gib {
+                    parts.push(format!("disk {free:.1}GiB free"));
+                } else if let (Some(used), Some(total)) = (res.disk_used_gib, res.disk_total_gib) {
+                    parts.push(format!("disk {used:.1}/{total:.1}GiB"));
+                }
+            }
+            if let Some(net) = &h.network {
+                match net.tailscale_online {
+                    Some(true) => {
+                        if let Some(mode) = net.tailscale_mode.as_deref() {
+                            parts.push(format!("ts {}", sanitize_inline(mode, 24)));
+                        } else {
+                            parts.push("ts online".to_owned());
+                        }
+                    }
+                    Some(false) => parts.push("ts offline".to_owned()),
+                    None => {}
+                }
+                if net.heartbeat_ok == Some(false) {
+                    parts.push("heartbeat fail".to_owned());
+                }
+            }
+            let failed_svcs = h
+                .services
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.state,
+                        board_proto::ServiceState::Failed | board_proto::ServiceState::Degraded
+                    )
+                })
+                .count();
+            if failed_svcs > 0 {
+                parts.push(format!("{failed_svcs} failed svc"));
+            }
+            let unhealthy_ctrs = h
+                .containers
+                .iter()
+                .filter(|c| is_active_unhealthy_container(c))
+                .count();
+            if unhealthy_ctrs > 0 {
+                parts.push(format!("{unhealthy_ctrs} unhealthy ctr"));
+            }
+            if let Some(at) = h.reported_at {
+                parts.push(format!(
+                    "seen {}",
+                    render::ago_at(at, overview.generated_at)
+                ));
+            }
+            let _ = write!(out, "\n  {}", parts.join(" · "));
+        }
+    }
+
+    if !overview.version_skews.is_empty() {
+        let _ = write!(out, "\nversion skews ({}):", overview.version_skews.len());
+        for skew in &overview.version_skews {
+            let mismatched: Vec<String> = skew
+                .mismatched
+                .iter()
+                .map(|m| format!("{}={}", m.host, sanitize_inline(&m.version, 48)))
+                .collect();
+            let _ = write!(
+                out,
+                "\n  {}: expected {} · mismatched: {}",
+                sanitize_inline(&skew.component, 64),
+                sanitize_inline(&skew.expected, 48),
+                mismatched.join(", "),
+            );
+        }
+    }
+
+    let active_alerts: Vec<&board_proto::HostExternalAlert> = overview
+        .alerts
+        .iter()
+        .filter(|a| !a.alert.is_watchdog)
+        .collect();
+    if !active_alerts.is_empty() {
+        let _ = write!(out, "\nalerts ({}):", active_alerts.len());
+        for a in active_alerts {
+            let sev = render::enum_str(&a.alert.severity);
+            let state = a.alert.state.as_deref().unwrap_or("firing");
+            let mut meta = vec![sanitize_inline(state, 24)];
+            if let Some(host) = a.alert.host.as_deref().filter(|s| !s.trim().is_empty()) {
+                meta.push(format!("host {}", sanitize_inline(host, 48)));
+            }
+            if let Some(src) = a.alert.source.as_deref().filter(|s| !s.trim().is_empty()) {
+                meta.push(format!("src {}", sanitize_inline(src, 32)));
+            }
+            let summary = sanitize_inline(&a.alert.summary, 160);
+            let _ = write!(
+                out,
+                "\n  [{sev}] {} ({}) — {summary}",
+                sanitize_inline(&a.alert.name, 80),
+                meta.join(", "),
+            );
+        }
+    }
+
+    let mut issues: Vec<String> = Vec::new();
+    for h in &overview.hosts {
+        for s in &h.services {
+            if matches!(
+                s.state,
+                board_proto::ServiceState::Failed | board_proto::ServiceState::Degraded
+            ) {
+                let mut line = format!(
+                    "service {}/{}: {}",
+                    h.host,
+                    sanitize_inline(&s.name, 64),
+                    render::enum_str(&s.state)
+                );
+                if let Some(detail) = s.detail.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                    let _ = write!(line, " ({})", sanitize_inline(detail, 120));
+                }
+                issues.push(line);
+            }
+        }
+        for c in &h.containers {
+            if is_active_unhealthy_container(c) {
+                let health = c.health.as_deref().unwrap_or("unhealthy");
+                issues.push(format!(
+                    "container {}/{}: {}/{}",
+                    h.host,
+                    sanitize_inline(&c.name, 64),
+                    sanitize_inline(&c.state, 24),
+                    sanitize_inline(health, 24),
+                ));
+            }
+        }
+    }
+    for b in &overview.backups {
+        if matches!(
+            b.backup.state,
+            board_proto::BackupState::Failed | board_proto::BackupState::Stale
+        ) {
+            let mut line = format!(
+                "backup {}/{}: {}",
+                b.host,
+                sanitize_inline(&b.backup.target, 64),
+                render::enum_str(&b.backup.state)
+            );
+            if let Some(detail) = b
+                .backup
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                let _ = write!(line, " ({})", sanitize_inline(detail, 120));
+            }
+            issues.push(line);
+        }
+    }
+    for c in &overview.certs {
+        if !c.item.ok {
+            let mut line = format!(
+                "expiry {}/{} ({})",
+                c.host,
+                sanitize_inline(&c.item.name, 64),
+                sanitize_inline(&c.item.kind, 24),
+            );
+            let mut extras = Vec::new();
+            if let Some(exp) = c.item.expires_at {
+                extras.push(format!("exp {}", exp.format("%Y-%m-%d")));
+            }
+            if let Some(detail) = c
+                .item
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                extras.push(sanitize_inline(detail, 120));
+            }
+            if !extras.is_empty() {
+                let _ = write!(line, ": {}", extras.join(" · "));
+            }
+            issues.push(line);
+        }
+    }
+    for v in &overview.vault {
+        if !v.vault.reachable || v.vault.sealed {
+            let state = if !v.vault.reachable {
+                "unreachable"
+            } else {
+                "sealed"
+            };
+            let mut line = format!("vault {}: {state}", v.host);
+            if let Some(detail) = v
+                .vault
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                let _ = write!(line, " ({})", sanitize_inline(detail, 120));
+            }
+            issues.push(line);
+        }
+    }
+    for ci in &overview.ci {
+        let mut flags = Vec::new();
+        if ci.ci.poller_fresh == Some(false) {
+            flags.push("poller stale".to_owned());
+        }
+        if ci.ci.egress_ok == Some(false) {
+            flags.push("egress down".to_owned());
+        }
+        if let Some(errs) = ci.ci.webhook_errors.filter(|&n| n > 0) {
+            flags.push(format!("{errs} webhook errors"));
+        }
+        if !flags.is_empty() {
+            let mut line = format!("ci {}: {}", ci.host, flags.join(", "));
+            if let Some(detail) = ci
+                .ci
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                let _ = write!(line, " ({})", sanitize_inline(detail, 120));
+            }
+            issues.push(line);
+        }
+    }
+    for s in &overview.storage {
+        if s.quota.quota_gib > 0.0
+            && let Some(warn_pct) = s.quota.warn_pct
+        {
+            let pct = (s.quota.used_gib / s.quota.quota_gib) * 100.0;
+            if pct >= warn_pct {
+                issues.push(format!(
+                    "storage {}/{}: {:.1}/{:.1}GiB ({pct:.0}%)",
+                    s.host,
+                    sanitize_inline(&s.quota.name, 64),
+                    s.quota.used_gib,
+                    s.quota.quota_gib,
+                ));
+            }
+        }
+    }
+    for lease in &overview.factory.leases.items {
+        if lease.stale_holder {
+            issues.push(format!(
+                "stale lease #{} {} {} {}",
+                lease.id,
+                sanitize_inline(&lease.agent, 48),
+                sanitize_inline(&lease.repo, 64),
+                sanitize_inline(&lease.glob, 64),
+            ));
+        }
+    }
+
+    if issues.is_empty() {
+        out.push_str("\nactive issues: none");
+    } else {
+        let _ = write!(out, "\nactive issues ({}):", issues.len());
+        for issue in issues {
+            let _ = write!(out, "\n  - {issue}");
+        }
+    }
+
+    out
+}
+
+pub fn render_schedules(resp: &board_proto::ScheduleListResponse) -> String {
+    use std::fmt::Write as _;
+
+    let s = &resp.summary;
+    let os_hidden = if s.os_hidden > 0 {
+        format!(", {} os hidden", s.os_hidden)
+    } else {
+        String::new()
+    };
+    let host_word = if resp.hosts.len() == 1 {
+        "host"
+    } else {
+        "hosts"
+    };
+    let generated = resp.generated_at.format("%Y-%m-%d %H:%MZ");
+    let mut out = format!(
+        "schedules ({} total: {} failing, {} overdue, {} running, {} ok, {} never_run, {} disabled{os_hidden}) · {} {host_word} · generated {generated}",
+        s.total,
+        s.failing,
+        s.overdue,
+        s.running,
+        s.ok,
+        s.never_run,
+        s.disabled,
+        resp.hosts.len(),
+    );
+    if resp.jobs.is_empty() {
+        out.push_str("\nnone");
+        return out;
+    }
+    for job in &resp.jobs {
+        let name = sanitize_inline(&job.name, 80);
+        let id = sanitize_inline(&job.id, 80);
+        let label = if !name.is_empty() && name != id {
+            format!("{name} ({id})")
+        } else if !name.is_empty() {
+            name
+        } else {
+            id
+        };
+        let mut parts = vec![
+            render::enum_str(&job.state),
+            job.host.to_string(),
+            format!(
+                "{}/{}",
+                job.source.as_str(),
+                render::enum_str(&job.category)
+            ),
+            label,
+        ];
+        let sched = if !job.schedule_human.trim().is_empty() {
+            job.schedule_human.as_str()
+        } else {
+            job.schedule_raw.as_str()
+        };
+        if !sched.trim().is_empty() {
+            parts.push(sanitize_inline(sched, 80));
+        }
+        if let Some(at) = job.last_run_at {
+            parts.push(format!("last {}", render::ago_at(at, resp.generated_at)));
+        }
+        if let Some(at) = job.next_run_at {
+            parts.push(format!("next {}", render::ago_at(at, resp.generated_at)));
+        }
+        if let Some(code) = job.last_exit_code
+            && (code != 0 || job.state == board_proto::ScheduleState::Failing)
+        {
+            parts.push(format!("exit {code}"));
+        }
+        if job.host_stale {
+            parts.push("host stale".to_owned());
+        }
+        if job.host_asleep {
+            parts.push("host asleep".to_owned());
+        }
+        if let Some(err) = job
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            parts.push(format!("err: {}", sanitize_inline(err, 160)));
+        }
+        let _ = write!(out, "\n{}", parts.join(" · "));
+    }
+    out
+}
+
 pub fn render_scheduler_holds(
     resp: &board_proto::SchedulerHoldsResponse,
     now: Timestamp,

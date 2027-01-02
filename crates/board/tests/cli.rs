@@ -11107,3 +11107,738 @@ async fn admin_usage_delete_cli_and_client_delete_bucket_and_print_summary() {
     state.shutdown();
     handle.abort();
 }
+
+#[test]
+fn health_cli_queries_renders_and_validates() {
+    let e = env();
+    let ts = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    let overview = board_proto::HealthOverview {
+        generated_at: ts("2027-01-02T00:00:00Z"),
+        days: 14,
+        posture: board_proto::HealthPosture::Incident,
+        posture_reasons: vec![
+            "Critical alert: DiskAlmostFull".into(),
+            "Version skew on board".into(),
+        ],
+        incidents: board_proto::IncidentCounts {
+            firing_alerts: 1,
+            watchdog_ok: Some(true),
+            failing_jobs: 1,
+            overdue_jobs: 2,
+            stale_hosts: 1,
+            asleep_hosts: 1,
+            version_skews: 1,
+            open_asks: 3,
+            stale_leases: 1,
+            open_feedback: 2,
+        },
+        server: board_proto::ServerHealthSummary {
+            version: "0.9.1".into(),
+            commit: "abcdef1234567890".into(),
+            schema_version: 54,
+            uptime_secs: 3 * 86_400 + 4 * 3_600,
+            db_bytes: Some(1_048_576),
+            wal_bytes: Some(4096),
+            features: vec!["health".into()],
+        },
+        factory: board_proto::FactoryHealthSummary {
+            active_runs: 2,
+            queue: board_proto::QueueCounts {
+                ready_auto: 4,
+                ready_manual: 1,
+                doing: 2,
+                review: 1,
+                blocked: 1,
+            },
+            runs_total: 20,
+            runs_succeeded: 17,
+            runs_failed: 2,
+            runs_orphaned: 1,
+            first_pass_merge_rate: Some(0.85),
+            avg_review_rounds: Some(1.2),
+            deploy_trains: vec![],
+            leases: board_proto::LeaseHygieneSummary {
+                active_count: 2,
+                stale_holder_count: 1,
+                items: vec![board_proto::LeaseHygieneItem {
+                    id: 77,
+                    agent: "t3:dead-agent".into(),
+                    task: Some("vps-10".parse().unwrap()),
+                    repo: "github.com/syz51/agent-board".into(),
+                    glob: "crates/board/src/cli.rs".into(),
+                    expires_at: ts("2027-01-02T00:30:00Z"),
+                    stale_holder: true,
+                }],
+            },
+            goal_cooldowns: vec![],
+            open_feedback: 2,
+        },
+        tokens: board_proto::TokenAnalyticsSummary::default(),
+        hosts: vec![
+            board_proto::HostHealthSummary {
+                host: "vps".parse().unwrap(),
+                device_role: Some(board_proto::DeviceRole::Control),
+                status: board_proto::DeviceStatus::Online,
+                sleepable: false,
+                asleep: false,
+                os: Some("linux".into()),
+                arch: Some("x86_64".into()),
+                uptime_secs: Some(90_000),
+                reported_at: Some(ts("2027-01-01T23:58:00Z")),
+                collectors: vec!["host".into()],
+                resources: Some(board_proto::HostResources {
+                    cpu_pct: Some(84.6),
+                    mem_used_gib: Some(6.0),
+                    mem_total_gib: Some(8.0),
+                    disk_free_gib: Some(1.2),
+                    ..Default::default()
+                }),
+                network: Some(board_proto::HostNetworkStatus {
+                    tailscale_online: Some(true),
+                    tailscale_mode: Some("direct".into()),
+                    heartbeat_ok: Some(true),
+                    ..Default::default()
+                }),
+                versions: std::collections::BTreeMap::new(),
+                containers: vec![
+                    board_proto::ContainerStatus {
+                        name: "grafana".into(),
+                        image: None,
+                        state: "running".into(),
+                        health: Some("unhealthy".into()),
+                        uptime_secs: None,
+                        restarts: Some(2),
+                        status_text: None,
+                    },
+                    // Exited container with stale unhealthy status must not count as active issue.
+                    board_proto::ContainerStatus {
+                        name: "old-task".into(),
+                        image: None,
+                        state: "exited".into(),
+                        health: Some("unhealthy".into()),
+                        uptime_secs: None,
+                        restarts: None,
+                        status_text: None,
+                    },
+                ],
+                services: vec![board_proto::ServiceStatus {
+                    name: "prometheus".into(),
+                    kind: "systemd".into(),
+                    state: board_proto::ServiceState::Failed,
+                    pid: None,
+                    memory_mib: None,
+                    uptime_secs: None,
+                    restarts: Some(3),
+                    detail: Some("exit\ncode 1".into()),
+                }],
+                samples: vec![],
+            },
+            board_proto::HostHealthSummary {
+                host: "macbook".parse().unwrap(),
+                device_role: Some(board_proto::DeviceRole::Runner),
+                status: board_proto::DeviceStatus::Stale,
+                sleepable: true,
+                asleep: true,
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                uptime_secs: None,
+                reported_at: Some(ts("2027-01-01T22:00:00Z")),
+                collectors: vec!["host".into()],
+                resources: None,
+                network: None,
+                versions: std::collections::BTreeMap::new(),
+                containers: vec![],
+                services: vec![],
+                samples: vec![],
+            },
+        ],
+        storage: vec![board_proto::HostStorageQuota {
+            host: "vps".parse().unwrap(),
+            quota: board_proto::StorageQuota {
+                name: "r2-backups".into(),
+                backend: Some("r2".into()),
+                used_gib: 92.0,
+                quota_gib: 100.0,
+                warn_pct: Some(85.0),
+                detail: None,
+            },
+        }],
+        backups: vec![board_proto::HostBackupStatus {
+            host: "vps".parse().unwrap(),
+            backup: board_proto::BackupStatus {
+                target: "postgres".into(),
+                last_success_at: None,
+                sla_secs: Some(86_400),
+                state: board_proto::BackupState::Failed,
+                detail: Some("timeout".into()),
+            },
+        }],
+        certs: vec![board_proto::HostExpiryItem {
+            host: "vps".parse().unwrap(),
+            item: board_proto::ExpiryItem {
+                name: "board-tls".into(),
+                kind: "tls".into(),
+                expires_at: Some(ts("2027-01-05T00:00:00Z")),
+                warn_days: Some(14),
+                ok: false,
+                detail: Some("3d left".into()),
+            },
+        }],
+        alerts: vec![
+            board_proto::HostExternalAlert {
+                host_reporter: "vps".parse().unwrap(),
+                alert: board_proto::ExternalAlert {
+                    name: "Watchdog".into(),
+                    severity: board_proto::AlertSeverity::Info,
+                    state: Some("firing".into()),
+                    host: None,
+                    summary: "pipeline alive".into(),
+                    active_since: None,
+                    is_watchdog: true,
+                    source: Some("alertmanager".into()),
+                },
+            },
+            board_proto::HostExternalAlert {
+                host_reporter: "vps".parse().unwrap(),
+                alert: board_proto::ExternalAlert {
+                    name: "DiskAlmostFull".into(),
+                    severity: board_proto::AlertSeverity::Critical,
+                    state: Some("firing".into()),
+                    host: Some("vps".into()),
+                    summary: "Root disk\n>95% full".into(),
+                    active_since: Some(ts("2027-01-01T23:50:00Z")),
+                    is_watchdog: false,
+                    source: Some("alertmanager".into()),
+                },
+            },
+        ],
+        vault: vec![board_proto::HostVaultHealth {
+            host: "vps".parse().unwrap(),
+            vault: board_proto::VaultHealth {
+                reachable: true,
+                sealed: true,
+                ca_valid_until: None,
+                audit_ok: None,
+                agents_running: None,
+                detail: Some("needs unseal".into()),
+            },
+        }],
+        ci: vec![board_proto::HostCiHealth {
+            host: "vps".parse().unwrap(),
+            ci: board_proto::CiHealth {
+                poller_fresh: Some(false),
+                last_poll_at: None,
+                webhook_errors: Some(3),
+                runners_online: Some(1),
+                runners_busy: Some(0),
+                egress_ok: Some(true),
+                detail: None,
+            },
+        }],
+        version_skews: vec![board_proto::VersionSkew {
+            component: "board".into(),
+            expected: "abcdef123456".into(),
+            mismatched: vec![board_proto::HostVersionEntry {
+                host: "macbook".parse().unwrap(),
+                version: "000011112222".into(),
+            }],
+        }],
+        devices: vec![],
+        usage_buckets: vec![],
+    };
+    e.stub.on("GET /v1/health/overview", &overview);
+
+    // 1. Default invocation sends no query string and prints concise summary.
+    let out = e.run(&["health"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.starts_with("health: incident (14d window, generated 2027-01-02 00:00Z)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("reasons: Critical alert: DiskAlmostFull; Version skew on board"),
+        "{text}"
+    );
+    assert!(
+        text.contains("server: v0.9.1 (abcdef123456) · schema 54 · up 3d4h"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "incidents: alerts 1 (watchdog ok) · jobs 1 failing/2 overdue · hosts 1 stale/1 asleep · skews 1 · asks 3 · stale_leases 1 · feedback 2"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "vps [control] online · cpu 85% · mem 6.0/8.0GiB · disk 1.2GiB free · ts direct · 1 failed svc · 1 unhealthy ctr · seen 2m ago"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("macbook [runner] stale (asleep) · seen 2h ago"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "version skews (1):\n  board: expected abcdef123456 · mismatched: macbook=000011112222"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "alerts (1):\n  [critical] DiskAlmostFull (firing, host vps, src alertmanager) — Root disk >95% full"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Watchdog"),
+        "watchdog should not be listed as an active alert: {text}"
+    );
+    assert!(
+        text.contains("- service vps/prometheus: failed (exit code 1)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- container vps/grafana: running/unhealthy"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("old-task"),
+        "exited container should not appear as an active issue: {text}"
+    );
+    assert!(
+        text.contains("- backup vps/postgres: failed (timeout)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- expiry vps/board-tls (tls): exp 2027-01-05 · 3d left"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- vault vps: sealed (needs unseal)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- ci vps: poller stale, 3 webhook errors"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- storage vps/r2-backups: 92.0/100.0GiB (92%)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "- stale lease #77 t3:dead-agent github.com/syz51/agent-board crates/board/src/cli.rs"
+        ),
+        "{text}"
+    );
+    assert_eq!(e.stub.requests_to("GET /v1/health/overview")[0].query, "");
+
+    // 2. `--days` forwards `days=14` and `--json` returns raw `HealthOverview`.
+    let out = e.run(&["health", "--days", "14", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let printed: board_proto::HealthOverview = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(printed, overview);
+    assert_eq!(
+        e.stub.requests_to("GET /v1/health/overview")[1].query,
+        "days=14"
+    );
+
+    // 3. Healthy minimal overview prints clean empty sections.
+    let healthy = board_proto::HealthOverview {
+        generated_at: ts("2027-01-02T00:00:00Z"),
+        days: 7,
+        posture: board_proto::HealthPosture::Healthy,
+        posture_reasons: vec![],
+        incidents: board_proto::IncidentCounts::default(),
+        server: overview.server.clone(),
+        factory: board_proto::FactoryHealthSummary::default(),
+        tokens: board_proto::TokenAnalyticsSummary::default(),
+        hosts: vec![],
+        storage: vec![],
+        backups: vec![],
+        certs: vec![],
+        alerts: vec![],
+        vault: vec![],
+        ci: vec![],
+        version_skews: vec![],
+        devices: vec![],
+        usage_buckets: vec![],
+    };
+    e.stub.on("GET /v1/health/overview", &healthy);
+    let out = e.run(&["health"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("health: healthy (7d window"), "{text}");
+    assert!(text.contains("\nhosts: none\n"), "{text}");
+    assert!(text.ends_with("\nactive issues: none\n"), "{text}");
+    assert!(!text.contains("reasons:"), "{text}");
+    assert!(!text.contains("version skews"), "{text}");
+    assert!(!text.contains("\nalerts ("), "{text}");
+
+    // 4. Out-of-range `--days` fails locally before sending any request.
+    for bad in ["0", "366"] {
+        let out = e.run(&["health", "--days", bad]);
+        assert!(!out.status.success(), "expected failure for --days {bad}");
+        assert!(
+            stderr(&out).contains("1..=365"),
+            "--days {bad}: {}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(e.stub.requests_to("GET /v1/health/overview").len(), 3);
+}
+
+#[test]
+fn schedules_cli_queries_renders_and_validates() {
+    let e = env();
+    let ts = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    let resp = board_proto::ScheduleListResponse {
+        generated_at: ts("2027-01-02T00:00:00Z"),
+        summary: board_proto::ScheduleSummary {
+            total: 2,
+            failing: 1,
+            overdue: 0,
+            running: 0,
+            ok: 1,
+            never_run: 0,
+            disabled: 0,
+            os_hidden: 3,
+        },
+        hosts: vec!["vps".parse().unwrap(), "macbook".parse().unwrap()],
+        jobs: vec![
+            board_proto::ScheduledJobSnapshot {
+                job_key: "vps/systemd/pg-backup.timer".into(),
+                host: "vps".parse().unwrap(),
+                source: board_proto::ScheduleSource::Systemd,
+                id: "pg-backup.timer".into(),
+                name: "Nightly PG Backup".into(),
+                category: board_proto::ScheduleCategory::Backup,
+                enabled: true,
+                schedule_human: "Daily 03:00 UTC".into(),
+                schedule_raw: "*-*-* 03:00:00".into(),
+                expected_interval_secs: Some(86_400),
+                state: board_proto::ScheduleState::Failing,
+                last_run_at: Some(ts("2027-01-01T22:00:00Z")),
+                next_run_at: Some(ts("2027-01-02T03:00:00Z")),
+                last_duration_ms: Some(1200),
+                last_exit_code: Some(1),
+                run_count: Some(12),
+                last_error: Some("pg_dump:\nconnection refused".into()),
+                command_preview: Some("pg_dump board".into()),
+                deep_link: None,
+                host_stale: false,
+                host_asleep: false,
+                reported_at: ts("2027-01-01T23:59:00Z"),
+                updated_at: ts("2027-01-01T23:59:00Z"),
+            },
+            board_proto::ScheduledJobSnapshot {
+                job_key: "macbook/launchd/com.syz.board-report-host".into(),
+                host: "macbook".parse().unwrap(),
+                source: board_proto::ScheduleSource::Launchd,
+                id: "com.syz.board-report-host".into(),
+                name: "com.syz.board-report-host".into(),
+                category: board_proto::ScheduleCategory::AgentOps,
+                enabled: true,
+                schedule_human: "Every 5m".into(),
+                schedule_raw: "300".into(),
+                expected_interval_secs: Some(300),
+                state: board_proto::ScheduleState::Ok,
+                last_run_at: Some(ts("2027-01-01T23:58:00Z")),
+                next_run_at: Some(ts("2027-01-02T00:03:00Z")),
+                last_duration_ms: Some(200),
+                last_exit_code: Some(0),
+                run_count: Some(40),
+                last_error: None,
+                command_preview: None,
+                deep_link: None,
+                host_stale: false,
+                host_asleep: true,
+                reported_at: ts("2027-01-01T23:58:00Z"),
+                updated_at: ts("2027-01-01T23:58:00Z"),
+            },
+        ],
+    };
+    e.stub.on("GET /v1/schedules", &resp);
+
+    // 1. Default invocation prints counts + job lines with empty query string.
+    let out = e.run(&["schedules"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(
+            "schedules (2 total: 1 failing, 0 overdue, 0 running, 1 ok, 0 never_run, 0 disabled, 3 os hidden) · 2 hosts · generated 2027-01-02 00:00Z\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "failing · vps · systemd/backup · Nightly PG Backup (pg-backup.timer) · Daily 03:00 UTC · last 2h ago · next in 3h · exit 1 · err: pg_dump: connection refused"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "ok · macbook · launchd/agent_ops · com.syz.board-report-host · Every 5m · last 2m ago · next in 3m · host asleep"
+        ),
+        "{text}"
+    );
+    assert_eq!(e.stub.requests_to("GET /v1/schedules")[0].query, "");
+
+    // 2. Full filter forwarding and `--json` output.
+    let out = e.run(&[
+        "schedules",
+        "--host",
+        "vps",
+        "--source",
+        "systemd",
+        "--category",
+        "backup",
+        "--status",
+        "failing",
+        "--include-os",
+        "--search",
+        "pg backup",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let printed: board_proto::ScheduleListResponse = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(printed, resp);
+    assert_eq!(
+        e.stub.requests_to("GET /v1/schedules")[1].query,
+        "host=vps&source=systemd&category=backup&status=failing&include_os=true&q=pg+backup"
+    );
+
+    // 3. Empty job list prints counts + `none`.
+    e.stub.on(
+        "GET /v1/schedules",
+        board_proto::ScheduleListResponse {
+            generated_at: ts("2027-01-02T00:00:00Z"),
+            summary: board_proto::ScheduleSummary::default(),
+            hosts: vec![],
+            jobs: vec![],
+        },
+    );
+    let out = e.run(&["schedules"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "schedules (0 total: 0 failing, 0 overdue, 0 running, 0 ok, 0 never_run, 0 disabled) · 0 hosts · generated 2027-01-02 00:00Z\nnone"
+    );
+
+    // 4. Invalid filters fail locally before sending any request.
+    for (args, says) in [
+        (vec!["--host", "bad host"], "invalid"),
+        (vec!["--source", "unknown"], "unknown"),
+        (vec!["--source", "bogus"], "bogus"),
+        (vec!["--category", "unknown"], "unknown"),
+        (vec!["--status", "unknown"], "unknown"),
+        (vec!["--status", "bogus"], "bogus"),
+    ] {
+        let out = e.run(&[&["schedules"][..], &args].concat());
+        assert!(!out.status.success(), "{args:?}");
+        let err = stderr(&out);
+        assert!(err.to_ascii_lowercase().contains(says), "{args:?}: {err}");
+    }
+    assert_eq!(e.stub.requests_to("GET /v1/schedules").len(), 3);
+
+    // 5. `--help` documents the `--json` shape for both subcommands.
+    let health_help = e.run(&["health", "--help"]);
+    assert!(health_help.status.success(), "{}", stderr(&health_help));
+    assert!(
+        stdout(&health_help).contains("Print JSON instead of text: {generated_at, days, posture"),
+        "{}",
+        stdout(&health_help)
+    );
+    let schedules_help = e.run(&["schedules", "--help"]);
+    assert!(
+        schedules_help.status.success(),
+        "{}",
+        stderr(&schedules_help)
+    );
+    assert!(
+        stdout(&schedules_help)
+            .contains("Print JSON instead of text: {generated_at, summary: {total, failing"),
+        "{}",
+        stdout(&schedules_help)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_and_schedules_round_trip_against_live_server() {
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let dev_home = dir.path().join("dev-home");
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&dev_home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let run_stored = |home: &std::path::Path, args: &[&str], stdin: &str| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_board"));
+        cmd.args(args)
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("BOARD_HOME", home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().expect("starting board");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(stdin.as_bytes())
+                .unwrap();
+        }
+        child.wait_with_output().expect("waiting for board")
+    };
+
+    let out = run_stored(
+        &dev_home,
+        &["admin", "device", "vps", "--db", db_path.to_str().unwrap()],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let token = stdout(&out).trim().to_owned();
+
+    let db = board_server::Db::open(&db_path).unwrap();
+    let config = board_server::ServerConfig::new(db_path.clone());
+    let state = board_server::AppState::new(db, &config, Arc::new(board_server::SystemClock));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_state = state.clone();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(server_state)).await;
+    });
+
+    let out = run_stored(
+        &dev_home,
+        &["login", "--server", &url, "--device", "vps"],
+        &token,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let client = board::client::Client::new(&url, token, None, None).unwrap();
+    let host: board_proto::DeviceName = "vps".parse().unwrap();
+    client
+        .post_host_health(
+            &host,
+            &board_proto::HostHealthReport {
+                collector: "host".into(),
+                ttl_secs: board_proto::HOST_HEALTH_TTL_SECS_DEFAULT,
+                os: Some("linux".into()),
+                arch: Some("x86_64".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .post_host_schedules(
+            &host,
+            &board_proto::PostHostSchedules {
+                source: board_proto::ScheduleSource::Systemd,
+                reported_at: None,
+                jobs: vec![
+                    board_proto::ScheduledJobReport {
+                        id: "pg-backup.timer".into(),
+                        name: "Nightly PG Backup".into(),
+                        category: board_proto::ScheduleCategory::Backup,
+                        enabled: true,
+                        schedule_human: "Daily 03:00 UTC".into(),
+                        schedule_raw: "*-*-* 03:00:00".into(),
+                        expected_interval_secs: Some(86_400),
+                        state: board_proto::ScheduleState::Failing,
+                        last_run_at: None,
+                        next_run_at: None,
+                        last_duration_ms: None,
+                        last_exit_code: Some(1),
+                        run_count: Some(1),
+                        last_error: Some("connection refused".into()),
+                        command_preview: None,
+                        deep_link: None,
+                    },
+                    board_proto::ScheduledJobReport {
+                        id: "apt-daily.timer".into(),
+                        name: "APT Daily".into(),
+                        category: board_proto::ScheduleCategory::Os,
+                        enabled: true,
+                        schedule_human: "Daily".into(),
+                        schedule_raw: "daily".into(),
+                        expected_interval_secs: None,
+                        state: board_proto::ScheduleState::Ok,
+                        last_run_at: None,
+                        next_run_at: None,
+                        last_duration_ms: None,
+                        last_exit_code: Some(0),
+                        run_count: Some(1),
+                        last_error: None,
+                        command_preview: None,
+                        deep_link: None,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+    // `board health --days 7 --json` round-trips against the live server.
+    let out = run_stored(&dev_home, &["health", "--days", "7", "--json"], "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let overview: board_proto::HealthOverview = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(overview.days, 7);
+    assert_eq!(overview.posture, board_proto::HealthPosture::Degraded);
+    assert_eq!(overview.incidents.failing_jobs, 1);
+    assert_eq!(overview.hosts.len(), 1);
+    assert_eq!(overview.hosts[0].host, host);
+
+    // `board schedules` filters exclude OS by default, then include OS with `--include-os`.
+    let out = run_stored(
+        &dev_home,
+        &[
+            "schedules",
+            "--host",
+            "vps",
+            "--source",
+            "systemd",
+            "--category",
+            "backup",
+            "--status",
+            "failing",
+            "--search",
+            "backup",
+            "--json",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let filtered: board_proto::ScheduleListResponse = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(filtered.jobs.len(), 1);
+    assert_eq!(filtered.jobs[0].id, "pg-backup.timer");
+    assert_eq!(filtered.summary.os_hidden, 1);
+
+    let out = run_stored(&dev_home, &["schedules", "--include-os", "--json"], "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let with_os: board_proto::ScheduleListResponse = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(with_os.jobs.len(), 2);
+    assert_eq!(with_os.summary.os_hidden, 0);
+
+    state.shutdown();
+    handle.abort();
+}

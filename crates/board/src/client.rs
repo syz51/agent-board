@@ -889,6 +889,23 @@ pub struct SchedulerHoldsQuery {
     pub limit: u32,
 }
 
+/// `GET /v1/schedules` filters; absent ones are left out.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SchedulesQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<DeviceName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<board_proto::ScheduleSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<board_proto::ScheduleCategory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<board_proto::ScheduleState>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_os: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+}
+
 /// How long the CLI, daemon, and MCP server wait for one answer, so a server that accepts
 /// and never answers cannot hold them up.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1832,6 +1849,22 @@ impl Client {
     ) -> Result<board_proto::HostSchedulesAck> {
         let path = format!("/v1/hosts/{host}/schedules");
         self.with_body(Method::POST, &path, body).await
+    }
+
+    /// Reads the aggregated fleet health overview (`GET /v1/health/overview`).
+    pub async fn health_overview(&self, days: Option<u32>) -> Result<board_proto::HealthOverview> {
+        match days {
+            Some(days) => {
+                self.get_query("/v1/health/overview", &[("days", days)])
+                    .await
+            }
+            None => self.get("/v1/health/overview").await,
+        }
+    }
+
+    /// Lists normalized scheduled jobs across hosts (`GET /v1/schedules`).
+    pub async fn schedules(&self, q: &SchedulesQuery) -> Result<board_proto::ScheduleListResponse> {
+        self.get_query("/v1/schedules", q).await
     }
 
     // Runs
