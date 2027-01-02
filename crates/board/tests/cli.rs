@@ -11660,6 +11660,11 @@ fn schedules_cli_queries_renders_and_validates() {
         "{}",
         stdout(&health_help)
     );
+    assert!(
+        stdout(&health_help).contains("(or {triggered, failed: [{device, error}]} with --refresh)"),
+        "{}",
+        stdout(&health_help)
+    );
     let schedules_help = e.run(&["schedules", "--help"]);
     assert!(
         schedules_help.status.success(),
@@ -11672,6 +11677,234 @@ fn schedules_cli_queries_renders_and_validates() {
         "{}",
         stdout(&schedules_help)
     );
+    assert!(
+        stdout(&schedules_help).contains(
+            "(or {job_key, entries: [{id, at, state, exit_code?, duration_ms?, error_summary?, run_count?}]} with --history)"
+        ),
+        "{}",
+        stdout(&schedules_help)
+    );
+}
+
+#[test]
+fn health_refresh_cli_renders_json_and_validates() {
+    let e = env();
+    let mixed = board_proto::HealthRefreshResponse {
+        triggered: vec!["vps".parse().unwrap(), "mac-mini".parse().unwrap()],
+        failed: vec![board_proto::HealthRefreshFailure {
+            device: "macbook".parse().unwrap(),
+            error: "rpc timeout:\nno heartbeat reply".into(),
+        }],
+    };
+    e.stub.on("POST /v1/health/refresh", &mixed);
+
+    // 1. Default text output lists triggered hosts and sanitized failed host lines.
+    let out = e.run(&["health", "--refresh"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "health refresh: 2 triggered, 1 failed\ntriggered: vps, mac-mini\nfailed:\n  macbook: rpc timeout: no heartbeat reply"
+    );
+    let reqs = e.stub.requests_to("POST /v1/health/refresh");
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].query, "");
+
+    // 2. `--json` prints the raw HealthRefreshResponse.
+    let out = e.run(&["health", "--refresh", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let printed: board_proto::HealthRefreshResponse = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(printed, mixed);
+
+    // 3. Triggered-only, failed-only, and empty responses render concisely.
+    e.stub.on(
+        "POST /v1/health/refresh",
+        board_proto::HealthRefreshResponse {
+            triggered: vec!["vps".parse().unwrap()],
+            failed: vec![],
+        },
+    );
+    let out = e.run(&["health", "--refresh"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "health refresh: 1 triggered, 0 failed\ntriggered: vps"
+    );
+
+    e.stub.on(
+        "POST /v1/health/refresh",
+        board_proto::HealthRefreshResponse {
+            triggered: vec![],
+            failed: vec![board_proto::HealthRefreshFailure {
+                device: "macbook".parse().unwrap(),
+                error: "   ".into(),
+            }],
+        },
+    );
+    let out = e.run(&["health", "--refresh"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "health refresh: 0 triggered, 1 failed\nfailed:\n  macbook: unknown error"
+    );
+
+    e.stub.on(
+        "POST /v1/health/refresh",
+        board_proto::HealthRefreshResponse::default(),
+    );
+    let out = e.run(&["health", "--refresh"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "health refresh: 0 triggered, 0 failed (no online heartbeat devices)"
+    );
+
+    // 4. `--refresh` conflicts with `--days` locally before sending any request.
+    let out = e.run(&["health", "--refresh", "--days", "7"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("--days") && err.contains("--refresh"),
+        "expected conflict error: {err}"
+    );
+    assert_eq!(e.stub.requests_to("POST /v1/health/refresh").len(), 5);
+    assert!(e.stub.requests_to("GET /v1/health/overview").is_empty());
+}
+
+#[test]
+fn schedule_history_cli_encodes_renders_and_validates() {
+    let e = env();
+    let ts = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    let job_key = "vps:systemd:backup/pg.timer";
+    let encoded_route = "GET /v1/schedules/vps%3Asystemd%3Abackup%2Fpg.timer/history";
+    let history = board_proto::ScheduleHistoryResponse {
+        job_key: job_key.into(),
+        entries: vec![
+            board_proto::ScheduledJobHistoryEntry {
+                id: 42,
+                at: ts("2027-01-01T22:00:05Z"),
+                state: board_proto::ScheduleState::Failing,
+                exit_code: Some(1),
+                duration_ms: Some(1_200),
+                error_summary: Some("pg_dump:\nconnection refused".into()),
+                run_count: Some(12),
+            },
+            board_proto::ScheduledJobHistoryEntry {
+                id: 41,
+                at: ts("2027-01-01T03:00:00Z"),
+                state: board_proto::ScheduleState::Ok,
+                exit_code: Some(0),
+                duration_ms: Some(250),
+                error_summary: None,
+                run_count: Some(11),
+            },
+            board_proto::ScheduledJobHistoryEntry {
+                id: 40,
+                at: ts("2026-12-31T03:00:00Z"),
+                state: board_proto::ScheduleState::Ok,
+                exit_code: Some(0),
+                duration_ms: Some(95_000),
+                error_summary: None,
+                run_count: Some(10),
+            },
+            board_proto::ScheduledJobHistoryEntry {
+                id: 39,
+                at: ts("2026-12-30T03:00:00Z"),
+                state: board_proto::ScheduleState::Overdue,
+                exit_code: None,
+                duration_ms: Some(3_720_000),
+                error_summary: Some("   ".into()),
+                run_count: None,
+            },
+        ],
+    };
+    e.stub.on(encoded_route, &history);
+
+    // 1. Text rendering percent-encodes `:` and `/` in job_key and formats entries concisely.
+    let out = e.run(&["schedules", "--history", job_key]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        concat!(
+            "schedule history: vps:systemd:backup/pg.timer (4 entries)\n",
+            "2027-01-01 22:00:05Z · failing · exit 1 · 1.2s · run #12 · err: pg_dump: connection refused\n",
+            "2027-01-01 03:00:00Z · ok · exit 0 · 250ms · run #11\n",
+            "2026-12-31 03:00:00Z · ok · exit 0 · 1m35s · run #10\n",
+            "2026-12-30 03:00:00Z · overdue · 1h2m",
+        )
+    );
+    assert_eq!(e.stub.requests_to(encoded_route).len(), 1);
+    assert!(e.stub.requests_to("GET /v1/schedules").is_empty());
+
+    // 2. `--json` outputs the raw ScheduleHistoryResponse.
+    let out = e.run(&["schedules", "--history", job_key, "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let printed: board_proto::ScheduleHistoryResponse =
+        serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(printed, history);
+
+    // 3. Singular and empty history render cleanly.
+    e.stub.on(
+        encoded_route,
+        board_proto::ScheduleHistoryResponse {
+            job_key: job_key.into(),
+            entries: vec![history.entries[1].clone()],
+        },
+    );
+    let out = e.run(&["schedules", "--history", job_key]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "schedule history: vps:systemd:backup/pg.timer (1 entry)\n2027-01-01 03:00:00Z · ok · exit 0 · 250ms · run #11"
+    );
+
+    e.stub.on(
+        encoded_route,
+        board_proto::ScheduleHistoryResponse {
+            job_key: job_key.into(),
+            entries: vec![],
+        },
+    );
+    let out = e.run(&["schedules", "--history", job_key]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "schedule history: vps:systemd:backup/pg.timer (0 entries)\nnone"
+    );
+
+    // 4. Conflicting list-only filters and empty job_key fail locally without sending HTTP requests.
+    for (args, expected) in [
+        (vec!["--history", job_key, "--host", "vps"], "--host"),
+        (
+            vec!["--history", job_key, "--source", "systemd"],
+            "--source",
+        ),
+        (
+            vec!["--history", job_key, "--category", "backup"],
+            "--category",
+        ),
+        (
+            vec!["--history", job_key, "--status", "failing"],
+            "--status",
+        ),
+        (vec!["--history", job_key, "--include-os"], "--include-os"),
+        (vec!["--history", job_key, "--search", "pg"], "--search"),
+        (vec!["--history", ""], "cannot be empty"),
+        (vec!["--history", "   "], "cannot be empty"),
+    ] {
+        let out = e.run(&[&["schedules"][..], &args].concat());
+        assert!(!out.status.success(), "{args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains(expected),
+            "{args:?}: expected {expected:?} in stderr: {err}"
+        );
+    }
+    assert_eq!(e.stub.requests_to(encoded_route).len(), 4);
+    assert!(e.stub.requests_to("GET /v1/schedules").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11682,8 +11915,10 @@ async fn health_and_schedules_round_trip_against_live_server() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("board.db");
     let dev_home = dir.path().join("dev-home");
+    let user_home = dir.path().join("user-home");
     let cwd = dir.path().join("work");
     std::fs::create_dir_all(&dev_home).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
     std::fs::create_dir_all(&cwd).unwrap();
 
     let run_stored = |home: &std::path::Path, args: &[&str], stdin: &str| {
@@ -11716,6 +11951,20 @@ async fn health_and_schedules_round_trip_against_live_server() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     let token = stdout(&out).trim().to_owned();
+    let out = run_stored(
+        &user_home,
+        &[
+            "admin",
+            "device",
+            "vps-user",
+            "--user",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let user_token = stdout(&out).trim().to_owned();
 
     let db = board_server::Db::open(&db_path).unwrap();
     let config = board_server::ServerConfig::new(db_path.clone());
@@ -11731,6 +11980,12 @@ async fn health_and_schedules_round_trip_against_live_server() {
         &dev_home,
         &["login", "--server", &url, "--device", "vps"],
         &token,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run_stored(
+        &user_home,
+        &["login", "--server", &url, "--device", "vps-user"],
+        &user_token,
     );
     assert!(out.status.success(), "{}", stderr(&out));
 
@@ -11838,6 +12093,38 @@ async fn health_and_schedules_round_trip_against_live_server() {
     let with_os: board_proto::ScheduleListResponse = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(with_os.jobs.len(), 2);
     assert_eq!(with_os.summary.os_hidden, 0);
+
+    // `board schedules --history <job_key> --json` round-trips percent-encoded colons against the live server.
+    let out = run_stored(
+        &dev_home,
+        &[
+            "schedules",
+            "--history",
+            &filtered.jobs[0].job_key,
+            "--json",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let history: board_proto::ScheduleHistoryResponse =
+        serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(history.job_key, "vps:systemd:pg-backup.timer");
+    assert_eq!(history.entries.len(), 1);
+    assert_eq!(
+        history.entries[0].state,
+        board_proto::ScheduleState::Failing
+    );
+    assert_eq!(history.entries[0].exit_code, Some(1));
+
+    // `board health --refresh` requires a user token and round-trips against the live server.
+    let out = run_stored(&dev_home, &["health", "--refresh"], "");
+    assert!(!out.status.success());
+    let out = run_stored(&user_home, &["health", "--refresh", "--json"], "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let refreshed: board_proto::HealthRefreshResponse =
+        serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(refreshed.triggered.is_empty());
+    assert!(refreshed.failed.is_empty());
 
     state.shutdown();
     handle.abort();
