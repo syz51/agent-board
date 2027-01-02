@@ -184,13 +184,19 @@ pub fn run(cmd: InstallCommand) -> Result<()> {
             let mcp = json!({"mcpServers": {SERVER_NAME: claude_mcp_server(&bin)}});
             match write {
                 None => {
-                    println!("# Merge into ~/.claude/settings.json:");
-                    println!("{}", serde_json::to_string_pretty(&hooks)?);
-                    println!(
-                        "# Merge into ~/.claude.json (user-scoped MCP servers), or run: claude mcp add --scope user {SERVER_NAME} -- {} mcp",
-                        shell_word(&bin)
-                    );
-                    println!("{}", serde_json::to_string_pretty(&mcp)?);
+                    use std::io::Write as _;
+                    let hooks_pretty = serde_json::to_string_pretty(&hooks)?;
+                    let mcp_pretty = serde_json::to_string_pretty(&mcp)?;
+                    crate::stdout::with_locked(|out| {
+                        writeln!(out, "# Merge into ~/.claude/settings.json:")?;
+                        writeln!(out, "{hooks_pretty}")?;
+                        writeln!(
+                            out,
+                            "# Merge into ~/.claude.json (user-scoped MCP servers), or run: claude mcp add --scope user {SERVER_NAME} -- {} mcp",
+                            shell_word(&bin)
+                        )?;
+                        writeln!(out, "{mcp_pretty}")
+                    })?;
                 }
                 Some(settings) => {
                     let settings = expand_tilde(settings);
@@ -202,7 +208,10 @@ pub fn run(cmd: InstallCommand) -> Result<()> {
                             .join(".claude.json"),
                     };
                     merge_mcp_file(&mcp_path, claude_mcp_server(&bin))?;
-                    println!("merged the board MCP server into {}", mcp_path.display());
+                    crate::stdout::write_line(&format!(
+                        "merged the board MCP server into {}",
+                        mcp_path.display()
+                    ))?;
                 }
             }
         }
@@ -211,20 +220,30 @@ pub fn run(cmd: InstallCommand) -> Result<()> {
             bin,
             check: None,
         } => {
+            use std::io::Write as _;
             let bin = binary(bin);
             let hooks = hooks_json(&bin, "codex", CODEX_HOOKS);
             match write {
                 None => {
-                    println!("# Merge into ~/.codex/hooks.json:");
-                    println!("{}", serde_json::to_string_pretty(&hooks)?);
+                    let hooks_pretty = serde_json::to_string_pretty(&hooks)?;
+                    if crate::stdout::with_locked(|out| {
+                        writeln!(out, "# Merge into ~/.codex/hooks.json:")?;
+                        writeln!(out, "{hooks_pretty}")
+                    })?
+                    .is_broken_pipe()
+                    {
+                        return Ok(());
+                    }
                 }
                 Some(path) => {
                     let path = expand_tilde(path);
                     write_hooks_file(&path, &bin, "codex", CODEX_HOOKS)?;
                 }
             }
-            println!("# Add to ~/.codex/config.toml:");
-            print!("{}", codex_mcp_toml(&bin));
+            crate::stdout::with_locked(|out| {
+                writeln!(out, "# Add to ~/.codex/config.toml:")?;
+                write!(out, "{}", codex_mcp_toml(&bin))
+            })?;
         }
         InstallCommand::Launchd { write, bin } => {
             let home = Home::from_env()?;
@@ -273,7 +292,9 @@ fn emit_service(
     hint: impl FnOnce(&Path) -> String,
 ) -> Result<()> {
     match write {
-        None => print!("{text}"),
+        None => {
+            crate::stdout::write_str(text)?;
+        }
         Some(path) => {
             let path = match path {
                 Some(p) => expand_tilde(p),
@@ -283,7 +304,7 @@ fn emit_service(
                 std::fs::create_dir_all(dir)?;
             }
             write_atomic(&path, text.as_bytes())?;
-            println!("wrote {}; {}", path.display(), hint(&path));
+            crate::stdout::write_line(&format!("wrote {}; {}", path.display(), hint(&path)))?;
         }
     }
     Ok(())
@@ -647,36 +668,43 @@ struct MergeOutcome {
 
 /// `--write`: merges the hooks into the file and says which ones a wrapper already runs.
 fn write_hooks_file(path: &Path, bin: &Path, runtime: &str, specs: &[HookSpec]) -> Result<()> {
+    use std::io::Write as _;
     let mut outcome = MergeOutcome::default();
     update_json_file(path, |root| {
         outcome = merge_hooks(root, bin, runtime, specs)?;
         Ok(())
     })?;
-    println!("merged board hooks into {}", path.display());
-    if !outcome.wrapped.is_empty() {
-        println!(
-            "kept {} of {} that the file already runs through a wrapper, with no second entry: {}",
-            outcome.wrapped.len(),
-            specs.len(),
-            outcome
-                .wrapped
-                .iter()
-                .map(|(label, _)| label.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    // Wrapper entries are not board's to delete: say so, as --check does.
-    for (label, count) in outcome.wrapped.iter().filter(|(_, count)| *count > 1) {
-        println!(
-            "runs more than once: {label} ({count} through a wrapper); delete the other entries in the tool that manages the file"
-        );
-    }
-    for (label, count) in &outcome.overlapped_wrappers {
-        println!(
-            "runs more than once: {label} (1 direct, {count} through a wrapper); delete the narrower wrapper entries in the tool that manages the file"
-        );
-    }
+    crate::stdout::with_locked(|out| {
+        writeln!(out, "merged board hooks into {}", path.display())?;
+        if !outcome.wrapped.is_empty() {
+            writeln!(
+                out,
+                "kept {} of {} that the file already runs through a wrapper, with no second entry: {}",
+                outcome.wrapped.len(),
+                specs.len(),
+                outcome
+                    .wrapped
+                    .iter()
+                    .map(|(label, _)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?;
+        }
+        // Wrapper entries are not board's to delete: say so, as --check does.
+        for (label, count) in outcome.wrapped.iter().filter(|(_, count)| *count > 1) {
+            writeln!(
+                out,
+                "runs more than once: {label} ({count} through a wrapper); delete the other entries in the tool that manages the file"
+            )?;
+        }
+        for (label, count) in &outcome.overlapped_wrappers {
+            writeln!(
+                out,
+                "runs more than once: {label} (1 direct, {count} through a wrapper); delete the narrower wrapper entries in the tool that manages the file"
+            )?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -703,22 +731,28 @@ fn check_hooks_file(path: &Path, runtime: &str, specs: &[HookSpec]) -> Result<()
         let total_direct = counts.direct + counts.narrower_direct;
         let total_wrapped = counts.wrapped + counts.narrower_wrapped;
         if covering == 0 {
-            println!("missing: {}", spec.label());
+            if crate::stdout::write_line(&format!("missing: {}", spec.label()))?.is_broken_pipe() {
+                return Ok(());
+            }
             problems += 1;
         } else if total_direct + total_wrapped > 1 {
-            println!(
+            if crate::stdout::write_line(&format!(
                 "runs more than once: {} ({total_direct} direct, {total_wrapped} through a wrapper)",
                 spec.label()
-            );
+            ))?
+            .is_broken_pipe()
+            {
+                return Ok(());
+            }
             problems += 1;
         }
     }
     if problems == 0 {
-        println!(
+        crate::stdout::write_line(&format!(
             "{} holds each of the {} board hooks once",
             path.display(),
             specs.len()
-        );
+        ))?;
         return Ok(());
     }
     bail!(

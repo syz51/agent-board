@@ -347,8 +347,13 @@ pub async fn run(event: HookEvent, runtime: Runtime, explicit_agent: Option<&str
             Reply::Nothing
         }
     };
-    if let Some(text) = render_reply(event, runtime, reply) {
-        print!("{text}");
+    if let Some(text) = render_reply(event, runtime, reply)
+        && let Err(err) = crate::stdout::write_str(&text)
+    {
+        tracing::debug!(
+            "hook {}: writing reply to stdout failed: {err}",
+            event.name()
+        );
     }
     // What the budget limits: the process's start and exit, which a busy machine slows,
     // are outside it. Tests time hooks by this line.

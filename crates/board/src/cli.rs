@@ -2532,7 +2532,7 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                 board_server::DeviceTokenKind::Device
             };
             let token = board_server::create_device_with_kind(&db, &name, kind)?;
-            println!("{token}");
+            crate::stdout::write_line(&token)?;
             if approver {
                 eprintln!(
                     "board: approver device {name} created; this token is shown once and is \
@@ -2549,7 +2549,7 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
         }
         AdminCommand::TelegramPair { replace, db } => {
             let code = board_server::telegram_pair(&db, replace)?;
-            println!("{code}");
+            crate::stdout::write_line(&code)?;
             eprintln!(
                 "board: pairing code created; it works once, within 15 minutes. In Telegram, \
                  open a private chat with your bot and send: /start {code}"
@@ -2588,9 +2588,9 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                 },
             )?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&cmp)?);
+                crate::stdout::write_line(&serde_json::to_string_pretty(&cmp)?)?;
             } else {
-                println!("{}", ops::render_replay_comparison(&cmp));
+                use std::io::Write as _;
                 let fmt_runs = |runs: &std::collections::BTreeMap<board_proto::DeviceName, u32>| {
                     runs.iter()
                         .map(|(d, n)| format!("{d}={n}"))
@@ -2601,89 +2601,105 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                     Some(s) => format!("{s:.1}s"),
                     None => "-".to_owned(),
                 };
-                if let Some(ref c) = cmp.candidate {
-                    println!(
-                        "{:<18} {:>15.1}% {:>15.1}% {:>+11.1}%",
-                        "primary_tier_share",
-                        cmp.baseline.primary_tier_share * 100.0,
-                        c.primary_tier_share * 100.0,
-                        (c.primary_tier_share - cmp.baseline.primary_tier_share) * 100.0
-                    );
-                    println!(
-                        "{:<18} {:>16} {:>16} {:>+12}",
-                        "spillover_runs",
-                        cmp.baseline.spillover_runs,
-                        c.spillover_runs,
-                        i64::from(c.spillover_runs) - i64::from(cmp.baseline.spillover_runs)
-                    );
-                    println!(
-                        "{:<18} {:>16} {:>16} {:>12}",
-                        "spillover_p90",
-                        fmt_opt_s(cmp.baseline.spillover_p90_wait_secs),
-                        fmt_opt_s(c.spillover_p90_wait_secs),
-                        match (
-                            cmp.baseline.spillover_p90_wait_secs,
-                            c.spillover_p90_wait_secs
-                        ) {
-                            (Some(b), Some(x)) => format!("{:+.1}s", x - b),
-                            _ => "-".to_owned(),
+                crate::stdout::with_locked(|out| {
+                    writeln!(out, "{}", ops::render_replay_comparison(&cmp))?;
+                    if let Some(ref c) = cmp.candidate {
+                        writeln!(
+                            out,
+                            "{:<18} {:>15.1}% {:>15.1}% {:>+11.1}%",
+                            "primary_tier_share",
+                            cmp.baseline.primary_tier_share * 100.0,
+                            c.primary_tier_share * 100.0,
+                            (c.primary_tier_share - cmp.baseline.primary_tier_share) * 100.0
+                        )?;
+                        writeln!(
+                            out,
+                            "{:<18} {:>16} {:>16} {:>+12}",
+                            "spillover_runs",
+                            cmp.baseline.spillover_runs,
+                            c.spillover_runs,
+                            i64::from(c.spillover_runs) - i64::from(cmp.baseline.spillover_runs)
+                        )?;
+                        writeln!(
+                            out,
+                            "{:<18} {:>16} {:>16} {:>12}",
+                            "spillover_p90",
+                            fmt_opt_s(cmp.baseline.spillover_p90_wait_secs),
+                            fmt_opt_s(c.spillover_p90_wait_secs),
+                            match (
+                                cmp.baseline.spillover_p90_wait_secs,
+                                c.spillover_p90_wait_secs
+                            ) {
+                                (Some(b), Some(x)) => format!("{:+.1}s", x - b),
+                                _ => "-".to_owned(),
+                            }
+                        )?;
+                        writeln!(
+                            out,
+                            "{:<18} {:>16.4} {:>16.4} {:>+12.4}",
+                            "primary_tier_gini",
+                            cmp.baseline.primary_tier_utilization_gini,
+                            c.primary_tier_utilization_gini,
+                            c.primary_tier_utilization_gini
+                                - cmp.baseline.primary_tier_utilization_gini
+                        )?;
+                        writeln!(
+                            out,
+                            "{:<18} {:>16.4} {:>16.4} {:>+12.4}",
+                            "device_util_gini",
+                            cmp.baseline.device_utilization_gini,
+                            c.device_utilization_gini,
+                            c.device_utilization_gini - cmp.baseline.device_utilization_gini
+                        )?;
+                        if !cmp.baseline.device_runs.is_empty() || !c.device_runs.is_empty() {
+                            writeln!(
+                                out,
+                                "device_runs ({}): {}",
+                                cmp.baseline.policy_version,
+                                fmt_runs(&cmp.baseline.device_runs)
+                            )?;
+                            writeln!(
+                                out,
+                                "device_runs ({}): {}",
+                                c.policy_version,
+                                fmt_runs(&c.device_runs)
+                            )?;
                         }
-                    );
-                    println!(
-                        "{:<18} {:>16.4} {:>16.4} {:>+12.4}",
-                        "primary_tier_gini",
-                        cmp.baseline.primary_tier_utilization_gini,
-                        c.primary_tier_utilization_gini,
-                        c.primary_tier_utilization_gini
-                            - cmp.baseline.primary_tier_utilization_gini
-                    );
-                    println!(
-                        "{:<18} {:>16.4} {:>16.4} {:>+12.4}",
-                        "device_util_gini",
-                        cmp.baseline.device_utilization_gini,
-                        c.device_utilization_gini,
-                        c.device_utilization_gini - cmp.baseline.device_utilization_gini
-                    );
-                    if !cmp.baseline.device_runs.is_empty() || !c.device_runs.is_empty() {
-                        println!(
-                            "device_runs ({}): {}",
-                            cmp.baseline.policy_version,
-                            fmt_runs(&cmp.baseline.device_runs)
-                        );
-                        println!(
-                            "device_runs ({}): {}",
-                            c.policy_version,
-                            fmt_runs(&c.device_runs)
-                        );
+                    } else {
+                        writeln!(
+                            out,
+                            "  primary_tier_share: {:.1}% ({}/{})",
+                            cmp.baseline.primary_tier_share * 100.0,
+                            cmp.baseline.primary_tier_runs,
+                            cmp.baseline.tasks_scheduled
+                        )?;
+                        writeln!(
+                            out,
+                            "  spillover_runs:     {} (p50 {}, p90 {})",
+                            cmp.baseline.spillover_runs,
+                            fmt_opt_s(cmp.baseline.spillover_p50_wait_secs),
+                            fmt_opt_s(cmp.baseline.spillover_p90_wait_secs)
+                        )?;
+                        writeln!(
+                            out,
+                            "  primary_tier_gini:  {:.4}",
+                            cmp.baseline.primary_tier_utilization_gini
+                        )?;
+                        writeln!(
+                            out,
+                            "  device_util_gini:   {:.4}",
+                            cmp.baseline.device_utilization_gini
+                        )?;
+                        if !cmp.baseline.device_runs.is_empty() {
+                            writeln!(
+                                out,
+                                "  device_runs:        {}",
+                                fmt_runs(&cmp.baseline.device_runs)
+                            )?;
+                        }
                     }
-                } else {
-                    println!(
-                        "  primary_tier_share: {:.1}% ({}/{})",
-                        cmp.baseline.primary_tier_share * 100.0,
-                        cmp.baseline.primary_tier_runs,
-                        cmp.baseline.tasks_scheduled
-                    );
-                    println!(
-                        "  spillover_runs:     {} (p50 {}, p90 {})",
-                        cmp.baseline.spillover_runs,
-                        fmt_opt_s(cmp.baseline.spillover_p50_wait_secs),
-                        fmt_opt_s(cmp.baseline.spillover_p90_wait_secs)
-                    );
-                    println!(
-                        "  primary_tier_gini:  {:.4}",
-                        cmp.baseline.primary_tier_utilization_gini
-                    );
-                    println!(
-                        "  device_util_gini:   {:.4}",
-                        cmp.baseline.device_utilization_gini
-                    );
-                    if !cmp.baseline.device_runs.is_empty() {
-                        println!(
-                            "  device_runs:        {}",
-                            fmt_runs(&cmp.baseline.device_runs)
-                        );
-                    }
-                }
+                    Ok(())
+                })?;
             }
         }
         AdminCommand::DeviceUpdate { .. } | AdminCommand::UsageDelete { .. } => {
@@ -3103,7 +3119,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 unreachable!("clap requires <BOARD> or --board");
             };
             let config = Config::load(&home)?;
-            println!("{}", brief(&config, &board, kind, &tasks)?);
+            crate::stdout::write_line(&brief(&config, &board, kind, &tasks)?)?;
             return Ok(());
         }
         Command::Device(DeviceCommand::Wait(a)) => device_wait(&home, a).await?,
@@ -3894,9 +3910,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&out.json)?);
+        crate::stdout::write_line(&serde_json::to_string_pretty(&out.json)?)?;
     } else {
-        println!("{}", out.text);
+        crate::stdout::write_line(&out.text)?;
     }
     Ok(())
 }
@@ -4087,7 +4103,9 @@ fn login(home: &Home, server: String, device: DeviceName) -> Result<()> {
     if let Some(note) = stored.note {
         eprintln!("board: {note}");
     }
-    println!("logged in to {server} as device {device}; token stored in {place}");
+    crate::stdout::write_line(&format!(
+        "logged in to {server} as device {device}; token stored in {place}"
+    ))?;
     Ok(())
 }
 

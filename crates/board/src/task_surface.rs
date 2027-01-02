@@ -153,16 +153,20 @@ pub async fn run_cli(cmd: TaskCommand, json_mode: bool) -> i32 {
     };
     match outcome {
         Ok(out) => {
-            if json_mode {
+            let write_res = if json_mode {
                 match serde_json::to_string_pretty(&out.json) {
-                    Ok(rendered) => println!("{rendered}"),
+                    Ok(rendered) => crate::stdout::write_line(&rendered),
                     Err(err) => {
                         eprintln!("board: failed to serialize JSON output: {err}");
                         return 1;
                     }
                 }
             } else {
-                println!("{}", out.text);
+                crate::stdout::write_line(&out.text)
+            };
+            if let Err(err) = write_res {
+                eprintln!("board: {err}");
+                return 1;
             }
             0
         }
