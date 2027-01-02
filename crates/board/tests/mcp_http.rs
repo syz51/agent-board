@@ -22,8 +22,9 @@ use board::mcp_http::oauth::{
 use board::mcp_http::{DEFAULT_REDIRECT_PREFIXES, McpHttpConfig, build_router};
 use board_proto::{
     AgentId, AgentRole, AskKind, BoardSlug, CreateAsk, CreateBoard, CreateFeedback, CreateRun,
-    DeviceCapacity, DeviceHeartbeat, DeviceName, RegisterAgent, RunKind, RunOrigin, RunState,
-    Runtime, Timestamp, UpdateBoard,
+    DeviceCapacity, DeviceHeartbeat, DeviceName, PutUsageBucket, PutUsageBucketReserve,
+    RegisterAgent, RunKind, RunOrigin, RunState, Runtime, Timestamp, UpdateBoard, Usage,
+    UsageBucket, UsageReserve, UsageWindow,
 };
 use board_server::{AppState, Db, ManualClock, ServerConfig};
 use chrono::{TimeDelta, Utc};
@@ -2896,6 +2897,514 @@ async fn mcp_http_task_add_and_update_accept_minute_precision_not_before() {
     assert_eq!(patches.len(), 2);
     assert_eq!(patches[0].body["not_before"], "2026-11-15T01:00:00Z");
     assert_eq!(patches[1].body["not_before"], "2099-11-15T01:00:00Z");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn mcp_http_usage_buckets_antigravity_and_multi_provider() {
+    let h = TestHarness::start().await;
+    let (_cid, token, _refresh) = h.complete_dcr_oauth("state-usage-buckets").await;
+
+    let board_client =
+        board::client::Client::new(&h.board_url, h.user_token.clone(), None, None).unwrap();
+    board_client
+        .create_board(&CreateBoard {
+            slug: "demo".parse::<BoardSlug>().unwrap(),
+            title: "Demo Board".to_owned(),
+            goal: String::new(),
+            repos: Vec::new(),
+            autopilot: true,
+            home_devices: Vec::new(),
+            temporary: false,
+        })
+        .await
+        .unwrap();
+    board_client
+        .update_board(
+            &"demo".parse().unwrap(),
+            &UpdateBoard {
+                usage_stop_at: Some(80),
+                ..UpdateBoard::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Verify legacy anthropic/default bucket is absent.
+    assert!(board_client.usage().await.unwrap().is_none());
+
+    // Report antigravity/default with 5h >= board stop_at (80%) and weekly reserve so pace is active.
+    let now = Utc::now();
+    board_client
+        .put_usage_bucket_reserve(
+            "antigravity",
+            "default",
+            &PutUsageBucketReserve {
+                reserve: Some(10.0),
+                until: None,
+            },
+        )
+        .await
+        .unwrap();
+    board_client
+        .put_usage_bucket(
+            "antigravity",
+            "default",
+            &PutUsageBucket {
+                five_hour: Some(UsageWindow {
+                    percent: 82.0,
+                    resets_at: Some(now + TimeDelta::hours(3)),
+                }),
+                seven_day: Some(UsageWindow {
+                    percent: 45.0,
+                    resets_at: Some(now + TimeDelta::days(5) + TimeDelta::hours(6)),
+                }),
+                read_at: now - TimeDelta::minutes(2),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Legacy endpoint must still be None while antigravity/default is populated.
+    assert!(board_client.usage().await.unwrap().is_none());
+
+    // 1. Single antigravity/default bucket in fleet_overview and usage_status.
+    let overview1 = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "fleet_overview", "arguments": {}}
+            }),
+        )
+        .await;
+    assert!(
+        !overview1["result"]["isError"].as_bool().unwrap_or(false),
+        "{overview1}"
+    );
+    let overview1_txt = overview1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        overview1_txt.contains("antigravity/default: 5h 82%"),
+        "{overview1_txt}"
+    );
+    assert!(overview1_txt.contains("week 45%"), "{overview1_txt}");
+    assert!(overview1_txt.contains("reserve 10.0%"), "{overview1_txt}");
+    assert!(overview1_txt.contains("pace "), "{overview1_txt}");
+    assert!(
+        overview1_txt.contains("held: demo (5h>=80%)"),
+        "{overview1_txt}"
+    );
+    assert!(
+        !overview1_txt.contains("no usage reading"),
+        "{overview1_txt}"
+    );
+
+    let status1 = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "usage_status", "arguments": {}}
+            }),
+        )
+        .await;
+    assert!(
+        !status1["result"]["isError"].as_bool().unwrap_or(false),
+        "{status1}"
+    );
+    let status1_txt = status1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        status1_txt.contains("## antigravity/default\n"),
+        "{status1_txt}"
+    );
+    assert!(status1_txt.contains("5h 82%"), "{status1_txt}");
+    assert!(status1_txt.contains("week 45%"), "{status1_txt}");
+    assert!(
+        status1_txt.contains("starting no new task: demo (5h >= 80%)"),
+        "{status1_txt}"
+    );
+    assert!(status1_txt.contains("pace: reserve 10.0%"), "{status1_txt}");
+    assert!(
+        status1_txt.contains("tasks at once by pace: demo"),
+        "{status1_txt}"
+    );
+    assert!(!status1_txt.contains("no usage reading"), "{status1_txt}");
+
+    // 2. Add a second stale bucket (openai/default, reported 35m ago) and a reserve-only bucket (gemini/work).
+    let stale_at = now - TimeDelta::minutes(35);
+    h.board_clock.set(stale_at);
+    board_client
+        .put_usage_bucket(
+            "openai",
+            "default",
+            &PutUsageBucket {
+                five_hour: Some(UsageWindow {
+                    percent: 22.0,
+                    resets_at: Some(now + TimeDelta::hours(4)),
+                }),
+                seven_day: Some(UsageWindow {
+                    percent: 31.0,
+                    resets_at: Some(now + TimeDelta::days(6)),
+                }),
+                read_at: stale_at,
+            },
+        )
+        .await
+        .unwrap();
+    h.board_clock.set(now);
+    board_client
+        .put_usage_bucket_reserve(
+            "gemini",
+            "work",
+            &PutUsageBucketReserve {
+                reserve: Some(15.0),
+                until: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let overview2 = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "fleet_overview", "arguments": {}}
+            }),
+        )
+        .await;
+    let overview2_txt = overview2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        overview2_txt.contains("antigravity/default: 5h 82%"),
+        "{overview2_txt}"
+    );
+    assert!(
+        overview2_txt.contains("gemini/work: no usage reading · reserve 15.0%"),
+        "{overview2_txt}"
+    );
+    assert!(
+        overview2_txt.contains("openai/default: 5h 22%"),
+        "{overview2_txt}"
+    );
+    assert!(overview2_txt.contains("stale"), "{overview2_txt}");
+
+    let status2 = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "usage_status", "arguments": {}}
+            }),
+        )
+        .await;
+    let status2_txt = status2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        status2_txt.contains("## antigravity/default\n"),
+        "{status2_txt}"
+    );
+    assert!(
+        status2_txt.contains("## gemini/work\nno usage reading yet"),
+        "{status2_txt}"
+    );
+    assert!(
+        status2_txt.contains("pace: reserve 15.0% set; it applies from the first reading"),
+        "{status2_txt}"
+    );
+    assert!(status2_txt.contains("## openai/default\n"), "{status2_txt}");
+    assert!(
+        status2_txt.contains("(stale: it holds no board)"),
+        "{status2_txt}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_http_usage_buckets_empty_and_legacy_fallback() {
+    let stub = common::Stub::start();
+    stub.on("GET /v1/boards", Vec::<board_proto::Board>::new());
+    stub.on("GET /v1/asks", Vec::<board_proto::Ask>::new());
+    stub.on("GET /v1/devices", Vec::<board_proto::DeviceEntry>::new());
+    stub.on("GET /v1/runs", Vec::<board_proto::Run>::new());
+
+    let dir = tempfile::tempdir().unwrap();
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr: SocketAddr = gw_listener.local_addr().unwrap();
+    let gateway_url = format!("http://{gw_addr}");
+    let now = Arc::new(Mutex::new(Utc::now()));
+    let clock_ref = now.clone();
+    let clock: Clock = Arc::new(move || *clock_ref.lock().unwrap());
+    let gw_cfg = McpHttpConfig {
+        listen: gw_addr.to_string(),
+        public_url: gateway_url.clone(),
+        board_server: stub.url.clone(),
+        oauth_db: dir.path().join("mcp-oauth.db"),
+        device: "mcp-http".to_owned(),
+        agent_id: "antigravity:mcp-http".to_owned(),
+        allowed_redirect_prefixes: DEFAULT_REDIRECT_PREFIXES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        board_token: Some("stub-user-token".to_owned()),
+        passphrase: Some(PASSPHRASE.to_owned()),
+        static_client_id: Some("static-gemini-client".to_owned()),
+        static_client_secret: Some("static+gemini/secret=xyz".to_owned()),
+    };
+    let (router, _store) = build_router(&gw_cfg, clock).unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            gw_listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let verifier = "static_verifier_0123456789_abcdefghijklmnopqrstuvwxyz_99";
+    let challenge = pkce_challenge(verifier);
+    let auth_get = http
+        .get(format!("{gateway_url}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", "static-gemini-client"),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let req_id = extract_hidden_request_id(&auth_get.text().await.unwrap());
+    let auth_post = http
+        .post(format!("{gateway_url}/oauth/authorize"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_body(&[
+            ("request_id", req_id.as_str()),
+            ("passphrase", PASSPHRASE),
+            ("decision", "approve"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    let loc = url::Url::parse(
+        auth_post
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let code = loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let basic = STANDARD.encode("static-gemini-client:static%2Bgemini%2Fsecret%3Dxyz");
+    let tok_resp = http
+        .post(format!("{gateway_url}/oauth/token"))
+        .header("Authorization", format!("Basic {basic}"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_body(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", verifier),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    let token = tok_resp.json::<Value>().await.unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let call_tool = |id: u64, name: &'static str| {
+        let http = http.clone();
+        let gateway_url = gateway_url.clone();
+        let token = token.clone();
+        async move {
+            let resp = http
+                .post(format!("{gateway_url}/mcp"))
+                .bearer_auth(&token)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": {}}
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+
+    let reading_now = Utc::now();
+    let legacy_usage = Usage {
+        five_hour: Some(UsageWindow {
+            percent: 33.0,
+            resets_at: Some(reading_now + TimeDelta::hours(2)),
+        }),
+        seven_day: Some(UsageWindow {
+            percent: 51.0,
+            resets_at: Some(reading_now + TimeDelta::days(4)),
+        }),
+        read_at: reading_now - TimeDelta::minutes(3),
+        device: "legacy-mac".parse().unwrap(),
+        pace: None,
+        reserve_until: None,
+        reserve_prev: None,
+    };
+    let legacy_reserve = UsageReserve {
+        reserve: Some(8.5),
+        until: None,
+        previous: None,
+    };
+
+    // 1. Empty buckets + empty legacy -> "no usage reading".
+    stub.on("GET /v1/usage/buckets", Vec::<UsageBucket>::new());
+    stub.on("GET /v1/usage", Option::<Usage>::None);
+    stub.on(
+        "GET /v1/usage/reserve",
+        UsageReserve {
+            reserve: None,
+            until: None,
+            previous: None,
+        },
+    );
+    let empty_ov = call_tool(1, "fleet_overview").await;
+    let empty_ov_txt = empty_ov["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        empty_ov_txt.contains("## Usage\nno usage reading\n"),
+        "{empty_ov_txt}"
+    );
+    let empty_st = call_tool(2, "usage_status").await;
+    let empty_st_txt = empty_st["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        empty_st_txt.contains("no usage reading yet"),
+        "{empty_st_txt}"
+    );
+
+    // 2. Empty buckets + populated legacy -> falls back to legacy usage + reserve.
+    stub.on("GET /v1/usage", Some(legacy_usage.clone()));
+    stub.on("GET /v1/usage/reserve", legacy_reserve);
+    let fallback_ov = call_tool(3, "fleet_overview").await;
+    let fallback_ov_txt = fallback_ov["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        fallback_ov_txt.contains("5h 33%")
+            && fallback_ov_txt.contains("week 51%")
+            && fallback_ov_txt.contains("reserve 8.5%"),
+        "{fallback_ov_txt}"
+    );
+    let fallback_st = call_tool(4, "usage_status").await;
+    let fallback_st_txt = fallback_st["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        fallback_st_txt.contains("5h 33%")
+            && fallback_st_txt.contains("week 51%")
+            && fallback_st_txt.contains("by legacy-mac")
+            && fallback_st_txt.contains("reserve 8.5%"),
+        "{fallback_st_txt}"
+    );
+
+    // 3. 404 unsupported on /v1/usage/buckets -> falls back to legacy usage + reserve.
+    stub.on_error(
+        "GET /v1/usage/buckets",
+        404,
+        "not_found",
+        "no such endpoint",
+        "upgrade server",
+    );
+    let unsup_ov = call_tool(5, "fleet_overview").await;
+    assert!(
+        !unsup_ov["result"]["isError"].as_bool().unwrap_or(false),
+        "{unsup_ov}"
+    );
+    let unsup_ov_txt = unsup_ov["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        unsup_ov_txt.contains("5h 33%") && unsup_ov_txt.contains("reserve 8.5%"),
+        "{unsup_ov_txt}"
+    );
+    let unsup_st = call_tool(6, "usage_status").await;
+    assert!(
+        !unsup_st["result"]["isError"].as_bool().unwrap_or(false),
+        "{unsup_st}"
+    );
+    let unsup_st_txt = unsup_st["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        unsup_st_txt.contains("5h 33%") && unsup_st_txt.contains("by legacy-mac"),
+        "{unsup_st_txt}"
+    );
+
+    // 4. Non-empty buckets -> renders bucket directly without touching legacy endpoints.
+    let legacy_usage_before = stub.requests_to("GET /v1/usage").len();
+    let legacy_reserve_before = stub.requests_to("GET /v1/usage/reserve").len();
+    stub.on(
+        "GET /v1/usage/buckets",
+        vec![UsageBucket {
+            provider: "antigravity".to_owned(),
+            account: "default".to_owned(),
+            five_hour: Some(UsageWindow {
+                percent: 14.0,
+                resets_at: Some(reading_now + TimeDelta::hours(2)),
+            }),
+            seven_day: Some(UsageWindow {
+                percent: 27.0,
+                resets_at: Some(reading_now + TimeDelta::days(5)),
+            }),
+            read_at: Some(reading_now - TimeDelta::minutes(1)),
+            device: Some("mac-air".parse().unwrap()),
+            reserve: Some(6.0),
+            pace: None,
+            reserve_until: None,
+            reserve_prev: None,
+        }],
+    );
+    let bucket_ov = call_tool(7, "fleet_overview").await;
+    let bucket_ov_txt = bucket_ov["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        bucket_ov_txt.contains("antigravity/default: 5h 14%"),
+        "{bucket_ov_txt}"
+    );
+    let bucket_st = call_tool(8, "usage_status").await;
+    let bucket_st_txt = bucket_st["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        bucket_st_txt.contains("## antigravity/default\n5h 14%"),
+        "{bucket_st_txt}"
+    );
+    assert_eq!(stub.requests_to("GET /v1/usage").len(), legacy_usage_before);
+    assert_eq!(
+        stub.requests_to("GET /v1/usage/reserve").len(),
+        legacy_reserve_before
+    );
+
+    // 5. Non-404/405 server error on /v1/usage/buckets propagates instead of silently falling back.
+    stub.on_error(
+        "GET /v1/usage/buckets",
+        500,
+        "internal",
+        "database busy",
+        "retry",
+    );
+    let err_st = call_tool(9, "usage_status").await;
+    assert_eq!(err_st["result"]["isError"], true, "{err_st}");
 
     server.abort();
 }
