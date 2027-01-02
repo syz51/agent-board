@@ -441,9 +441,13 @@ run_on() {
         printf '%s\n' "$remote" | sh -s -- "$@"
         return
     fi
-    # Keepalives hold the connection through a long, quiet cargo build.
+    # Keepalives hold the connection through a long, quiet cargo build or image pull.
+    # Disable ControlMaster/ControlPath so ssh does not multiplex onto a pre-existing
+    # ControlPersist socket (which ignores ServerAlive* overrides and exits 255 with
+    # empty stderr if the backgrounded master drops).
     local opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no
-        -o ForwardX11=no -o ClearAllForwardings=yes -o ConnectTimeout=15
+        -o ForwardX11=no -o ClearAllForwardings=yes -o ControlMaster=no
+        -o ControlPath=none -o ConnectTimeout=15
         -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
     if [ -n "$identity" ]; then
         opts+=(-i "$identity" -o IdentitiesOnly=yes)
@@ -467,7 +471,8 @@ upload_remote_resumable() {
     local host=$1 identity=$2 src=$3 dest=$4 compressed=$5
     local part="${dest}.part"
     local ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no
-        -o ForwardX11=no -o ClearAllForwardings=yes -o ConnectTimeout=15
+        -o ForwardX11=no -o ClearAllForwardings=yes -o ControlMaster=no
+        -o ControlPath=none -o ConnectTimeout=15
         -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
     if [ -n "$identity" ]; then
         ssh_opts+=(-i "$identity" -o IdentitiesOnly=yes)
@@ -1063,8 +1068,10 @@ fi
 
 if [ $server_skip = 0 ]; then
     echo "server $server: upgrading"
-    run_on "$server" "$server_id" server-upgrade "$clone" "$port" "$db" "$git_url" "$sha" "$token" "$image_ref" ||
-        die "the server upgrade stopped (see above); no device was changed. $rollback_hint"
+    rc=0
+    run_on "$server" "$server_id" server-upgrade "$clone" "$port" "$db" "$git_url" "$sha" "$token" "$image_ref" || rc=$?
+    [ "$rc" = 0 ] ||
+        die "the server upgrade stopped (server-upgrade exited $rc; see above); no device was changed. $rollback_hint"
 fi
 
 bin_compressed=0
@@ -1118,16 +1125,20 @@ while [ $i -lt ${#devices[@]} ]; do
             continue
         elif [ "${device_prev[$i]}" = "$sha" ]; then
             echo "device $host: restarting board watch"
-            now=$(run_on "$host" "${device_ids[$i]}" device-restart-watch "${device_bin[$i]}" "$short" "$drain_secs") ||
-                die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
+            rc=0
+            now=$(run_on "$host" "${device_ids[$i]}" device-restart-watch "${device_bin[$i]}" "$short" "$drain_secs") || rc=$?
+            [ "$rc" = 0 ] ||
+                die "$host stopped (device-restart-watch exited $rc; see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
             device_now+=("$now")
             i=$((i + 1))
             continue
         fi
         if [ "$host" = "$server" ]; then
             echo "device $host: installing locally from server image (${device_bin[$i]})"
-            now=$(run_on "$host" "${device_ids[$i]}" device-install-local-image "${device_bin[$i]}" "$short" "$effective_watch" "$drain_secs") ||
-                die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
+            rc=0
+            now=$(run_on "$host" "${device_ids[$i]}" device-install-local-image "${device_bin[$i]}" "$short" "$effective_watch" "$drain_secs") || rc=$?
+            [ "$rc" = 0 ] ||
+                die "$host stopped (device-install-local-image exited $rc; see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
             device_now+=("$now")
             i=$((i + 1))
             continue
@@ -1171,21 +1182,27 @@ while [ $i -lt ${#devices[@]} ]; do
             elif [ $rc = 75 ] && [ "${device_pull[$i]}" = auto ]; then
                 echo "device $host: direct image pull unavailable; falling back to compressed transfer from $server"
             else
-                die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
+                die "$host stopped (device-install-pull-image exited $rc; see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
             fi
         fi
         ensure_server_bin
         echo "device $host: installing from server image (${device_bin[$i]})"
-        remote_tmp=$(run_on "$host" "${device_ids[$i]}" device-mktemp) ||
-            die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
+        rc=0
+        remote_tmp=$(run_on "$host" "${device_ids[$i]}" device-mktemp) || rc=$?
+        [ "$rc" = 0 ] ||
+            die "$host stopped (device-mktemp exited $rc; see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
         [[ $remote_tmp =~ $path_re ]] ||
             die "$host returned invalid staging path '$remote_tmp'; nothing was replaced on $host. $rollback_hint"
-        if ! upload_to "$host" "${device_ids[$i]}" "$bin_tmp" "$remote_tmp" "$bin_compressed"; then
+        rc=0
+        upload_to "$host" "${device_ids[$i]}" "$bin_tmp" "$remote_tmp" "$bin_compressed" || rc=$?
+        if [ "$rc" != 0 ]; then
             run_on "$host" "${device_ids[$i]}" device-rm-tmp "$remote_tmp" >/dev/null 2>&1 || true
-            die "copying board binary to $host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
+            die "copying board binary to $host stopped (upload exited $rc; see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
         fi
-        now=$(run_on "$host" "${device_ids[$i]}" device-install-bin "$remote_tmp" "${device_bin[$i]}" "$short" "$effective_watch" "$drain_secs") ||
-            die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
+        rc=0
+        now=$(run_on "$host" "${device_ids[$i]}" device-install-bin "$remote_tmp" "${device_bin[$i]}" "$short" "$effective_watch" "$drain_secs") || rc=$?
+        [ "$rc" = 0 ] ||
+            die "$host stopped (device-install-bin exited $rc; see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
         device_now+=("$now")
         i=$((i + 1))
         continue
@@ -1202,8 +1219,10 @@ while [ $i -lt ${#devices[@]} ]; do
     else
         echo "device $host: installing"
     fi
-    now=$(run_on "$host" "${device_ids[$i]}" device-upgrade "$git_url" "$sha" "$effective_watch" "$drain_secs") ||
-        die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
+    rc=0
+    now=$(run_on "$host" "${device_ids[$i]}" device-upgrade "$git_url" "$sha" "$effective_watch" "$drain_secs") || rc=$?
+    [ "$rc" = 0 ] ||
+        die "$host stopped (device-upgrade exited $rc; see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
     device_now+=("$now")
     i=$((i + 1))
 done
