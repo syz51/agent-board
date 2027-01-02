@@ -113,6 +113,9 @@ if [ "$host" = "${STUB_UNREACHABLE:-}" ]; then
 fi
 if [ $# -ge 4 ] && [ "$1" = "sh" ] && [ "$2" = "-s" ] && [ "$3" = "--" ]; then
     echo "$host $4" >> "$STATE/log"
+    if [ "$host" = "${STUB_SILENT_SSH_DROP_HOST:-}" ] && [ "$4" = "${STUB_SILENT_SSH_DROP_STEP:-}" ]; then
+        exit 255
+    fi
 else
     echo "$host raw" >> "$STATE/log"
 fi
@@ -930,6 +933,8 @@ fn with_yes_it_verifies_pulls_backs_up_and_upgrades_the_server_then_every_device
         "StrictHostKeyChecking=yes",
         "ForwardAgent=no",
         "ClearAllForwardings=yes",
+        "ControlMaster=no",
+        "ControlPath=none",
         "ServerAliveInterval=30",
     ] {
         assert!(ssh.lines().all(|l| l.contains(opt)), "{opt} missing: {ssh}");
@@ -2602,6 +2607,12 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
         ssh_args.contains("gzip -dc >"),
         "expected compressed SSH upload stream:\n{ssh_args}"
     );
+    for opt in ["ControlMaster=no", "ControlPath=none"] {
+        assert!(
+            ssh_args.lines().all(|l| l.contains(opt)),
+            "{opt} missing from upload/step ssh args:\n{ssh_args}"
+        );
+    }
 
     // 4. When docker pull fails on worker-host under default pull=auto, falls back cleanly to
     //    gzip-compressed transfer from the server.
@@ -2717,11 +2728,31 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
             ("STUB_FAIL_PULL_HOSTS", "worker-host"),
         ],
     ));
-    assert!(err.contains("worker-host stopped"), "{err}");
+    assert!(
+        err.contains("worker-host stopped (device-install-pull-image exited 75; see above)"),
+        "{err}"
+    );
     assert!(
         !env.read("log").contains("server-extract-bin"),
         "pull=yes must not silently fall back to server upload:\n{}",
         env.read("log")
+    );
+
+    // 7b. A silent SSH transport drop (exit 255 with empty stderr) during remote image pull
+    //     surfaces the step name and exit code rather than failing with a blank message.
+    reset_bins(old);
+    env.clear_log();
+    let err = fails(env.run(
+        &["--yes", new],
+        &[
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            ("STUB_SILENT_SSH_DROP_HOST", "worker-host"),
+            ("STUB_SILENT_SSH_DROP_STEP", "device-install-pull-image"),
+        ],
+    ));
+    assert!(
+        err.contains("worker-host stopped (device-install-pull-image exited 255; see above)"),
+        "{err}"
     );
 
     // 8. Install-phase failure (watch restart failure) after a successful remote pull must
