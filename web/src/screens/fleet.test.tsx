@@ -583,4 +583,139 @@ describe("Fleet redirect to HealthScreen", () => {
       globalThis.fetch = original;
     }
   });
+
+  test("confirms and deletes a usage bucket, invalidates usage/health/scheduler queries, and surfaces API errors inline", async () => {
+    const localState = new DevState(() => now);
+    let buckets = [...localState.usageBuckets()];
+    const calls: { url: string; method: string | undefined }[] = [];
+    const original = globalThis.fetch;
+    let failNext = true;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      calls.push({ url, method: init?.method });
+      if (url === "/v1/usage/anthropic/default" && init?.method === "DELETE") {
+        if (failNext) {
+          failNext = false;
+          return Response.json(
+            {
+              code: "forbidden",
+              message: "only the user may delete usage buckets",
+              next: "sign in via Tailscale",
+            },
+            { status: 403 },
+          );
+        }
+        buckets = buckets.filter((b) => !(b.provider === "anthropic" && b.account === "default"));
+        return Response.json({
+          provider: "anthropic",
+          account: "default",
+          deleted_anchors: 2,
+          deleted_samples: 14,
+        });
+      }
+      if (url === "/v1/usage/buckets") {
+        return Response.json(buckets);
+      }
+      if (url.startsWith("/v1/health/overview")) {
+        return Response.json({
+          ...localState.healthOverview(new URLSearchParams()),
+          usage_buckets: buckets,
+        });
+      }
+      if (url.startsWith("/v1/stats/scheduler")) {
+        return Response.json(localState.schedulerStats(new URLSearchParams()));
+      }
+      if (url.startsWith("/v1/scheduler/policy")) {
+        return Response.json(localState.schedulerPolicy());
+      }
+      if (url.startsWith("/v1/scheduler/evaluations")) {
+        return Response.json(localState.schedulerEvaluations(new URLSearchParams()));
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const { container } = await renderRoute("/fleet", {
+        seed(client) {
+          client.setQueryData(queries.boards().queryKey, localState.boards());
+          client.setQueryData(queries.agents().queryKey, localState.agents(new URLSearchParams()));
+          client.setQueryData(
+            queries.openAsks().queryKey,
+            localState.asks(new URLSearchParams({ status: "open" })),
+          );
+          client.setQueryData(
+            queries.activeRuns().queryKey,
+            localState.runs(new URLSearchParams({ active: "true" })),
+          );
+          client.setQueryData(queries.devices().queryKey, localState.devices());
+          client.setQueryData(queries.usageBuckets().queryKey, buckets);
+          client.setQueryData(queries.schedulerPolicy().queryKey, localState.schedulerPolicy());
+          client.setQueryData(
+            queries.schedulerStats(7).queryKey,
+            localState.schedulerStats(new URLSearchParams()),
+          );
+          client.setQueryData(
+            queries.schedulerEvaluations(20).queryKey,
+            localState.schedulerEvaluations(new URLSearchParams()),
+          );
+          client.setQueryData(
+            queries.healthOverview(7).queryKey,
+            localState.healthOverview(new URLSearchParams()),
+          );
+        },
+      });
+
+      // Clicking Delete opens the confirmation dialog without issuing a request yet.
+      fireEvent.click(screen.getByRole("button", { name: "Delete anthropic/default" }));
+      expect(
+        screen.getByRole("heading", { name: /Delete usage bucket anthropic\/default/ }),
+      ).toBeTruthy();
+      expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+
+      // Cancelling dismisses the dialog without deleting.
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(
+        screen.queryByRole("heading", { name: /Delete usage bucket anthropic\/default/ }),
+      ).toBeNull();
+      expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+
+      // First confirmed attempt fails with 403 and surfaces the API error inline.
+      fireEvent.click(screen.getByRole("button", { name: "Delete anthropic/default" }));
+      fireEvent.click(screen.getByRole("button", { name: "Delete bucket" }));
+
+      await waitFor(() => {
+        expect(screen.getByText("only the user may delete usage buckets")).toBeTruthy();
+      });
+      expect(screen.getByText("sign in via Tailscale")).toBeTruthy();
+      expect(screen.getByText("anthropic/default")).toBeTruthy();
+
+      calls.length = 0;
+
+      // Second confirmed attempt succeeds, removes the card, and invalidates usage, health, and scheduler queries.
+      fireEvent.click(screen.getByRole("button", { name: "Delete anthropic/default" }));
+      fireEvent.click(screen.getByRole("button", { name: "Delete bucket" }));
+
+      await waitFor(() => {
+        expect(
+          calls.some((c) => c.method === "DELETE" && c.url === "/v1/usage/anthropic/default"),
+        ).toBe(true);
+      });
+      await waitFor(() => {
+        expect(screen.queryByText("anthropic/default")).toBeNull();
+      });
+      expect(screen.getByText("antigravity/default")).toBeTruthy();
+
+      await waitFor(() => {
+        expect(calls.some((c) => c.url === "/v1/usage/buckets")).toBe(true);
+        expect(calls.some((c) => c.url.startsWith("/v1/health/overview"))).toBe(true);
+        expect(calls.some((c) => c.url.startsWith("/v1/stats/scheduler"))).toBe(true);
+        expect(calls.some((c) => c.url.startsWith("/v1/scheduler/policy"))).toBe(true);
+      });
+
+      expect(container.querySelectorAll("[style]").length).toBe(0);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
 });

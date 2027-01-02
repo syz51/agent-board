@@ -115,6 +115,16 @@ describe("tagsForEvent", () => {
       tags.scheduler,
       tags.health,
     ]);
+    expect(tagsForEvent(event("usage_bucket_deleted", { board: null }))).toEqual([
+      tags.usage,
+      tags.health,
+      tags.scheduler,
+    ]);
+    expect(tagsForEvent(event("usage_reserve_updated", { board: null }))).toEqual([
+      tags.usage,
+      tags.health,
+      tags.scheduler,
+    ]);
     expect(tagsForEvent(event("host_health_updated", { board: null }))).toEqual([tags.health]);
     expect(tagsForEvent(event("schedules_updated", { board: null }))).toEqual([
       tags.schedules,

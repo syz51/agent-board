@@ -317,6 +317,29 @@ describe("web/dev server & fixtures", () => {
     expect(() => state.surfaceTask("factory-15", "not-an-object")).toThrow(DevApiError);
   });
 
+  test("deletes usage buckets via DELETE /v1/usage/:provider/:account and emits usage_bucket_deleted", () => {
+    const state = new DevState(fixedNow);
+    const before = state.usageBuckets().length;
+    const deleted = state.deleteUsageBucket("anthropic", "default");
+    expect(deleted).toEqual({
+      provider: "anthropic",
+      account: "default",
+      deleted_anchors: 1,
+      deleted_samples: 6,
+    });
+    expect(state.usageBuckets().length).toBe(before - 1);
+    expect(
+      state
+        .healthOverview(new URLSearchParams())
+        .usage_buckets.some((b) => b.provider === "anthropic" && b.account === "default"),
+    ).toBe(false);
+    expect(state.events(0, 100, null).events.at(-1)).toMatchObject({
+      type: "usage_bucket_deleted",
+      payload: { provider: "anthropic", account: "default" },
+    });
+    expect(() => state.deleteUsageBucket("anthropic", "default")).toThrow(DevApiError);
+  });
+
   test("every /v1/... route referenced in web/src/api/client.ts has a matching route entry in web/dev/server.ts", () => {
     const clientPath = resolve(import.meta.dirname, "../src/api/client.ts");
     const clientSource = readFileSync(clientPath, "utf8");

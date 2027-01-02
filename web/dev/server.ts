@@ -221,6 +221,14 @@ export function createDevApiRoutes(state: DevState, options: DevApiRouteOptions 
       PATCH: api(async (req) => state.updateDevice(req.params.name ?? "", await body(req))),
     },
     "/v1/usage/buckets": api(() => state.usageBuckets()),
+    "/v1/usage/:provider/:account": {
+      DELETE: api((req) =>
+        state.deleteUsageBucket(
+          decodeURIComponent(req.params.provider ?? ""),
+          decodeURIComponent(req.params.account ?? ""),
+        ),
+      ),
+    },
     "/v1/scheduler/policy": api(() => state.schedulerPolicy()),
     "/v1/scheduler/evaluations": api((_, url) => state.schedulerEvaluations(url.searchParams)),
     "/v1/scheduler/evaluations/run": {

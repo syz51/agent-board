@@ -533,6 +533,13 @@ export const usageBucket = object({
   reserve_prev: nullable(number),
 });
 
+export const deleteUsageBucketResponse = object({
+  provider: string,
+  account: string,
+  deleted_anchors: withDefault(integer, 0),
+  deleted_samples: withDefault(integer, 0),
+});
+
 export const schedulerWeights = object({
   w_kind: withDefault(number, 100),
   w_prio: withDefault(number, 30),
@@ -1161,6 +1168,7 @@ export type DeviceStatusSource = DeviceEntry["status_source"];
 export type UsageWindow = Decoded<typeof usageWindow>;
 export type UsagePace = Decoded<typeof usagePace>;
 export type UsageBucket = Decoded<typeof usageBucket>;
+export type DeleteUsageBucketResponse = Decoded<typeof deleteUsageBucketResponse>;
 export type SchedulerWeights = Decoded<typeof schedulerWeights>;
 export type SchedulerPolicy = Decoded<typeof schedulerPolicy>;
 export type SchedulerPolicyResponse = Decoded<typeof schedulerPolicyResponse>;
