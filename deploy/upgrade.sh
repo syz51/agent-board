@@ -28,16 +28,17 @@
 # Hosts come from a config file outside the repository (docs/DEPLOY.md, "Upgrade"):
 #   server <ssh-target> [clone=/opt/agent-board] [db=/var/lib/agent-board/board.db] [port=7377] [identity=FILE]
 #   device local [watch=no]
-#   device <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board] [pull=auto|yes|no] [mirror=HOST]
+#   device <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board] [pull=auto|yes|no] [mirror=HOST[,HOST...]]
 # watch=no marks a device that runs no `board watch` service: it gets board, but no restart.
 # install=image installs /usr/local/bin/board from the server's agent-board:local image (locally on the
 # server host, via verified-digest docker pull on remote Docker-enabled linux/amd64 hosts when pull!=no
-# and --build is not set, optionally through a digest-verified registry mirror=HOST, or via gzip-compressed
-# SSH transfer from the server) instead of cargo install.
+# and --build is not set, optionally through one or more digest-verified registry mirrors
+# mirror=HOST1,HOST2,... tried in order before ghcr.io, or via resumable gzip-compressed SSH transfer
+# from the server) instead of cargo install.
 set -euo pipefail
 
 usage() {
-    sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -313,10 +314,19 @@ ensure_ci_image() {
 
 target_re='^[A-Za-z0-9_][A-Za-z0-9._@-]*$'
 path_re='^/[A-Za-z0-9._/-]+$'
-mirror_re='^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?$'
+mirror_re='^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?(,[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?)*$'
 pull_timeout=${BOARD_DOCKER_PULL_TIMEOUT_SECS:-180}
 [[ $pull_timeout =~ ^[1-9][0-9]*$ ]] ||
     die "BOARD_DOCKER_PULL_TIMEOUT_SECS must be a positive integer number of seconds"
+upload_chunk_bytes=${BOARD_UPLOAD_CHUNK_BYTES:-1048576}
+upload_retries=${BOARD_UPLOAD_RETRIES:-5}
+upload_retry_delay_secs=${BOARD_UPLOAD_RETRY_DELAY_SECS:-2}
+[[ $upload_chunk_bytes =~ ^[1-9][0-9]*$ ]] ||
+    die "BOARD_UPLOAD_CHUNK_BYTES must be a positive integer number of bytes"
+[[ $upload_retries =~ ^[0-9]+$ ]] ||
+    die "BOARD_UPLOAD_RETRIES must be a non-negative integer"
+[[ $upload_retry_delay_secs =~ ^[0-9]+$ ]] ||
+    die "BOARD_UPLOAD_RETRY_DELAY_SECS must be a non-negative integer number of seconds"
 drain_secs=${BOARD_WATCH_DRAIN_SECS:-300}
 if ! [[ $drain_secs =~ ^[0-9]+$ ]] || [ "$drain_secs" -gt 600 ]; then
     die "BOARD_WATCH_DRAIN_SECS must be an integer between 0 and 600 seconds"
@@ -380,7 +390,7 @@ while read -r role target opts || [ -n "${role:-}" ]; do
             pull_mode=$value
             ;;
         device:mirror)
-            [[ $value =~ $mirror_re ]] || die "$config line $n: mirror must be a registry host or host:port"
+            [[ $value =~ $mirror_re ]] || die "$config line $n: mirror must be a registry host or host:port (or comma-separated list)"
             mirror_host=$value
             ;;
         *) die "$config line $n: unknown option '$key' for $role" ;;
@@ -441,9 +451,236 @@ run_on() {
     printf '%s\n' "$remote" | ssh "${opts[@]}" -- "$host" sh -s -- "$@"
 }
 
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{ print $1 }'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{ print $1 }'
+    fi
+}
+
+# upload_remote_resumable HOST IDENTITY SRC DEST COMPRESSED: transfers SRC to HOST at DEST
+# in bounded chunks ($upload_chunk_bytes), resuming from the remote staged byte offset on
+# transient SSH drops, verifying byte length and SHA-256 (when available), and finalizing
+# DEST (decompressing gzip on HOST when COMPRESSED=1, or returning 75 if HOST lacks gzip).
+upload_remote_resumable() {
+    local host=$1 identity=$2 src=$3 dest=$4 compressed=$5
+    local part="${dest}.part"
+    local ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no
+        -o ForwardX11=no -o ClearAllForwardings=yes -o ConnectTimeout=15
+        -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
+    if [ -n "$identity" ]; then
+        ssh_opts+=(-i "$identity" -o IdentitiesOnly=yes)
+    fi
+    if [ "$compressed" != 1 ]; then
+        ssh_opts=(-C "${ssh_opts[@]}")
+    fi
+
+    local total_bytes
+    total_bytes=$(wc -c <"$src" | tr -d '[:space:]')
+    [[ $total_bytes =~ ^[0-9]+$ ]] || {
+        echo "upgrade: could not determine size of '$src'" >&2
+        return 1
+    }
+    local expected_sha=""
+    expected_sha=$(file_sha256 "$src" 2>/dev/null || true)
+    [[ $expected_sha =~ ^[0-9a-f]{64}$ ]] || expected_sha=""
+
+    local finalize_cmd=""
+    if [ -n "$expected_sha" ]; then
+        finalize_cmd="got_sha=''; if command -v sha256sum >/dev/null 2>&1; then got_sha=\$(sha256sum '$part' | awk '{ print \$1 }'); elif command -v shasum >/dev/null 2>&1; then got_sha=\$(shasum -a 256 '$part' | awk '{ print \$1 }'); fi; if [ -n \"\$got_sha\" ] && [ \"\$got_sha\" != '$expected_sha' ]; then exit 78; fi; "
+    fi
+    if [ "$compressed" = 1 ]; then
+        finalize_cmd="${finalize_cmd}command -v gzip >/dev/null 2>&1 || exit 75; gzip -dc > '$dest' < '$part' || exit 78; rm -f '$part'"
+    else
+        finalize_cmd="${finalize_cmd}mv -f '$part' '$dest'"
+    fi
+
+    local offset=0
+    local stalls=0
+    local attempts=0
+    local max_chunks=$((total_bytes / upload_chunk_bytes + 1))
+    local max_attempts=$((max_chunks * (upload_retries + 2) + upload_retries + 4))
+    local rc=0
+
+    while true; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -gt "$max_attempts" ]; then
+            if [ -n "$upload_chunk_tmp" ]; then
+                rm -f "$upload_chunk_tmp"
+                upload_chunk_tmp=""
+            fi
+            echo "upgrade: upload to $host exceeded attempt limit ($max_attempts) at $offset/$total_bytes bytes" >&2
+            return 1
+        fi
+
+        if [ "$offset" -ge "$total_bytes" ] && [ "$total_bytes" -gt 0 ]; then
+            local fin_cmd="cur=0; [ ! -f '$part' ] || cur=\$(wc -c < '$part' | tr -d '[:space:]'); [ \"\$cur\" -eq $total_bytes ] || exit 76; ${finalize_cmd}"
+            rc=0
+            # shellcheck disable=SC2029
+            ssh "${ssh_opts[@]}" -- "$host" "$fin_cmd" </dev/null || rc=$?
+            if [ "$rc" = 0 ]; then
+                if [ -n "$upload_chunk_tmp" ]; then
+                    rm -f "$upload_chunk_tmp"
+                    upload_chunk_tmp=""
+                fi
+                return 0
+            elif [ "$rc" = 75 ]; then
+                if [ -n "$upload_chunk_tmp" ]; then
+                    rm -f "$upload_chunk_tmp"
+                    upload_chunk_tmp=""
+                fi
+                # shellcheck disable=SC2029
+                ssh "${ssh_opts[@]}" -- "$host" "rm -f '$part'" </dev/null >/dev/null 2>&1 || true
+                return 75
+            fi
+        else
+            local want=$((total_bytes - offset))
+            if [ "$want" -gt "$upload_chunk_bytes" ]; then
+                want=$upload_chunk_bytes
+            fi
+            local expected_end=$((offset + want))
+            local input_file="$src"
+            if [ "$offset" -ne 0 ] || [ "$want" -ne "$total_bytes" ]; then
+                if [ -z "$upload_chunk_tmp" ]; then
+                    upload_chunk_tmp=$(mktemp) || return 1
+                fi
+                # Slice without pipefail so SIGPIPE on tail after head hits $want does not
+                # abort the pipeline; verify the exact byte count immediately afterward.
+                (
+                    set +o pipefail
+                    tail -c "+$((offset + 1))" "$src" | head -c "$want" >"$upload_chunk_tmp"
+                ) || true
+                local sliced_bytes
+                sliced_bytes=$(wc -c <"$upload_chunk_tmp" | tr -d '[:space:]')
+                if [ "$sliced_bytes" != "$want" ]; then
+                    rm -f "$upload_chunk_tmp"
+                    upload_chunk_tmp=""
+                    echo "upgrade: failed to slice upload chunk ($offset+$want/$total_bytes, got ${sliced_bytes:-0} bytes)" >&2
+                    return 1
+                fi
+                input_file="$upload_chunk_tmp"
+            fi
+
+            local cmd="umask 077; "
+            if [ "$compressed" = 1 ] && [ "$offset" -eq 0 ]; then
+                cmd="${cmd}command -v gzip >/dev/null 2>&1 || exit 75; "
+            fi
+            cmd="${cmd}cur=0; [ ! -f '$part' ] || cur=\$(wc -c < '$part' | tr -d '[:space:]'); [ \"\$cur\" -eq $offset ] || exit 76; cat >> '$part'; after=\$(wc -c < '$part' | tr -d '[:space:]'); [ \"\$after\" -eq $expected_end ] || exit 77"
+            if [ "$expected_end" -eq "$total_bytes" ]; then
+                cmd="${cmd}; ${finalize_cmd}"
+            fi
+
+            rc=0
+            # shellcheck disable=SC2029
+            ssh "${ssh_opts[@]}" -- "$host" "$cmd" <"$input_file" || rc=$?
+            if [ "$rc" = 0 ]; then
+                offset=$expected_end
+                stalls=0
+                if [ "$offset" -eq "$total_bytes" ]; then
+                    if [ -n "$upload_chunk_tmp" ]; then
+                        rm -f "$upload_chunk_tmp"
+                        upload_chunk_tmp=""
+                    fi
+                    return 0
+                fi
+                continue
+            elif [ "$rc" = 75 ]; then
+                if [ -n "$upload_chunk_tmp" ]; then
+                    rm -f "$upload_chunk_tmp"
+                    upload_chunk_tmp=""
+                fi
+                # shellcheck disable=SC2029
+                ssh "${ssh_opts[@]}" -- "$host" "rm -f '$part'" </dev/null >/dev/null 2>&1 || true
+                return 75
+            fi
+        fi
+
+        if [ "$rc" = 78 ]; then
+            stalls=$((stalls + 1))
+            if [ "$stalls" -gt "$upload_retries" ]; then
+                if [ -n "$upload_chunk_tmp" ]; then
+                    rm -f "$upload_chunk_tmp"
+                    upload_chunk_tmp=""
+                fi
+                echo "upgrade: upload to $host failed checksum verification after $upload_retries retry attempt(s)" >&2
+                return "$rc"
+            fi
+            echo "upgrade: upload to $host checksum mismatch on staged file; resetting and retrying ($stalls/$upload_retries)" >&2
+            # shellcheck disable=SC2029
+            ssh "${ssh_opts[@]}" -- "$host" "rm -f '$part'" </dev/null >/dev/null 2>&1 || true
+            offset=0
+            [ "$upload_retry_delay_secs" = 0 ] || sleep "$upload_retry_delay_secs"
+            continue
+        fi
+
+        local remote_size=""
+        local qrc=0
+        # shellcheck disable=SC2029
+        remote_size=$(ssh "${ssh_opts[@]}" -- "$host" "if [ -f '$part' ]; then wc -c < '$part' | tr -d '[:space:]'; else echo 0; fi" </dev/null) || qrc=$?
+        if [ "$qrc" = 0 ] && [[ $remote_size =~ ^[0-9]+$ ]]; then
+            if [ "$remote_size" -gt "$total_bytes" ]; then
+                stalls=$((stalls + 1))
+                if [ "$stalls" -gt "$upload_retries" ]; then
+                    if [ -n "$upload_chunk_tmp" ]; then
+                        rm -f "$upload_chunk_tmp"
+                        upload_chunk_tmp=""
+                    fi
+                    echo "upgrade: upload to $host failed (remote staged file size $remote_size exceeded $total_bytes)" >&2
+                    return 1
+                fi
+                echo "upgrade: remote staged file on $host exceeded expected size ($remote_size > $total_bytes); resetting and retrying ($stalls/$upload_retries)" >&2
+                # shellcheck disable=SC2029
+                ssh "${ssh_opts[@]}" -- "$host" "rm -f '$part'" </dev/null >/dev/null 2>&1 || true
+                offset=0
+            elif [ "$remote_size" -gt "$offset" ]; then
+                echo "upgrade: upload to $host interrupted (exit $rc) after reaching $remote_size/$total_bytes bytes; resuming" >&2
+                offset=$remote_size
+                stalls=0
+            elif [ "$remote_size" -lt "$offset" ]; then
+                stalls=$((stalls + 1))
+                if [ "$stalls" -gt "$upload_retries" ]; then
+                    if [ -n "$upload_chunk_tmp" ]; then
+                        rm -f "$upload_chunk_tmp"
+                        upload_chunk_tmp=""
+                    fi
+                    echo "upgrade: upload to $host failed at $remote_size/$total_bytes bytes after $upload_retries retry attempt(s) (exit $rc)" >&2
+                    return "$rc"
+                fi
+                echo "upgrade: upload to $host interrupted (exit $rc); remote staged file at $remote_size/$total_bytes bytes; resuming ($stalls/$upload_retries)" >&2
+                offset=$remote_size
+            else
+                stalls=$((stalls + 1))
+                if [ "$stalls" -gt "$upload_retries" ]; then
+                    if [ -n "$upload_chunk_tmp" ]; then
+                        rm -f "$upload_chunk_tmp"
+                        upload_chunk_tmp=""
+                    fi
+                    echo "upgrade: upload to $host failed at $offset/$total_bytes bytes after $upload_retries retry attempt(s) without progress (exit $rc)" >&2
+                    return "$rc"
+                fi
+                echo "upgrade: upload to $host interrupted (exit $rc) at $offset/$total_bytes bytes; retrying ($stalls/$upload_retries)" >&2
+            fi
+        else
+            stalls=$((stalls + 1))
+            if [ "$stalls" -gt "$upload_retries" ]; then
+                if [ -n "$upload_chunk_tmp" ]; then
+                    rm -f "$upload_chunk_tmp"
+                    upload_chunk_tmp=""
+                fi
+                echo "upgrade: upload to $host failed at $offset/$total_bytes bytes after $upload_retries retry attempt(s) (exit $rc)" >&2
+                return "$rc"
+            fi
+            echo "upgrade: upload to $host interrupted (exit $rc) at $offset/$total_bytes bytes; retrying ($stalls/$upload_retries)" >&2
+        fi
+        [ "$upload_retry_delay_secs" = 0 ] || sleep "$upload_retry_delay_secs"
+    done
+}
+
 # upload_to HOST IDENTITY SRC DEST COMPRESSED: copies a local file onto HOST at DEST.
 # When COMPRESSED=1, SRC is gzip-compressed and decompressed on HOST (falling back to
-# local decompression + ssh -C if HOST lacks gzip).
+# local decompression + ssh -C if HOST lacks gzip). Remote transfers run in resumable
+# chunks so transient SSH drops resume from the remote byte offset.
 # DEST must already be validated against $path_re (no spaces or shell metacharacters).
 upload_to() {
     local host=$1 identity=$2 src=$3 dest=$4 compressed=${5:-0}
@@ -456,27 +693,27 @@ upload_to() {
         fi
         return
     fi
-    local base_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no
-        -o ForwardX11=no -o ClearAllForwardings=yes -o ConnectTimeout=15
-        -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
-    if [ -n "$identity" ]; then
-        base_opts+=(-i "$identity" -o IdentitiesOnly=yes)
-    fi
+    local rc=0
     if [ "$compressed" = 1 ]; then
-        local rc=0
-        # shellcheck disable=SC2029
-        ssh "${base_opts[@]}" -- "$host" "command -v gzip >/dev/null 2>&1 || exit 75; gzip -dc > '$dest'" <"$src" || rc=$?
-        if [ $rc = 0 ]; then
+        upload_remote_resumable "$host" "$identity" "$src" "$dest" 1 || rc=$?
+        if [ "$rc" = 0 ]; then
             return 0
-        elif [ $rc != 75 ]; then
-            return $rc
+        elif [ "$rc" != 75 ]; then
+            return "$rc"
         fi
-        # shellcheck disable=SC2029
-        gzip -dc "$src" | ssh -C "${base_opts[@]}" -- "$host" "cat > '$dest'"
-        return
+        upload_plain_tmp=$(mktemp) || return 1
+        if ! gzip -dc "$src" >"$upload_plain_tmp"; then
+            rm -f "$upload_plain_tmp"
+            upload_plain_tmp=""
+            return 1
+        fi
+        rc=0
+        upload_remote_resumable "$host" "$identity" "$upload_plain_tmp" "$dest" 0 || rc=$?
+        rm -f "$upload_plain_tmp"
+        upload_plain_tmp=""
+        return "$rc"
     fi
-    # shellcheck disable=SC2029
-    ssh -C "${base_opts[@]}" -- "$host" "cat > '$dest'" <"$src"
+    upload_remote_resumable "$host" "$identity" "$src" "$dest" 0
 }
 
 # older_than OLD: true when $sha is strictly older than OLD (an ancestor of it).
@@ -546,12 +783,20 @@ lock_host=$(printf '%s' "$lock_host" | tr -cd 'A-Za-z0-9._-')
 token="$(date -u +%Y%m%dT%H%M%SZ)-$$@${lock_host}"
 locked=0
 bin_tmp=""
+upload_chunk_tmp=""
+upload_plain_tmp=""
 touch_lock() {
     if [ $locked = 1 ]; then
         run_on "$server" "$server_id" server-lock-touch "$clone" "$token" >/dev/null 2>&1 || true
     fi
 }
 release() {
+    if [ -n "$upload_chunk_tmp" ]; then
+        rm -f "$upload_chunk_tmp"
+    fi
+    if [ -n "$upload_plain_tmp" ]; then
+        rm -f "$upload_plain_tmp"
+    fi
     if [ -n "$bin_tmp" ]; then
         rm -f "$bin_tmp"
     fi
@@ -888,17 +1133,37 @@ while [ $i -lt ${#devices[@]} ]; do
             continue
         fi
         if [ "${device_pull[$i]}" != no ] && [ "$image_ref" != build ]; then
-            pull_img=$image_ref
-            fallback_img=""
+            pull_candidates=()
             if [ -n "${device_mirror[$i]}" ]; then
-                pull_img="${device_mirror[$i]}/${image_repo}@sha256:${digest}"
-                fallback_img=$image_ref
+                IFS=',' read -r -a mirror_hosts <<<"${device_mirror[$i]}"
+                for mirror_h in "${mirror_hosts[@]}"; do
+                    cand="${mirror_h}/${image_repo}@sha256:${digest}"
+                    seen=0
+                    for prev_cand in ${pull_candidates[@]+"${pull_candidates[@]}"}; do
+                        if [ "$prev_cand" = "$cand" ]; then
+                            seen=1
+                            break
+                        fi
+                    done
+                    [ "$seen" = 1 ] || pull_candidates+=("$cand")
+                done
+                seen=0
+                for prev_cand in ${pull_candidates[@]+"${pull_candidates[@]}"}; do
+                    if [ "$prev_cand" = "$image_ref" ]; then
+                        seen=1
+                        break
+                    fi
+                done
+                [ "$seen" = 1 ] || pull_candidates+=("$image_ref")
                 echo "device $host: installing from verified image via mirror ${device_mirror[$i]} (${device_bin[$i]})"
             else
+                pull_candidates=("$image_ref")
                 echo "device $host: installing from verified image (${device_bin[$i]})"
             fi
+            pull_img="${pull_candidates[0]}"
+            fallback_imgs=("${pull_candidates[@]:1}")
             rc=0
-            now=$(run_on "$host" "${device_ids[$i]}" device-install-pull-image "$pull_img" "${device_bin[$i]}" "$short" "$effective_watch" "$pull_timeout" "$drain_secs" "$fallback_img") || rc=$?
+            now=$(run_on "$host" "${device_ids[$i]}" device-install-pull-image "$pull_img" "${device_bin[$i]}" "$short" "$effective_watch" "$pull_timeout" "$drain_secs" ${fallback_imgs[@]+"${fallback_imgs[@]}"}) || rc=$?
             if [ $rc = 0 ]; then
                 device_now+=("$now")
                 i=$((i + 1))

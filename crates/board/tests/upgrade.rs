@@ -121,6 +121,55 @@ if [ -z "${CARGO_HOME:-}" ] && [ -z "${CARGO_INSTALL_ROOT:-}" ]; then
     CARGO_HOME="$STATE/cargo-home-$host"
     export CARGO_HOME
 fi
+if [ "$host" = "${STUB_NO_REMOTE_GZIP_HOST:-}" ]; then
+    case "$*" in
+    *"command -v gzip"*)
+        exit 75
+        ;;
+    esac
+fi
+if [ -n "${STUB_UPLOAD_DROPS:-}" ] && [ -s "$STUB_UPLOAD_DROPS" ]; then
+    case "$*" in
+    *"cat >>"*)
+        action=$(head -n 1 "$STUB_UPLOAD_DROPS")
+        tail -n +2 "$STUB_UPLOAD_DROPS" > "$STUB_UPLOAD_DROPS.tmp"
+        mv -f "$STUB_UPLOAD_DROPS.tmp" "$STUB_UPLOAD_DROPS"
+        echo "$host upload-action $action" >> "$STATE/log"
+        case "$action" in
+        drop:0)
+            echo "Connection to $host closed by remote host" >&2
+            exit 255
+            ;;
+        drop:*)
+            n=${action#drop:}
+            head -c "$n" | STUB_HOST=$host sh -c "$*" >/dev/null 2>&1 || true
+            echo "Connection to $host closed by remote host" >&2
+            exit 255
+            ;;
+        drop-after)
+            STUB_HOST=$host sh -c "$*" || true
+            echo "Connection to $host closed by remote host" >&2
+            exit 255
+            ;;
+        corrupt-part)
+            STUB_HOST=$host sh -c "$*" || true
+            part_path=$(printf '%s\n' "$*" | sed -n "s/.*cat >> '\([^']*\.part\)'.*/\1/p")
+            if [ -n "$part_path" ] && [ -f "$part_path" ]; then
+                first=$(head -c 1 "$part_path" 2>/dev/null || true)
+                rep='!'
+                [ "$first" != '!' ] || rep='?'
+                printf '%s' "$rep" > "$part_path.bad"
+                tail -c +2 "$part_path" >> "$part_path.bad"
+                mv -f "$part_path.bad" "$part_path"
+            fi
+            exit 0
+            ;;
+        ok|"")
+            ;;
+        esac
+        ;;
+    esac
+fi
 STUB_HOST=$host exec sh -c "$*"
 "#,
     ),
@@ -194,9 +243,15 @@ info)
     *" $host "*) echo "pull failed on $host" >&2; exit 1 ;;
     esac
     if [ -n "${STUB_FAIL_PULL_PREFIX:-}" ]; then
-        case "$3" in
-        "${STUB_FAIL_PULL_PREFIX}"*) echo "pull failed for $3" >&2; exit 1 ;;
-        esac
+        for prefix_fail in $STUB_FAIL_PULL_PREFIX; do
+            case "$3" in
+            "$prefix_fail"*)
+                echo "$prefix pull-fail $3" >> "$STATE/log"
+                echo "pull failed for $3" >&2
+                exit 1
+                ;;
+            esac
+        done
     fi
     if [ "$is_server" = yes ]; then
         echo "$3" >> "$STATE/pulled"
@@ -253,6 +308,13 @@ info)
     *) commit="unknown" ;;
     esac
     printf '#!/bin/sh\necho "board 0.1.0 (%s)"\n' "$commit" > "$3"
+    if [ -n "${STUB_BIN_PAD_LINES:-}" ]; then
+        n=0
+        while [ "$n" -lt "$STUB_BIN_PAD_LINES" ]; do
+            printf '# pad-line-%04d-abcdefghijklmnopqrstuvwxyz-0123456789-%d\n' "$n" "$((n * 31337))" >> "$3"
+            n=$((n + 1))
+        done
+    fi
     chmod 0755 "$3"
     echo "server cp-bin $commit" >> "$STATE/log"
     ;;
@@ -263,6 +325,13 @@ info)
     *) commit="unknown" ;;
     esac
     printf '#!/bin/sh\necho "board 0.1.0 (%s)"\n' "$commit" > "$3"
+    if [ -n "${STUB_BIN_PAD_LINES:-}" ]; then
+        n=0
+        while [ "$n" -lt "$STUB_BIN_PAD_LINES" ]; do
+            printf '# pad-line-%04d-abcdefghijklmnopqrstuvwxyz-0123456789-%d\n' "$n" "$((n * 31337))" >> "$3"
+            n=$((n + 1))
+        done
+    fi
     chmod 0755 "$3"
     echo "$prefix cp-bin $commit" >> "$STATE/log"
     ;;
@@ -666,6 +735,10 @@ impl Env {
             "BOARD_WATCH_DRAIN_SECS",
             "BOARD_WATCH_DRAIN_POLL_SECS",
             "BOARD_WATCH_DRAIN_GRACE_SECS",
+            "BOARD_DOCKER_PULL_TIMEOUT_SECS",
+            "BOARD_UPLOAD_CHUNK_BYTES",
+            "BOARD_UPLOAD_RETRIES",
+            "BOARD_UPLOAD_RETRY_DELAY_SECS",
             "STUB_DIGEST",
             "STUB_GH_LOGGED_OUT",
             "STUB_GH_OFFLINE",
@@ -673,6 +746,7 @@ impl Env {
             "STUB_CI_DISCOVERY_FAIL_POLLS",
             "STUB_CI_STATUS_FAIL_POLLS",
             "STUB_FAIL_PULL",
+            "STUB_FAIL_PULL_PREFIX",
             "STUB_FAIL_TAG",
             "STUB_FAIL_BUILD",
             "STUB_FAIL_BACKUP",
@@ -685,6 +759,9 @@ impl Env {
             "STUB_ARCH",
             "STUB_DOCKER_HOSTS",
             "STUB_FAIL_PULL_HOSTS",
+            "STUB_UPLOAD_DROPS",
+            "STUB_BIN_PAD_LINES",
+            "STUB_NO_REMOTE_GZIP_HOST",
             "STUB_FAIL_SIGN",
             "STUB_FAIL_VERIFY",
             "STUB_FAIL_UNLOCK",
@@ -2906,6 +2983,407 @@ fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
     let err = fails(env.run(&[new], &[]));
     assert!(
         err.contains("mirror= is only valid with install=image"),
+        "{err}"
+    );
+}
+
+#[test]
+fn install_image_mirror_list_tries_mirrors_in_order_before_canonical_and_upload() {
+    let env = Env::new();
+    let old = &env.main[0];
+    let new = &env.main[1];
+    let digest_hex = digest(new);
+    let canonical = format!("{IMAGE}@sha256:{digest_hex}");
+    let mirror1 = format!("m1.example.test/syz51/agent-board@sha256:{digest_hex}");
+    let mirror2 = format!("m2.example.test:5000/syz51/agent-board@sha256:{digest_hex}");
+
+    let vps_bin = env.root.join("state/board-worker-host");
+    let reset_bin = |rev: &str| {
+        common::script::write_script(
+            &vps_bin,
+            &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &rev[..12]),
+        );
+    };
+    reset_bin(old);
+
+    let conf = env.root.join("hosts.conf");
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device local\n\
+             device worker-host watch=no install=image mirror=m1.example.test,m2.example.test:5000 bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+
+    // 1. Primary mirror succeeds: skips secondary mirror and canonical ghcr.io.
+    let stdout = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "worker-host")]));
+    let log = env.read("log");
+    assert!(
+        stdout.contains("via mirror m1.example.test,m2.example.test:5000"),
+        "{stdout}"
+    );
+    assert!(
+        log.contains(&format!("worker-host pull {mirror1}"))
+            && log.contains(&format!("worker-host rm {mirror1}"))
+            && !log.contains(&format!("worker-host pull {mirror2}"))
+            && !log.contains(&format!("worker-host pull {canonical}")),
+        "primary mirror should succeed without touching secondary or canonical:\n{log}"
+    );
+
+    // 2. Primary mirror fails -> tries secondary digest-pinned mirror before canonical ghcr.io.
+    reset_bin(old);
+    env.clear_log();
+    let out = env.run(
+        &["--yes", new],
+        &[
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            ("STUB_FAIL_PULL_PREFIX", "m1.example.test/"),
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    let log = env.read("log");
+    let fail1 = log
+        .find(&format!("worker-host pull-fail {mirror1}"))
+        .unwrap_or_else(|| panic!("expected m1 pull failure in log:\n{log}"));
+    let ok2 = log
+        .find(&format!("worker-host pull {mirror2}"))
+        .unwrap_or_else(|| panic!("expected m2 pull success in log:\n{log}"));
+    assert!(fail1 < ok2, "expected m1 before m2:\n{log}");
+    assert!(
+        log.contains(&format!("worker-host create-extract {mirror2}"))
+            && log.contains(&format!("worker-host rm {mirror2}"))
+            && !log.contains(&format!("worker-host pull {canonical}"))
+            && !log.contains("server-extract-bin"),
+        "secondary mirror should succeed without falling back to canonical or upload:\n{log}"
+    );
+    assert!(
+        stderr.contains(&format!("trying {mirror2}")),
+        "expected stderr fallback note to m2:\n{stderr}"
+    );
+
+    // 3. Both mirrors fail -> falls back to canonical ghcr.io digest before SSH upload.
+    reset_bin(old);
+    env.clear_log();
+    succeeds(env.run(
+        &["--yes", new],
+        &[
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            (
+                "STUB_FAIL_PULL_PREFIX",
+                "m1.example.test/ m2.example.test:5000/",
+            ),
+        ],
+    ));
+    let log = env.read("log");
+    let fail1 = log
+        .find(&format!("worker-host pull-fail {mirror1}"))
+        .unwrap_or_else(|| panic!("expected m1 pull failure:\n{log}"));
+    let fail2 = log
+        .find(&format!("worker-host pull-fail {mirror2}"))
+        .unwrap_or_else(|| panic!("expected m2 pull failure:\n{log}"));
+    let ok_canon = log
+        .find(&format!("worker-host pull {canonical}"))
+        .unwrap_or_else(|| panic!("expected canonical pull success:\n{log}"));
+    assert!(
+        fail1 < fail2 && fail2 < ok_canon,
+        "expected m1 -> m2 -> canonical order:\n{log}"
+    );
+    assert!(
+        !log.contains("server-extract-bin"),
+        "canonical pull should avoid SSH upload:\n{log}"
+    );
+
+    // 4. Both mirrors AND canonical ghcr.io fail -> falls back cleanly to upload_to under pull=auto.
+    reset_bin(old);
+    env.clear_log();
+    let stdout = succeeds(env.run(
+        &["--yes", new],
+        &[
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            (
+                "STUB_FAIL_PULL_PREFIX",
+                "m1.example.test/ m2.example.test:5000/ ghcr.io/",
+            ),
+        ],
+    ));
+    let log = env.read("log");
+    assert!(
+        stdout.contains("falling back to compressed transfer from board-host"),
+        "{stdout}"
+    );
+    assert!(
+        log.contains(&format!("worker-host pull-fail {mirror1}"))
+            && log.contains(&format!("worker-host pull-fail {mirror2}"))
+            && log.contains(&format!("worker-host pull-fail {canonical}"))
+            && log.contains("board-host server-extract-bin-gz")
+            && log.contains("worker-host device-install-bin"),
+        "expected full mirror1 -> mirror2 -> ghcr.io -> upload_to fallback:\n{log}"
+    );
+    let ver = Command::new(&vps_bin).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("board 0.1.0 ({})", &new[..12])
+    );
+
+    // 5. Duplicate entries in mirror= are deduplicated while preserving order.
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device worker-host watch=no install=image mirror=m1.example.test,m1.example.test,ghcr.io bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    reset_bin(old);
+    env.clear_log();
+    succeeds(env.run(
+        &["--yes", new],
+        &[
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            ("STUB_FAIL_PULL_PREFIX", "m1.example.test/"),
+        ],
+    ));
+    let log = env.read("log");
+    assert_eq!(
+        log.matches(&format!("worker-host pull-fail {mirror1}"))
+            .count(),
+        1,
+        "duplicate mirror should only be attempted once:\n{log}"
+    );
+    assert_eq!(
+        log.matches(&format!("worker-host pull {canonical}"))
+            .count(),
+        1,
+        "canonical ghcr.io should only be pulled once:\n{log}"
+    );
+
+    // 6. Malformed comma-separated mirror lists are rejected before touching any host.
+    for bad in [
+        "",
+        ",m1.example.test",
+        "m1.example.test,",
+        "m1.example.test,,m2.example.test",
+        "m1.example.test,https://bad.example",
+        "m1.example.test,bad/path",
+    ] {
+        fs::write(
+            &conf,
+            format!(
+                "server board-host clone={} db={} port=7377\n\
+                 device worker-host install=image mirror={bad} bin={}\n",
+                env.root.join("server").display(),
+                env.root.join("data/board.db").display(),
+                vps_bin.display(),
+            ),
+        )
+        .unwrap();
+        let err = fails(env.run(&[new], &[]));
+        assert!(
+            err.contains("mirror must be a registry host or host:port"),
+            "bad mirror '{bad}': {err}"
+        );
+    }
+}
+
+#[test]
+fn upload_to_resumes_interrupted_transfers_and_recovers_from_corruption() {
+    let env = Env::new();
+    let old = &env.main[0];
+    let new = &env.main[1];
+
+    let vps_bin = env.root.join("state/board-worker-host");
+    let reset_bin = |rev: &str| {
+        common::script::write_script(
+            &vps_bin,
+            &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &rev[..12]),
+        );
+    };
+    reset_bin(old);
+
+    let conf = env.root.join("hosts.conf");
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device worker-host watch=no install=image pull=no bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+
+    // 1. Multi-chunk compressed upload survives mid-chunk partial drop, zero-byte drop,
+    //    and post-chunk drop (after bytes already landed on remote).
+    let tmp_dir = env.root.join("upload-tmp");
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let drops_file = env.state("upload-drops");
+    fs::write(&drops_file, "drop:10\ndrop:0\nok\ndrop-after\nok\n").unwrap();
+
+    let out = env.run(
+        &["--yes", new],
+        &[
+            ("TMPDIR", tmp_dir.to_str().unwrap()),
+            ("BOARD_UPLOAD_CHUNK_BYTES", "64"),
+            ("BOARD_UPLOAD_RETRIES", "3"),
+            ("BOARD_UPLOAD_RETRY_DELAY_SECS", "0"),
+            ("STUB_BIN_PAD_LINES", "40"),
+            ("STUB_UPLOAD_DROPS", drops_file.to_str().unwrap()),
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    let log = env.read("log");
+    assert!(
+        log.contains("worker-host upload-action drop:10")
+            && log.contains("worker-host upload-action drop:0")
+            && log.contains("worker-host upload-action drop-after"),
+        "expected all scripted drop events to fire:\n{log}"
+    );
+    assert!(
+        stderr.contains("resuming") && stderr.contains("retrying"),
+        "expected resume and retry diagnostics on stderr:\n{stderr}"
+    );
+    let ver = Command::new(&vps_bin).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("board 0.1.0 ({})", &new[..12])
+    );
+    let installed_text = fs::read_to_string(&vps_bin).unwrap();
+    assert!(
+        installed_text.contains("# pad-line-0000-") && installed_text.contains("# pad-line-0039-"),
+        "installed binary must match full padded payload after chunked resume"
+    );
+    let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "staging directory should have no leftover temp or .part files: {leftovers:?}"
+    );
+
+    // 2. Corrupted staged .part file is caught by SHA-256 verification (exit 78),
+    //    reset cleanly, and re-uploaded.
+    reset_bin(old);
+    env.clear_log();
+    fs::write(&drops_file, "corrupt-part\n").unwrap();
+    let out = env.run(
+        &["--yes", new],
+        &[
+            ("TMPDIR", tmp_dir.to_str().unwrap()),
+            ("BOARD_UPLOAD_CHUNK_BYTES", "64"),
+            ("BOARD_UPLOAD_RETRIES", "2"),
+            ("BOARD_UPLOAD_RETRY_DELAY_SECS", "0"),
+            ("STUB_BIN_PAD_LINES", "40"),
+            ("STUB_UPLOAD_DROPS", drops_file.to_str().unwrap()),
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("checksum mismatch on staged file; resetting and retrying"),
+        "expected SHA-256 mismatch recovery diagnostic:\n{stderr}"
+    );
+    let ver = Command::new(&vps_bin).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("board 0.1.0 ({})", &new[..12])
+    );
+
+    // 3. When remote lacks gzip, falls back to local decompression + ssh -C resumable chunks.
+    reset_bin(old);
+    env.clear_log();
+    fs::write(env.state("ssh-args"), "").unwrap();
+    fs::write(&drops_file, "drop:20\nok\n").unwrap();
+    let out = env.run(
+        &["--yes", new],
+        &[
+            ("TMPDIR", tmp_dir.to_str().unwrap()),
+            ("BOARD_UPLOAD_CHUNK_BYTES", "256"),
+            ("BOARD_UPLOAD_RETRIES", "2"),
+            ("BOARD_UPLOAD_RETRY_DELAY_SECS", "0"),
+            ("STUB_BIN_PAD_LINES", "20"),
+            ("STUB_NO_REMOTE_GZIP_HOST", "worker-host"),
+            ("STUB_UPLOAD_DROPS", drops_file.to_str().unwrap()),
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        env.read("ssh-args").contains("ssh-args -C "),
+        "fallback without remote gzip should use ssh -C:\n{}",
+        env.read("ssh-args")
+    );
+    assert!(
+        stderr.contains("resuming"),
+        "expected resume diagnostic during uncompressed ssh -C fallback:\n{stderr}"
+    );
+    let ver = Command::new(&vps_bin).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("board 0.1.0 ({})", &new[..12])
+    );
+
+    // 4. Persistent failure beyond BOARD_UPLOAD_RETRIES fails loudly, removes staging and .part
+    //    files, and leaves the old binary intact.
+    reset_bin(old);
+    env.clear_log();
+    fs::write(&drops_file, "drop:10\ndrop:0\ndrop:0\ndrop:0\n").unwrap();
+    let err = fails(env.run(
+        &["--yes", new],
+        &[
+            ("TMPDIR", tmp_dir.to_str().unwrap()),
+            ("BOARD_UPLOAD_CHUNK_BYTES", "64"),
+            ("BOARD_UPLOAD_RETRIES", "2"),
+            ("BOARD_UPLOAD_RETRY_DELAY_SECS", "0"),
+            ("STUB_BIN_PAD_LINES", "40"),
+            ("STUB_UPLOAD_DROPS", drops_file.to_str().unwrap()),
+        ],
+    ));
+    assert!(
+        err.contains("without progress")
+            && err.contains("copying board binary to worker-host stopped"),
+        "{err}"
+    );
+    let ver = Command::new(&vps_bin).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("board 0.1.0 ({})", &old[..12]),
+        "old binary must remain untouched when upload fails"
+    );
+    let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed upload must clean up remote staging and .part files: {leftovers:?}"
+    );
+
+    // 5. Env var validation for upload tuning knobs.
+    let err = fails(env.run(&[new], &[("BOARD_UPLOAD_CHUNK_BYTES", "0")]));
+    assert!(
+        err.contains("BOARD_UPLOAD_CHUNK_BYTES must be a positive integer"),
+        "{err}"
+    );
+    let err = fails(env.run(&[new], &[("BOARD_UPLOAD_RETRIES", "nope")]));
+    assert!(
+        err.contains("BOARD_UPLOAD_RETRIES must be a non-negative integer"),
+        "{err}"
+    );
+    let err = fails(env.run(&[new], &[("BOARD_UPLOAD_RETRY_DELAY_SECS", "-1")]));
+    assert!(
+        err.contains("BOARD_UPLOAD_RETRY_DELAY_SECS must be a non-negative integer"),
         "{err}"
     );
 }

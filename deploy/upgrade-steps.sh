@@ -769,19 +769,22 @@ device-install-local-image)
     ;;
 device-install-pull-image)
     # Pulls a provenance-verified digest image directly on a Docker-enabled Linux amd64
-    # host, extracts /usr/local/bin/board, installs it, and removes the temporary image.
+    # host, trying each digest-pinned candidate in order, extracts /usr/local/bin/board,
+    # installs it, and removes the temporary image.
     # Exits 75 if OS/arch/Docker/pull/extract is unavailable so upgrade.sh can fall back.
-    img=$1 bin=$2 short=$3 watch=$4 pull_timeout=${5:-180} drain_secs=${6:-300} fallback_img=${7:-}
-    case "$img" in
-    *@sha256:*) ;;
-    *) fail "refusing to pull unpinned image '$img'" ;;
-    esac
-    if [ -n "$fallback_img" ]; then
-        case "$fallback_img" in
-        *@sha256:*) ;;
-        *) fail "refusing to pull unpinned fallback image '$fallback_img'" ;;
-        esac
+    img=$1 bin=$2 short=$3 watch=$4 pull_timeout=${5:-180} drain_secs=${6:-300}
+    if [ $# -ge 6 ]; then
+        shift 6
+    else
+        shift $#
     fi
+    for cand in "$img" "$@"; do
+        [ -n "$cand" ] || continue
+        case "$cand" in
+        *@sha256:*) ;;
+        *) fail "refusing to pull unpinned image '$cand'" ;;
+        esac
+    done
     if [ "$(uname -s)" != Linux ]; then
         echo "upgrade: direct image pull requires Linux (host is $(uname -s))" >&2
         exit 75
@@ -809,7 +812,7 @@ device-install-pull-image)
     tmp_dir=""
     cid=""
     pulled_img=""
-    active_img=$img
+    active_img=""
     cleanup_pull() {
         [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"
         if [ -n "$cid" ]; then
@@ -820,23 +823,29 @@ device-install-pull-image)
         fi
     }
     trap cleanup_pull EXIT
-    if ! run_docker image inspect "$active_img" >/dev/null 2>&1; then
-        if run_docker_pull "$pull_timeout" "$active_img"; then
-            pulled_img=$active_img
-        elif [ -n "$fallback_img" ]; then
-            echo "upgrade: docker pull $active_img failed or timed out (${pull_timeout}s); trying $fallback_img" >&2
-            active_img=$fallback_img
-            if ! run_docker image inspect "$active_img" >/dev/null 2>&1; then
-                if ! run_docker_pull "$pull_timeout" "$active_img"; then
-                    echo "upgrade: docker pull $active_img failed or timed out (${pull_timeout}s) on host" >&2
-                    exit 75
-                fi
-                pulled_img=$active_img
-            fi
-        else
-            echo "upgrade: docker pull $active_img failed or timed out (${pull_timeout}s) on host" >&2
-            exit 75
+    set -- "$img" "$@"
+    prev_failed=""
+    while [ $# -gt 0 ]; do
+        cand=$1
+        shift
+        [ -n "$cand" ] || continue
+        if [ -n "$prev_failed" ]; then
+            echo "upgrade: docker pull $prev_failed failed or timed out (${pull_timeout}s); trying $cand" >&2
         fi
+        if run_docker image inspect "$cand" >/dev/null 2>&1; then
+            active_img=$cand
+            break
+        fi
+        if run_docker_pull "$pull_timeout" "$cand"; then
+            active_img=$cand
+            pulled_img=$cand
+            break
+        fi
+        prev_failed=$cand
+    done
+    if [ -z "$active_img" ]; then
+        echo "upgrade: docker pull $prev_failed failed or timed out (${pull_timeout}s) on host" >&2
+        exit 75
     fi
     tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-board-upgrade.XXXXXX") ||
         fail "mktemp failed while staging board binary"
@@ -873,11 +882,11 @@ device-mktemp)
     echo "$tmp"
     ;;
 device-rm-tmp)
-    rm -f "$1"
+    rm -f "$1" "$1.part"
     ;;
 device-install-bin)
     staged=$1 bin=$2 short=$3 watch=$4 drain_secs=${5:-300}
-    trap 'rm -f "$staged"' EXIT
+    trap 'rm -f "$staged" "$staged.part"' EXIT
     install_staged_bin "$staged" "$bin" "$short" "$watch" "$drain_secs"
     ;;
 device-restart-watch)
