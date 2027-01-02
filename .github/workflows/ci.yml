@@ -35,6 +35,7 @@ jobs:
       - run: cargo test --workspace --locked
       # The runner image ships shellcheck; crates/board/tests/upgrade.rs tests upgrade.sh.
       - run: shellcheck deploy/*.sh
+      - run: sh deploy/test-backup.sh
 
   web:
     runs-on: ubuntu-24.04

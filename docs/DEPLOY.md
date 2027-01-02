@@ -33,7 +33,7 @@ Authoritative configuration templates, scripts, and CLI options live in `deploy/
 
 ## 3. Backups & disaster recovery
 
-- Configure `deploy/restic.example.env` (dedicated least-privilege S3 bucket/key, mode `0600`) and enable `deploy/agent-board-backup.timer` (runs `deploy/backup.sh` via `board admin backup` every 15 minutes). Concurrent backup runs serialize via advisory locks (`<db>.backup.lock` and `<db>.host-backup.lock`, default 300s wait via `--lock-timeout` / `BOARD_BACKUP_LOCK_WAIT`).
+- Configure `deploy/restic.example.env` (dedicated least-privilege S3 bucket/key, mode `0600`) and enable `deploy/agent-board-backup.timer` (runs `deploy/backup.sh` via `board admin backup` every 15 minutes). Concurrent backup runs serialize via advisory locks (`<db>.backup.lock` and `<db>.host-backup.lock` around `VACUUM INTO`, plus `<backup-dir>/backup.sh.lock` across `backup.sh`'s full `VACUUM INTO` -> `restic` -> staging-cleanup lifecycle; default 300s wait via `--lock-timeout` / `BOARD_BACKUP_LOCK_WAIT`).
 - Verify timers with `systemctl list-timers 'agent-board*'` and run a restore dry-run after initial setup and after upgrades.
 - **Restore procedure:** stop the `board` container, restore `board.db` from restic, set ownership `10001:10001`, remove any stale `-wal`/`-shm` files, and restart the container.
 
