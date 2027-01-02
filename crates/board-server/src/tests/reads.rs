@@ -1013,3 +1013,183 @@ async fn worker_revalidation_rejects_concurrent_scheduling_field_edits() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn http_gzip_compression_negotiates_and_preserves_json_and_sse() {
+    use std::io::Read as _;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use flate2::read::GzDecoder;
+    use futures_util::StreamExt as _;
+    use tower::ServiceExt as _;
+
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+    t.register(ME, Some(REPO), Some("main")).await;
+
+    // Seed enough tasks with repetitive JSON content to make compression ratio unmistakable.
+    let body_text =
+        "Detailed task context explaining acceptance checks and verification steps. ".repeat(12);
+    for idx in 0..12 {
+        t.task_with(
+            ME,
+            json!({
+                "board": "app",
+                "title": format!("Compressed task #{idx}"),
+                "body": format!("[{idx}] {body_text}"),
+            }),
+        )
+        .await;
+    }
+
+    let auth = format!("Bearer {}", t.token);
+    let uri = "/v1/tasks?board=app&limit=100";
+
+    // 1. Without Accept-Encoding, response stays uncompressed JSON.
+    let plain_resp = t
+        .app
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain_resp.status(), StatusCode::OK);
+    assert!(
+        plain_resp.headers().get(header::CONTENT_ENCODING).is_none(),
+        "plain request must not be gzip-encoded: {:?}",
+        plain_resp.headers()
+    );
+    assert!(
+        plain_resp.headers().get_all(header::VARY).iter().any(|v| v
+            .to_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case("accept-encoding"))),
+        "compressible response must include Vary: accept-encoding: {:?}",
+        plain_resp.headers()
+    );
+    let plain_bytes = axum::body::to_bytes(plain_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let plain_json: Value = serde_json::from_slice(&plain_bytes).unwrap();
+    assert_eq!(plain_json.as_array().unwrap().len(), 12);
+
+    // 2. With Accept-Encoding: gzip, response is gzip-compressed with exact payload parity.
+    let gzip_resp = t
+        .app
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gzip_resp.status(), StatusCode::OK);
+    assert_eq!(
+        gzip_resp
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert!(
+        gzip_resp
+            .headers()
+            .get(board_proto::VERSION_HEADER)
+            .is_some(),
+        "compressed response must retain build headers"
+    );
+    assert!(
+        gzip_resp.headers().get_all(header::VARY).iter().any(|v| v
+            .to_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case("accept-encoding"))),
+        "compressed response must include Vary: accept-encoding"
+    );
+    let compressed_bytes = axum::body::to_bytes(gzip_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        compressed_bytes.len() * 2 < plain_bytes.len(),
+        "expected >2x gzip compression on /v1/tasks (compressed={} bytes, plain={} bytes)",
+        compressed_bytes.len(),
+        plain_bytes.len()
+    );
+    let mut decoded_bytes = Vec::new();
+    GzDecoder::new(&compressed_bytes[..])
+        .read_to_end(&mut decoded_bytes)
+        .expect("valid gzip stream");
+    assert_eq!(decoded_bytes, plain_bytes.as_ref());
+    let decoded_json: Value = serde_json::from_slice(&decoded_bytes).unwrap();
+    assert_eq!(decoded_json, plain_json);
+
+    // 3. Explicit Accept-Encoding: identity stays uncompressed.
+    let identity_resp = t
+        .app
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::ACCEPT_ENCODING, "identity")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(identity_resp.status(), StatusCode::OK);
+    assert!(
+        identity_resp
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_none()
+    );
+    let identity_bytes = axum::body::to_bytes(identity_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(identity_bytes, plain_bytes);
+
+    // 4. SSE event streams stay uncompressed even when the client sends Accept-Encoding: gzip.
+    let sse_resp = t
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/v1/events?since=0")
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::ACCEPT, "text/event-stream")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert!(
+        sse_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    );
+    assert!(
+        sse_resp.headers().get(header::CONTENT_ENCODING).is_none(),
+        "SSE stream must not be compressed: {:?}",
+        sse_resp.headers()
+    );
+    let mut sse_body = sse_resp.into_body().into_data_stream();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(5), sse_body.next())
+        .await
+        .expect("SSE event arrives promptly without compression buffering")
+        .expect("SSE stream yields data")
+        .unwrap();
+    let chunk_text = std::str::from_utf8(&first_chunk).expect("uncompressed UTF-8 SSE frame");
+    assert!(
+        chunk_text.contains("data:"),
+        "unexpected SSE chunk: {chunk_text}"
+    );
+    t.state.shutdown();
+}

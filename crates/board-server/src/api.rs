@@ -38,6 +38,7 @@ use board_proto::{
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use tower_http::compression::CompressionLayer;
 
 use crate::auth::{
     ApprovedCaller, Caller, DeviceTokenKind, authenticate_parts, check_known_agent_id,
@@ -218,6 +219,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .nest(board_proto::API_PREFIX, v1)
         .fallback(web::serve)
+        .layer(CompressionLayer::new())
         .layer(middleware::map_response_with_state(
             state.clone(),
             build_headers,

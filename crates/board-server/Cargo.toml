@@ -24,10 +24,12 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1.19", default-features = false, features = ["sync"] }
 toml = { version = "1.2.0", default-features = false, features = ["parse", "serde", "std"] }
+tower-http = { version = "0.7.1", features = ["compression-gzip"] }
 tracing = "0.1.44"
 zeroize.workspace = true
 
 [dev-dependencies]
+flate2 = "1"
 # Tests record the SQL a request runs, to hold its statement count down.
 rusqlite = { version = "0.44.0", features = ["trace"] }
 tempfile = "3"

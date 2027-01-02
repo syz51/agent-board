@@ -548,3 +548,180 @@ async fn lease_retries_proxy_errors_and_reports_idempotent_guidance_when_exhaust
     plain.lease(&req).await.unwrap_err();
     assert_eq!(stub.requests_to("POST /v1/leases").len(), 1);
 }
+
+#[tokio::test]
+async fn client_transparently_negotiates_and_decodes_gzip_responses() {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::Request;
+    use axum::http::header;
+    use axum::middleware::{self, Next};
+    use axum::response::Response;
+    use board::client::TaskQuery;
+    use board_proto::{
+        AgentRole, BoardSlug, CreateBoard, CreateTask, Priority, RegisterAgent, Runtime,
+    };
+    use board_server::{AppState, Db, ManualClock, ServerConfig, app};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("board.db")).unwrap();
+    let config = ServerConfig::new("unused.db");
+    let clock = ManualClock::new("2026-12-25T12:00:00Z".parse().unwrap());
+    let state = AppState::new(db, &config, Arc::new(clock));
+    let token = state.create_device(&"mac".parse().unwrap(), false).unwrap();
+
+    #[derive(Debug, Clone)]
+    struct WireRecord {
+        path: String,
+        accept_encoding: Option<String>,
+        content_encoding: Option<String>,
+    }
+
+    let records: Arc<Mutex<Vec<WireRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = records.clone();
+    let router = app(state.clone()).layer(middleware::from_fn(move |req: Request, next: Next| {
+        let captured = captured.clone();
+        async move {
+            let path = req.uri().path().to_owned();
+            let accept_encoding = req
+                .headers()
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let resp: Response = next.run(req).await;
+            let content_encoding = resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            captured.lock().unwrap().push(WireRecord {
+                path,
+                accept_encoding,
+                content_encoding,
+            });
+            resp
+        }
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let agent: board_proto::AgentId = "t3:reader".parse().unwrap();
+    let client = Client::new(
+        &format!("http://{addr}"),
+        token,
+        Some(agent.clone()),
+        Some(Duration::from_secs(10)),
+    )
+    .unwrap();
+
+    let board: BoardSlug = "factory".parse().unwrap();
+    client
+        .create_board(&CreateBoard {
+            slug: board.clone(),
+            title: "Factory".into(),
+            goal: String::new(),
+            repos: vec![],
+            autopilot: false,
+            home_devices: vec![],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+    client
+        .register(&RegisterAgent {
+            id: agent.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: Default::default(),
+            forked_from: None,
+            parent_agent: None,
+            wakeable: None,
+        })
+        .await
+        .unwrap();
+
+    let expected_body = "Compressed end-to-end payload verification text. ".repeat(16);
+    let mut created_ids = Vec::new();
+    for idx in 0..8 {
+        let task = client
+            .create_task(&CreateTask {
+                board: board.clone(),
+                agent: agent.clone(),
+                title: format!("Gzip roundtrip task #{idx}"),
+                body: format!("[{idx}] {expected_body}"),
+                acceptance: format!("check #{idx}"),
+                parent: None,
+                blockers: vec![],
+                priority: Priority::P2,
+                auto: None,
+                not_before: None,
+                claim: false,
+                repo: None,
+                weight: None,
+                resource_units: None,
+                requires: vec![],
+                tolerations: vec![],
+                conflict_keys: vec![],
+                affinity: None,
+                preferred_runner: None,
+                rank: None,
+                rank_top: false,
+                before: None,
+                after: None,
+                origin: None,
+                size: None,
+                expedited: None,
+                wait_for_device: None,
+                proposal: None,
+            })
+            .await
+            .unwrap();
+        created_ids.push(task.id);
+    }
+
+    records.lock().unwrap().clear();
+    let listed = client
+        .tasks(&TaskQuery {
+            board: Some(board),
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(listed.len(), 8);
+    for (idx, task) in listed.iter().enumerate() {
+        assert_eq!(task.id, created_ids[idx]);
+        assert_eq!(task.title, format!("Gzip roundtrip task #{idx}"));
+        assert_eq!(task.body, format!("[{idx}] {expected_body}"));
+    }
+
+    let seen = records.lock().unwrap().clone();
+    let list_rec = seen
+        .iter()
+        .find(|r| r.path == "/v1/tasks")
+        .expect("recorded GET /v1/tasks");
+    assert!(
+        list_rec
+            .accept_encoding
+            .as_deref()
+            .is_some_and(|v| v.contains("gzip")),
+        "Client must advertise gzip in Accept-Encoding: {list_rec:?}"
+    );
+    assert_eq!(
+        list_rec.content_encoding.as_deref(),
+        Some("gzip"),
+        "board-server must compress GET /v1/tasks with gzip: {list_rec:?}"
+    );
+
+    server.abort();
+}
